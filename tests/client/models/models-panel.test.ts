@@ -5,9 +5,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { PickRow, RoleRow, SettingsProblem } from '../../../client/src/models/ModelsPanel.tsx';
 import { builtinRole, initialModelSettings } from '../../../shared/models.ts';
 import { setLanguage } from '../../../client/src/i18n/i18n.ts';
-import { CLAUDE_MODELS } from '../../../server/providers/capabilities.ts';
+import { CLAUDE_ALIASES } from '../../../server/providers/claude-models.ts';
 
-const claude = { provider: 'claude' as const, available: true, sessionCount: 0, models: CLAUDE_MODELS.map(model => ({ ...model })) };
+const claude = { provider: 'claude' as const, available: true, sessionCount: 0, models: CLAUDE_ALIASES.map(model => ({ ...model, ...(model.id === 'fable' ? { label: 'Fable 5.2' } : {}) })) };
 const render = (pick: { model?: string; effort?: string }) => renderToStaticMarkup(createElement(PickRow, { provider: 'claude', labelled: false, pick, health: claude, off: true, disabled: false, onChange() {} }));
 
 test('heartbeat inheritance hides unused picks; explicit provider offers a CLI default', () => {
@@ -23,7 +23,7 @@ test('heartbeat inheritance hides unused picks; explicit provider offers a CLI d
 
 test('a role\'s model is chosen from the computer\'s whole list, whatever is selected now', () => {
   const html = render({ model: 'opus' });
-  for (const label of ['Claude 기본값', 'Fable 5.1 (fable)', 'Opus 5.5 (opus)', 'Sonnet 5.5 (sonnet)', 'Haiku 5.5 (haiku)', '직접 입력…']) assert.ok(html.includes(label), label);
+  for (const label of ['Claude 기본값', 'Fable 5.2 (fable)', 'Opus (opus)', 'Sonnet (sonnet)', 'Haiku (haiku)', '직접 입력…']) assert.ok(html.includes(label), label);
   assert.match(html, /<option value="opus" selected="">/);
   assert.doesNotMatch(html, /<input/, 'no text field for a listed model');
 });
