@@ -131,6 +131,21 @@ test('the list is read hourly, and at once for another build or account', async 
   assert.equal(reads, 4, 'another account');
 });
 
+test('an update or another account while Claude Code may not start drops the names until it may', async t => {
+  const executable = await fakeClaude(await dir(t), '');
+  let reads = 0;
+  const { catalog, fable } = catalogOf(async () => { reads++; return parseClaudeModels(answer); });
+  await catalog.refresh(executable, 'a', {}, true);
+  await catalog.refresh(executable, 'a', {}, false);
+  assert.equal(fable(), 'Fable 5.2', 'the same build and account keep their names');
+  await utimes(executable, 1, 1); await catalog.refresh(executable, 'a', {}, false);
+  assert.equal(fable(), 'Fable', 'an updated Claude Code'); assert.equal(reads, 1);
+  await catalog.refresh(executable, 'a', {}, true);
+  assert.equal(fable(), 'Fable 5.2');
+  await catalog.refresh(executable, 'b', {}, false);
+  assert.equal(fable(), 'Fable', 'another account'); assert.equal(reads, 2);
+});
+
 test('a failed reading keeps the same build\'s names, shows plain aliases otherwise, and is tried again after ten minutes', async t => {
   const warn = t.mock.method(console, 'warn', () => {});
   let reads = 0, fails = false;
@@ -210,25 +225,24 @@ test('a list that arrives while Tower stops is not announced', async () => {
   assert.equal(changes, before); assert.equal(fableOf(cache), 'Fable');
 });
 
-test('a Claude Code that never answers is given eight seconds', async t => {
+test('a Claude Code that never answers is given twenty seconds', async t => {
   t.mock.method(console, 'warn', () => {});
   const limit = new AbortController(), limits: number[] = [];
   t.mock.method(AbortSignal, 'timeout', (ms: number) => { limits.push(ms); return limit.signal; });
   const { catalog, fable } = catalogOf((_executable, _env, signal) => new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(new Error('no answer'))); limit.abort(); }));
   await catalog.refresh('/fixture/claude', 'a', {});
-  assert.deepEqual(limits, [8_000]); assert.equal(fable(), 'Fable');
+  assert.deepEqual(limits, [20_000]); assert.equal(fable(), 'Fable');
 });
 
 test('Claude Code is never started for its list while it would renew the sign-in', async t => {
   const now = Date.now();
   const stored = (minutes: number) => credentialOf({ accessToken: 'fixture', refreshToken: 'fixture', scopes: ['user:profile'], expiresAt: now + minutes * 60_000 }, now);
-  const refresh = t.mock.method(ClaudeModelCatalog.prototype, 'refresh', async () => {});
+  const refresh = t.mock.method(ClaudeModelCatalog.prototype, 'refresh', async (..._args: Parameters<ClaudeModelCatalog['refresh']>) => {});
   const asks = async (credential: ClaudeCredential) => {
-    const before = refresh.mock.callCount();
     const cache = new ProviderCapabilities([claude], { ...signedIn, health: async () => [claude], onChange: () => {}, claudeUsage: async () => usage, claudeEmail: async () => undefined,
       claudeCredential: async () => credential });
     await cache.refresh(); await cache.stop();
-    return refresh.mock.callCount() > before;
+    return refresh.mock.calls.at(-1)!.arguments[3];
   };
   assert.equal(await asks(stored(60)), true);
   assert.equal(await asks(stored(10)), false, 'about to expire');

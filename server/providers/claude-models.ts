@@ -7,7 +7,8 @@ import { providerDirectories } from './discovery.js';
 import { CLAUDE_EFFORT_LEVELS, validModelId } from './models.js';
 
 const MAX_OUTPUT = 2 * 1024 * 1024;
-const READ_TIMEOUT = 8_000;
+/** Usually well under a second; a loaded computer has taken eight. Nothing waits for it. */
+const READ_TIMEOUT = 20_000;
 /** Claude Code refreshes its own model catalog about hourly. */
 const REREAD_AFTER = 60 * 60_000;
 const RETRY_AFTER = 10 * 60_000;
@@ -105,11 +106,12 @@ export async function readClaudeModels(executable: string, env: NodeJS.ProcessEn
 
 type Reader = typeof readClaudeModels;
 /**
- * The list to show now, read in the background so a slow Claude Code holds nothing else up. Read again after an hour, and
- * at once for another Claude Code build or account.
+ * The list to show now, read in the background so a slow Claude Code holds nothing else up. Read again after an hour.
+ * Another Claude Code build or account forgets the names at once, as they may be wrong there, and is read when allowed.
  */
 export class ClaudeModelCatalog {
   models: readonly ModelOption[] = CLAUDE_ALIASES;
+  /** The build and account `models` belongs to. */
   private key?: string;
   private next = 0;
   private reading?: Promise<void>;
@@ -118,37 +120,39 @@ export class ClaudeModelCatalog {
     /** Runs the reading unless Claude Code is being updated; undefined then. */
     unlessUpdating?: <T>(read: () => Promise<T>) => Promise<T | undefined> }) {}
 
-  /** Reads when due; a call during a reading joins it, and the next one looks at its own build and account. */
-  refresh(executable: string, account: string | undefined, env: NodeJS.ProcessEnv): Promise<void> {
-    if (this.stopping.signal.aborted) return Promise.resolve();
-    return this.reading ??= this.readIfDue(executable, account, env).finally(() => { this.reading = undefined; });
+  /**
+   * Reads when due, and only if `mayStart` lets Claude Code start now; a call during a reading joins it, and the next one
+   * looks at its own build and account.
+   */
+  refresh(executable: string, account: string | undefined, env: NodeJS.ProcessEnv, mayStart = true): Promise<void> {
+    return this.reading ??= this.readIfDue(executable, account, env, mayStart).finally(() => { this.reading = undefined; });
   }
 
-  private async readIfDue(executable: string, account: string | undefined, env: NodeJS.ProcessEnv): Promise<void> {
+  private async readIfDue(executable: string, account: string | undefined, env: NodeJS.ProcessEnv, mayStart: boolean): Promise<void> {
     const key = JSON.stringify([await buildOf(executable), account]);
-    const now = (this.options.now ?? Date.now)();
-    // A clock set back never stretches the wait.
-    if (key === this.key && now < this.next && this.next - now <= REREAD_AFTER) return;
     const signal = this.stopping.signal;
     if (signal.aborted) return;
-    let models: readonly ModelOption[];
-    let wait = REREAD_AFTER;
+    if (key !== this.key) { this.key = key; this.next = 0; this.show(CLAUDE_ALIASES); }
+    const now = (this.options.now ?? Date.now)();
+    // A clock set back never stretches the wait.
+    if (!mayStart || now < this.next && this.next - now <= REREAD_AFTER) return;
     try {
       const read = () => (this.options.read ?? readClaudeModels)(executable, env, AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT)]));
-      const found = await (this.options.unlessUpdating ?? (read => read()))(read);
-      if (!found) return;
-      models = found;
+      const models = await (this.options.unlessUpdating ?? (read => read()))(read);
+      if (!models || signal.aborted) return;
+      this.next = now + REREAD_AFTER;
+      this.show(models);
     } catch (error) {
       if (signal.aborted) return;
       console.warn(`Claude Code's model list could not be read: ${error instanceof Error ? error.message : String(error)}`);
-      // Another build's or account's names may be wrong here; the aliases alone never are.
-      models = key === this.key ? this.models : CLAUDE_ALIASES;
-      wait = RETRY_AFTER;
+      this.next = now + RETRY_AFTER;
     }
-    this.key = key; this.next = now + wait;
+  }
+
+  private show(models: readonly ModelOption[]): void {
     const changed = JSON.stringify(models) !== JSON.stringify(this.models);
     this.models = models;
-    if (changed && !signal.aborted) this.options.onChange();
+    if (changed) this.options.onChange();
   }
 
   async stop(): Promise<void> {

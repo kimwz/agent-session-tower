@@ -436,7 +436,7 @@ export class ProviderCapabilities {
     if (signal.aborted) return { usage: unavailable('unreachable'), sameAccount: false };
     // Asked at once, while this is still the account signed in. Never while Claude Code would renew the sign-in: ending
     // that short-lived process could lose the renewed token and sign this computer out. The next turn renews it.
-    if (!credential.renews && credential.reason !== 'credentials_unavailable') void this.claudeModels.refresh(executable, credential.account, this.options.env || process.env);
+    void this.claudeModels.refresh(executable, credential.account, this.options.env || process.env, !credential.renews && credential.reason !== 'credentials_unavailable');
     // An environment token can belong to another account than the profile Claude Code keeps in its configuration.
     const account = credential.stored ? accountOrNone(await (this.options.claudeEmail || readClaudeEmail)(this.options.env || process.env), credential.plan) : undefined;
     const paced = await this.readClaudeQuota(credential, now, signal);
