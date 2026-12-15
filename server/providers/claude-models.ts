@@ -11,6 +11,8 @@ const READ_TIMEOUT = 8_000;
 /** Claude Code refreshes its own model catalog about hourly. */
 const REREAD_AFTER = 60 * 60_000;
 const RETRY_AFTER = 10 * 60_000;
+/** Claude Code takes a few seconds to end when the network is slow: it may be saving a renewed sign-in. */
+const END_WITHIN = 5_000;
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : undefined;
 
@@ -95,7 +97,7 @@ export async function readClaudeModels(executable: string, env: NodeJS.ProcessEn
     if (aborted) signal.removeEventListener('abort', aborted);
     child.stdin.end();
     end('SIGTERM');
-    const kill = setTimeout(() => end('SIGKILL'), 1000); kill.unref();
+    const kill = setTimeout(() => end('SIGKILL'), END_WITHIN); kill.unref();
     await closed;
     clearTimeout(kill);
   }

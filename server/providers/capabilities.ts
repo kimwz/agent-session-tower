@@ -121,8 +121,11 @@ type CredentialReaderOptions = {
 /**
  * A signed-in Claude account: its token, and an opaque fingerprint that tells a different sign-in apart without keeping either secret.
  * `stored` marks a sign-in from Claude Code's own storage, whose profile its global configuration describes; `plan` is its subscription.
+ * `renews` marks one whose access token has expired or soon will: the next Claude Code to start renews it.
  */
-export type ClaudeCredential = { token?: string; account?: string; reason?: Reason; stored?: boolean; plan?: string };
+export type ClaudeCredential = { token?: string; account?: string; reason?: Reason; stored?: boolean; plan?: string; renews?: true };
+// Claude Code renews a token some minutes before it expires; this leaves room around that.
+const RENEWS_WITHIN = 15 * 60_000;
 // A token refresh also changes it; that only costs one early reading.
 export const accountOf = (secret: string): string => createHash('sha256').update(`tower-claude-account:${secret}`).digest('hex').slice(0, 16);
 const ACCOUNT = /^[a-f0-9]{16}$/;
@@ -141,7 +144,7 @@ export function credentialOf(oauth: Record<string, unknown> | undefined, now = D
   // The refresh token outlives each access token, so the fingerprint changes less often.
   const account = accountOf(typeof oauth.refreshToken === 'string' && oauth.refreshToken ? oauth.refreshToken : oauth.accessToken);
   const plan = planId(oauth.subscriptionType);
-  const stored = { account, stored: true, ...(plan ? { plan } : {}) };
+  const stored = { account, stored: true, ...(plan ? { plan } : {}), ...(typeof oauth.expiresAt === 'number' && oauth.expiresAt - now <= RENEWS_WITHIN ? { renews: true as const } : {}) };
   if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= now) return { reason: 'not_signed_in', ...stored };
   if (!Array.isArray(oauth.scopes) || !oauth.scopes.includes('user:profile')) return { reason: 'not_supported', ...stored };
   return { token: oauth.accessToken, ...stored };
@@ -427,10 +430,13 @@ export class ProviderCapabilities {
    * Claude usage reads paced on their own: at most one per interval, and longer after 429s.
    * The local sign-in is checked every time, so another account is read at once and never shown an earlier account's quota.
    */
-  private async readClaudeUsagePaced(signal: AbortSignal): Promise<{ usage: ProviderUsage; sameAccount: boolean; account?: ProviderAccount }> {
+  private async readClaudeUsagePaced(executable: string, signal: AbortSignal): Promise<{ usage: ProviderUsage; sameAccount: boolean; account?: ProviderAccount }> {
     const now = this.now();
     const credential = await (this.options.claudeCredential || (signal => readClaudeCredential({ env: this.options.env, signal })))(signal);
     if (signal.aborted) return { usage: unavailable('unreachable'), sameAccount: false };
+    // Asked at once, while this is still the account signed in. Never while Claude Code would renew the sign-in: ending
+    // that short-lived process could lose the renewed token and sign this computer out. The next turn renews it.
+    if (!credential.renews && credential.reason !== 'credentials_unavailable') void this.claudeModels.refresh(executable, credential.account, this.options.env || process.env);
     // An environment token can belong to another account than the profile Claude Code keeps in its configuration.
     const account = credential.stored ? accountOrNone(await (this.options.claudeEmail || readClaudeEmail)(this.options.env || process.env), credential.plan) : undefined;
     const paced = await this.readClaudeQuota(credential, now, signal);
@@ -512,11 +518,9 @@ export class ProviderCapabilities {
               ?? { usage: previous?.usage ?? { status: 'loading', windows: [] }, ...(previous?.account ? { account: previous.account } : {}) };
           }
           else {
-            const [claude, defaultEffort] = await Promise.all([this.readClaudeUsagePaced(signal), readClaudeDefaultEffort(this.options.env || process.env)]);
+            const [claude, defaultEffort] = await Promise.all([this.readClaudeUsagePaced(provider.executable, signal), readClaudeDefaultEffort(this.options.env || process.env)]);
             const usage = claude.usage;
             sameAccount = claude.sameAccount;
-            // After the sign-in is read: which models are offered depends on the account.
-            void this.claudeModels.refresh(provider.executable, this.claudeAccount, this.options.env || process.env);
             capabilities = { usage, ...(claude.account ? { account: claude.account } : {}), models: this.claudeModels.models.map(copyModel), efforts: CLAUDE_EFFORTS.map(effort => ({ ...effort })), ...(defaultEffort ? { defaultEffort } : {}) };
           }
         } catch { capabilities = { usage: unavailable('unreachable') }; sameAccount = provider.provider !== 'claude'; }

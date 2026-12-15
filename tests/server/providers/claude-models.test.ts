@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { settle, until } from '../../helpers/until.js';
 import { CLAUDE_ALIASES, ClaudeModelCatalog, parseClaudeModels, readClaudeModels } from '../../../server/providers/claude-models.js';
-import { ProviderCapabilities } from '../../../server/providers/capabilities.js';
+import { credentialOf, ProviderCapabilities, type ClaudeCredential } from '../../../server/providers/capabilities.js';
 import type { ModelOption, ProviderHealth } from '../../../shared/types.js';
 
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -199,14 +199,42 @@ test('a list that arrives while Codex is still being read is not replaced by the
 
 test('a list that arrives while Tower stops is not announced', async () => {
   const asked = deferred<void>(), list = deferred<ModelOption[]>(), held = deferred<ProviderHealth[]>();
-  let health: Promise<ProviderHealth[]> = Promise.resolve([claude]), changes = 0;
-  const cache = new ProviderCapabilities([claude], { ...signedIn, health: () => health, claudeUsage: async () => usage, onChange: () => { changes++; }, claudeModels: () => { asked.resolve(); return list.promise; } });
+  const reached = deferred<void>();
+  let health = () => Promise.resolve([claude]), changes = 0;
+  const cache = new ProviderCapabilities([claude], { ...signedIn, health: () => health(), claudeUsage: async () => usage, onChange: () => { changes++; }, claudeModels: () => { asked.resolve(); return list.promise; } });
   await cache.refresh(); await asked.promise;
-  health = held.promise; void cache.refresh();
+  health = () => { reached.resolve(); return held.promise; }; void cache.refresh(); await reached.promise;
   const before = changes, stopped = cache.stop();
   list.resolve(parseClaudeModels(answer)); await settle();
   held.resolve([claude]); await stopped;
   assert.equal(changes, before); assert.equal(fableOf(cache), 'Fable');
+});
+
+test('a Claude Code that never answers is given eight seconds', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const limit = new AbortController(), limits: number[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => { limits.push(ms); return limit.signal; });
+  const { catalog, fable } = catalogOf((_executable, _env, signal) => new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(new Error('no answer'))); limit.abort(); }));
+  await catalog.refresh('/fixture/claude', 'a', {});
+  assert.deepEqual(limits, [8_000]); assert.equal(fable(), 'Fable');
+});
+
+test('Claude Code is never started for its list while it would renew the sign-in', async t => {
+  const now = Date.now();
+  const stored = (minutes: number) => credentialOf({ accessToken: 'fixture', refreshToken: 'fixture', scopes: ['user:profile'], expiresAt: now + minutes * 60_000 }, now);
+  const refresh = t.mock.method(ClaudeModelCatalog.prototype, 'refresh', async () => {});
+  const asks = async (credential: ClaudeCredential) => {
+    const before = refresh.mock.callCount();
+    const cache = new ProviderCapabilities([claude], { ...signedIn, health: async () => [claude], onChange: () => {}, claudeUsage: async () => usage, claudeEmail: async () => undefined,
+      claudeCredential: async () => credential });
+    await cache.refresh(); await cache.stop();
+    return refresh.mock.callCount() > before;
+  };
+  assert.equal(await asks(stored(60)), true);
+  assert.equal(await asks(stored(10)), false, 'about to expire');
+  assert.equal(await asks(stored(-1)), false, 'expired');
+  assert.equal(await asks({ reason: 'credentials_unavailable' }), false, 'unknown');
+  assert.equal(await asks({ reason: 'not_supported' }), true, 'an API key is never renewed');
 });
 
 test('stopping ends a reading under way without a warning', async t => {
