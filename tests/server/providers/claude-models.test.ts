@@ -4,7 +4,7 @@ import { chmod, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promise
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { until } from '../../helpers/until.js';
+import { settle, until } from '../../helpers/until.js';
 import { CLAUDE_ALIASES, ClaudeModelCatalog, parseClaudeModels, readClaudeModels } from '../../../server/providers/claude-models.js';
 import { ProviderCapabilities } from '../../../server/providers/capabilities.js';
 import type { ModelOption, ProviderHealth } from '../../../shared/types.js';
@@ -84,7 +84,7 @@ process.stdin.on('data', data => {
   assert.equal(nested, null);
 });
 
-test('a Claude Code that refuses, ends, or never answers is an error, and no process stays behind', async t => {
+test('a Claude Code that refuses, ends or does not speak the protocol is an error', async t => {
   const directory = await dir(t);
   const refusing = await fakeClaude(directory, `process.stdin.once('data', data => console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: JSON.parse(data).request_id, error: 'private' } })));`);
   await assert.rejects(readClaudeModels(refusing, process.env, signal()), { message: 'Claude Code refused to list its models.' });
@@ -92,14 +92,22 @@ test('a Claude Code that refuses, ends, or never answers is an error, and no pro
   await assert.rejects(readClaudeModels(ending, process.env, signal()));
   const talking = await fakeClaude(directory, `console.log('private text'); setInterval(() => {}, 1000);`);
   await assert.rejects(readClaudeModels(talking, process.env, signal()), { message: 'Claude Code did not answer in JSON.' });
-  const pidFile = join(directory, 'pid');
-  const silent = await fakeClaude(directory, `fs.writeFileSync(process.env.PID_FILE + '.new', String(process.pid)); fs.renameSync(process.env.PID_FILE + '.new', process.env.PID_FILE); process.stdin.resume(); setInterval(() => {}, 1000);`);
+});
+
+test('a wrapper script\'s own child is ended with it', { timeout: 60_000 }, async t => {
+  const directory = await dir(t);
+  const pidFile = join(directory, 'pids');
+  const silent = await fakeClaude(directory, `
+const child = require('node:child_process').spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); console.error('up'); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'inherit', 'pipe'] });
+child.stderr.once('data', () => { fs.writeFileSync(process.env.PID_FILE + '.new', process.pid + ' ' + child.pid); fs.renameSync(process.env.PID_FILE + '.new', process.env.PID_FILE); });
+setInterval(() => {}, 1000);`);
   const controller = new AbortController();
   const reading = assert.rejects(readClaudeModels(silent, { ...process.env, PID_FILE: pidFile }, controller.signal), /did not answer in time/);
-  const pid = await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, 'utf8')), 30_000);
+  const pids = await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').split(' ').map(Number), 30_000);
+  t.after(() => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* Already ended. */ } } });
   controller.abort();
   await reading;
-  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  for (const pid of pids) await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
 });
 
 function catalogOf(read: typeof readClaudeModels, unlessUpdating?: <T>(read: () => Promise<T>) => Promise<T | undefined>) {
@@ -149,27 +157,56 @@ test('nothing is read while Claude Code is being updated, and the next look read
   assert.equal(fable(), 'Fable 5.2');
 });
 
-test('the quota never waits for the list, whose names appear when they arrive and outlive a reading under way', async t => {
-  const initial: ProviderHealth[] = [{ provider: 'claude', available: true, executable: '/fixture/claude', sessionCount: 0 }];
-  const usage = { status: 'available' as const, windows: [{ id: 'five_hour', usedPercent: 42, resetsAt: new Date(Date.now() + 3600_000).toISOString() }], updatedAt: new Date().toISOString() };
+const usage = { status: 'available' as const, windows: [{ id: 'five_hour', usedPercent: 42, resetsAt: new Date(Date.now() + 3600_000).toISOString() }], updatedAt: new Date().toISOString() };
+const signedIn = { env: { CLAUDE_CODE_EFFORT_LEVEL: 'high' }, claudeCredential: async () => ({ token: 'fixture-token', account: 'aaaaaaaaaaaaaaaa' }) };
+const claude: ProviderHealth = { provider: 'claude', available: true, executable: '/fixture/claude', sessionCount: 0 };
+const fableOf = (cache: ProviderCapabilities) => cache.list().find(item => item.provider === 'claude')!.models!.find(model => model.id === 'fable')!.label;
+
+test('the quota never waits for the list, whose names appear when they arrive', async t => {
   const asked = deferred<void>(), list = deferred<ModelOption[]>(), named = deferred<void>();
   const gated: string[] = [];
-  let health: Promise<ProviderHealth[]> = Promise.resolve(initial);
-  const cache = new ProviderCapabilities(initial, { health: () => health, env: { CLAUDE_CODE_EFFORT_LEVEL: 'high' },
-    onChange: () => { if (label() === 'Fable 5.2') named.resolve(); }, claudeModels: () => { asked.resolve(); return list.promise; },
-    claudeCredential: async () => ({ token: 'fixture-token', account: 'aaaaaaaaaaaaaaaa' }), claudeUsage: async () => usage,
+  let health = claude;
+  const cache: ProviderCapabilities = new ProviderCapabilities([claude], { ...signedIn, health: async () => [health], claudeUsage: async () => usage,
+    onChange: () => { if (fableOf(cache) === 'Fable 5.2') named.resolve(); }, claudeModels: () => { asked.resolve(); return list.promise; },
     unlessUpdating: (provider, read) => { gated.push(provider); return read(); } });
-  const label = () => cache.list()[0]!.models!.find(model => model.id === 'fable')!.label;
   t.after(() => cache.stop());
-  assert.equal(label(), 'Fable', 'aliases from the first snapshot on');
+  assert.equal(fableOf(cache), 'Fable', 'aliases from the first snapshot on');
   await cache.refresh(); await asked.promise;
-  assert.equal(cache.list()[0]!.usage?.windows[0]?.usedPercent, 42); assert.equal(label(), 'Fable');
-  const held = deferred<ProviderHealth[]>(); health = held.promise;
-  const under = cache.refresh();
+  assert.equal(cache.list()[0]!.usage?.windows[0]?.usedPercent, 42); assert.equal(fableOf(cache), 'Fable');
   list.resolve(parseClaudeModels(answer)); await named.promise;
-  held.resolve(initial); await under;
-  assert.equal(label(), 'Fable 5.2'); assert.equal(cache.list()[0]!.defaultEffort, 'high');
+  await cache.refresh();
+  assert.equal(fableOf(cache), 'Fable 5.2'); assert.equal(cache.list()[0]!.defaultEffort, 'high');
   assert.deepEqual(gated, ['claude']);
+  health = { provider: 'claude', available: false, sessionCount: 0 }; await cache.refresh();
+  assert.equal(fableOf(cache), 'Fable', 'no version without an installed Claude Code');
+});
+
+test('a list that arrives while Codex is still being read is not replaced by the one from before', async t => {
+  const list = deferred<ModelOption[]>(), named = deferred<void>(), codexAsked = deferred<void>(), codex = deferred<undefined>();
+  const health: ProviderHealth[] = [claude, { provider: 'codex', available: true, executable: '/fixture/codex', sessionCount: 0 }];
+  const cache: ProviderCapabilities = new ProviderCapabilities(health, { ...signedIn, health: async () => health, claudeUsage: async () => usage,
+    onChange: () => { if (fableOf(cache) === 'Fable 5.2') named.resolve(); }, claudeModels: () => list.promise,
+    unlessUpdating: (provider, read) => { if (provider === 'claude') return read(); codexAsked.resolve(); return codex.promise; } });
+  t.after(() => cache.stop());
+  const reading = cache.refresh();
+  await codexAsked.promise;
+  // Claude's part of the reading is complete, with the plain aliases, before the names arrive.
+  await settle();
+  list.resolve(parseClaudeModels(answer)); await named.promise;
+  codex.resolve(undefined); await reading;
+  assert.equal(fableOf(cache), 'Fable 5.2');
+});
+
+test('a list that arrives while Tower stops is not announced', async () => {
+  const asked = deferred<void>(), list = deferred<ModelOption[]>(), held = deferred<ProviderHealth[]>();
+  let health: Promise<ProviderHealth[]> = Promise.resolve([claude]), changes = 0;
+  const cache = new ProviderCapabilities([claude], { ...signedIn, health: () => health, claudeUsage: async () => usage, onChange: () => { changes++; }, claudeModels: () => { asked.resolve(); return list.promise; } });
+  await cache.refresh(); await asked.promise;
+  health = held.promise; void cache.refresh();
+  const before = changes, stopped = cache.stop();
+  list.resolve(parseClaudeModels(answer)); await settle();
+  held.resolve([claude]); await stopped;
+  assert.equal(changes, before); assert.equal(fableOf(cache), 'Fable');
 });
 
 test('stopping ends a reading under way without a warning', async t => {

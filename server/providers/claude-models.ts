@@ -45,19 +45,22 @@ export function parseClaudeModels(response: unknown): ModelOption[] {
 /**
  * Asks Claude Code for its model list as the Agent SDK does: the `initialize` control request, and no prompt, so no tokens
  * and no conversation. Safe mode keeps the owner's hooks, plugins and MCP servers from starting; sign-in and model
- * settings still apply.
+ * settings still apply. `signal` bounds the wait.
  */
 export async function readClaudeModels(executable: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<ModelOption[]> {
-  signal = AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT)]);
   signal.throwIfAborted();
   env = { ...env, PATH: providerDirectories(env).join(delimiter) };
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_SESSION_ID;
   const child = spawn(executable, ['-p', '--no-session-persistence', '--safe-mode', '--strict-mcp-config', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
     // Outside any project, whose settings could name other models.
-    { cwd: tmpdir(), env, stdio: 'pipe', shell: false });
+    { cwd: tmpdir(), env, stdio: 'pipe', shell: false, detached: true });
   child.stderr.resume(); // Native diagnostics can contain private account details.
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  // The whole group: `claude` can be a wrapper script, whose own child would keep the pipes open.
+  const end = (signal: NodeJS.Signals) => {
+    try { if (child.pid && process.platform !== 'win32') process.kill(-child.pid, signal); else child.kill(signal); } catch { /* best-effort: already exited. */ }
+  };
   let aborted: (() => void) | undefined;
   try {
     return await new Promise<ModelOption[]>((resolve, reject) => {
@@ -71,9 +74,9 @@ export async function readClaudeModels(executable: string, env: NodeJS.ProcessEn
       child.stdout.on('data', (data: string) => {
         buffer += data;
         if (buffer.length > MAX_OUTPUT) { reject(new Error('Claude Code answered too much.')); return; }
-        let end: number;
-        while ((end = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+        let newline: number;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
           if (!line.trim()) continue;
           let event: Json | undefined;
           // The line itself stays out of the message, which is logged.
@@ -91,8 +94,8 @@ export async function readClaudeModels(executable: string, env: NodeJS.ProcessEn
   } finally {
     if (aborted) signal.removeEventListener('abort', aborted);
     child.stdin.end();
-    child.kill('SIGTERM');
-    const kill = setTimeout(() => child.kill('SIGKILL'), 1000); kill.unref();
+    end('SIGTERM');
+    const kill = setTimeout(() => end('SIGKILL'), 1000); kill.unref();
     await closed;
     clearTimeout(kill);
   }
@@ -129,7 +132,7 @@ export class ClaudeModelCatalog {
     let models: readonly ModelOption[];
     let wait = REREAD_AFTER;
     try {
-      const read = () => (this.options.read ?? readClaudeModels)(executable, env, signal);
+      const read = () => (this.options.read ?? readClaudeModels)(executable, env, AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT)]));
       const found = await (this.options.unlessUpdating ?? (read => read()))(read);
       if (!found) return;
       models = found;

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ModelOption, Provider, ProviderAccount, ProviderHealth, ProviderUsage, UsageWindow } from '../../shared/types.js';
 import { CLAUDE_EFFORT_LEVELS, validEffort, validModelId } from './models.js';
-import { CLAUDE_EFFORTS, ClaudeModelCatalog, type readClaudeModels } from './claude-models.js';
+import { CLAUDE_ALIASES, CLAUDE_EFFORTS, ClaudeModelCatalog, type readClaudeModels } from './claude-models.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { claudeStorage, oauthOf, readClaudeStore, systemKeychain } from './claude-accounts/storage.js';
@@ -389,9 +389,12 @@ export class ProviderCapabilities {
     this.providers = this.withClaudeModels(initial.map(provider => ({ ...provider, usage: { status: 'loading', windows: [] } })));
     if (options.stateDir) this.loaded = this.load(join(options.stateDir, USAGE_FILE)).catch(() => {});
   }
-  /** The list arrives on its own time, so it is put on last: a reading that began before it never brings the old one back. */
+  /**
+   * The list arrives on its own time, so it is put on last: a reading that began before it never brings the old one back.
+   * Without an installed Claude Code nothing vouches for the versions.
+   */
   private withClaudeModels(providers: ProviderHealth[]): ProviderHealth[] {
-    return providers.map(provider => provider.provider === 'claude' ? { ...provider, models: this.claudeModels.models.map(copyModel) } : provider);
+    return providers.map(provider => provider.provider === 'claude' ? { ...provider, models: (provider.available && provider.executable ? this.claudeModels.models : CLAUDE_ALIASES).map(copyModel) } : provider);
   }
   private async load(path: string): Promise<void> {
     let saved: Partial<Record<Provider, SavedUsage>>;
@@ -484,8 +487,7 @@ export class ProviderCapabilities {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.controller?.abort();
-    await this.refreshing;
-    await this.claudeModels.stop();
+    await Promise.all([this.refreshing, this.claudeModels.stop()]);
     await this.saving;
   }
   private async read(): Promise<void> {
