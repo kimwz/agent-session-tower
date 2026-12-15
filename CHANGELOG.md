@@ -4,6 +4,11 @@ Every release has a section here; it is published as that version's GitHub relea
 Versions follow [Semantic Versioning](https://semver.org): the CLI options, the state directory
 format, and saved browser preferences are the compatibility surface.
 
+## [1.188.2] - 2026-12-15
+
+- **Claude 모델 목록이 "Fable 5.1"처럼 옛 버전 이름에 머무르지 않습니다.** 모델 이름이 Tower 안에 고정되어 있어, 별칭 `fable`이 이미 Fable 5.2를 쓰는데도 설정 › 모델, 새 세션, 채팅의 목록에는 Fable 5.1로 보였습니다. 이제 Codex처럼 이 컴퓨터에 설치된 Claude Code에 지금 고를 수 있는 모델을 묻습니다. 프롬프트를 보내지 않아 토큰을 쓰지 않고, 훅과 MCP 서버도 실행하지 않으며, 대화 기록도 남지 않습니다. 한 시간마다, 그리고 Claude Code가 업데이트되거나 계정이 바뀌면 곧바로 다시 읽습니다. 읽지 못하면 버전 없이 Opus, Fable, Sonnet, Haiku로 표시합니다. (#249)
+- Claude 모델의 "기본 추론" 옆에는 Claude Code 설정에서 정한 수준만 표시합니다. 모델마다 고정해 두었던 값은 Claude Code의 실제 기본값과 달라져 있었습니다.
+
 ## [1.188.1] - 2026-11-25
 
 - **오래 켜 둔 Tower에서 터미널이 "터미널을 시작하지 못했습니다"로 열리지 않던 문제를 고쳤습니다.** macOS에서 설치된 node-pty의 `spawn-helper`에 실행 권한이 없으면, Tower는 node-pty를 시스템 임시 폴더에 복사해서 썼습니다. macOS는 며칠 쓰지 않은 임시 파일을 지우기 때문에, 오래 실행 중인 터미널 호스트는 그 복사본을 잃었고 다시 시작하기 전까지 새 셸을 열지 못했습니다. 이제 Tower가 쓸 수 있는 설치 위치라면 그 자리에서 실행 권한을 주므로 복사본이 필요 없습니다. 읽기 전용 설치처럼 복사본을 써야 할 때는 셸을 열 때마다 helper가 남아 있는지 확인하고, 지워졌으면 다시 복사합니다. 열린 셸 때문에 이전 버전의 터미널 호스트가 계속 돌고 있으면, 버전 패널이 그 호스트를 업데이트 대기로 보여 주고 셸이 열린 폴더를 알려 줍니다. 그 셸을 모두 닫으면 새 호스트로 바뀝니다.

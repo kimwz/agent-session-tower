@@ -5,8 +5,9 @@ import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { EffortOption, ModelOption, Provider, ProviderAccount, ProviderHealth, ProviderUsage, UsageWindow } from '../../shared/types.js';
+import type { ModelOption, Provider, ProviderAccount, ProviderHealth, ProviderUsage, UsageWindow } from '../../shared/types.js';
 import { CLAUDE_EFFORT_LEVELS, validEffort, validModelId } from './models.js';
+import { CLAUDE_EFFORTS, ClaudeModelCatalog, type readClaudeModels } from './claude-models.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { claudeStorage, oauthOf, readClaudeStore, systemKeychain } from './claude-accounts/storage.js';
@@ -20,19 +21,6 @@ const object = (value: unknown): Json | undefined => value && typeof value === '
 const timestamp = (value: unknown): string | undefined => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined;
 const percentage = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 const unavailable = (reason: Reason): ProviderUsage => ({ status: reason === 'unreachable' || reason === 'rate_limited' ? 'error' : 'unavailable', windows: [], reason });
-// `claude --effort` levels. Claude Code silently lowers a level the resolved model cannot use.
-export const CLAUDE_EFFORTS: readonly EffortOption[] = CLAUDE_EFFORT_LEVELS.map(id => ({ id }));
-// Native aliases resolve through Claude Code's own defaults and environment remaps.
-// Labels name the model each alias selects in Claude Code 2.1.285 (`claude --help` lists fable, opus and sonnet); in
-// 2.1.293 `haiku` selects claude-haiku-5-5, which takes --effort.
-// Default efforts are the catalog defaults of the models these aliases select in Claude Code 2.1.280 (Haiku 5.5's from the
-// Claude models overview); Fable's is not known.
-export const CLAUDE_MODELS: readonly ModelOption[] = [
-  { id: 'fable', label: 'Fable 5.1', efforts: [...CLAUDE_EFFORTS] },
-  { id: 'opus', label: 'Opus 5.5', efforts: [...CLAUDE_EFFORTS], defaultEffort: 'medium' },
-  { id: 'sonnet', label: 'Sonnet 5.5', efforts: [...CLAUDE_EFFORTS], defaultEffort: 'high' },
-  { id: 'haiku', label: 'Haiku 5.5', efforts: [...CLAUDE_EFFORTS], defaultEffort: 'medium' },
-];
 const copyModel = (model: ModelOption): ModelOption => ({ ...model, ...(model.efforts ? { efforts: model.efforts.map(effort => ({ ...effort })) } : {}) });
 
 /** `ka***@example.com`: enough for the owner to tell accounts apart, without the address itself. */
@@ -371,6 +359,7 @@ type CapabilityOptions = {
   claudeCredential?: (signal: AbortSignal) => Promise<ClaudeCredential>;
   claudeUsage?: (credential: ClaudeCredential, signal: AbortSignal) => Promise<ProviderUsage>;
   claudeEmail?: (env: NodeJS.ProcessEnv) => Promise<string | undefined>;
+  claudeModels?: typeof readClaudeModels;
   /** Each reading of Claude Code's own sign-in and its quota, for the saved accounts of this computer. */
   onClaudeReading?: (credential: ClaudeCredential, usage: ProviderUsage) => void;
   now?: () => number;
@@ -389,12 +378,20 @@ export class ProviderCapabilities {
   private lastClaudeUsage?: ProviderUsage;
   /** Fingerprint of the account the shown Claude quota belongs to; undefined when unknown. */
   private claudeAccount?: string;
+  private readonly claudeModels: ClaudeModelCatalog;
   private readonly loaded?: Promise<void>;
   private saving: Promise<void> = Promise.resolve();
   private saved = '';
   constructor(initial: ProviderHealth[], private readonly options: CapabilityOptions) {
-    this.providers = initial.map(provider => ({ ...provider, usage: { status: 'loading', windows: [] } }));
+    const gate = options.unlessUpdating;
+    this.claudeModels = new ClaudeModelCatalog({ read: options.claudeModels, now: () => this.now(), ...(gate ? { unlessUpdating: read => gate('claude', read) } : {}),
+      onChange: () => { this.providers = this.withClaudeModels(this.providers); options.onChange(); } });
+    this.providers = this.withClaudeModels(initial.map(provider => ({ ...provider, usage: { status: 'loading', windows: [] } })));
     if (options.stateDir) this.loaded = this.load(join(options.stateDir, USAGE_FILE)).catch(() => {});
+  }
+  /** The list arrives on its own time, so it is put on last: a reading that began before it never brings the old one back. */
+  private withClaudeModels(providers: ProviderHealth[]): ProviderHealth[] {
+    return providers.map(provider => provider.provider === 'claude' ? { ...provider, models: this.claudeModels.models.map(copyModel) } : provider);
   }
   private async load(path: string): Promise<void> {
     let saved: Partial<Record<Provider, SavedUsage>>;
@@ -488,6 +485,7 @@ export class ProviderCapabilities {
     if (this.timer) clearTimeout(this.timer);
     this.controller?.abort();
     await this.refreshing;
+    await this.claudeModels.stop();
     await this.saving;
   }
   private async read(): Promise<void> {
@@ -515,7 +513,9 @@ export class ProviderCapabilities {
             const [claude, defaultEffort] = await Promise.all([this.readClaudeUsagePaced(signal), readClaudeDefaultEffort(this.options.env || process.env)]);
             const usage = claude.usage;
             sameAccount = claude.sameAccount;
-            capabilities = { usage, ...(claude.account ? { account: claude.account } : {}), models: CLAUDE_MODELS.map(copyModel), efforts: CLAUDE_EFFORTS.map(effort => ({ ...effort })), ...(defaultEffort ? { defaultEffort } : {}) };
+            // After the sign-in is read: which models are offered depends on the account.
+            void this.claudeModels.refresh(provider.executable, this.claudeAccount, this.options.env || process.env);
+            capabilities = { usage, ...(claude.account ? { account: claude.account } : {}), models: this.claudeModels.models.map(copyModel), efforts: CLAUDE_EFFORTS.map(effort => ({ ...effort })), ...(defaultEffort ? { defaultEffort } : {}) };
           }
         } catch { capabilities = { usage: unavailable('unreachable') }; sameAccount = provider.provider !== 'claude'; }
         const previous = this.providers.find(item => item.provider === provider.provider);
@@ -530,7 +530,7 @@ export class ProviderCapabilities {
           ...(previous.defaultEffort && !capabilities.models ? { defaultEffort: previous.defaultEffort } : {}) } : {}), ...capabilities };
       }));
       if (!this.stopped) {
-        this.providers = results;
+        this.providers = this.withClaudeModels(results);
         // A rate-limited Claude read has its own backoff and must not slow the other providers.
         this.failures = results.some(provider => provider.usage?.status === 'error' && !(provider.provider === 'claude' && provider.usage.reason === 'rate_limited')) ? this.failures + 1 : 0;
         this.save();
