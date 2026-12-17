@@ -118,19 +118,20 @@ test('a stopped clone ends at once and leaves nothing; leftovers of a killed one
   await assert.rejects(cloneRepository('https://github.com/kimwz/app', { workspace, git: stopping, signal: controller.signal }), /취소/);
   assert.deepEqual(await readdir(workspace), []);
 
-  const old = join(workspace, '.tower-clone-old'), recent = join(workspace, '.tower-clone-new'), other = join(workspace, '.mine');
+  const old = join(workspace, '.tower-clone-staging-old'), recent = join(workspace, '.tower-clone-staging-new'), other = join(workspace, '.tower-clone-mine');
   for (const folder of [old, recent, other]) await mkdir(folder);
   const past = new Date(Date.now() - 2 * 24 * 60 * 60_000);
   await utimes(old, past, past); await utimes(other, past, past);
   await cloneRepository('https://github.com/kimwz/app', { workspace, git });
-  assert.deepEqual((await readdir(workspace)).sort(), ['.mine', '.tower-clone-new', 'app']);
+  assert.deepEqual((await readdir(workspace)).sort(), ['.tower-clone-mine', '.tower-clone-staging-new', 'app']);
 });
 
 test('over ssh the reason is read from all git printed, not its last line of advice', async t => {
   const { workspace } = await localRemotes(t, []);
   const advice = 'fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n';
   const failing = (first: string): GitRunner => async () => { throw new GitError('and the repository exists.', `Cloning into 'x'...\n${first}\n${advice}`); };
-  for (const [first, message] of [['Host key verification failed.', /호스트 키/], ['git@github.com: Permission denied (publickey).', /접근하지 못했습니다/], ['ssh: Could not resolve hostname github.com: nodename nor servname provided', /서버에 연결하지 못했습니다/]] as const) {
+  for (const [first, message] of [['Host key verification failed.', /호스트 키/], ['git@github.com: Permission denied (publickey).', /접근하지 못했습니다/], ['ssh: Could not resolve hostname github.com: nodename nor servname provided', /서버에 연결하지 못했습니다/],
+    ['ssh: connect to host github.com port 22: Operation timed out', /서버에 연결하지 못했습니다/]] as const) {
     await assert.rejects(cloneRepository('git@github.com:kimwz/app.git', { workspace, git: failing(first) }), message);
   }
 });

@@ -15,7 +15,8 @@ test('a pull request, issue or file link names its repository once, whatever sur
 test('other hosts name a repository only where its end shows, and ssh addresses are kept as written', () => {
   assert.deepEqual(names('https://gitlab.com/group/sub/app/-/merge_requests/3 https://example.com/team/app.git https://team.slack.com/archives/C1/p2 https://example.com/a/b', known), ['gitlab.com/group/sub/app', 'example.com/team/app']);
   assert.deepEqual(namedRepositories('git@github.com:kimwz/app.git 그리고 ssh://git@host.example:2222/team/app', known), [
-    { address: 'github.com/kimwz/app', url: 'git@github.com:kimwz/app.git' }, { address: 'host.example:2222/team/app', url: 'ssh://git@host.example:2222/team/app.git' }]);
+    { address: 'github.com/kimwz/app', url: 'git@github.com:kimwz/app.git' }, { address: 'host.example:2222/team/app', url: 'ssh://git@host.example:2222/team/app' }]);
+  assert.equal(namedRepositories('https://example.com/team/app.git.')[0].url, 'https://example.com/team/app.git', 'a server may serve only the address as given');
 });
 
 test('owner/repo counts for known owners, or for any when none are given; never a piece of a longer path', () => {

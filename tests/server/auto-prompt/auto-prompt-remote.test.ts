@@ -49,7 +49,7 @@ async function fixture(t: TestContext) {
     detail: async id => { const found = current.sessions.find(item => item.id === id); return found ? { session: found, hasMore: false, messages: [] } : undefined; },
     model: async input => { calls.push(input); return respond(input); },
     remote: { prepare: (paths, options) => exclusions.prepare(paths, options), matcher: () => exclusions.matcher(), coordinators: () => coordinators },
-    workspace: { clones: async () => [workspaceOnly], repositoryOf: async () => 'github.com/kimwz/app', clone: async () => { throw new Error('A controller clones nothing.'); } } });
+    workspace: { clones: async () => [workspaceOnly], repositoryOf: async () => ({ address: 'github.com/kimwz/app', worktree: false }), clone: async () => { throw new Error('A controller clones nothing.'); } } });
   t.after(async () => { await manager.close(); await storage.storage.close(); await rm(directory, { recursive: true, force: true }); });
   await manager.start(); await manager.startRuntimeEffects();
   const finished = (id: string) => until(() => { const job = manager.get(id); return job && ['completed', 'error', 'cancelled'].includes(job.status) ? job : undefined; });

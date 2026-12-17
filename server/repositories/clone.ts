@@ -11,7 +11,7 @@ export interface ClonedFolder { cwd: string; remoteUrl: string; cloned: boolean 
 const CLONE_MS = 10 * 60_000;
 const MAX_FOLDERS = 100;
 /** Where a clone is made until it is whole; hidden, so nothing takes a half-made one for a project. */
-const STAGING = '.tower-clone-';
+const STAGING = '.tower-clone-staging-';
 const STALE_STAGING_MS = 24 * 60 * 60_000;
 const INVALID = '저장소 주소가 올바르지 않습니다. https://github.com/owner/repo 또는 git@github.com:owner/repo 형식으로 입력하세요.';
 let queue: Promise<unknown> = Promise.resolve();
@@ -50,13 +50,13 @@ function cloneable(url: string): boolean {
 function cloneFailure(error: unknown): TowerError {
   const detail = error instanceof GitError ? `${error.output.trim()}\n${error.message}` : error instanceof Error ? error.message : String(error);
   console.error(`A repository was not cloned: ${detail}`);
-  if (/ cancelled$/.test(detail)) return new TowerError('conflict', '저장소 받기를 취소했습니다.');
-  if (/timed out/.test(detail)) return new TowerError('upstream', '저장소를 받는 데 10분이 넘게 걸려 멈췄습니다. 다시 시도하세요.');
+  if (/^git clone cancelled$/m.test(detail)) return new TowerError('conflict', '저장소 받기를 취소했습니다.');
+  if (/^git clone timed out$/m.test(detail)) return new TowerError('upstream', '저장소를 받는 데 10분이 넘게 걸려 멈췄습니다. 다시 시도하세요.');
   if (/Host key verification failed/i.test(detail)) return new TowerError('upstream', '이 컴퓨터가 그 서버의 SSH 호스트 키를 아직 모릅니다. https 주소로 다시 시도하거나, 이 컴퓨터의 터미널에서 한 번 접속해 키를 확인하세요.');
   if (/could not read (Username|Password)|terminal prompts disabled|Authentication failed|Permission denied|Repository not found|not found|access denied|returned error: 40[134]/i.test(detail)) {
     return new TowerError('upstream', '저장소에 접근하지 못했습니다. 주소를 확인하고, 비공개 저장소라면 이 컴퓨터에서 gh auth login 후 다시 시도하세요.');
   }
-  if (/Could not resolve host|Failed to connect|Connection (refused|timed out|reset)|Network is unreachable|SSL|TLS|certificate/i.test(detail)) {
+  if (/Could not resolve host|Failed to connect|(Connection|Operation) (refused|timed out|reset)|Network is unreachable|SSL|TLS|certificate/i.test(detail)) {
     return new TowerError('upstream', '저장소 서버에 연결하지 못했습니다. 이 컴퓨터의 네트워크를 확인한 뒤 다시 시도하세요.');
   }
   return new TowerError('upstream', '저장소를 받지 못했습니다. 주소와 이 컴퓨터의 네트워크를 확인한 뒤 다시 시도하세요.');
@@ -73,10 +73,18 @@ export async function workspaceClones(home = homedir()): Promise<string[]> {
   // best-effort: a computer without a Workspace folder has no clones there.
   const workspace = await realpath(join(home, 'Workspace')).catch(() => undefined);
   if (!workspace) return [];
+  // best-effort: one that cannot be read offers none.
   const folders = (await readdir(workspace, { withFileTypes: true }).catch(() => []))
     .filter(entry => entry.isDirectory() && !entry.name.startsWith('.')).map(entry => join(workspace, entry.name)).sort();
   const repositories = await Promise.all(folders.map(repositoryFolder));
   return folders.filter((_folder, index) => repositories[index]);
+}
+
+/** The repository a folder is in, and whether the folder is only a worktree of one whose main folder is elsewhere. */
+export async function folderRepository(folder: string, git: GitRunner = gitRunner()): Promise<{ address: string; worktree: boolean } | undefined> {
+  const address = await remoteUrlOf(folder, git);
+  // best-effort: a folder inside a repository has no .git of its own, and is no worktree.
+  return address ? { address, worktree: await lstat(join(folder, '.git')).then(info => info.isFile(), () => false) } : undefined;
 }
 
 /** Removes what clones cut off by a killed process left behind; a running one is far younger. */
@@ -126,9 +134,9 @@ export function cloneRepository(url: unknown, options: { workspace?: string; git
       for (;;) {
         const { folder, taken } = await place(workspace);
         if (taken) return { cwd: await realpath(folder), remoteUrl, cloned: false };
-        // The name is taken in one step and the clone moved onto that empty folder: what anyone else made there, at any
-        // moment, is never replaced. Either step failing on it means looking again.
-        try { await mkdir(folder); await rename(whole, folder); }
+        // One step: whoever moves a clone here first has the name, and anything with content in it is never replaced (it
+        // fails), so a clone finished meanwhile is found by looking again.
+        try { await rename(whole, folder); }
         catch (error) { if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) continue; throw error; }
         return { cwd: await realpath(folder), remoteUrl, cloned: true };
       }

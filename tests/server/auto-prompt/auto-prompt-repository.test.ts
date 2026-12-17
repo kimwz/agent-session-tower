@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { AutoPromptManager, type AutoPromptOptions } from '../../../server/auto-prompt/manager.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
 import type { RunAdmission } from '../../../server/runs/manager.js';
-import { cloneRepository, workspaceClones } from '../../../server/repositories/clone.js';
+import { cloneRepository, folderRepository, workspaceClones } from '../../../server/repositories/clone.js';
 import type { GitRunner } from '../../../server/repositories/git.js';
 import { remoteUrlOf } from '../../../server/repositories/remote-url.js';
 import type { AutoPromptRequest, CreateSessionRequest, Run, Session, Snapshot } from '../../../shared/types.js';
@@ -15,7 +15,7 @@ import { localRemotes } from '../../helpers/git-remotes.js';
 import { until } from '../../helpers/until.ts';
 import { externalStorageFixture } from '../remote/external-storage-fixture.js';
 
-interface Offer { directories: Array<{ id: string; cwd: string; repository?: string }>; repositories: Array<{ id: string; repository: string }> }
+interface Offer { directories: Array<{ id: string; cwd: string; repository?: string; worktree?: boolean }>; repositories: Array<{ id: string; repository: string }> }
 const SLACK = { origin: { kind: 'slack' as const, workflowId: randomUUID() }, untrustedInput: true };
 const review = (text: string, values: Partial<AutoPromptRequest> = {}): AutoPromptRequest => ({ requestId: randomUUID(), provider: 'codex', prompt: text, sessionMode: 'new', ...values });
 const PR = 'Review https://github.com/kimwz/app/pull/49';
@@ -50,12 +50,12 @@ async function fixture(t: TestContext, options: { git?: (real: GitRunner) => Git
         return { session: { ...sessions[0]!, id: run.sessionId, cwd: input.cwd }, run };
       } },
     model: async (input: AutoPromptModelRequest) => { const offer = JSON.parse(input.prompt) as Offer; offers.push(offer); return respond(offer); },
-    workspace: { clones: () => workspaceClones(remotes.root), repositoryOf: cwd => remoteUrlOf(cwd, git), clone: (url, signal) => { cloned.push(url); return cloneRepository(url, { workspace, git, signal }); } } };
+    workspace: { clones: () => workspaceClones(remotes.root), repositoryOf: cwd => folderRepository(cwd, git), clone: (url, signal) => { cloned.push(url); return cloneRepository(url, { workspace, git, signal }); } } };
   const manager = new AutoPromptManager(managerOptions);
   await manager.start(); await manager.startRuntimeEffects();
   t.after(async () => { await manager.close(); await storage.storage.close(); await rm(state, { recursive: true, force: true }); });
   const finished = (id: string) => until(() => { const job = manager.get(id); return job && ['completed', 'error', 'cancelled'].includes(job.status) ? job : undefined; });
-  return { ...remotes, git, manager, created, offers, cloned, finished, respond: (next: typeof respond) => { respond = next; } };
+  return { ...remotes, git, manager, sessions, created, offers, cloned, finished, respond: (next: typeof respond) => { respond = next; } };
 }
 
 test('a repository cloned outside Tower is found by the pull request that names it, not the project earlier reviews ran in', async t => {
@@ -81,6 +81,16 @@ test('a repository that is not here is cloned and the work starts in it; the nex
   assert.equal(await remoteUrlOf(f.created[0].input.cwd, f.git), 'github.com/kimwz/app');
   const next = await f.finished((await f.manager.submit(review('kimwz/app PR #50 리뷰'), SLACK)).id);
   assert.equal(next.cwd, job.cwd); assert.equal(f.cloned.length, 1);
+});
+
+test('a worktree Tower already has conversations in is marked, beside the main clone', async t => {
+  const f = await fixture(t);
+  const { cwd } = await cloneRepository('https://github.com/kimwz/app', { workspace: f.workspace, git: f.git });
+  const worktree = join(f.workspace, 'app-task');
+  await f.git(cwd, ['worktree', 'add', '-q', worktree, '-b', 'task'], 5000);
+  f.sessions.push({ ...f.sessions[0]!, id: 'codex:22222222-2222-4222-8222-222222222222', cwd: worktree });
+  await f.finished((await f.manager.submit(review(PR), SLACK)).id);
+  assert.deepEqual(f.offers[0].directories.filter(item => item.repository === 'github.com/kimwz/app').map(item => [item.cwd, item.worktree]), [[cwd, undefined], [worktree, true]]);
 });
 
 test('a folder of the same name that is another repository is neither used nor touched', async t => {

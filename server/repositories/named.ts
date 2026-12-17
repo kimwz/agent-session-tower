@@ -9,7 +9,8 @@ const LINK = /(?:https?:\/\/([A-Za-z0-9.-]+)|(?<![\w./@-])(github\.com))\/([A-Za
 const SSH = /(?:ssh:\/\/(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+(?::\d+)?\/|(?<![\w./:@-])[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:)[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)+/g;
 /** `owner/repo` on its own, not a piece of a longer path. */
 const SHORT = /(?<![\w./~@:-])([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)(?![\w/-])/g;
-const trimmed = (name: string) => name.replace(/\.+$/, '').replace(/\.git$/i, '');
+/** Without the full stops that end a sentence. */
+const trimmed = (name: string) => { let end = name.length; while (name[end - 1] === '.') end--; return name.slice(0, end); };
 
 /** The owner part of an address: `github.com/planetarium`. */
 export const repositoryOwner = (address: string): string => address.split('/').slice(0, 2).join('/').toLowerCase();
@@ -28,10 +29,10 @@ export function namedRepositories(text: string, owners?: ReadonlySet<string>): N
   };
   for (const [, anyHost, github, path] of text.matchAll(LINK)) {
     const host = (anyHost ?? github)!.toLowerCase(), parts = path!.split('/').filter(Boolean);
-    const end = host === 'github.com' ? 2 : parts.includes('-') ? parts.indexOf('-') : parts.findIndex(part => /\.git\.*$/i.test(part)) + 1;
+    const end = host === 'github.com' ? 2 : parts.includes('-') ? parts.indexOf('-') : parts.findIndex(part => /\.git$/i.test(trimmed(part))) + 1;
     if (end >= 2 && parts.length >= end) add(`https://${host}/${[...parts.slice(0, end - 1), trimmed(parts[end - 1]!)].join('/')}`);
   }
-  for (const [address] of text.matchAll(SSH)) add(`${trimmed(address)}.git`);
+  for (const [address] of text.matchAll(SSH)) add(trimmed(address));
   for (const [, owner, name] of text.matchAll(SHORT)) if ((!owners || owners.has(`github.com/${owner!.toLowerCase()}`)) && trimmed(name!)) add(`https://github.com/${owner}/${trimmed(name!)}`);
   return [...found.values()].slice(0, MAX_NAMED);
 }

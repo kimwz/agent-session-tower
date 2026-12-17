@@ -39,8 +39,8 @@ export interface AutoPromptOptions {
    */
   workspace?: {
     clones(): Promise<string[]>;
-    /** The normalized address of the repository a folder is in. */
-    repositoryOf(cwd: string): Promise<string | undefined>;
+    /** The normalized address of the repository a folder is in, and whether the folder is only a worktree of it. */
+    repositoryOf(cwd: string): Promise<{ address: string; worktree: boolean } | undefined>;
     clone(url: string, signal: AbortSignal): Promise<{ cwd: string; cloned: boolean }>;
   };
   /** What a remote controller's request may route into: never an excluded folder, never a coordinator conversation. */
@@ -66,7 +66,7 @@ const DIRECTORY_SCHEMA = { type: 'object', additionalProperties: false, required
   directoryId: { type: ['string', 'null'] }, repositoryId: { type: ['string', 'null'] }, reason: { type: 'string' },
 } };
 const DIRECTORY_INSTRUCTIONS = `First select the directory. Honor the project specified in ownerRoutingInstructions when provided; if it cannot be resolved unambiguously, return null instead of substituting another project.
-repository is the repository a directory is a clone of. When the task is about a repository (its name, a link to it, or a pull request, issue or file in it), that repository is the project: choose a directory whose repository it is, even one without sessions, and not another project's directory where such work was done before. Among several clones prefer the one the request names, then the one named like the repository.
+repository is the repository a directory is a clone of. When the task is about a repository (its name, a link to it, or a pull request, issue or file in it), that repository is the project: choose a directory whose repository it is, even one without sessions, and not another project's directory where such work was done before. Among several clones prefer the one the request names, then one that is not a worktree, then the one named like the repository.
 repositories lists repositories the request names that no directory holds. When the task belongs in one of them, return its id as repositoryId and null as directoryId: Tower clones it and the work starts there. A repository named only as background is not the project.
 Return directoryId from the provided directory IDs, or repositoryId from the provided repository IDs, or null for both when the project cannot be determined; then say in reason what is missing or ambiguous.`;
 const SESSION_SCHEMA = { type: 'object', additionalProperties: false, required: ['action', 'sessionId', 'relation', 'reason'], properties: {
@@ -76,8 +76,10 @@ const SESSION_SCHEMA = { type: 'object', additionalProperties: false, required: 
 const object = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const copy = <T>(value: T): T => structuredClone(value);
 const validTarget = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\x00-\x1f\x7f]/.test(value);
+/** The repository of each folder of an inventory, in its order. */
+type Held = ReadonlyArray<{ address: string; worktree: boolean } | undefined>;
 /** Owners (host and account) of the repositories on this computer. */
-const knownOwners = (held: ReadonlyArray<string | undefined>) => new Set(held.flatMap(address => address ? [repositoryOwner(address)] : []));
+const knownOwners = (held: Held) => new Set(held.flatMap(repository => repository ? [repositoryOwner(repository.address)] : []));
 const errorText = (error: unknown) => (error instanceof Error ? error.message : 'Auto Prompt 라우팅에 실패했습니다.').slice(0, 1500);
 
 function pending(snapshot: Snapshot, sessionId: string): Run[] {
@@ -433,7 +435,7 @@ export class AutoPromptManager extends EventEmitter {
       const repositories = this.namedRepositories(job.origin, job, held).map((repository, index) => ({ id: `r${index + 1}`, ...repository }));
       if (!inventory.length && !repositories.length) throw new RunError('선택할 프로젝트 폴더가 없습니다.');
       const answer = object(await invoke(modelInput({ request, ...(job.routingContext ? { ownerRoutingInstructions: job.routingContext } : {}), directories: inventory.map((directory, index) => ({
-        id: directory.id, cwd: directory.cwd, title: directory.title, ...(held[index] ? { repository: held[index] } : {}), sessionCount: directory.sessions.length,
+        id: directory.id, cwd: directory.cwd, title: directory.title, ...(held[index] ? { repository: held[index].address, ...(held[index].worktree ? { worktree: true } : {}) } : {}), sessionCount: directory.sessions.length,
         recentSessions: [...directory.sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 3)
           .map(session => ({ title: session.customTitle || session.title, provider: session.provider, closed: !!session.closed, lastMessage: session.lastMessage.slice(0, 300) })),
       })), repositories: repositories.map(({ id, address }) => ({ id, repository: address })) }), DIRECTORY_SCHEMA, DIRECTORY_INSTRUCTIONS));
@@ -587,17 +589,17 @@ export class AutoPromptManager extends EventEmitter {
     return origin?.controllerId ? [] : await this.options.workspace?.clones() ?? [];
   }
   /** Each folder's repository, in the same order. */
-  private async repositoriesOf(origin: RunOrigin | undefined, inventory: Directory[]): Promise<Array<string | undefined>> {
+  private async repositoriesOf(origin: RunOrigin | undefined, inventory: Directory[]): Promise<Held> {
     const workspace = this.options.workspace;
     if (!workspace || origin?.controllerId) return [];
-    const held: Array<string | undefined> = [];
+    const held: Array<Held[number]> = [];
     for (let index = 0; index < inventory.length; index += 16) held.push(...await Promise.all(inventory.slice(index, index + 16).map(directory => workspace.repositoryOf(directory.cwd))));
     return held;
   }
   /** Repositories the request, or the owner's instructions for it, names and none of the folders holds. */
-  private namedRepositories(origin: RunOrigin | undefined, request: Pick<AutoPromptJob, 'prompt' | 'routingContext' | 'untrustedInput'>, held: ReadonlyArray<string | undefined>): NamedRepository[] {
+  private namedRepositories(origin: RunOrigin | undefined, request: Pick<AutoPromptJob, 'prompt' | 'routingContext' | 'untrustedInput'>, held: Held): NamedRepository[] {
     if (!this.options.workspace || origin?.controllerId) return [];
-    return namedRepositories(`${request.prompt}\n${request.routingContext ?? ''}`, request.untrustedInput ? knownOwners(held) : undefined).filter(({ address }) => !held.some(other => other && sameRepository(other, address)));
+    return namedRepositories(`${request.prompt}\n${request.routingContext ?? ''}`, request.untrustedInput ? knownOwners(held) : undefined).filter(({ address }) => !held.some(other => other && sameRepository(other.address, address)));
   }
 
   private complete(entry: Entry, run: Run): void {
