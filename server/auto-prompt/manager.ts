@@ -20,6 +20,8 @@ import { readModelSettings, resolveModel } from '../models/settings.js';
 import { masterWorkerModel, type ResolvedModel } from '../../shared/models.js';
 import type { ExclusionMatcher } from '../remote/exclusions.js';
 import { remoteWorkingSnapshot } from '../remote/visibility.js';
+import { namedRepositories, repositoryOwner, type NamedRepository } from '../repositories/named.js';
+import { sameRepository } from '../repositories/remote-url.js';
 import { directories, eligible, type Directory } from './inventory.js';
 
 export interface AutoPromptOptions {
@@ -31,6 +33,16 @@ export interface AutoPromptOptions {
   refresh(): Promise<void>;
   runs: Pick<RunManager, 'list' | 'create' | 'enqueue'>;
   model?: typeof runAutoPromptModel;
+  /**
+   * The repositories in this computer's Workspace folder, which work may be sent to without Tower having seen work there
+   * before, and how one that is not there yet is cloned. Never for a remote controller's request.
+   */
+  workspace?: {
+    clones(): Promise<string[]>;
+    /** The normalized address of the repository a folder is in. */
+    repositoryOf(cwd: string): Promise<string | undefined>;
+    clone(url: string, signal: AbortSignal): Promise<{ cwd: string; cloned: boolean }>;
+  };
   /** What a remote controller's request may route into: never an excluded folder, never a coordinator conversation. */
   remote?: { prepare(paths: Iterable<string>, options?: { fresh?: boolean }): Promise<void>; matcher(): ExclusionMatcher; coordinators(): ReadonlySet<string> };
 }
@@ -50,9 +62,13 @@ An adjacent task may reuse strong relevant project context only when its reporte
 Context capacitySource model-default is an estimate, not confirmed low usage, and cannot qualify a session for adjacent-task reuse. It does not prevent a direct continuation of the same task.
 An unrelated task requires a new session in the selected directory. Unknown context capacity is not evidence of low usage.
 Return only the required JSON object. Give a concise reason explaining the project and task relationship, in the language of the user's request.`;
-const DIRECTORY_SCHEMA = { type: 'object', additionalProperties: false, required: ['directoryId', 'reason'], properties: {
-  directoryId: { type: ['string', 'null'] }, reason: { type: 'string' },
+const DIRECTORY_SCHEMA = { type: 'object', additionalProperties: false, required: ['directoryId', 'repositoryId', 'reason'], properties: {
+  directoryId: { type: ['string', 'null'] }, repositoryId: { type: ['string', 'null'] }, reason: { type: 'string' },
 } };
+const DIRECTORY_INSTRUCTIONS = `First select the directory. Honor the project specified in ownerRoutingInstructions when provided; if it cannot be resolved unambiguously, return null instead of substituting another project.
+repository is the repository a directory is a clone of. When the task is about a repository (its name, a link to it, or a pull request, issue or file in it), that repository is the project: choose a directory whose repository it is, even one without sessions, and not another project's directory where such work was done before. Among several clones prefer the one the request names, then the one named like the repository.
+repositories lists repositories the request names that no directory holds. When the task belongs in one of them, return its id as repositoryId and null as directoryId: Tower clones it and the work starts there. A repository named only as background is not the project.
+Return directoryId from the provided directory IDs, or repositoryId from the provided repository IDs, or null for both when the project cannot be determined; then say in reason what is missing or ambiguous.`;
 const SESSION_SCHEMA = { type: 'object', additionalProperties: false, required: ['action', 'sessionId', 'relation', 'reason'], properties: {
   action: { type: 'string', enum: ['resume', 'create'] }, sessionId: { type: ['string', 'null'] },
   relation: { type: 'string', enum: ['continuation', 'adjacent', 'new'] }, reason: { type: 'string' },
@@ -60,6 +76,8 @@ const SESSION_SCHEMA = { type: 'object', additionalProperties: false, required: 
 const object = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const copy = <T>(value: T): T => structuredClone(value);
 const validTarget = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\x00-\x1f\x7f]/.test(value);
+/** Owners (host and account) of the repositories on this computer. */
+const knownOwners = (held: ReadonlyArray<string | undefined>) => new Set(held.flatMap(address => address ? [repositoryOwner(address)] : []));
 const errorText = (error: unknown) => (error instanceof Error ? error.message : 'Auto Prompt 라우팅에 실패했습니다.').slice(0, 1500);
 
 function pending(snapshot: Snapshot, sessionId: string): Run[] {
@@ -247,8 +265,9 @@ export class AutoPromptManager extends EventEmitter {
     const input: AutoPromptRequest = { ...request, provider };
     const newSessionModel = defaults ? { ...(defaults.model !== undefined ? { model: defaults.model } : {}), ...(defaults.effort !== undefined ? { effort: defaults.effort } : {}) } : undefined;
     // A folder that cannot be used is refused the same way whether or not the provider is ready.
-    const inventory = directories(snapshot);
-    if (!inventory.length) throw new RunError('라우팅할 작업 폴더가 없습니다. 먼저 프로젝트 폴더를 추가하세요.');
+    const inventory = directories(snapshot, await this.clones(origin));
+    // A request that names a repository can start without any folder: the repository is cloned.
+    if (!inventory.length && (input.cwd || !this.namedRepositories(origin, { ...input, ...(untrustedInput ? { untrustedInput } : {}) }, []).length)) throw new RunError('라우팅할 작업 폴더가 없습니다. 먼저 프로젝트 폴더를 추가하세요.');
     if (input.cwd) await this.checkDirectory(input.cwd, inventory);
     const router = await resolveModel(this.options.stateDir, 'autoPrompt.router', { provider: input.provider });
     providerReady(snapshot, input.provider, routed(input) ? router : undefined);
@@ -395,7 +414,7 @@ export class AutoPromptManager extends EventEmitter {
     let snapshot = await this.snapshotFor(job.origin); active();
     if (job.origin?.controllerId) this.update(job, { exclusionRevision: this.options.remote!.matcher().revision });
     providerReady(snapshot, job.provider, routed(job) ? routerOf(job) : undefined);
-    const inventory = directories(snapshot);
+    let clones = await this.clones(job.origin); active();
     await this.storageGate(entry, signal); active();
     const staged = await this.attachments.resolve(job.id, entry.staged); active();
     const request = { prompt: job.prompt, attachments: attachmentContext(staged) };
@@ -407,26 +426,44 @@ export class AutoPromptManager extends EventEmitter {
       return this.options.model ? this.options.model(input) : runAutoPromptModel(input, { stateDir: this.options.stateDir, beforeSpawn: async () => { await this.storageGate(entry, signal); active(); } });
     };
     let cwd = job.cwd;
+    let cloned: string | undefined;
     if (!cwd) {
-      if (!inventory.length) throw new RunError('선택할 프로젝트 폴더가 없습니다.');
-      const answer = object(await invoke(modelInput({ request, ...(job.routingContext ? { ownerRoutingInstructions: job.routingContext } : {}), directories: inventory.map(directory => ({
-        id: directory.id, cwd: directory.cwd, title: directory.title, sessionCount: directory.sessions.length,
+      const inventory = directories(snapshot, clones);
+      const held = await this.repositoriesOf(job.origin, inventory); active();
+      const repositories = this.namedRepositories(job.origin, job, held).map((repository, index) => ({ id: `r${index + 1}`, ...repository }));
+      if (!inventory.length && !repositories.length) throw new RunError('선택할 프로젝트 폴더가 없습니다.');
+      const answer = object(await invoke(modelInput({ request, ...(job.routingContext ? { ownerRoutingInstructions: job.routingContext } : {}), directories: inventory.map((directory, index) => ({
+        id: directory.id, cwd: directory.cwd, title: directory.title, ...(held[index] ? { repository: held[index] } : {}), sessionCount: directory.sessions.length,
         recentSessions: [...directory.sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 3)
           .map(session => ({ title: session.customTitle || session.title, provider: session.provider, closed: !!session.closed, lastMessage: session.lastMessage.slice(0, 300) })),
-      })) }), DIRECTORY_SCHEMA, 'First select the directory. Honor the project specified in ownerRoutingInstructions when provided; if it cannot be resolved unambiguously to an inventory directory, return null instead of substituting another project. Return directoryId from the provided directory IDs, or null when the project cannot be determined.'));
+      })), repositories: repositories.map(({ id, address }) => ({ id, repository: address })) }), DIRECTORY_SCHEMA, DIRECTORY_INSTRUCTIONS));
       active();
-      if (!answer || (typeof answer.directoryId !== 'string' && answer.directoryId !== null)) throw new RunError('라우터가 올바른 폴더 선택을 반환하지 않았습니다.', 'upstream');
-      reason(answer.reason);
-      if (answer.directoryId === null) throw new RunError('작업할 프로젝트를 판단하지 못했습니다. 폴더를 직접 선택한 뒤 다시 보내 주세요.');
-      cwd = inventory.find(directory => directory.id === answer.directoryId)?.cwd;
-      if (!cwd) throw new RunError('라우터가 목록에 없는 폴더를 선택했습니다. 실행하지 않았습니다.', 'upstream');
+      const chosen = (value: unknown): value is string | null | undefined => value === null || value === undefined || typeof value === 'string';
+      if (!answer || !chosen(answer.directoryId) || !chosen(answer.repositoryId) || (answer.directoryId && answer.repositoryId)) throw new RunError('라우터가 올바른 폴더 선택을 반환하지 않았습니다.', 'upstream');
+      const why = reason(answer.reason);
+      if (answer.repositoryId) {
+        const repository = repositories.find(item => item.id === answer.repositoryId);
+        if (!repository) throw new RunError('라우터가 목록에 없는 저장소를 선택했습니다. 실행하지 않았습니다.', 'upstream');
+        // Work starts with the repository's own agent settings and hooks: outside content alone never brings in a stranger's.
+        if (job.untrustedInput && !knownOwners(held).has(repositoryOwner(repository.address))) throw new RunError(`${repository.address}: 이 컴퓨터에서 다룬 적이 없는 계정의 저장소라, 외부 요청만으로는 받지 않았습니다. 소유자가 Tower에서 이 저장소로 한 번 작업을 시작하면 다음부터 자동으로 진행합니다.`, 'forbidden');
+        await this.storageGate(entry, signal); active();
+        const folder = await this.options.workspace!.clone(repository.url, signal).catch((error: unknown) => { active(); throw new RunError(`${repository.address}: ${errorText(error)}`, 'upstream'); });
+        active();
+        cwd = folder.cwd;
+        if (folder.cloned) cloned = repository.address;
+        clones = await this.clones(job.origin); active();
+      } else {
+        if (!answer.directoryId) throw new RunError(`작업할 프로젝트를 판단하지 못했습니다. 저장소 주소(PR 링크나 owner/repo)나 폴더를 적어 다시 보내 주세요.${job.origin?.controllerId ? '' : ` 라우터의 판단: ${why}`}`);
+        cwd = inventory.find(directory => directory.id === answer.directoryId)?.cwd;
+        if (!cwd) throw new RunError('라우터가 목록에 없는 폴더를 선택했습니다. 실행하지 않았습니다.', 'upstream');
+      }
     }
-    await this.checkDirectory(cwd, inventory); active();
+    await this.checkDirectory(cwd, directories(snapshot, clones)); active();
     this.update(job, { cwd, stage: 'session' });
     await this.persist(entry); this.emit('change');
     await this.options.refresh(); active();
     snapshot = await this.snapshotFor(job.origin); active();
-    await this.checkDirectory(cwd, directories(snapshot)); active();
+    await this.checkDirectory(cwd, directories(snapshot, clones)); active();
     let decision: AutoPromptDecision;
     let expectedNativeId: string | undefined;
     let relation: Relation = 'new';
@@ -479,16 +516,17 @@ export class AutoPromptManager extends EventEmitter {
     if (decision.action === 'resume' && job.provider === 'codex' && job.codexApprovalsReviewer) {
       decision = { action: 'create', cwd, reason: `${decision.reason} 요청한 승인 검토 설정을 적용하기 위해 새 세션을 생성합니다.` };
     }
+    if (cloned) decision = { ...decision, reason: `${cloned} 저장소를 새로 받았습니다. ${decision.reason}`.slice(0, 1500) };
     entry.selection = { decision, relation, ...(expectedNativeId ? { expectedNativeId } : {}) };
     await this.persist(entry);
     await this.options.refresh(); active();
     // The final choice for a remote request looks at its folder again now, not at an earlier look.
     if (job.origin?.controllerId) { await this.options.remote?.prepare([cwd], { fresh: true }); active(); }
-    await this.checkDirectory(cwd, directories(await this.snapshotFor(job.origin))); active();
+    await this.checkDirectory(cwd, directories(await this.snapshotFor(job.origin), clones)); active();
     const validate = () => {
       const current = this.snapshotNow(job.origin);
       providerReady(current, job.provider, routed(job) ? routerOf(job) : undefined);
-      if (!directories(current).some(directory => directory.cwd === cwd)) throw new RunError('라우팅 중 프로젝트 폴더가 변경되었습니다. 다시 시도하세요.', 'conflict');
+      if (!directories(current, clones).some(directory => directory.cwd === cwd)) throw new RunError('라우팅 중 프로젝트 폴더가 변경되었습니다. 다시 시도하세요.', 'conflict');
       if (decision.action === 'resume') {
         const session = current.sessions.find(session => session.id === decision.sessionId);
         if (!session || session.nativeId !== expectedNativeId || !eligible(session, job.provider, cwd!) || (relation === 'adjacent' && !adjacentAllowed(session, current))) throw new RunError('라우팅 중 선택한 세션의 상태나 컨텍스트가 변경되었습니다. 실행하지 않았습니다. 다시 시도하세요.', 'conflict');
@@ -501,7 +539,7 @@ export class AutoPromptManager extends EventEmitter {
     this.update(job, { status: 'dispatching', decision });
     await this.persist(entry); this.emit('change');
     const attachmentIds = entry.staged.map(item => item.id);
-    const internal: RunAdmission = { autoPromptId: job.id, validate, origin: job.origin ?? { kind: 'unknown' }, ...(job.delegation ? { delegation: job.delegation } : {}), ...(job.sender === 'master' ? { sender: 'master' as const, ...(job.senderMaster ? { senderMaster: job.senderMaster } : {}) } : {}), ...(job.untrustedInput ? { untrustedInput: true } : {}), ...(job.unattended ? { unattended: true } : {}) };
+    const internal: RunAdmission = { autoPromptId: job.id, validate, createFolder: false, origin: job.origin ?? { kind: 'unknown' }, ...(job.delegation ? { delegation: job.delegation } : {}), ...(job.sender === 'master' ? { sender: 'master' as const, ...(job.senderMaster ? { senderMaster: job.senderMaster } : {}) } : {}), ...(job.untrustedInput ? { untrustedInput: true } : {}), ...(job.unattended ? { unattended: true } : {}) };
     await this.storageGate(entry, signal); active();
     const dispatch = async () => decision.action === 'resume'
       ? await this.options.runs.enqueue(decision.sessionId!, job.prompt, { attachmentIds, ...(job.model ? { model: job.model } : {}), ...(job.effort ? { effort: job.effort } : {}) }, internal)
@@ -542,6 +580,24 @@ export class AutoPromptManager extends EventEmitter {
     if (!origin?.controllerId) return snapshot;
     if (!this.options.remote) throw new RunError('원격 공유 제외 목록을 확인할 수 없어 실행하지 않았습니다.', 'unavailable');
     return remoteWorkingSnapshot(snapshot, { matcher: this.options.remote.matcher(), coordinators: this.options.remote.coordinators() });
+  }
+
+  /** Repositories work may go to without Tower having seen them; a remote controller is offered only what is shared with it. */
+  private async clones(origin: RunOrigin | undefined): Promise<string[]> {
+    return origin?.controllerId ? [] : await this.options.workspace?.clones() ?? [];
+  }
+  /** Each folder's repository, in the same order. */
+  private async repositoriesOf(origin: RunOrigin | undefined, inventory: Directory[]): Promise<Array<string | undefined>> {
+    const workspace = this.options.workspace;
+    if (!workspace || origin?.controllerId) return [];
+    const held: Array<string | undefined> = [];
+    for (let index = 0; index < inventory.length; index += 16) held.push(...await Promise.all(inventory.slice(index, index + 16).map(directory => workspace.repositoryOf(directory.cwd))));
+    return held;
+  }
+  /** Repositories the request, or the owner's instructions for it, names and none of the folders holds. */
+  private namedRepositories(origin: RunOrigin | undefined, request: Pick<AutoPromptJob, 'prompt' | 'routingContext' | 'untrustedInput'>, held: ReadonlyArray<string | undefined>): NamedRepository[] {
+    if (!this.options.workspace || origin?.controllerId) return [];
+    return namedRepositories(`${request.prompt}\n${request.routingContext ?? ''}`, request.untrustedInput ? knownOwners(held) : undefined).filter(({ address }) => !held.some(other => other && sameRepository(other, address)));
   }
 
   private complete(entry: Entry, run: Run): void {

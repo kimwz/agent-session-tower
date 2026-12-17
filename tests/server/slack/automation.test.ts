@@ -826,8 +826,10 @@ test('Slack delegation always creates a session and trusted rule routing overrid
   const f = await fixture(t); f.options.startConversation = async () => ({ sessionId: 'owner-chat', runId: 'coordinator' });
   await f.manager.setRules([{ ...rule, provider: 'claude', instructions: 'Work in verse8-orchestrator.' }]);
   await f.manager.ingest(mention); await f.manager.tick();
-  await f.manager.tool(f.manager.list()[0].id, 'tower_auto_prompt', { requestKey: 'review', ruleId: rule.id, cwd: '/tmp/wrong', prompt: 'Review PR' });
+  const answer = await f.manager.tool(f.manager.list()[0].id, 'tower_auto_prompt', { requestKey: 'review', ruleId: rule.id, cwd: '/tmp/wrong', prompt: 'Review PR' }) as { cwdIgnored?: string };
   assert.equal(f.submitted[0].sessionMode, 'new'); assert.equal(f.submitted[0].cwd, undefined);
+  assert.match(answer.cwdIgnored!, /names no folder/, 'the coordinator learns that another folder would change nothing');
+  assert.equal((await f.manager.tool(f.manager.list()[0].id, 'tower_auto_prompt', { requestKey: 'review', ruleId: rule.id, prompt: 'Review PR' }) as { cwdIgnored?: string }).cwdIgnored, undefined);
   assert.equal(f.submitted[0].routingContext, 'Work in verse8-orchestrator.');
 });
 

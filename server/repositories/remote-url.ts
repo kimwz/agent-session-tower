@@ -28,6 +28,9 @@ export function normalizeRemoteUrl(url: string): string | undefined {
   return [host.toLowerCase(), ...parts].join('/');
 }
 
+/** Whether two normalized addresses are one repository: hosts such as GitHub and GitLab ignore case in the path too. */
+export const sameRepository = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+
 /** The normalized address of a folder's `origin` remote, or undefined when it has none or git cannot tell. */
 export async function remoteUrlOf(cwd: string, git: GitRunner = gitRunner()): Promise<string | undefined> {
   // best-effort: a folder that is not a repository, or has no origin, has no address.

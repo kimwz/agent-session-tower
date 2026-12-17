@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { lstat, mkdir, readdir, readFile, realpath, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cloneAction, cloneRepository, workspaceAction } from '../../../server/repositories/clone.js';
+import { cloneAction, cloneRepository, workspaceAction, workspaceClones } from '../../../server/repositories/clone.js';
+import { GitError, type GitRunner } from '../../../server/repositories/git.js';
 import { localRemotes } from '../../helpers/git-remotes.js';
 
 test('a repository is cloned into a new Workspace folder, registered, and named by its repository', async t => {
@@ -67,13 +69,79 @@ test('a failed clone removes only the folder it made, and never sends git\'s own
   const made: string[] = [];
   const git = async (_cwd: string, args: string[]) => {
     made.push(args.at(-1)!);
+    await mkdir(args.at(-1)!);
     await writeFile(join(args.at(-1)!, 'partial'), 'x');
     throw new Error("fatal: unable to access 'https://github.com/kimwz/app/': error setting certificate verify locations");
   };
   await assert.rejects(cloneRepository('https://github.com/kimwz/app', { workspace, git }), (error: Error) => error.message === '저장소 서버에 연결하지 못했습니다. 이 컴퓨터의 네트워크를 확인한 뒤 다시 시도하세요.');
-  assert.deepEqual(made, [join(workspace, 'app-2')], 'a folder there already is never cloned into');
+  assert.equal(made.length, 1); assert.notEqual(made[0], join(workspace, 'app'), 'a folder there already is never cloned into');
   assert.equal(await readFile(join(workspace, 'app', 'notes.md'), 'utf8'), 'mine');
-  assert.equal(await lstat(join(workspace, 'app-2')).catch(() => undefined), undefined);
+  assert.deepEqual(await readdir(workspace), ['app'], 'nothing half-made stays');
   const odd = async () => { throw new Error('fatal: something new at https://github.com/kimwz/odd'); };
   await assert.rejects(cloneRepository('https://github.com/kimwz/odd', { workspace, git: odd }), (error: Error) => !error.message.includes('github.com') && /저장소를 받지 못했습니다/.test(error.message));
+});
+
+test('a clone has its name only once it is whole, and one another process finished first is used', async t => {
+  const { workspace, git } = await localRemotes(t, ['app']);
+  let during: string[] = [];
+  const raced: GitRunner = async (cwd, args, timeout) => {
+    if (args[0] !== 'clone') return git(cwd, args, timeout);
+    const output = await git(cwd, args, timeout);
+    during = (await readdir(workspace)).filter(name => !name.startsWith('.'));
+    // Another process finishes the same clone at this moment.
+    await git(workspace, ['clone', '--', 'https://github.com/kimwz/app', join(workspace, 'app')], timeout);
+    return output;
+  };
+  const folder = await cloneRepository('https://github.com/Kimwz/App'.toLowerCase(), { workspace, git: raced });
+  assert.deepEqual(during, [], 'the unfinished clone is not there under a name a project could have');
+  assert.deepEqual(folder, { cwd: join(workspace, 'app'), remoteUrl: 'github.com/kimwz/app', cloned: false });
+  assert.deepEqual(await readdir(workspace), ['app']);
+  const both = await Promise.all([cloneRepository('https://github.com/kimwz/app', { workspace, git }), cloneRepository('https://github.com/KIMWZ/app', { workspace, git })]);
+  assert.deepEqual(both.map(item => [item.cwd, item.cloned]), [[join(workspace, 'app'), false], [join(workspace, 'app'), false]]);
+});
+
+test('a folder someone makes while cloning is left as it is, empty or not', async t => {
+  const { workspace, git } = await localRemotes(t, ['app']);
+  const raced: GitRunner = async (cwd, args, timeout) => {
+    const output = await git(cwd, args, timeout);
+    if (args[0] === 'clone') await mkdir(join(workspace, 'app'));
+    return output;
+  };
+  assert.equal((await cloneRepository('https://github.com/kimwz/app', { workspace, git: raced })).cwd, join(workspace, 'app-2'));
+  assert.deepEqual(await readdir(join(workspace, 'app')), []);
+});
+
+test('a stopped clone ends at once and leaves nothing; leftovers of a killed one are swept a day later', async t => {
+  const { workspace, git } = await localRemotes(t, ['app']);
+  const controller = new AbortController();
+  const stopping: GitRunner = (cwd, args, timeout, signal) => { if (args[0] === 'clone') controller.abort(); return git(cwd, args, timeout, signal); };
+  await assert.rejects(cloneRepository('https://github.com/kimwz/app', { workspace, git: stopping, signal: controller.signal }), /취소/);
+  assert.deepEqual(await readdir(workspace), []);
+
+  const old = join(workspace, '.tower-clone-old'), recent = join(workspace, '.tower-clone-new'), other = join(workspace, '.mine');
+  for (const folder of [old, recent, other]) await mkdir(folder);
+  const past = new Date(Date.now() - 2 * 24 * 60 * 60_000);
+  await utimes(old, past, past); await utimes(other, past, past);
+  await cloneRepository('https://github.com/kimwz/app', { workspace, git });
+  assert.deepEqual((await readdir(workspace)).sort(), ['.mine', '.tower-clone-new', 'app']);
+});
+
+test('over ssh the reason is read from all git printed, not its last line of advice', async t => {
+  const { workspace } = await localRemotes(t, []);
+  const advice = 'fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n';
+  const failing = (first: string): GitRunner => async () => { throw new GitError('and the repository exists.', `Cloning into 'x'...\n${first}\n${advice}`); };
+  for (const [first, message] of [['Host key verification failed.', /호스트 키/], ['git@github.com: Permission denied (publickey).', /접근하지 못했습니다/], ['ssh: Could not resolve hostname github.com: nodename nor servname provided', /서버에 연결하지 못했습니다/]] as const) {
+    await assert.rejects(cloneRepository('git@github.com:kimwz/app.git', { workspace, git: failing(first) }), message);
+  }
+});
+
+test('the Workspace folder\'s own repositories are listed: no worktree, hidden, linked or plain folder, and none is made', async t => {
+  const { root, git, workspace } = await localRemotes(t, ['app']);
+  assert.deepEqual(await workspaceClones(root), []);
+  assert.equal(await lstat(workspace).catch(() => undefined), undefined);
+  const { cwd } = await cloneRepository('https://github.com/kimwz/app', { workspace, git });
+  execFileSync('git', ['-C', cwd, 'worktree', 'add', '-q', join(workspace, 'app-task'), '-b', 'task']);
+  await mkdir(join(workspace, 'notes')); await mkdir(join(workspace, '.hidden', '.git'), { recursive: true });
+  await symlink(cwd, join(workspace, 'link'));
+  assert.deepEqual(await workspaceClones(root), [join(await realpath(workspace), 'app')]);
 });

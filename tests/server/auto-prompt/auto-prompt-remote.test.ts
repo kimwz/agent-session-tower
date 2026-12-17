@@ -24,6 +24,7 @@ async function fixture(t: TestContext) {
   const exclusions = new RemoteExclusionStore(join(directory, 'state'));
   await exclusions.start();
   await exclusions.add(secret);
+  const workspaceOnly = join(directory, 'workspace-only');
   const managed: Run[] = [];
   const current: Snapshot = {
     sessions: [session('11111111-1111-4111-8111-111111111111', open), session('22222222-2222-4222-8222-222222222222', join(secret, 'deep'))],
@@ -47,11 +48,12 @@ async function fixture(t: TestContext) {
   const manager = new AutoPromptManager({ repository: storage.autoPrompt, effectGate: storage.effectGate, stateDir: join(directory, 'state'), snapshot: () => structuredClone(current), refresh: async () => { await exclusions.reload(); }, runs,
     detail: async id => { const found = current.sessions.find(item => item.id === id); return found ? { session: found, hasMore: false, messages: [] } : undefined; },
     model: async input => { calls.push(input); return respond(input); },
-    remote: { prepare: (paths, options) => exclusions.prepare(paths, options), matcher: () => exclusions.matcher(), coordinators: () => coordinators } });
+    remote: { prepare: (paths, options) => exclusions.prepare(paths, options), matcher: () => exclusions.matcher(), coordinators: () => coordinators },
+    workspace: { clones: async () => [workspaceOnly], repositoryOf: async () => 'github.com/kimwz/app', clone: async () => { throw new Error('A controller clones nothing.'); } } });
   t.after(async () => { await manager.close(); await storage.storage.close(); await rm(directory, { recursive: true, force: true }); });
   await manager.start(); await manager.startRuntimeEffects();
   const finished = (id: string) => until(() => { const job = manager.get(id); return job && ['completed', 'error', 'cancelled'].includes(job.status) ? job : undefined; });
-  return { directory, open, secret, exclusions, manager, calls, dispatches, finished, coordinators, current, respond: (fn: typeof respond) => { respond = fn; } };
+  return { directory, open, secret, workspaceOnly, exclusions, manager, calls, dispatches, finished, coordinators, current, respond: (fn: typeof respond) => { respond = fn; } };
 }
 const submit = (manager: AutoPromptManager, origin: RunOrigin, values: { cwd?: string } = {}) =>
   manager.submit({ requestId: randomUUID(), provider: 'codex', prompt: 'Start the next task', sessionMode: 'new', ...values }, { origin });
@@ -92,4 +94,15 @@ test('a remote Auto Prompt never offers or continues a coordinator conversation'
   const job = await f.finished((await f.manager.submit({ requestId: randomUUID(), provider: 'codex', prompt: 'Continue' }, { origin: REMOTE })).id);
   assert.equal(job.status, 'completed');
   assert.equal(f.calls.some(call => call.prompt.includes('coordinator conversation')), false);
+});
+
+test('a controller is offered only folders shared with it: no Workspace repository, clone, or router reason beside them', async t => {
+  const f = await fixture(t);
+  f.respond(async () => ({ directoryId: null, repositoryId: null, reason: `Maybe ${f.secret}.` }));
+  const input = { requestId: randomUUID(), provider: 'codex' as const, prompt: 'Review https://github.com/kimwz/other/pull/1', sessionMode: 'new' as const };
+  const job = await f.finished((await f.manager.submit(input, { origin: REMOTE })).id);
+  assert.equal(f.calls[0].prompt.includes(f.workspaceOnly), false);
+  assert.deepEqual(JSON.parse(f.calls[0].prompt).repositories, []);
+  assert.equal(job.status, 'error'); assert.equal(job.error!.includes(f.secret), false);
+  await assert.rejects(submit(f.manager, REMOTE, { cwd: f.workspaceOnly }), /목록/);
 });

@@ -32,6 +32,9 @@ import { SessionService } from '../sessions/service.js';
 import { projectSessionStates } from '../sessions/snapshot.js';
 import { ClosedSessionStore } from '../stores/closed-sessions.js';
 import { ProjectGroupStore } from '../stores/project-groups.js';
+import { cloneRepository, workspaceClones } from '../repositories/clone.js';
+import { gitRunner } from '../repositories/git.js';
+import { remoteUrlOf } from '../repositories/remote-url.js';
 import { WorkspaceTerminals } from '../workspace-terminals.js';
 import { SessionTitleStore } from '../stores/session-titles.js';
 import { WorktreeJanitor } from '../worktrees/janitor.js';
@@ -1199,7 +1202,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     const context = await runnerContext({ stateDir, runs, sessions, exclusions });
     // Remote requests route without excluded folders and without any coordinator conversation, Slack or GitHub.
     let coordinators = (): ReadonlySet<string> => new Set();
-    const autoPrompts = new AutoPromptManager({ stateDir, runs, repository:externalPrompts, effectGate:externalGate, remote: { prepare: (paths, options) => exclusions.prepare(paths, options), matcher: () => exclusions.matcher(), coordinators: () => coordinators() }, ...context });
+    const git = gitRunner();
+    const autoPrompts = new AutoPromptManager({ stateDir, runs, repository:externalPrompts, effectGate:externalGate, remote: { prepare: (paths, options) => exclusions.prepare(paths, options), matcher: () => exclusions.matcher(), coordinators: () => coordinators() },
+      workspace: { clones: () => workspaceClones(), repositoryOf: cwd => remoteUrlOf(cwd, git), clone: (url, signal) => cloneRepository(url, { git, signal }) }, ...context });
     initializedAutoPrompts = autoPrompts;
     autoPrompts.holdStorage();
     registerStorageHold(() => autoPrompts.holdStorage(), () => { if (storageStatus.admissionOpen) autoPrompts.releaseStorage(); });
