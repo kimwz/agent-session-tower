@@ -6,8 +6,11 @@ export interface Directory { id: string; cwd: string; title: string; sessions: S
 
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 
-/** Folders with conversations of the owner's own, plus pinned or hidden ones; ids are d1, d2… in path order. */
-export function directories(snapshot: Snapshot): Directory[] {
+/**
+ * Folders with conversations of the owner's own, pinned or hidden ones, and `clones`: repositories on this computer Tower
+ * need not have seen work in. Ids are d1, d2… in path order.
+ */
+export function directories(snapshot: Snapshot, clones: readonly string[] = []): Directory[] {
   const values = new Map<string, Directory>();
   const titles = new Map(snapshot.groups?.map(group => [group.cwd, group.title]));
   const add = (cwd: string) => {
@@ -18,6 +21,7 @@ export function directories(snapshot: Snapshot): Directory[] {
   };
   for (const session of snapshot.sessions) if (!session.isSubagent && !session.launchedByAgent && !session.master && session.cwd) add(session.cwd)?.sessions.push(session);
   for (const group of snapshot.groups || []) if (group.pinned || group.hidden) add(group.cwd);
+  for (const cwd of clones) add(cwd);
   return [...values.values()].sort((a, b) => a.cwd.localeCompare(b.cwd)).map((value, index) => ({ ...value, id: `d${index + 1}` }));
 }
 

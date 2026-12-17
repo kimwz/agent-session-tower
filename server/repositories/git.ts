@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
 import { findExecutable } from '../providers/discovery.js';
 
-export type GitRunner = (cwd: string, args: string[], timeoutMs: number) => Promise<string>;
+export type GitRunner = (cwd: string, args: string[], timeoutMs: number, signal?: AbortSignal) => Promise<string>;
+
+/** The last line git printed, with all of it: over ssh the last line is only advice, and the cause is above it. */
+export class GitError extends Error { constructor(message: string, readonly output: string) { super(message); } }
 
 /**
  * Git as Tower runs it beside the owner's agents: never prompts for credentials, never starts
@@ -10,16 +13,16 @@ export type GitRunner = (cwd: string, args: string[], timeoutMs: number) => Prom
 export function gitRunner(env: NodeJS.ProcessEnv = process.env): GitRunner {
   let executable: Promise<string> | undefined;
   const environment = { ...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_SSH_COMMAND: env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes' };
-  return async (cwd, args, timeoutMs) => {
+  return async (cwd, args, timeoutMs, signal) => {
     executable ??= findExecutable('git', env).then(found => found ?? 'git');
     const file = await executable;
     return new Promise((resolve, reject) => {
       execFile(file, ['-C', cwd, '--no-optional-locks', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args],
-        { env: environment, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+        { env: environment, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
         (error, stdout, stderr) => {
           if (!error) { resolve(stdout); return; }
           const detail = String(stderr).trim().split('\n').filter(Boolean).at(-1);
-          reject(new Error(error.killed ? `git ${args[0]} timed out` : detail || error.message));
+          reject(new GitError(signal?.aborted ? `git ${args[0]} cancelled` : error.killed ? `git ${args[0]} timed out` : detail || error.message, String(stderr)));
         });
     });
   };
