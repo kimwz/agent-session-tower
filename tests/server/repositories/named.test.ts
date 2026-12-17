@@ -34,6 +34,14 @@ test('case says nothing on GitHub, and may tell two repositories apart on anothe
   assert.deepEqual(names('https://git.example/team/API.git https://git.example/team/api.git'), ['git.example/team/API', 'git.example/team/api']);
 });
 
+test('a path a host shares between its accounts is no account', () => {
+  const owner = (text: string) => repositoryOwner(namedRepositories(text)[0].address);
+  assert.equal(owner('https://gitlab.com/group/sub/app.git'), 'gitlab.com/group');
+  assert.notEqual(owner('https://git.example/scm/alpha/app.git'), owner('https://git.example/scm/beta/app.git'));
+  assert.notEqual(owner('git@ssh.dev.azure.com:v3/Alpha/Project/App'), owner('git@ssh.dev.azure.com:v3/Beta/Project/App'));
+  assert.equal(owner('https://git.example/scm/alpha/app.git'), owner('https://git.example/scm/alpha/other.git'));
+});
+
 test('an address that carries a credential names nothing', () => {
   assert.deepEqual(namedRepositories('https://user:secret@github.com/kimwz/app https://token@github.com/kimwz/app'), []);
 });

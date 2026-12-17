@@ -15,8 +15,11 @@ const SHORT = /(?<![\w./~@:-])([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)(?![\
 /** Without the full stops that end a sentence. */
 const trimmed = (name: string) => { let end = name.length; while (name[end - 1] === '.') end--; return name.slice(0, end); };
 
-/** The owner part of an address: `github.com/planetarium`. */
-export const repositoryOwner = (address: string): string => repositoryKey(address).split('/').slice(0, 2).join('/');
+/**
+ * Whose a repository is: `github.com/planetarium`. Where another host keeps its accounts is not known (`/scm/<project>/`,
+ * `v3/<organization>/…`), so there it is everything before the repository's own name.
+ */
+export const repositoryOwner = (address: string): string => repositoryKey(address).split('/').slice(0, /^git(hub|lab)\.com\//.test(address) ? 2 : -1).join('/');
 
 /**
  * The repositories a text names: ssh addresses, links to GitHub repositories and anything in them (a pull request, an
