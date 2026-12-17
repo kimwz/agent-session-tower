@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstat, mkdir, readdir, readFile, realpath, symlink, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cloneAction, cloneRepository, workspaceAction, workspaceClones } from '../../../server/repositories/clone.js';
 import { GitError, type GitRunner } from '../../../server/repositories/git.js';
@@ -100,7 +100,27 @@ test('a clone has its name only once it is whole, and one another process finish
   assert.deepEqual(both.map(item => [item.cwd, item.cloned]), [[join(workspace, 'app'), false], [join(workspace, 'app'), false]]);
 });
 
-test('a folder someone makes while cloning is left as it is, empty or not', async t => {
+test('two processes that finish the same clone at one moment leave one folder, made once', async t => {
+  const { workspace, git } = await localRemotes(t, ['app']);
+  // Another copy of the module has a queue of its own, as the web and the worker do.
+  const other = await import(`${new URL('../../../server/repositories/clone.js', import.meta.url).href}?another-process`) as typeof import('../../../server/repositories/clone.js');
+  for (let round = 0; round < 5; round++) {
+    let arrive!: () => void, waiting = 2;
+    const both = new Promise<void>(resolve => { arrive = () => { if (--waiting === 0) resolve(); }; });
+    const together: GitRunner = async (cwd, args, timeout, signal) => {
+      const output = await git(cwd, args, timeout, signal);
+      if (args[0] === 'clone') { arrive(); await both; }
+      return output;
+    };
+    const folders = await Promise.all([cloneRepository, other.cloneRepository].map(clone => clone('https://github.com/kimwz/app', { workspace, git: together })));
+    assert.deepEqual(folders.map(folder => folder.cwd), [join(workspace, 'app'), join(workspace, 'app')]);
+    assert.deepEqual(folders.map(folder => folder.cloned).sort(), [false, true]);
+    assert.deepEqual(await readdir(workspace), ['app']);
+    await rm(join(workspace, 'app'), { recursive: true });
+  }
+});
+
+test('a folder someone makes while cloning is left as it is', async t => {
   const { workspace, git } = await localRemotes(t, ['app']);
   const raced: GitRunner = async (cwd, args, timeout) => {
     const output = await git(cwd, args, timeout);
@@ -131,8 +151,9 @@ test('over ssh the reason is read from all git printed, not its last line of adv
   const advice = 'fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n';
   const failing = (first: string): GitRunner => async () => { throw new GitError('and the repository exists.', `Cloning into 'x'...\n${first}\n${advice}`); };
   for (const [first, message] of [['Host key verification failed.', /호스트 키/], ['git@github.com: Permission denied (publickey).', /접근하지 못했습니다/], ['ssh: Could not resolve hostname github.com: nodename nor servname provided', /서버에 연결하지 못했습니다/],
-    ['ssh: connect to host github.com port 22: Operation timed out', /서버에 연결하지 못했습니다/]] as const) {
-    await assert.rejects(cloneRepository('git@github.com:kimwz/app.git', { workspace, git: failing(first) }), message);
+    ['ssh: connect to host github.com port 22: Operation timed out', /서버에 연결하지 못했습니다/], ['git-lfs filter-process: git-lfs: command not found', /^저장소를 받지 못했습니다/],
+    ["Cloning into 'tls-proxy'...\nfatal: write error: No space left on device", /^저장소를 받지 못했습니다/]] as const) {
+    await assert.rejects(cloneRepository('git@github.com:kimwz/app.git', { workspace, git: failing(first) }), (error: Error) => { assert.match(error.message, message); return true; });
   }
 });
 

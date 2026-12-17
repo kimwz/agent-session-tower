@@ -72,7 +72,7 @@ test('actual Slack/GitHub channel PK, owner settings DTO, retained run/notificat
 test('actual SDK historical barrier holds every external owner command and model/provider/send boundary',async t=>{
  const dir=await folder(t),f=await externalStorageFixture(t,dir);let effects=0;
  const snapshot={sessions:[],runs:[],providers:[],scanning:false,updatedAt:'',hostname:'fixture',version:'test'} as Snapshot;
- const ap=new AutoPromptManager({stateDir:dir,repository:f.autoPrompt,effectGate:f.effectGate,snapshot:()=>snapshot,detail:async()=>undefined,refresh:async()=>{},model:async()=>{effects++;return {};},runs:{list:()=>[],create:async()=>{effects++;throw new Error('no');},enqueue:async()=>{effects++;throw new Error('no');}}});
+ const ap=new AutoPromptManager({workspace:undefined,stateDir:dir,repository:f.autoPrompt,effectGate:f.effectGate,snapshot:()=>snapshot,detail:async()=>undefined,refresh:async()=>{},model:async()=>{effects++;return {};},runs:{list:()=>[],create:async()=>{effects++;throw new Error('no');},enqueue:async()=>{effects++;throw new Error('no');}}});
  const automation=new SlackAutomationManager({stateDir:dir,repository:f.workflows,effectGate:f.effectGate,fetchThread:async()=>{effects++;return [];},match:async()=>{effects++;return {};},submitAutoPrompt:async()=>{effects++;throw new Error('no');},getAutoPrompt:()=>undefined,getRun:()=>undefined,composeReply:async()=>{effects++;return {};},sendReply:async()=>{effects++;return {ts:'no'};}});
  await ap.load();await automation.load();
  const backup=await f.storage.snapshot();

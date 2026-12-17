@@ -48,12 +48,14 @@ function cloneable(url: string): boolean {
  * It is logged here for this computer's owner.
  */
 function cloneFailure(error: unknown): TowerError {
-  const detail = error instanceof GitError ? `${error.output.trim()}\n${error.message}` : error instanceof Error ? error.message : String(error);
-  console.error(`A repository was not cloned: ${detail}`);
+  const output = error instanceof GitError ? `${error.output.trim()}\n${error.message}` : error instanceof Error ? error.message : String(error);
+  console.error(`A repository was not cloned: ${output}`);
+  // Git's `Cloning into` names the folder, whose words say nothing about the failure.
+  const detail = output.replace(/^Cloning into .*$/gm, '');
   if (/^git clone cancelled$/m.test(detail)) return new TowerError('conflict', '저장소 받기를 취소했습니다.');
   if (/^git clone timed out$/m.test(detail)) return new TowerError('upstream', '저장소를 받는 데 10분이 넘게 걸려 멈췄습니다. 다시 시도하세요.');
   if (/Host key verification failed/i.test(detail)) return new TowerError('upstream', '이 컴퓨터가 그 서버의 SSH 호스트 키를 아직 모릅니다. https 주소로 다시 시도하거나, 이 컴퓨터의 터미널에서 한 번 접속해 키를 확인하세요.');
-  if (/could not read (Username|Password)|terminal prompts disabled|Authentication failed|Permission denied|Repository not found|not found|access denied|returned error: 40[134]/i.test(detail)) {
+  if (/could not read (Username|Password)|terminal prompts disabled|Authentication failed|Permission denied|repository .*not found|access denied|returned error: 40[134]/i.test(detail)) {
     return new TowerError('upstream', '저장소에 접근하지 못했습니다. 주소를 확인하고, 비공개 저장소라면 이 컴퓨터에서 gh auth login 후 다시 시도하세요.');
   }
   if (/Could not resolve host|Failed to connect|(Connection|Operation) (refused|timed out|reset)|Network is unreachable|SSL|TLS|certificate/i.test(detail)) {

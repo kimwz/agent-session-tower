@@ -28,8 +28,9 @@ export function normalizeRemoteUrl(url: string): string | undefined {
   return [host.toLowerCase(), ...parts].join('/');
 }
 
-/** Whether two normalized addresses are one repository: hosts such as GitHub and GitLab ignore case in the path too. */
-export const sameRepository = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+/** A normalized address as a key: GitHub and GitLab ignore case in the path too; another host may not. */
+export const repositoryKey = (address: string): string => /^git(hub|lab)\.com\//.test(address) ? address.toLowerCase() : address;
+export const sameRepository = (a: string, b: string): boolean => repositoryKey(a) === repositoryKey(b);
 
 /** The normalized address of a folder's `origin` remote, or undefined when it has none or git cannot tell. */
 export async function remoteUrlOf(cwd: string, git: GitRunner = gitRunner()): Promise<string | undefined> {

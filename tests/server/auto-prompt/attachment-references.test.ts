@@ -26,7 +26,7 @@ async function fixture(t: TestContext) {
   const main = new AttachmentStore(directory);
   const snapshot = (): Snapshot => ({ sessions: [session], runs: runs.list(), providers: [{ provider: 'codex', available: true, sessionCount: 1 }], scanning: false,
     updatedAt: session.updatedAt, hostname: 'fixture', version: 'test' });
-  const options = { repository: storage.autoPrompt, effectGate: storage.effectGate, stateDir: directory, snapshot, detail: async () => undefined, refresh: async () => {}, runs,
+  const options = { workspace: undefined, repository: storage.autoPrompt, effectGate: storage.effectGate, stateDir: directory, snapshot, detail: async () => undefined, refresh: async () => {}, runs,
     model: async () => { throw new Error('Explicit targets must not call the native router'); },
     remote: { prepare: async () => {}, matcher: () => ({ revision: 1, excludes: () => false }), coordinators: () => new Set<string>() } };
   const auto = new AutoPromptManager(options); await auto.start(); await auto.startRuntimeEffects();

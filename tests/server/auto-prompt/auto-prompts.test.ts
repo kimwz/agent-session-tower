@@ -61,7 +61,7 @@ async function fixture(t: TestContext) {
     },
   };
   const storage = await externalStorageFixture(t, directory, true, 'normal', false);
-  const options = { repository: storage.autoPrompt, effectGate: storage.effectGate, stateDir: directory, snapshot: () => structuredClone(current), refresh: async () => {}, runs,
+  const options = { workspace: undefined, repository: storage.autoPrompt, effectGate: storage.effectGate, stateDir: directory, snapshot: () => structuredClone(current), refresh: async () => {}, runs,
     detail: async (id: string) => { const found = current.sessions.find(value => value.id === id); return found ? { session: found, hasMore: false, messages: [
       { id: 'user', role: 'user' as const, text: 'The editor crashes when saving.', timestamp: session.createdAt },
       { id: 'assistant', role: 'assistant' as const, text: 'Fixed the save operation in Editor.tsx.', timestamp: session.updatedAt },

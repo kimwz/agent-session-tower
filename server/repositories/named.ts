@@ -1,7 +1,10 @@
-import { normalizeRemoteUrl } from './remote-url.js';
+import { normalizeRemoteUrl, repositoryKey } from './remote-url.js';
 
-/** A repository a text names: its normalized address and where to clone it from. */
-export interface NamedRepository { address: string; url: string }
+/**
+ * A repository a text names: its normalized address and where to clone it from. `guess`: only a bare `a/b` names it, which
+ * is as likely a branch, a path or two words.
+ */
+export interface NamedRepository { address: string; url: string; guess?: true }
 
 const MAX_NAMED = 20;
 /** A web link; GitHub's also without its scheme. Only plain characters: text right after a link (`…/pull/49를`) ends it. */
@@ -13,26 +16,26 @@ const SHORT = /(?<![\w./~@:-])([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)(?![\
 const trimmed = (name: string) => { let end = name.length; while (name[end - 1] === '.') end--; return name.slice(0, end); };
 
 /** The owner part of an address: `github.com/planetarium`. */
-export const repositoryOwner = (address: string): string => address.split('/').slice(0, 2).join('/').toLowerCase();
+export const repositoryOwner = (address: string): string => repositoryKey(address).split('/').slice(0, 2).join('/');
 
 /**
- * The repositories a text names, in order: links to GitHub repositories and anything in them (a pull request, an issue,
- * a file), links of other hosts that show where the repository ends (`….git`, GitLab's `/-/`), ssh addresses, and then
- * GitHub `owner/repo` names. An `a/b` is as likely a branch or a path; `owners` (as `repositoryOwner` gives them) keeps
- * only the names of these owners.
+ * The repositories a text names: ssh addresses, links to GitHub repositories and anything in them (a pull request, an
+ * issue, a file), links of other hosts that show where the repository ends (`….git`, GitLab's `/-/`), and then GitHub
+ * `owner/repo` names. The first form that names a repository is the one it is cloned from: someone who writes its ssh
+ * address beside a pull request link signs in that way.
  */
-export function namedRepositories(text: string, owners?: ReadonlySet<string>): NamedRepository[] {
+export function namedRepositories(text: string): NamedRepository[] {
   const found = new Map<string, NamedRepository>();
-  const add = (url: string) => {
+  const add = (url: string, guess = false) => {
     const address = normalizeRemoteUrl(url);
-    if (address && !found.has(address.toLowerCase())) found.set(address.toLowerCase(), { address, url });
+    if (address && !found.has(repositoryKey(address))) found.set(repositoryKey(address), { address, url, ...(guess ? { guess } : {}) });
   };
+  for (const [address] of text.matchAll(SSH)) add(trimmed(address));
   for (const [, anyHost, github, path] of text.matchAll(LINK)) {
     const host = (anyHost ?? github)!.toLowerCase(), parts = path!.split('/').filter(Boolean);
     const end = host === 'github.com' ? 2 : parts.includes('-') ? parts.indexOf('-') : parts.findIndex(part => /\.git$/i.test(trimmed(part))) + 1;
     if (end >= 2 && parts.length >= end) add(`https://${host}/${[...parts.slice(0, end - 1), trimmed(parts[end - 1]!)].join('/')}`);
   }
-  for (const [address] of text.matchAll(SSH)) add(trimmed(address));
-  for (const [, owner, name] of text.matchAll(SHORT)) if ((!owners || owners.has(`github.com/${owner!.toLowerCase()}`)) && trimmed(name!)) add(`https://github.com/${owner}/${trimmed(name!)}`);
+  for (const [, owner, name] of text.matchAll(SHORT)) if (trimmed(name!)) add(`https://github.com/${owner}/${trimmed(name!)}`, true);
   return [...found.values()].slice(0, MAX_NAMED);
 }

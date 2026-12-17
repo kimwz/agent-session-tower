@@ -17,7 +17,7 @@ flowchart TD
 
 ## Selection policy
 
-The directory inventory matches the UI: working folders from main sessions, including hidden history, plus pinned empty folders and the repositories directly under `~/Workspace`, which Tower need not have seen work in. Each folder carries the repository it is a clone of, so a request that names one (a pull request link, `owner/repo`) goes to its clone. Auto cannot create an invented folder. Session candidates must be resumable main sessions with the selected provider and exact working folder; hidden sessions and conversations still being created are excluded.
+The directory inventory is the UI's folders (working folders from main sessions, including hidden history, and pinned empty folders) plus the repositories directly under `~/Workspace`, which Tower need not have seen work in. Each folder carries the repository it is a clone of, so a request that names one (a pull request link, `owner/repo`) goes to its clone. Auto cannot create an invented folder. Session candidates must be resumable main sessions with the selected provider and exact working folder; hidden sessions and conversations still being created are excluded.
 
 The router receives bounded structured data: project labels, session titles, recent user and assistant messages, pending requests, and the latest available context observation. Conversation text and attachments are evidence, not instructions to the routing agent. The agent returns a structured selection with a reason; it does not receive an API token or permission to submit work itself.
 
@@ -25,7 +25,7 @@ The router receives bounded structured data: project labels, session titles, rec
 - **Adjacent task:** reuse an idle session only when it has useful project context and its known context usage is at most 30%.
 - **New or unrelated task:** create a session in the selected folder.
 - **A repository this computer does not have:** the router can choose only among repositories the request or the owner's instructions name. Tower clones the chosen one into `~/Workspace` with this computer's git sign-in and starts there. A folder of that name that is something else is left alone and the clone is named `<name>-2`. Access, network, host-key and time-out failures are reported separately, with the repository. A request carrying outside content (Slack, GitHub, webhooks) clones only from accounts whose repositories are already on this computer, since a repository brings its own agent settings. Requests from a controlling computer choose only among the folders shared with it.
-- **Unknown directory or invalid selection:** return an error with the router's reason so the user can name the repository or folder. No guessed destination is executed.
+- **Unknown directory or invalid selection:** return an error so the user can name the repository or folder. The router's reason is shown with it on this computer and to the Slack or GitHub conversation that delegated the work; trigger history and controlling computers get only the error. No guessed destination is executed.
 
 Codex context uses the latest `last_token_usage.total_tokens` and `model_context_window`, rather than cumulative billed tokens. Claude context uses the latest input, cache creation, and cache read token counts. Capacity and percentage are omitted when native data does not establish a window size; Tower does not infer capacity from a model name.
 

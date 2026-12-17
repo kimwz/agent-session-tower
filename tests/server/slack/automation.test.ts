@@ -822,6 +822,25 @@ test('automatic events, quoted requests and capability questions never mint comp
   assert.equal(f.counts().sends, 0);
 });
 
+test('only a task its router refused is said never to have started, with the router\'s reason; one whose records are gone is not', async t => {
+  const f = await fixture(t); const results: string[] = [];
+  f.options.startConversation = async () => ({ sessionId: 'owner-chat', runId: 'coordinator' });
+  f.options.resumeConversation = async (_workflow, prompt) => { results.push(prompt); return { sessionId: 'owner-chat', runId: 'result' }; };
+  let job: AutoPromptJob | undefined;
+  f.options.submitAutoPrompt = async input => job = { id: input.requestId, provider: input.provider, prompt: input.prompt, routerModel: 'test', status: 'error', error: 'No project.', routerReason: 'a/x or b/x?', createdAt: '', updatedAt: '' };
+  f.options.getAutoPrompt = () => job; f.options.getRun = id => id === 'coordinator' ? { id, sessionId: 'owner-chat', prompt: '', status: 'completed', createdAt: '', output: '' } : undefined;
+  await f.manager.ingest(mention); await f.manager.tick();
+  const id = f.manager.list()[0].id;
+  await f.manager.tool(id, 'tower_auto_prompt', { requestKey: 'review', ruleId: rule.id, prompt: 'Review PR' });
+  const status = () => f.manager.tool(id, 'tower_task_status', { requestKey: 'review' }) as Promise<{ status: string; neverStarted?: true; routerReason?: string }>;
+  const refused = await status();
+  assert.deepEqual([refused.status, refused.neverStarted, refused.routerReason], ['error', true, 'a/x or b/x?']);
+  await f.manager.tick();
+  assert.match(results[0], /"neverStarted":true,"routerReason":"a\/x or b\/x\?"/);
+  job = undefined;
+  const gone = await status();
+  assert.deepEqual([gone.status, gone.neverStarted], ['error', undefined]);
+});
 test('Slack delegation always creates a session and trusted rule routing overrides model inferred directory', async t => {
   const f = await fixture(t); f.options.startConversation = async () => ({ sessionId: 'owner-chat', runId: 'coordinator' });
   await f.manager.setRules([{ ...rule, provider: 'claude', instructions: 'Work in verse8-orchestrator.' }]);

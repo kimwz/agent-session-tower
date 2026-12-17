@@ -11,11 +11,12 @@ import { cloneRepository, folderRepository, workspaceClones } from '../../../ser
 import type { GitRunner } from '../../../server/repositories/git.js';
 import { remoteUrlOf } from '../../../server/repositories/remote-url.js';
 import type { AutoPromptRequest, CreateSessionRequest, Run, Session, Snapshot } from '../../../shared/types.js';
+import { remoteJob } from '../../../server/remote/visibility.js';
 import { localRemotes } from '../../helpers/git-remotes.js';
 import { until } from '../../helpers/until.ts';
 import { externalStorageFixture } from '../remote/external-storage-fixture.js';
 
-interface Offer { directories: Array<{ id: string; cwd: string; repository?: string; worktree?: boolean }>; repositories: Array<{ id: string; repository: string }> }
+interface Offer { directories: Array<{ id: string; cwd: string; repository?: string; worktree?: boolean }>; repositories: Array<{ id: string; repository: string; guess?: true }> }
 const SLACK = { origin: { kind: 'slack' as const, workflowId: randomUUID() }, untrustedInput: true };
 const review = (text: string, values: Partial<AutoPromptRequest> = {}): AutoPromptRequest => ({ requestId: randomUUID(), provider: 'codex', prompt: text, sessionMode: 'new', ...values });
 const PR = 'Review https://github.com/kimwz/app/pull/49';
@@ -121,18 +122,25 @@ test('outside content does not bring in a repository of an account new to this c
   // The same owner name on another host is another account.
   const elsewhere = await f.finished((await f.manager.submit(review('Review https://example.com/kimwz/app.git'), SLACK)).id);
   assert.match(elsewhere.error!, /외부 요청만으로는 받지 않았습니다/);
-  // Only the owner may also name one as a bare owner/repo.
-  const unnamed = await f.finished((await f.manager.submit(review('Review stranger/app'), SLACK)).id);
-  assert.equal(unnamed.status, 'error'); assert.deepEqual(f.offers.at(-1)!.repositories, []);
+  // Named without a link it is refused for the same reason, not as a request that names nothing.
+  const bare = await f.finished((await f.manager.submit(review('Review stranger/app'), SLACK)).id);
+  assert.equal(bare.error, refused.error); assert.deepEqual(f.offers.at(-1)!.repositories, [{ id: 'r1', repository: 'github.com/stranger/app', guess: true }]);
   const owner = await f.finished((await f.manager.submit(review('stranger/app 리뷰'), { origin: { kind: 'owner' } })).id);
   assert.equal(owner.status, 'completed', owner.error); assert.equal(f.cloned.length, 1);
 });
 
-test('an undecided request keeps the router\'s reason, and an invented or doubled choice runs nothing', async t => {
+test('a repository only the owner\'s instructions name is cloned too', async t => {
+  const f = await fixture(t);
+  const job = await f.finished((await f.manager.submit(review('Fix the login', { routingContext: 'Work in kimwz/app' }), SLACK)).id);
+  assert.equal(job.status, 'completed', job.error); assert.equal(job.cwd, join(f.workspace, 'app'));
+});
+
+test('an undecided request keeps the router\'s reason apart from its error, and an invented or doubled choice runs nothing', async t => {
   const f = await fixture(t);
   f.respond(() => ({ directoryId: null, repositoryId: null, reason: 'a/x와 b/x 중 어느 저장소인지 알 수 없습니다.' }));
   const job = await f.finished((await f.manager.submit(review('x 저장소 리뷰'))).id);
-  assert.match(job.error!, /판단하지 못했습니다.*저장소 주소.*a\/x와 b\/x 중 어느 저장소인지/);
+  assert.equal(job.error, '작업할 프로젝트를 판단하지 못했습니다. 저장소 주소(PR 링크나 owner/repo)나 폴더를 적어 다시 보내 주세요.', 'triggers and controlling computers pass this on');
+  assert.match(job.routerReason!, /a\/x와 b\/x 중 어느 저장소인지/); assert.equal(remoteJob(job, undefined, 0).routerReason, undefined);
   for (const answer of [{ directoryId: null, repositoryId: 'r9' }, { directoryId: 'd1', repositoryId: 'r1' }]) {
     f.respond(() => ({ ...answer, reason: 'Because.' }));
     assert.equal((await f.finished((await f.manager.submit(review(PR))).id)).status, 'error');
