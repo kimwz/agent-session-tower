@@ -4,6 +4,14 @@ Every release has a section here; it is published as that version's GitHub relea
 Versions follow [Semantic Versioning](https://semver.org): the CLI options, the state directory
 format, and saved browser preferences are the compatibility surface.
 
+## [1.190.0] - 2026-12-21
+
+- **트리거 모니터가 종류별 탭으로 나뉘고, Slack이 맨 앞에 기본으로 열립니다.** 캔버스의 트리거 모니터와 옆 패널은 Slack 멘션과 트리거 실행을 시간순으로 섞어 보여 주어, 자주 도는 예약 실행이 자리를 다 차지하면 Slack 멘션이 보이지 않았습니다. 이제 Slack · 예약 · GitHub · HTTP 탭으로 나눠 각 탭에 그 종류만 보여 줍니다. (#252)
+  - 탭마다 불러온 항목 수와 상태 점이 있습니다. 보라색은 읽지 않은 결과, 주황색은 읽지 않은 실패, 청록색은 작업 중입니다. `20+`는 이전 기록이 더 있다는 뜻입니다.
+  - 캔버스와 패널은 같은 탭을 보여 주고, 페이지를 새로 열면 Slack부터 시작합니다. Slack을 쓰지 않으면 예약 탭으로 시작합니다. GitHub와 HTTP 탭은 그런 트리거나 실행이 있을 때 나타납니다.
+  - "지금 실행"으로 시작한 실행은 그 트리거의 탭에 있습니다. 지워진 트리거의 실행이라 종류를 알 수 없으면 기타 탭에 모입니다.
+  - 드물게 도는 종류는 최근 기록에 없으면 이전 기록에서 바로 찾아 옵니다. 더 보기도 그 탭의 실행이 나올 때까지 이어서 읽습니다.
+
 ## [1.189.0] - 2026-12-17
 
 - **요청이 저장소를 특정하면 Auto Prompt가 그 프로젝트를 스스로 찾고, 없으면 받아서 시작합니다.** Slack에서 PR 링크와 저장소 이름을 적어 리뷰를 맡겨도 "작업할 프로젝트를 판단하지 못했습니다. 폴더를 직접 선택한 뒤 다시 보내 주세요."로 끝나는 일이 있었습니다. Auto Prompt는 Tower에서 대화한 적이 있거나 고정한 폴더만 알았기 때문에, `~/Workspace`에 이미 받아 둔 저장소도 목록에 없었습니다.
