@@ -16,8 +16,8 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
   const recent = overview?.recent;
   const updated = overview?.updated;
   const [kept, setKept] = useState<TriggerEvent[]>([]);
-  /** The oldest run of the unbroken stretch from the newest; pages continue below it. */
-  const [floor, setFloor] = useState<Floor | undefined>();
+  /** The oldest run of the unbroken stretch from the newest; pages continue below it. It starts over together with `generation`, so no page is read from a cursor of the list before. */
+  const floor = useRef<Floor | undefined>(undefined);
   const [exhausted, setExhausted] = useState(false);
   const loading = useRef(false);
   /** A tab asked for while another's read was out: it takes its turn, from the new floor, when that read ends either way. */
@@ -45,7 +45,7 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
     if (!recent) return;
     const { next, joined, stale } = reconcileSnapshot(keptRef.current, recent, updated, PAGE);
     setKept(next);
-    if (!joined) { generation.current++; setFloor(undefined); setExhausted(false); }
+    if (!joined) { generation.current++; floor.current = undefined; setExhausted(false); }
     // A run shown as working that the snapshot no longer lists finished while this page was away.
     if (token) recheck.add(stale);
   }, [recent, updated, token, recheck]);
@@ -53,7 +53,7 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
   const triggers = overview?.triggers;
   /** Loads older runs until one for `tab` that is not here yet turns up, or history ends. */
   const loadMore = useCallback(async (tab: MonitorTabId) => {
-    const from = floor ?? recent?.at(-1);
+    const from = floor.current ?? recent?.at(-1);
     if (loading.current) { waiting.current = tab; return; }
     if (!token || !hasMore || !from) return;
     loading.current = true;
@@ -65,7 +65,7 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
       if (asked !== generation.current) return;
       setKept(previous => keepTriggerEvents(mergeTriggerEvents(previous, older)));
       const last = older.at(-1);
-      if (last) setFloor({ id: last.id, receivedAt: last.receivedAt });
+      if (last) floor.current = { id: last.id, receivedAt: last.receivedAt };
       if (ended) setExhausted(true);
     } catch { /* A failed page can be asked for again. */ }
     finally {
@@ -73,7 +73,7 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
       if (waiting.current) setTurn({ tab: waiting.current });
       waiting.current = undefined;
     }
-  }, [token, hasMore, floor, recent, triggers]);
+  }, [token, hasMore, recent, triggers]);
   const loadRef = useRef(loadMore);
   loadRef.current = loadMore;
   useEffect(() => { if (turn) void loadRef.current(turn.tab); }, [turn]);

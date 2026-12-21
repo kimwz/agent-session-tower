@@ -36,7 +36,7 @@ export function TriggerMonitorPanel({ token, monitor, slack, slackError, mention
   const showMore = () => { setShown(value => value + PANEL_PAGE); if (tab.more && shown + PANEL_PAGE > tab.items.length) loadMore(); };
   const listId = useId();
   const content = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (content.current) content.current.scrollTop = 0; }, [tab.id]);
+  useEffect(() => { if (overview && content.current) content.current.scrollTop = 0; }, [tab.id]);
   return <><div className="chat-panel-spacer" aria-hidden="true" style={{ width: appearance.width, flexBasis: appearance.width }} /><aside className="chat-panel slack-monitor-panel trigger-monitor-panel" aria-label={t('트리거 모니터')} style={{ '--chat-font-size': `${appearance.fontSize}px`, '--chat-width': `${appearance.width}px` } as CSSProperties}>
     <PanelResizeHandle panel={appearance.panel} label={t('대화창 너비 조절')} />
     <header className="chat-header"><div className="chat-heading-line"><Zap size={20} /><h2>{t('트리거 모니터')}</h2><div className="chat-header-actions"><button className="icon-button" onClick={onClose} aria-label={t('닫기')}><X size={18} /></button></div></div></header>

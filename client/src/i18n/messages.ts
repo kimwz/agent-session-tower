@@ -1794,7 +1794,7 @@ export const english: Record<string, string> = {
   "남아 있는 실행 기록이 없습니다.": "No runs in the history.",
   "전체 보기": "All activity",
   "이 실행 기록을 찾을 수 없습니다.": "This run is no longer in the history.",
-  "아직 트리거가 실행되지 않았습니다. 트리거는 설정의 트리거에서 만듭니다.": "No trigger has run yet. Create triggers in Settings → Triggers.",
+  "아직 예약 실행이 없습니다. 트리거는 설정의 트리거에서 만듭니다.": "No scheduled run yet. Create triggers in Settings → Triggers.",
   "예약 실행": "Scheduled run",
   "HTTP 응답": "HTTP response",
   "전달한 지시": "Instructions sent",
