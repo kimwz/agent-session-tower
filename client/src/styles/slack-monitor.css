@@ -13,3 +13,26 @@
 .slack-monitor-thread-message { padding: 10px; margin-top: 8px; border-left: 2px solid #a779c6; }
 .slack-monitor-content [role=alert] { color: var(--red, #e78888); overflow-wrap: anywhere; }
 .slack-monitor-content details summary { cursor: pointer; }
+
+/* The monitor's tabs: a compact row in the canvas lane, a taller one in the panel. */
+.monitor-tabs { display: flex; gap: 2px; margin: 0 16px 14px; padding: 3px; overflow-x: auto; scrollbar-width: none; border: 1px solid #4d3d5d; border-radius: 9px; background: #171426; }
+.monitor-tabs::-webkit-scrollbar { display: none; }
+.monitor-tabs button { flex: 1 0 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; color: #a497b2; font-size: 11px; white-space: nowrap; cursor: pointer; }
+.monitor-tabs button:hover { color: #e6d8f0; }
+.monitor-tabs button[aria-selected=true] { background: #46345a; color: #f4eafb; }
+.monitor-tabs button:focus-visible { outline: 2px solid #c498dd; outline-offset: -2px; }
+.monitor-tabs svg { flex: none; }
+/* The lane and a phone are too narrow for four tabs with icons; the names say enough. */
+.trigger-monitor-lane .monitor-tabs svg { display: none; }
+.trigger-monitor-lane .slack-monitor-drag-handle { margin-bottom: 8px; }
+.monitor-tabs small { font-size: 10px; opacity: .75; }
+.monitor-tabs i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #65e2cb; }
+.monitor-tabs i.unread { background: #ab8af7; }
+.monitor-tabs i.failed { background: #e0a55c; }
+.trigger-monitor-panel > .monitor-tabs { flex: none; margin: 12px 18px 0; }
+.trigger-monitor-panel > .monitor-tabs button { height: 34px; padding: 0 10px; font-size: 13px; }
+.trigger-monitor-panel > .monitor-tabs small { font-size: 11px; }
+@media (max-width: 680px) {
+  .trigger-monitor-panel > .monitor-tabs button { height: 42px; padding: 0 8px; }
+  .trigger-monitor-panel > .monitor-tabs svg { display: none; }
+}

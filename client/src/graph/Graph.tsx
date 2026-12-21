@@ -10,12 +10,12 @@ import { nodeTypes, type HostLink, type ProjectData } from './GraphNodes';
 import { claudeAccountsPath, workspaceNote, type Host } from '../remote/hosts';
 import { nodeOf } from '../remote/scope';
 import type { SlackPublicStatus } from '../../../shared/slack';
-import type { TriggerEvent, TriggerOverview } from '../../../shared/triggers';
+import type { TriggerOverview } from '../../../shared/triggers';
 import { SlackMentionNode } from './SlackGraphNodes';
 import { TriggerEventNode, TriggerMonitorNode } from './TriggerGraphNodes';
 import { SLACK_PAGE_SIZE, slackMentionLayout } from './slack-graph';
-import { slackWorkflowWorking } from '../slack/slack-monitor';
-import { monitorItems, monitorVisible, readMonitorPosition, TRIGGER_MONITOR_ID, TRIGGER_POSITION_KEY, triggerEventWorking } from '../triggers/trigger-monitor';
+import type { MonitorView } from '../triggers/use-trigger-monitor';
+import { monitorItems, monitorVisible, readMonitorPosition, TRIGGER_MONITOR_ID, TRIGGER_POSITION_KEY } from '../triggers/trigger-monitor';
 const canvasEdgeTypes = { project: ProjectEdge };
 const canvasNodeTypes = { ...nodeTypes, triggerMonitor: TriggerMonitorNode, slackMention: SlackMentionNode, triggerEvent: TriggerEventNode };
 import { graphProjectId, graphProjectKey, graphProjectPath, graphSessionGroups, clearHostPosition, hostAboveFolders, HOST_HEIGHT, HOST_WIDTH } from './graph-layout';
@@ -27,7 +27,7 @@ import { GRAPH_FIT, graphFitSignature } from './graph-fit';
 import { projectGroupMinimumWidth, projectGroupTitleMeasurer } from '../project-groups/project-group-title';
 
 type GraphProps = { slackUnreadIds?: ReadonlySet<string>; slack?: SlackPublicStatus | null; selectedSlackId?: string | null; onSelectSlack?: (id: string | null) => void;
-  triggerOverview?: TriggerOverview; triggerEvents?: TriggerEvent[]; triggerUnreadIds?: ReadonlySet<string>; selectedTriggerEventId?: string | null; onSelectTriggerEvent?: (id: string) => void; triggerHasMore?: boolean; onMoreTriggers?: () => void;
+  triggerOverview?: TriggerOverview; monitor: MonitorView; triggerUnreadIds?: ReadonlySet<string>; selectedTriggerEventId?: string | null; onSelectTriggerEvent?: (id: string) => void;
   token?: string; providers: ProviderHealth[];
   /** Every computer on the canvas; without joined computers only this one. */
   hosts?: Host[];
@@ -40,7 +40,6 @@ type GraphProps = { slackUnreadIds?: ReadonlySet<string>; slack?: SlackPublicSta
   /** The todo of each session in an open issue family, by session id. */
   todoBadges?: Readonly<Record<string, TodoSessionBadge>> };
 
-const noEvents: TriggerEvent[] = [];
 
 function readPreferences(): GraphPreferences {
   try { return parseGraphPreferences(window.localStorage.getItem(GRAPH_PREFERENCES_KEY)); }
@@ -53,7 +52,7 @@ function viewportTransitionDuration() {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 280;
 }
 
-function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, triggerOverview, triggerEvents = noEvents, triggerUnreadIds, selectedTriggerEventId, onSelectTriggerEvent, triggerHasMore = false, onMoreTriggers, token = '', providers, hosts, hostsComplete = true, allHosts, sessions, projectFolders = sessions, sessionsReady = true, unreadIds, selectedId, hostname, onSelect, onCanvasClick, filterKey, groups, visiblePins, groupSaving, groupErrors, groupActionsDisabled, onGroupUpdate, onGroupCreate, onAutoPrompt, repositories, onRepositoryAction, onIssue, emptyState, todoBadges, tools }: GraphProps) {
+function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, triggerOverview, monitor, triggerUnreadIds, selectedTriggerEventId, onSelectTriggerEvent, token = '', providers, hosts, hostsComplete = true, allHosts, sessions, projectFolders = sessions, sessionsReady = true, unreadIds, selectedId, hostname, onSelect, onCanvasClick, filterKey, groups, visiblePins, groupSaving, groupErrors, groupActionsDisabled, onGroupUpdate, onGroupCreate, onAutoPrompt, repositories, onRepositoryAction, onIssue, emptyState, todoBadges, tools }: GraphProps) {
   const { language } = useI18n();
   const { fitView, zoomIn, zoomOut, getViewport, setViewport } = useReactFlow();
   const canvas = useRef<HTMLDivElement>(null);
@@ -115,9 +114,11 @@ function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, trigger
   const [graphLimit, setGraphLimit] = useState(8);
   const [slackLimit, setSlackLimit] = useState(SLACK_PAGE_SIZE);
   const [slackPosition, setSlackPosition] = useState(() => { try { return readMonitorPosition(window.localStorage); } catch { return null; } });
-  const monitorTotal = (slack?.connected ? slack.events.length : 0) + triggerEvents.length;
+  const { tab: monitorTab, loadMore: loadMoreRuns } = monitor;
+  const monitorTotal = monitorTab.items.length;
   // Older trigger runs load from history once everything already here is shown.
-  const showMoreSlack = useCallback(() => { setSlackLimit(value => value + SLACK_PAGE_SIZE); if (slackLimit + SLACK_PAGE_SIZE > monitorTotal) onMoreTriggers?.(); }, [slackLimit, monitorTotal, onMoreTriggers]);
+  // A tab that does not fill its room yet only loads: raising the limit would just stretch the lane.
+  const showMoreSlack = useCallback(() => { if (monitorTotal >= slackLimit) setSlackLimit(value => value + SLACK_PAGE_SIZE); if (monitorTab.more && slackLimit + SLACK_PAGE_SIZE > monitorTotal) loadMoreRuns(); }, [slackLimit, monitorTotal, monitorTab.more, loadMoreRuns]);
   const showMonitor = monitorVisible(!!slack?.connected, triggerOverview);
   const [preferences, setPreferences] = useState(readPreferences);
   const [manualFitRequest, setManualFitRequest] = useState(0);
@@ -146,8 +147,11 @@ function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, trigger
     return node !== undefined && (!hostsComplete || unknownNodes.has(node));
   }, [unknownNodes, hostsComplete]);
   const monitorShown = showMonitor && machines.some(machine => !machine.node);
-  const monitorEntries = useMemo(() => showMonitor ? monitorItems(slack?.connected ? slack.events : [], triggerEvents, slackLimit, selectedTriggerEventId ?? selectedSlackId) : [], [showMonitor, slack, triggerEvents, slackLimit, selectedTriggerEventId, selectedSlackId]);
-  const monitorLayout = useMemo(() => slackMentionLayout(monitorEntries.length, monitorTotal - monitorEntries.length > 0 || triggerHasMore), [monitorEntries.length, monitorTotal, triggerHasMore]);
+  const monitorEntries = useMemo(() => showMonitor ? monitorItems(monitorTab.items, slackLimit, selectedTriggerEventId ?? selectedSlackId) : [], [showMonitor, monitorTab.items, slackLimit, selectedTriggerEventId, selectedSlackId]);
+  // The lane keeps the size of its fullest tab, so showing another one neither moves nor refits the canvas.
+  const monitorRows = Math.max(...monitor.tabs.map(tab => monitorItems(tab.items, slackLimit, selectedTriggerEventId ?? selectedSlackId).length));
+  const monitorHasMore = monitor.tabs.some(tab => tab.more || tab.items.length > slackLimit);
+  const monitorLayout = useMemo(() => slackMentionLayout(monitorEntries.length, monitorHasMore, monitorRows), [monitorEntries.length, monitorHasMore, monitorRows]);
   // Without a place of its own the monitor follows the folders' right edge, so only a dragged one can be in a new folder's way, also while a computer filter leaves it out.
   const avoid = useMemo<ManualProject[]>(() => showMonitor && slackPosition ? [{ position: slackPosition, width: monitorLayout.width, height: monitorLayout.height }] : [], [showMonitor, slackPosition, monitorLayout.width, monitorLayout.height]);
   const reconcile = useCallback((layout: GraphPreferences['layout']) => reconcileManualGraph(layout, frames, liveProjects, retain, avoid), [frames, liveProjects, retain, avoid]);
@@ -213,21 +217,20 @@ function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, trigger
       if (machineIndex < machines.length - 1) x += 72;
     });
     if (monitorShown) {
-      const slackEvents = slack?.connected ? slack.events : [];
       // Hand-placed folders can be anywhere; then the monitor starts right of all of them.
       const right = manual ? ns.filter(node => node.type === 'projectGroup').reduce((max, node) => Math.max(max, node.position.x + Number(node.style?.width || 0) + 36), 0) : monitorAt;
       const remaining = monitorTotal - monitorEntries.length;
-      const active = slackEvents.filter(slackWorkflowWorking).length + triggerEvents.filter(triggerEventWorking).length;
+      const active = monitor.tabs.some(tab => tab.working > 0);
       ns.push({ id: TRIGGER_MONITOR_ID, type: 'triggerMonitor', position: slackPosition || { x: right, y: HOST_HEIGHT + 40 }, style: { width: monitorLayout.width, height: monitorLayout.height }, zIndex: 1, draggable: true, dragHandle: '.slack-monitor-drag-handle', selectable: false, focusable: false,
         data: { ...(slack?.connected ? { slack: { name: slack.account?.teamName || 'Slack', enabled: slack.enabled, status: slack.status, error: slack.error } } : {}),
-          enabledTriggers: triggerOverview?.triggers.filter(item => item.kind !== 'slack' && item.kind !== 'public' && item.enabled).length ?? 0, count: monitorTotal, active, remaining, more: triggerHasMore, onMore: showMoreSlack, onSelect: () => onSelectSlack?.(null) } });
+          enabledTriggers: triggerOverview?.triggers.filter(item => item.kind !== 'slack' && item.kind !== 'public' && item.enabled).length ?? 0, tabs: monitor.tabs, tab: monitorTab, onTab: monitor.pick, remaining, onMore: showMoreSlack, onSelect: () => onSelectSlack?.(null) } });
       monitorEntries.forEach((item, index) => ns.push(item.kind === 'slack'
         ? { id: `slack:mention:${item.id}`, type: 'slackMention', parentId: TRIGGER_MONITOR_ID, extent: 'parent', style: { pointerEvents: 'all' }, position: monitorLayout.positions[index], zIndex: 3, draggable: false, selectable: false, focusable: false, data: { event: item.event, unread: slackUnreadIds?.has(item.id) || false, selected: item.id === selectedSlackId, onSelect: onSelectSlack } }
         : { id: `trigger:event:${item.id}`, type: 'triggerEvent', parentId: TRIGGER_MONITOR_ID, extent: 'parent', style: { pointerEvents: 'all' }, position: monitorLayout.positions[index], zIndex: 3, draggable: false, selectable: false, focusable: false, data: { event: item.event, unread: triggerUnreadIds?.has(item.id) || false, selected: item.id === selectedTriggerEventId, onSelect: onSelectTriggerEvent } }));
-      es.push({ id: 'host-monitor', source: 'host', target: TRIGGER_MONITOR_ID, type: 'smoothstep', animated: motion && active > 0, style: { stroke: '#675077', strokeWidth: 1.2 } });
+      es.push({ id: 'host-monitor', source: 'host', target: TRIGGER_MONITOR_ID, type: 'smoothstep', animated: motion && active, style: { stroke: '#675077', strokeWidth: 1.2 } });
     }
     return { modelNodes: ns, edges: es, shown: grouped.reduce((total, [, members]) => total + members.length, 0) };
-  }, [frames, monitorShown, monitorEntries, monitorLayout, slackUnreadIds, slack, slackPosition, selectedSlackId, onSelectSlack, showMoreSlack, monitorTotal, triggerOverview, triggerEvents, triggerUnreadIds, selectedTriggerEventId, onSelectTriggerEvent, triggerHasMore, token, sessions, selectedId, onSelect, machines, language, motion, grouped, columns, changeColumns, manual, manualLayout, unreadIds, groupMetadata, minimumProjectWidths, groupActionsDisabled, groupSaving, groupErrors, onGroupUpdate, onGroupCreate, onAutoPrompt, repositoryByPath, onRepositoryAction, onIssue, todoBadges]);
+  }, [frames, monitorShown, monitorEntries, monitorLayout, slackUnreadIds, slack, slackPosition, selectedSlackId, onSelectSlack, showMoreSlack, monitorTotal, triggerOverview, monitor, monitorTab, triggerUnreadIds, selectedTriggerEventId, onSelectTriggerEvent, token, sessions, selectedId, onSelect, machines, language, motion, grouped, columns, changeColumns, manual, manualLayout, unreadIds, groupMetadata, minimumProjectWidths, groupActionsDisabled, groupSaving, groupErrors, onGroupUpdate, onGroupCreate, onAutoPrompt, repositoryByPath, onRepositoryAction, onIssue, todoBadges]);
 
   const [nodes, setNodes] = useState(modelNodes);
   const visibleProjectKey = modelNodes.filter(node => node.type === 'projectGroup' || node.type === 'triggerMonitor').map(node => node.id).join('|');
