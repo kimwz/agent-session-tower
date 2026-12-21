@@ -10,7 +10,7 @@ const TABS: Record<MonitorTabId, { label: string; Icon: LucideIcon }> = {
 /** What an empty tab says; runs are only known to be missing from history once all of it was read. */
 export function emptyTabText(tab: Pick<MonitorTab, 'id' | 'more'>): string {
   return tab.id === 'slack' ? '아직 받은 멘션이 없습니다.' : tab.more ? '최근 실행에는 없습니다. 더 보면 이전 기록에서 찾습니다.'
-    : tab.id === 'schedule' ? '아직 트리거가 실행되지 않았습니다. 트리거는 설정의 트리거에서 만듭니다.' : '아직 실행되지 않았습니다.';
+    : tab.id === 'schedule' ? '아직 트리거가 실행되지 않았습니다. 트리거는 설정의 트리거에서 만듭니다.' : '남아 있는 실행 기록이 없습니다.';
 }
 
 /** The trigger monitor's tabs, in the canvas lane and in its panel: how much each holds, and whether it needs a look. */

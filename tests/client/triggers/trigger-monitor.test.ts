@@ -94,8 +94,9 @@ test('the panel lists only the shown tab, and an empty one says whether history 
   assert.match(panel(0, data), /Please look/);
   assert.doesNotMatch(panel(0, data), /Nightly report/);
   assert.match(panel(1, data), /Nightly report/);
-  assert.doesNotMatch(panel(1, data), /Please look/);
-  assert.match(panel(2, data), /아직 실행되지 않았습니다/);
+  assert.match(panel(0, data), /<div><details class="slack-tone-panel/);
+  assert.match(panel(1, data), /<div hidden=""><details class="slack-tone-panel/, 'Slack is out of sight but kept, with a reply tone being written');
+  assert.match(panel(2, data), /남아 있는 실행 기록이 없습니다/);
   assert.match(panel(2, { ...data, more: true }), /이전 기록에서 찾습니다.*실행 더 보기/);
   assert.match(panel(1, {}), /트리거는 설정의 트리거에서 만듭니다/);
   assert.doesNotMatch(panel(1, data, 'r'), /role="tablist"/, 'an opened run shows its detail instead');

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type CSSProperties } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, CalendarClock, CircleDot, ExternalLink, Globe, Play, X, Zap } from 'lucide-react';
 import type { SlackPublicStatus } from '../../../shared/slack';
 import type { TriggerEvent } from '../../../shared/triggers';
@@ -35,17 +35,22 @@ export function TriggerMonitorPanel({ token, monitor, slack, slackError, mention
   const [shown, setShown] = useState(PANEL_PAGE);
   const showMore = () => { setShown(value => value + PANEL_PAGE); if (tab.more && shown + PANEL_PAGE > tab.items.length) loadMore(); };
   const listId = useId();
+  const content = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (content.current) content.current.scrollTop = 0; }, [tab.id]);
   return <><div className="chat-panel-spacer" aria-hidden="true" style={{ width: appearance.width, flexBasis: appearance.width }} /><aside className="chat-panel slack-monitor-panel trigger-monitor-panel" aria-label={t('트리거 모니터')} style={{ '--chat-font-size': `${appearance.fontSize}px`, '--chat-width': `${appearance.width}px` } as CSSProperties}>
     <PanelResizeHandle panel={appearance.panel} label={t('대화창 너비 조절')} />
     <header className="chat-header"><div className="chat-heading-line"><Zap size={20} /><h2>{t('트리거 모니터')}</h2><div className="chat-header-actions"><button className="icon-button" onClick={onClose} aria-label={t('닫기')}><X size={18} /></button></div></div></header>
     {overview && <MonitorTabs tabs={tabs} tab={tab.id} onPick={pick} panelId={listId} />}
-    <div className="slack-monitor-content" id={listId} role={overview ? 'tabpanel' : undefined} aria-labelledby={overview ? `${listId}-${tab.id}` : undefined}>
+    <div ref={content} className="slack-monitor-content" id={listId} role={overview ? 'tabpanel' : undefined} aria-labelledby={overview ? `${listId}-${tab.id}` : undefined}>
       {slackError && <p role="alert">{translateMessage(slackError)}</p>}
       {!overview && <button className="slack-monitor-back" onClick={() => onSelectMention(null)}><ArrowLeft size={14} />{t('전체 보기')}</button>}
       {eventId ? <TriggerEventDetail key={eventId} eventId={eventId} initial={event} token={token} onRead={onTriggerRead} onUpdate={onEventUpdate} onNavigate={onNavigate} />
         : mentionId ? workflow ? <SlackMentionDetail workflow={workflow} job={job} token={token} onRead={onSlackRead} onNavigate={onNavigate} /> : <p>{t('이 멘션 기록을 찾을 수 없습니다.')}</p>
-        : tab.id === 'slack' ? <SlackOverview slack={slack} token={token} unreadIds={slackUnreadIds} onSelectMention={onSelectMention} />
-        : <TriggerRunList tab={tab} shown={shown} unreadIds={triggerUnreadIds} onSelect={onSelectEvent} onMore={showMore} />}
+        : <>
+          {/* Kept while another tab is shown: it can hold a reply tone being written. */}
+          <div hidden={tab.id !== 'slack'}><SlackOverview slack={slack} token={token} unreadIds={slackUnreadIds} onSelectMention={onSelectMention} /></div>
+          {tab.id !== 'slack' && <TriggerRunList tab={tab} shown={shown} unreadIds={triggerUnreadIds} onSelect={onSelectEvent} onMore={showMore} />}
+        </>}
     </div>
   </aside></>;
 }

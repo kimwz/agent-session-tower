@@ -1791,7 +1791,7 @@ export const english: Record<string, string> = {
   "{0}개 읽지 않음": "{0} unread",
   "{0}개 실패": "{0} failed",
   "최근 실행에는 없습니다. 더 보면 이전 기록에서 찾습니다.": "None among the latest runs. Show more to look in earlier history.",
-  "아직 실행되지 않았습니다.": "No runs yet.",
+  "남아 있는 실행 기록이 없습니다.": "No runs in the history.",
   "전체 보기": "All activity",
   "이 실행 기록을 찾을 수 없습니다.": "This run is no longer in the history.",
   "아직 트리거가 실행되지 않았습니다. 트리거는 설정의 트리거에서 만듭니다.": "No trigger has run yet. Create triggers in Settings → Triggers.",

@@ -117,7 +117,8 @@ function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, trigger
   const { tab: monitorTab, loadMore: loadMoreRuns } = monitor;
   const monitorTotal = monitorTab.items.length;
   // Older trigger runs load from history once everything already here is shown.
-  const showMoreSlack = useCallback(() => { setSlackLimit(value => value + SLACK_PAGE_SIZE); if (monitorTab.more && slackLimit + SLACK_PAGE_SIZE > monitorTotal) loadMoreRuns(); }, [slackLimit, monitorTotal, monitorTab.more, loadMoreRuns]);
+  // A tab that does not fill its room yet only loads: raising the limit would just stretch the lane.
+  const showMoreSlack = useCallback(() => { if (monitorTotal >= slackLimit) setSlackLimit(value => value + SLACK_PAGE_SIZE); if (monitorTab.more && slackLimit + SLACK_PAGE_SIZE > monitorTotal) loadMoreRuns(); }, [slackLimit, monitorTotal, monitorTab.more, loadMoreRuns]);
   const showMonitor = monitorVisible(!!slack?.connected, triggerOverview);
   const [preferences, setPreferences] = useState(readPreferences);
   const [manualFitRequest, setManualFitRequest] = useState(0);
