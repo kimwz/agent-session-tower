@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SlackPublicStatus } from '../../../shared/slack';
 import type { TriggerEvent, TriggerOverview } from '../../../shared/triggers';
 import { towerOperation } from './trigger-helpers';
-import { keepTriggerEvents, laneWorthy, mergeTriggerEvents, readTriggerState, RecheckQueue, reconcileSnapshot, TRIGGER_READ_KEY, TRIGGER_READ_SINCE_KEY, triggerEventRevision, triggerUnread, type TriggerReadState } from './trigger-monitor';
+import { defaultMonitorTab, keepTriggerEvents, laneWorthy, mergeTriggerEvents, monitorTabs, readOlderRuns, readTriggerState, RecheckQueue, reconcileSnapshot, TRIGGER_READ_KEY, TRIGGER_READ_SINCE_KEY, triggerEventRevision, triggerEventTab, triggerUnread, type MonitorTab, type MonitorTabId, type TriggerReadState } from './trigger-monitor';
 
 const PAGE = 20;
 type Floor = Pick<TriggerEvent, 'id' | 'receivedAt'>;
@@ -46,25 +47,52 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
     if (token) recheck.add(stale);
   }, [recent, updated, token, recheck]);
   const hasMore = !exhausted && (recent?.length ?? 0) >= PAGE;
-  const loadMore = useCallback(async () => {
+  const triggers = overview?.triggers;
+  /** Loads older runs until one for `tab` that is not here yet turns up, or history ends. */
+  const loadMore = useCallback(async (tab: MonitorTabId) => {
     const from = floor ?? recent?.at(-1);
     if (!token || loading.current || !hasMore || !from) return;
     loading.current = true;
     const asked = generation.current;
     try {
-      const older = (await towerOperation<{ events: TriggerEvent[] }>(token, 'triggers.events', { limit: PAGE, beforeId: from.id, before: from.receivedAt })).events;
+      const here = new Set(keptRef.current.map(event => event.id));
+      const { events: older, exhausted: ended } = await readOlderRuns(from, event => laneWorthy(event) && !here.has(event.id) && triggerEventTab(event, triggers ?? []) === tab, PAGE,
+        async (after, limit) => (await towerOperation<{ events: TriggerEvent[] }>(token, 'triggers.events', { limit, beforeId: after.id, before: after.receivedAt })).events);
       if (asked !== generation.current) return;
       setKept(previous => keepTriggerEvents(mergeTriggerEvents(previous, older)));
       const last = older.at(-1);
       if (last) setFloor({ id: last.id, receivedAt: last.receivedAt });
-      if (older.length < PAGE) setExhausted(true);
+      if (ended) setExhausted(true);
     } catch { /* A failed page can be asked for again. */ }
     finally { loading.current = false; }
-  }, [token, hasMore, floor, recent]);
+  }, [token, hasMore, floor, recent, triggers]);
   /** A fresher copy of one run, such as the one open in the panel. */
   const update = useCallback((event: TriggerEvent) => setKept(previous => keepTriggerEvents(mergeTriggerEvents([event], previous))), []);
   const events = useMemo(() => kept.filter(laneWorthy), [kept]);
   return { events, hasMore, loadMore, update };
+}
+
+export interface MonitorView { tabs: MonitorTab[]; tab: MonitorTab; pick: (id: MonitorTabId) => void; loadMore: () => void }
+
+/** The monitor's tabs and the one shown, shared by the canvas lane and the side panel. Each visit starts on Slack. */
+export function useMonitorTabs({ slack, overview, events, slackUnreadIds, triggerUnreadIds, hasMore, loadMore }: {
+  slack: SlackPublicStatus | null; overview: TriggerOverview | undefined; events: TriggerEvent[]; slackUnreadIds: ReadonlySet<string>; triggerUnreadIds: ReadonlySet<string>;
+  hasMore: boolean; loadMore: (tab: MonitorTabId) => Promise<void>;
+}): MonitorView {
+  const [picked, setPicked] = useState<MonitorTabId | undefined>();
+  const mentions = slack?.events;
+  const triggers = overview?.triggers;
+  const tabs = useMemo(() => monitorTabs({ mentions: mentions ?? [], runs: events, triggers: triggers ?? [], slackUnread: slackUnreadIds, runUnread: triggerUnreadIds, more: hasMore }),
+    [mentions, events, triggers, slackUnreadIds, triggerUnreadIds, hasMore]);
+  const fallback = defaultMonitorTab(slack);
+  const tab = tabs.find(item => item.id === (picked ?? fallback)) ?? tabs[0];
+  const pick = useCallback((id: MonitorTabId) => {
+    setPicked(id);
+    // A kind that runs rarely may have nothing among the latest runs; look for it in history right away.
+    const next = tabs.find(item => item.id === id);
+    if (next?.more && !next.items.length) void loadMore(id);
+  }, [tabs, loadMore]);
+  return useMemo(() => ({ tabs, tab, pick, loadMore: () => void loadMore(tab.id) }), [tabs, tab, pick, loadMore]);
 }
 
 export function useTriggerReadState(events: TriggerEvent[], ready: boolean, visible = true) {

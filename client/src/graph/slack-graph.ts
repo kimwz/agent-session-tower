@@ -3,11 +3,14 @@ import { compareSlackActivity } from '../slack/slack-monitor';
 /** Where the Slack monitor was left before it became the trigger monitor; read once to carry it over. */
 export const SLACK_POSITION_KEY = 'tower.slack-monitor.position.v1';
 export const SLACK_PAGE_SIZE = 5;
-export function slackMentionLayout(count: number, hasMore: boolean) {
+/** Where the cards start: below the lane's header, its tabs and its status line. */
+const LANE_TOP = 156;
+/** `rows` is the room for cards: the fullest tab's, so the lane keeps its size when another tab is shown. */
+export function slackMentionLayout(count: number, hasMore: boolean, rows = count) {
   return {
     width: 344,
-    height: 116 + Math.max(1, count) * 78 + (hasMore ? 42 : 12),
-    positions: Array.from({ length: count }, (_, index) => ({ x: 16, y: 116 + index * 78 })),
+    height: LANE_TOP + Math.max(1, count, rows) * 78 + (hasMore ? 42 : 12),
+    positions: Array.from({ length: count }, (_, index) => ({ x: 16, y: LANE_TOP + index * 78 })),
   };
 }
 export function parseSlackPosition(value: string | null): { x: number; y: number } | null {

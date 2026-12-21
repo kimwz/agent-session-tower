@@ -4,11 +4,12 @@ import { createElement, type FunctionComponent } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ReactFlowProvider } from '@xyflow/react';
 import { TriggerEventNode } from '../../../client/src/graph/TriggerGraphNodes.js';
-import { TriggerEventDetail } from '../../../client/src/triggers/TriggerMonitorPanel.js';
-import { keepTriggerEvents, laneWorthy, RecheckQueue, reconcileSnapshot, mergeTriggerEvents, monitorItems, monitorVisible, readMonitorPosition, readTriggerState, triggerUnread, TRIGGER_POSITION_KEY } from '../../../client/src/triggers/trigger-monitor.js';
+import { TriggerEventDetail, TriggerMonitorPanel } from '../../../client/src/triggers/TriggerMonitorPanel.js';
+import { keepTriggerEvents, laneWorthy, RecheckQueue, reconcileSnapshot, mergeTriggerEvents, monitorItems, monitorVisible, monitorTabs, monitorCountText, defaultMonitorTab, readOlderRuns, triggerEventTab, readMonitorPosition, readTriggerState, triggerUnread, TRIGGER_POSITION_KEY } from '../../../client/src/triggers/trigger-monitor.js';
+import { MonitorTabs } from '../../../client/src/triggers/MonitorTabs.js';
 import { SLACK_POSITION_KEY } from '../../../client/src/graph/slack-graph.js';
 import type { SlackWorkflow } from '../../../shared/slack.js';
-import type { TriggerEvent } from '../../../shared/triggers.js';
+import type { TriggerEvent, TriggerSummary } from '../../../shared/triggers.js';
 
 const run = (id: string, minute: number, status: TriggerEvent['status'] = 'completed', values: Partial<TriggerEvent> = {}): TriggerEvent => ({
   id, triggerId: 't1', triggerName: 'Nightly report', triggerRevision: 1, kind: 'schedule', dedupKey: id, occurredAt: `2026-09-24T00:${String(minute).padStart(2, '0')}:00Z`,
@@ -19,9 +20,88 @@ const mention = (id: string, minute: number): SlackWorkflow => ({ id, status: 'c
   mention: { id, teamId: 'T', channel: 'C', user: 'U', ts: '1', threadTs: '1', text: 'Please look' } });
 const node = (data: unknown) => renderToStaticMarkup(createElement(ReactFlowProvider, null, createElement(TriggerEventNode as unknown as FunctionComponent<{ data: unknown }>, { data })));
 
-test('the monitor lists Slack mentions and trigger runs together, newest first, keeping an older selection', () => {
-  const items = monitorItems([mention('m1', 1), mention('m3', 30)], [run('r2', 20), run('r4', 40)], 3, 'm1');
-  assert.deepEqual(items.map(item => `${item.kind}:${item.id}`), ['trigger:r4', 'slack:m3', 'trigger:r2', 'slack:m1']);
+const summary = (id: string, kind: TriggerSummary['kind'], values: Partial<TriggerSummary> = {}): TriggerSummary => ({ id, name: id, enabled: true, kind, revision: 1, updatedAt: '', updatedBy: { kind: 'owner', via: 'ui' }, ...values });
+const tabs = (values: Partial<Parameters<typeof monitorTabs>[0]>) => monitorTabs({ mentions: [], runs: [], triggers: [], more: false, ...values });
+
+test('each kind has its own tab, Slack first, so frequent schedules never push mentions out', () => {
+  const schedules = Array.from({ length: 40 }, (_, index) => run(`s${index}`, 59 - index));
+  const shown = tabs({ mentions: [mention('m1', 1), mention('m3', 3)], runs: [...schedules, run('g', 2, 'completed', { kind: 'github' }), run('h', 1, 'completed', { kind: 'http' })] });
+  assert.deepEqual(shown.map(tab => `${tab.id}:${tab.items.length}`), ['slack:2', 'schedule:40', 'github:1', 'http:1']);
+  assert.deepEqual(monitorItems(shown[0].items, 5).map(item => item.id), ['m3', 'm1']);
+  assert.deepEqual(monitorItems(shown[1].items, 2).map(item => item.id), ['s0', 's1']);
+  assert.deepEqual(monitorItems(shown[1].items, 2, 's9').map(item => item.id), ['s0', 's1', 's9'], 'an older selection stays visible');
+  assert.deepEqual(monitorItems(shown[1].items, 2, 'm1').map(item => item.id), ['s0', 's1'], 'a selection from another tab stays in its own');
+});
+
+test('a run started by hand stays with its trigger’s kind, and one whose trigger is gone goes to the last tab', () => {
+  const triggers = [summary('t1', 'schedule'), summary('hook', 'http', { archivedAt: 'x' })];
+  assert.equal(triggerEventTab({ kind: 'manual', triggerId: 't1' }, triggers), 'schedule');
+  assert.equal(triggerEventTab({ kind: 'manual', triggerId: 'hook' }, triggers), 'http');
+  assert.equal(triggerEventTab({ kind: 'manual', triggerId: 'gone' }, triggers), 'other');
+  assert.equal(triggerEventTab({ kind: 'github', triggerId: 'gone' }, triggers), 'github');
+  assert.deepEqual(tabs({ triggers }).map(tab => tab.id), ['slack', 'schedule'], 'an archived trigger alone asks for no tab');
+  assert.deepEqual(tabs({ triggers: [summary('g', 'github', { enabled: false }), summary('s', 'slack'), summary('p', 'public')] }).map(tab => tab.id), ['slack', 'schedule', 'github']);
+  assert.deepEqual(tabs({ runs: [run('x', 1, 'completed', { kind: 'manual', triggerId: 'gone' })] }).map(tab => tab.id), ['slack', 'schedule', 'other']);
+});
+
+test('the monitor starts on Slack unless Slack is known to be unused', () => {
+  assert.equal(defaultMonitorTab(null), 'slack', 'not read yet');
+  assert.equal(defaultMonitorTab({ connected: true, events: [] }), 'slack');
+  assert.equal(defaultMonitorTab({ connected: false, events: [mention('m', 1)] }), 'slack');
+  assert.equal(defaultMonitorTab({ connected: false, events: [], error: 'Sign in again' }), 'slack');
+  assert.equal(defaultMonitorTab({ connected: false, events: [] }), 'schedule');
+});
+
+test('a tab tells how much it holds and what needs a look', () => {
+  const runs = [run('a', 9, 'running'), run('b', 8, 'error'), run('c', 7), run('d', 6, 'error')];
+  const [slack, schedule] = tabs({ mentions: [{ ...mention('m1', 1), status: 'running' }, mention('m2', 2)], runs, slackUnread: new Set(['m2']), runUnread: new Set(['b', 'c']), more: true });
+  assert.deepEqual([slack.working, slack.unread, slack.failed, slack.more], [1, 1, 0, false]);
+  assert.deepEqual([schedule.working, schedule.unread, schedule.failed, schedule.more], [1, 2, 1, true]);
+  const count = (length: number, more: boolean) => monitorCountText({ items: Array.from({ length }, () => slack.items[0]), more });
+  assert.deepEqual([count(0, false), count(0, true), count(20, false), count(20, true), count(99, false), count(540, false), count(120, true)], ['0', '', '20', '20+', '99', '99+', '99+']);
+  const html = renderToStaticMarkup(createElement(MonitorTabs, { tabs: [slack, schedule], tab: 'slack', onPick() {} }));
+  assert.match(html, /aria-selected="true"[^>]*title="Slack · 2 · 1개 작업 중 · 1개 읽지 않음"/);
+  assert.match(html, /aria-selected="false"[^>]*title="예약 · 4\+ · 1개 작업 중 · 2개 읽지 않음 · 1개 실패"/);
+  assert.match(html, /class="unread"/);
+  assert.match(html, /class="failed"/);
+});
+
+test('looking for older runs of a kind reads past pages without one, and stops at the first or at the end', async () => {
+  const history = Array.from({ length: 300 }, (_, index) => run(`e${index}`, 0, 'completed', index === 150 ? { kind: 'github' } : {}));
+  const asked: string[] = [];
+  const read = async (from: { id: string }, limit: number) => { asked.push(`${from.id}:${limit}`); const at = history.findIndex(event => event.id === from.id) + 1; return history.slice(at, at + limit); };
+  const found = await readOlderRuns(history[19], event => event.kind === 'github', 20, read);
+  assert.deepEqual(asked, ['e19:20', 'e39:100', 'e139:100']);
+  assert.equal(found.exhausted, false);
+  assert.deepEqual(found.events.map(event => event.id), history.slice(20, 240).map(event => event.id), 'nothing between is skipped');
+  // A run already on the page is not what was asked for.
+  const none = await readOlderRuns(history[19], () => false, 20, read);
+  assert.equal(none.exhausted, true);
+  assert.equal(none.events.length, 280);
+  await assert.rejects(readOlderRuns(history[19], () => true, 20, async () => { throw new Error('offline'); }), /offline/);
+});
+
+test('the panel lists only the shown tab, and an empty one says whether history may still hold runs', t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { innerWidth: 1440, localStorage: { getItem: () => null } } });
+  t.after(() => { if (original) Object.defineProperty(globalThis, 'window', original); else Reflect.deleteProperty(globalThis, 'window'); });
+  const panel = (tab: number, values: Partial<Parameters<typeof monitorTabs>[0]>, eventId: string | null = null) => {
+    const all = tabs(values);
+    return renderToStaticMarkup(createElement(TriggerMonitorPanel, { token: '', monitor: { tabs: all, tab: all[tab], pick() {}, loadMore() {} }, slack: { connected: true, enabled: true, status: 'connected', rules: [], events: values.mentions ?? [] },
+      slackError: '', mentionId: null, jobs: [], events: values.runs ?? [], eventId, onEventUpdate() {}, onClose() {}, onSelectMention() {}, onSelectEvent() {}, onNavigate() {} }));
+  };
+  const data = { mentions: [mention('m1', 1)], runs: [run('r', 2)], triggers: [summary('g', 'github')] };
+  assert.match(panel(0, data), /Please look/);
+  assert.doesNotMatch(panel(0, data), /Nightly report/);
+  assert.match(panel(1, data), /Nightly report/);
+  assert.doesNotMatch(panel(1, data), /Please look/);
+  assert.match(panel(2, data), /아직 실행되지 않았습니다/);
+  assert.match(panel(2, { ...data, more: true }), /이전 기록에서 찾습니다.*실행 더 보기/);
+  assert.match(panel(1, {}), /트리거는 설정의 트리거에서 만듭니다/);
+  assert.doesNotMatch(panel(1, data, 'r'), /role="tablist"/, 'an opened run shows its detail instead');
+});
+
+test('runs that were skipped or merged stay out, and the later copy of a run wins', () => {
   assert.equal(laneWorthy(run('s', 1, 'skipped')), false);
   assert.equal(laneWorthy(run('c', 1, 'coalesced')), false);
   assert.equal(laneWorthy(run('e', 1, 'error')), true);
@@ -35,11 +115,8 @@ test('the monitor lists Slack mentions and trigger runs together, newest first, 
 
 test('a Slack conversation takes its place in the lane from the latest message it took up', () => {
   const followed = { ...mention('m1', 1), followUps: [{ ts: '2', user: 'U2', text: 'One more question', mentioned: true, status: 'delivered' as const, receivedAt: '2026-09-24T00:50:00Z' }] };
-  const items = monitorItems([followed, mention('m3', 30)], [run('r4', 40)], 2);
-  assert.deepEqual(items.map(item => `${item.kind}:${item.id}`), ['slack:m1', 'trigger:r4']);
-  assert.equal(items[0].at, '2026-09-24T00:50:00Z');
-  // Items at the same moment keep one order across snapshots.
-  assert.deepEqual(monitorItems([mention('m1', 40)], [run('r4', 40)], 2).map(item => item.id), ['r4', 'm1']);
+  const [slack] = tabs({ mentions: [mention('m3', 30), followed] });
+  assert.deepEqual(monitorItems(slack.items, 2).map(item => item.id), ['m1', 'm3']);
 });
 
 test('the lane appears for Slack or any trigger, and takes over where the Slack monitor was left', () => {

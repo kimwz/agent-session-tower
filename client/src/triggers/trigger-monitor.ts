@@ -1,7 +1,7 @@
-import type { SlackWorkflow } from '../../../shared/slack';
-import type { TriggerEvent, TriggerOverview } from '../../../shared/triggers';
+import type { SlackPublicStatus, SlackWorkflow } from '../../../shared/slack';
+import type { TriggerEvent, TriggerOverview, TriggerSummary } from '../../../shared/triggers';
 import { parseSlackPosition, SLACK_POSITION_KEY } from '../graph/slack-graph';
-import { slackActivityAt } from '../slack/slack-monitor';
+import { compareSlackActivity, slackWorkflowWorking } from '../slack/slack-monitor';
 
 /** One lane on the canvas for everything triggers do, Slack mentions included. */
 export const TRIGGER_MONITOR_ID = 'trigger:monitor';
@@ -11,8 +11,22 @@ export const TRIGGER_READ_KEY = 'tower.trigger-read.v1';
 export const TRIGGER_READ_SINCE_KEY = 'tower.trigger-read-since.v1';
 
 export type MonitorItem =
-  | { kind: 'slack'; id: string; at: string; event: SlackWorkflow }
-  | { kind: 'trigger'; id: string; at: string; event: TriggerEvent };
+  | { kind: 'slack'; id: string; event: SlackWorkflow }
+  | { kind: 'trigger'; id: string; event: TriggerEvent };
+
+/** The monitor's tabs, by the kind of trigger; `other` holds runs whose trigger's kind is no longer known. */
+export type MonitorTabId = 'slack' | 'schedule' | 'github' | 'http' | 'other';
+export interface MonitorTab {
+  id: MonitorTabId;
+  /** Newest first. */
+  items: MonitorItem[];
+  working: number;
+  unread: number;
+  /** Unread runs that failed or whose outcome is unknown. */
+  failed: number;
+  /** Older runs, of any kind, can still be loaded from history. */
+  more: boolean;
+}
 
 const WORKING = new Set<TriggerEvent['status']>(['queued', 'claimed', 'running']);
 export const triggerEventWorking = (event: Pick<TriggerEvent, 'status'>) => WORKING.has(event.status);
@@ -25,16 +39,69 @@ export function triggerEventRevision(event: Pick<TriggerEvent, 'status' | 'updat
   return event.status === 'completed' || event.status === 'error' || event.status === 'uncertain' ? `${event.status}:${event.updatedAt}` : '';
 }
 
-/** Newest first across both sources (a Slack conversation by its latest activity, a run by its receipt); a selected item stays visible even when it is older than the page. */
-export function monitorItems(slack: SlackWorkflow[], triggers: TriggerEvent[], limit: number, selected?: string | null): MonitorItem[] {
-  const all: MonitorItem[] = [
-    ...slack.map(event => ({ kind: 'slack' as const, id: event.id, at: slackActivityAt(event), event })),
-    ...triggers.map(event => ({ kind: 'trigger' as const, id: event.id, at: event.receivedAt, event })),
-  ].sort((a, b) => b.at.localeCompare(a.at) || b.id.localeCompare(a.id));
-  const shown = all.slice(0, limit);
-  const chosen = selected ? all.find(item => item.id === selected) : undefined;
+/** The tab a run belongs to: its trigger's kind. "Run now" is a way to start a trigger, not a kind of one. */
+export function triggerEventTab(event: Pick<TriggerEvent, 'kind' | 'triggerId'>, triggers: Pick<TriggerSummary, 'id' | 'kind'>[]): Exclude<MonitorTabId, 'slack'> {
+  const kind = event.kind === 'manual' ? triggers.find(item => item.id === event.triggerId)?.kind : event.kind;
+  return kind === 'schedule' || kind === 'github' || kind === 'http' ? kind : 'other';
+}
+
+/**
+ * What each tab holds, Slack first. Slack and schedules always have a tab, so their setup hints and older history
+ * stay reachable; the others appear once there is such a trigger or run.
+ */
+export function monitorTabs({ mentions, runs, triggers, slackUnread, runUnread, more }: {
+  mentions: SlackWorkflow[]; runs: TriggerEvent[]; triggers: TriggerSummary[]; slackUnread?: ReadonlySet<string>; runUnread?: ReadonlySet<string>; more: boolean;
+}): MonitorTab[] {
+  const slack: MonitorTab = { id: 'slack', items: [...mentions].sort(compareSlackActivity).map(event => ({ kind: 'slack', id: event.id, event })),
+    working: mentions.filter(slackWorkflowWorking).length, unread: mentions.filter(event => slackUnread?.has(event.id)).length, failed: 0, more: false };
+  const byTab = new Map<MonitorTabId, TriggerEvent[]>();
+  for (const event of runs) {
+    const id = triggerEventTab(event, triggers);
+    const held = byTab.get(id);
+    if (held) held.push(event); else byTab.set(id, [event]);
+  }
+  const configured = new Set<string>(triggers.filter(item => !item.archivedAt).map(item => item.kind));
+  const rest = (['schedule', 'github', 'http', 'other'] as const).filter(id => id === 'schedule' || byTab.has(id) || configured.has(id)).map((id): MonitorTab => {
+    const events = byTab.get(id) ?? [];
+    const unread = events.filter(event => runUnread?.has(event.id));
+    return { id, items: events.map(event => ({ kind: 'trigger', id: event.id, event })), working: events.filter(triggerEventWorking).length,
+      unread: unread.length, failed: unread.filter(event => event.status !== 'completed').length, more };
+  });
+  return [slack, ...rest];
+}
+
+/** Slack comes first, unless it is known to be unused here: not connected, nothing received and nothing wrong. */
+export function defaultMonitorTab(slack: Pick<SlackPublicStatus, 'connected' | 'events' | 'error'> | null): MonitorTabId {
+  return !slack || slack.connected || slack.events.length || slack.error ? 'slack' : 'schedule';
+}
+
+/** How many items a tab shows: those loaded here, with a plus when there can be more. */
+export function monitorCountText(tab: Pick<MonitorTab, 'items' | 'more'>): string {
+  const count = tab.items.length;
+  return count > 99 ? '99+' : tab.more ? count ? `${count}+` : '' : String(count);
+}
+
+/** The first `limit` items of a tab; a selected item of that tab stays visible even when it is older. */
+export function monitorItems(items: MonitorItem[], limit: number, selected?: string | null): MonitorItem[] {
+  const shown = items.slice(0, limit);
+  const chosen = selected ? items.find(item => item.id === selected) : undefined;
   if (chosen && !shown.includes(chosen)) shown.push(chosen);
   return shown;
+}
+
+/**
+ * Reads history older than `from` until a page holds a run that is `wanted`, or history ends. Runs of every kind share
+ * one history, so a page can hold none of the kind being looked at; pages after the first are larger to get past those.
+ */
+export async function readOlderRuns(from: Pick<TriggerEvent, 'id' | 'receivedAt'>, wanted: (event: TriggerEvent) => boolean, page: number,
+  read: (from: Pick<TriggerEvent, 'id' | 'receivedAt'>, limit: number) => Promise<TriggerEvent[]>): Promise<{ events: TriggerEvent[]; exhausted: boolean }> {
+  const events: TriggerEvent[] = [];
+  for (let limit = page; ; limit = page * 5) {
+    const older = await read(events.at(-1) ?? from, limit);
+    events.push(...older);
+    if (older.length < limit) return { events, exhausted: true };
+    if (older.some(wanted)) return { events, exhausted: false };
+  }
 }
 
 /** The lane appears once Slack is connected or any trigger exists or has run. */
