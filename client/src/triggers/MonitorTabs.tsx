@@ -16,7 +16,9 @@ export function emptyTabText(tab: Pick<MonitorTab, 'id' | 'more'>): string {
 /** The trigger monitor's tabs, in the canvas lane and in its panel: how much each holds, and whether it needs a look. */
 export function MonitorTabs({ tabs, tab, onPick, panelId, className = '' }: { tabs: MonitorTab[]; tab: MonitorTabId; onPick: (id: MonitorTabId) => void; panelId?: string; className?: string }) {
   const { t } = useI18n();
-  const id = useId();
+  const ownId = useId();
+  /** With a panel, tab ids follow its id so that the panel can name its tab. */
+  const id = panelId ?? ownId;
   const move = (event: KeyboardEvent) => {
     if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
     event.preventDefault();

@@ -148,7 +148,7 @@ function Canvas({ slackUnreadIds, slack, selectedSlackId, onSelectSlack, trigger
   const monitorShown = showMonitor && machines.some(machine => !machine.node);
   const monitorEntries = useMemo(() => showMonitor ? monitorItems(monitorTab.items, slackLimit, selectedTriggerEventId ?? selectedSlackId) : [], [showMonitor, monitorTab.items, slackLimit, selectedTriggerEventId, selectedSlackId]);
   // The lane keeps the size of its fullest tab, so showing another one neither moves nor refits the canvas.
-  const monitorRows = Math.min(slackLimit, Math.max(...monitor.tabs.map(tab => tab.items.length)));
+  const monitorRows = Math.max(...monitor.tabs.map(tab => monitorItems(tab.items, slackLimit, selectedTriggerEventId ?? selectedSlackId).length));
   const monitorHasMore = monitor.tabs.some(tab => tab.more || tab.items.length > slackLimit);
   const monitorLayout = useMemo(() => slackMentionLayout(monitorEntries.length, monitorHasMore, monitorRows), [monitorEntries.length, monitorHasMore, monitorRows]);
   // Without a place of its own the monitor follows the folders' right edge, so only a dragged one can be in a new folder's way, also while a computer filter leaves it out.

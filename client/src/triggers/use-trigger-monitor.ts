@@ -69,15 +69,17 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
   /** A fresher copy of one run, such as the one open in the panel. */
   const update = useCallback((event: TriggerEvent) => setKept(previous => keepTriggerEvents(mergeTriggerEvents([event], previous))), []);
   const events = useMemo(() => kept.filter(laneWorthy), [kept]);
-  return { events, hasMore, loadMore, update };
+  return { events, hasMore, loadMore, reached: floor?.id, update };
 }
 
 export interface MonitorView { tabs: MonitorTab[]; tab: MonitorTab; pick: (id: MonitorTabId) => void; loadMore: () => void }
 
 /** The monitor's tabs and the one shown, shared by the canvas lane and the side panel. Each visit starts on Slack. */
-export function useMonitorTabs({ slack, overview, events, slackUnreadIds, triggerUnreadIds, hasMore, loadMore }: {
+export function useMonitorTabs({ slack, overview, events, slackUnreadIds, triggerUnreadIds, hasMore, loadMore, reached }: {
   slack: SlackPublicStatus | null; overview: TriggerOverview | undefined; events: TriggerEvent[]; slackUnreadIds: ReadonlySet<string>; triggerUnreadIds: ReadonlySet<string>;
   hasMore: boolean; loadMore: (tab: MonitorTabId) => Promise<void>;
+  /** The oldest run history was read to, which moves with every page. */
+  reached: string | undefined;
 }): MonitorView {
   const [picked, setPicked] = useState<MonitorTabId | undefined>();
   const mentions = slack?.events;
@@ -86,13 +88,13 @@ export function useMonitorTabs({ slack, overview, events, slackUnreadIds, trigge
     [mentions, events, triggers, slackUnreadIds, triggerUnreadIds, hasMore]);
   const fallback = defaultMonitorTab(slack);
   const tab = tabs.find(item => item.id === (picked ?? fallback)) ?? tabs[0];
-  const pick = useCallback((id: MonitorTabId) => {
-    setPicked(id);
-    // A kind that runs rarely may have nothing among the latest runs; look for it in history right away.
-    const next = tabs.find(item => item.id === id);
-    if (next?.more && !next.items.length) void loadMore(id);
-  }, [tabs, loadMore]);
-  return useMemo(() => ({ tabs, tab, pick, loadMore: () => void loadMore(tab.id) }), [tabs, tab, pick, loadMore]);
+  // A kind that runs rarely may have nothing among the latest runs, so its tab looks in history by itself. One read runs
+  // at a time: a tab picked during another's read gets its turn once that moves `reached`. A failed read waits for "more".
+  const load = useRef(loadMore);
+  load.current = loadMore;
+  const missing = tab.more && !tab.items.length;
+  useEffect(() => { if (missing) void load.current(tab.id); }, [missing, tab.id, reached]);
+  return useMemo(() => ({ tabs, tab, pick: setPicked, loadMore: () => void loadMore(tab.id) }), [tabs, tab, loadMore]);
 }
 
 export function useTriggerReadState(events: TriggerEvent[], ready: boolean, visible = true) {

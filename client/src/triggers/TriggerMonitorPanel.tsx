@@ -32,33 +32,34 @@ export function TriggerMonitorPanel({ token, monitor, slack, slackError, mention
   const job = jobs.find(item => item.id === workflow?.autoPromptId);
   const overview = !eventId && !mentionId;
   const { tabs, tab, pick, loadMore } = monitor;
+  const [shown, setShown] = useState(PANEL_PAGE);
+  const showMore = () => { setShown(value => value + PANEL_PAGE); if (tab.more && shown + PANEL_PAGE > tab.items.length) loadMore(); };
   const listId = useId();
   return <><div className="chat-panel-spacer" aria-hidden="true" style={{ width: appearance.width, flexBasis: appearance.width }} /><aside className="chat-panel slack-monitor-panel trigger-monitor-panel" aria-label={t('트리거 모니터')} style={{ '--chat-font-size': `${appearance.fontSize}px`, '--chat-width': `${appearance.width}px` } as CSSProperties}>
     <PanelResizeHandle panel={appearance.panel} label={t('대화창 너비 조절')} />
     <header className="chat-header"><div className="chat-heading-line"><Zap size={20} /><h2>{t('트리거 모니터')}</h2><div className="chat-header-actions"><button className="icon-button" onClick={onClose} aria-label={t('닫기')}><X size={18} /></button></div></div></header>
     {overview && <MonitorTabs tabs={tabs} tab={tab.id} onPick={pick} panelId={listId} />}
-    <div className="slack-monitor-content" id={listId} role={overview ? 'tabpanel' : undefined}>
+    <div className="slack-monitor-content" id={listId} role={overview ? 'tabpanel' : undefined} aria-labelledby={overview ? `${listId}-${tab.id}` : undefined}>
       {slackError && <p role="alert">{translateMessage(slackError)}</p>}
       {!overview && <button className="slack-monitor-back" onClick={() => onSelectMention(null)}><ArrowLeft size={14} />{t('전체 보기')}</button>}
       {eventId ? <TriggerEventDetail key={eventId} eventId={eventId} initial={event} token={token} onRead={onTriggerRead} onUpdate={onEventUpdate} onNavigate={onNavigate} />
         : mentionId ? workflow ? <SlackMentionDetail workflow={workflow} job={job} token={token} onRead={onSlackRead} onNavigate={onNavigate} /> : <p>{t('이 멘션 기록을 찾을 수 없습니다.')}</p>
         : tab.id === 'slack' ? <SlackOverview slack={slack} token={token} unreadIds={slackUnreadIds} onSelectMention={onSelectMention} />
-        : <TriggerRunList key={tab.id} tab={tab} unreadIds={triggerUnreadIds} onSelect={onSelectEvent} onMore={loadMore} />}
+        : <TriggerRunList tab={tab} shown={shown} unreadIds={triggerUnreadIds} onSelect={onSelectEvent} onMore={showMore} />}
     </div>
   </aside></>;
 }
 
 const PANEL_PAGE = 50;
-/** The runs of one tab, a page at a time; older ones load from history once all of those here are shown. */
-function TriggerRunList({ tab, unreadIds, onSelect, onMore }: { tab: MonitorTab; unreadIds?: ReadonlySet<string>; onSelect: (id: string) => void; onMore: () => void }) {
+/** The first `shown` runs of one tab. */
+function TriggerRunList({ tab, shown, unreadIds, onSelect, onMore }: { tab: MonitorTab; shown: number; unreadIds?: ReadonlySet<string>; onSelect: (id: string) => void; onMore: () => void }) {
   const { t } = useI18n();
-  const [shown, setShown] = useState(PANEL_PAGE);
   const runs = tab.items.flatMap(item => item.kind === 'trigger' ? [item.event] : []);
   return <>
     {runs.slice(0, shown).map(item => <button key={item.id} className={`slack-monitor-entry ${triggerEventWorking(item) ? 'working' : unreadIds?.has(item.id) ? 'unread' : ''}`} onClick={() => onSelect(item.id)}>
       <strong>{item.triggerName}</strong><span>{eventStatusLabel(item.status, t)} · {item.summary}</span><time>{new Date(item.receivedAt).toLocaleString()}</time></button>)}
     {!runs.length && <p>{t(emptyTabText(tab))}</p>}
-    {(runs.length > shown || tab.more) && <button className="slack-monitor-back" onClick={() => { setShown(value => value + PANEL_PAGE); if (tab.more && shown + PANEL_PAGE > runs.length) onMore(); }}>{t('실행 더 보기')}</button>}
+    {(runs.length > shown || tab.more) && <button className="slack-monitor-back" onClick={onMore}>{t('실행 더 보기')}</button>}
   </>;
 }
 

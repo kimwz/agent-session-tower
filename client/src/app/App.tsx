@@ -409,9 +409,9 @@ function TowerApp() {
   const anySessions = summary.counts.open + summary.counts.closed > 0 || sessions.length > 0;
   const panelVisible = page !== 'todo' && !showHelp && !showNewSession && !showAutoPrompt && !issueCwd && !(sidebarIsDrawer && sidebarOpen);
   const { unreadIds: slackUnreadIds, acknowledge: acknowledgeSlack } = useSlackReadState(slack?.events || [], selectedSlackId, panelVisible);
-  const { events: triggerEvents, hasMore: triggerHasMore, loadMore: loadMoreTriggers, update: updateTriggerEvent } = useTriggerEvents(snapshot?.triggers, token);
+  const { events: triggerEvents, hasMore: triggerHasMore, loadMore: loadMoreTriggers, reached: triggersReached, update: updateTriggerEvent } = useTriggerEvents(snapshot?.triggers, token);
   const { unreadIds: triggerUnreadIds, acknowledge: acknowledgeTrigger } = useTriggerReadState(triggerEvents, !!snapshot?.triggers, panelVisible);
-  const triggerMonitor = useMonitorTabs({ slack, overview: snapshot?.triggers, events: triggerEvents, slackUnreadIds, triggerUnreadIds, hasMore: triggerHasMore, loadMore: loadMoreTriggers });
+  const triggerMonitor = useMonitorTabs({ slack, overview: snapshot?.triggers, events: triggerEvents, slackUnreadIds, triggerUnreadIds, hasMore: triggerHasMore, loadMore: loadMoreTriggers, reached: triggersReached });
   const onConversationRead = useCallback((id: string, revision: string) => { onRead(id, revision); if (id === activeChatId) acknowledgeSlack(); }, [onRead, activeChatId, acknowledgeSlack]);
   const selectedMainId = useMemo(() => getMainSessionId(sessions, activeChatId), [sessions, activeChatId]);
   const selectedSession = sessions.find(session => session.id === activeChatId);
