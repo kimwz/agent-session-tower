@@ -360,21 +360,10 @@
   overflow-wrap:anywhere
 }
 @media (max-width:680px), (pointer:coarse) {
-  /* One scroll holds all that waits, and an approval's own buttons stay in sight at its foot however short that gets. */
-  .run-controls.has-approvals {
-    scroll-padding-bottom:70px
-  }
-  .run-approval-details,.run-approval-reason {
+  /* One scroll holds all that waits (chat-layout.css gives it its height). */
+  .run-approval-details {
     max-height:none;
     overflow:visible
-  }
-  .run-approval-actions {
-    position:sticky;
-    bottom:0;
-    margin:0 -10px -10px;
-    padding:8px 10px 10px;
-    border-radius:0 0 7px 7px;
-    background:#26251f
   }
   .run-approval-actions>button {
     min-height:44px;
@@ -402,9 +391,6 @@
   .run-controls {
     max-height:30dvh
   }
-  .run-controls.has-approvals {
-    max-height:none
-  }
   .run-control {
     font-size:12px
   }
@@ -419,10 +405,9 @@
     -webkit-line-clamp:3;
     -webkit-box-orient:vertical
   }
-  /* The card below holds this row's own buttons and says what is asked: one line and stopping beside the status leave it the room. */
+  /* The card below says what is asked. */
   .run-control.awaiting-approval .run-control-preview {
-    order:1;
-    -webkit-line-clamp:1
+    display:none
   }
   .run-control-error {
     font-size:12px
