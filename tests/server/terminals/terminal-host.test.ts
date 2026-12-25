@@ -225,7 +225,7 @@ test('the terminal client reads host failures as before: absent host, old host, 
 
   // No host: list is empty, and every shell is gone with it.
   assert.deepEqual(await plain.list(), []);
-  for (const gone of [plain.input('a', 'x'), plain.resize('a', 80, 24), plain.close('a')]) assert.deepEqual(await failed(gone), { status: 404, message: '터미널을 찾을 수 없습니다. 새 터미널을 여세요.', hostAbsent: undefined });
+  for (const gone of [plain.input('a', 'x'), plain.resize('a', 80, 24), plain.close('a')].map(failed)) assert.deepEqual(await gone, { status: 404, message: '터미널을 찾을 수 없습니다. 새 터미널을 여세요.', hostAbsent: undefined });
   const unanswered = fakeSink();
   assert.deepEqual(await failed(plain.attach('a', unanswered.sink)), { status: 404, message: '터미널을 찾을 수 없습니다. 새 터미널을 여세요.', hostAbsent: undefined });
   assert.deepEqual([unanswered.heads(), unanswered.written], [0, []], 'nothing is written to a sink the host could not serve');
