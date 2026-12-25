@@ -158,7 +158,11 @@ export class TowerApi {
     let result: unknown;
     // Operations fail before changing anything (validation, a refused save), so a failure frees the key, unless
     // the failure says something may already have happened outside Tower (a sent POST): then the key stays taken.
-    try { result = await this.perform(name, parsed.data as Record<string, any>, actor, reach, context); }
+    try {
+      // The claim above was waited for: a turn stopped meanwhile changes nothing.
+      context?.validate?.();
+      result = await this.perform(name, parsed.data as Record<string, any>, actor, reach, context);
+    }
     catch (error) {
       if (!(error as { uncertain?: boolean }).uncertain && (error as { disposition?: string }).disposition !== 'uncertain') { requests.delete(key); await this.save().catch(() => {}); }
       throw error;
