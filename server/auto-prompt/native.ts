@@ -48,7 +48,15 @@ const MAX_OUTPUT = 1_000_000;
 const MAX_TOOLS_OUTPUT = 32_000_000;
 const MAX_ERROR_OUTPUT = 64_000;
 const MAX_PROMPT = 512_000;
-const CODE_MODE_DISABLED_WARNING = 'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.';
+/** How Codex starts the notice that its Code Mode is off, as routing sets it: every call a model makes there fails. */
+const CODE_MODE_OFF_NOTICE = 'Code Mode is unavailable because ';
+/**
+ * Code Mode's own two tools, through which a model reaches every other one. Codex (0.178) reports a call of them as a
+ * `tool_call` item before the tools it reaches; what those run is an item of its own (`mcp_tool_call`,
+ * `command_execution`, `file_change`), which is judged by itself, while a patch the read-only sandbox refused leaves
+ * none. Models try them also where routing turned it off.
+ */
+const CODE_MODE_TOOLS = ['exec', 'wait'];
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const failure = (message: string) => new Error(`Auto Prompt: ${message}`);
 const cancelled = () => Object.assign(failure('routing was cancelled.'), { name: 'AbortError' });
@@ -60,45 +68,16 @@ const codexError = (value: unknown): string => {
   const text = typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/g, ' ').trim() : '';
   return !text ? 'no reason given' : text.length > 200 ? `${text.slice(0, 199)}…` : text;
 };
-const CLAUDE_RETRY_ERRORS = new Set([
-  'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',
-  'rate_limit', 'overloaded', 'invalid_request', 'model_not_found', 'server_error', 'unknown', 'max_output_tokens',
-]);
-
-// Progress and status lines Claude Code's SDK schema (2.1.263 to 2.1.290) documents for any turn. They neither run
-// tools nor complete a decision; the final result is still required.
-function isClaudeRoutingProgress(frame: Record<string, any>): boolean {
-  // A liveness heartbeat with no payload, which receivers must ignore.
-  if (frame.type === 'keep_alive') return true;
-  if (frame.type !== 'system' || typeof frame.uuid !== 'string' || typeof frame.session_id !== 'string') return false;
-  if (frame.subtype === 'thinking') return typeof frame.content === 'string';
-  if (frame.subtype === 'thinking_tokens') return Number.isSafeInteger(frame.estimated_tokens)
-    && Number.isSafeInteger(frame.estimated_tokens_delta)
-    && (frame.user_message_uuid === undefined || typeof frame.user_message_uuid === 'string');
-  // Status lines newer Claude Code sends around any turn. None runs anything or adds to what the model reads: the
-  // current slash commands (commands_changed, from 2.1.281), whether it is requesting, whether the turn is idle or
-  // running (not waiting for an answer), and a short notice. Compacting would replace the routing prompt with a
-  // summary, so it stops routing like the compact_boundary that follows it.
-  if (frame.subtype === 'commands_changed') return Array.isArray(frame.commands)
-    && frame.commands.every((command: unknown) => record(command) && typeof command.name === 'string');
-  if (frame.subtype === 'status') return (frame.status === 'requesting' || frame.status === null)
-    && frame.compact_result === undefined && frame.compact_error === undefined;
-  if (frame.subtype === 'session_state_changed') return frame.state === 'idle' || frame.state === 'running';
-  if (frame.subtype === 'notification') return typeof frame.key === 'string' && typeof frame.text === 'string';
-  // From 2.1.290 every print-mode run opens with a notice that the hooks engine's `ui.render` output changed, telling a
-  // remote surface to redraw, optionally naming the drawn instances. It runs nothing and the model never reads it.
-  if (frame.subtype === 'ui_invalidate') return frame.event === 'ui.render'
-    && (frame.instances === undefined || Array.isArray(frame.instances) && frame.instances.every((instance: unknown) =>
-      record(instance) && typeof instance.surface === 'string' && typeof instance.component === 'string'
-        && typeof instance.instance_id === 'string'));
-  if (frame.subtype === 'api_retry') return Number.isSafeInteger(frame.attempt)
-    && Number.isSafeInteger(frame.max_retries) && Number.isSafeInteger(frame.retry_delay_ms)
-    && (frame.error_status === null || Number.isSafeInteger(frame.error_status))
-    && CLAUDE_RETRY_ERRORS.has(frame.error)
-    && (frame.no_response === undefined || record(frame.no_response)
-      && Number.isSafeInteger(frame.no_response.waited_ms) && Number.isSafeInteger(frame.no_response.retry_wait_ms));
-  return false;
-}
+/**
+ * Claude Code adds system events with nearly every release, and a list of the known ones stopped routing each time. An
+ * event decides nothing: the tools are checked when the run starts and at every call, and the final result is still
+ * required. So only these stop routing: a change of what the model reads (a compaction replaces the prompt with a
+ * summary, recalled memory adds to it), something that ran (hooks and background tasks never do here), and another
+ * model taking over, whose decision would pass for the chosen model's.
+ */
+const stopsRouting = (frame: Record<string, any>): boolean => frame.subtype === 'compact_boundary' || frame.subtype === 'memory_recall'
+  || frame.subtype === 'status' && (frame.status === 'compacting' || frame.compact_result !== undefined || frame.compact_error !== undefined)
+  || typeof frame.subtype !== 'string' || /^(?:hook|task|model)_/.test(frame.subtype);
 
 // Installed Codex 0.153.4 exposes these config controls. Its own temporary
 // structured-thread path disables the same execution and utility features.
@@ -219,10 +198,10 @@ async function routeWith(options: AutoPromptModelRequest, dependencies: AutoProm
 }
 
 /**
- * Claude Code (2.1.293) says the model's safeguards stopped a response: a notice, then a retry on another model. The
- * routing stops there with that reason, rather than as an unknown event.
+ * Claude Code (2.1.293) says the model's safeguards stopped a response: a notice, then a retry on another model or,
+ * without one, the end. The routing stops there with that reason, rather than as an unknown event.
  */
-const refused = (frame: Record<string, any>) => frame.type === 'system' && (frame.subtype === 'model_refusal_fallback'
+const refused = (frame: Record<string, any>) => frame.type === 'system' && (/^model_refusal_/.test(String(frame.subtype))
   || frame.subtype === 'informational' && typeof frame.content === 'string' && /safeguards stopped/i.test(frame.content));
 
 const claudeToolNames = (tools: ReadTools) => tools.tools.map(tool => `mcp__${tools.server}__${tool}`);
@@ -238,6 +217,8 @@ function collect(options: AutoPromptModelRequest, dependencies: AutoPromptNative
     let stderrBytes = 0;
     let finalText: string | undefined;
     let structuredOutput: Record<string, unknown> | undefined;
+    /** Claude: the run listed its tools, and they were checked. */
+    let started = false;
     let completed = false;
     let closed = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -270,12 +251,13 @@ function collect(options: AutoPromptModelRequest, dependencies: AutoPromptNative
       if (!record(frame) || typeof frame.type !== 'string') { stop(failure('native CLI returned an invalid protocol event.')); return; }
       if (options.provider === 'claude') {
         if (frame.type === 'result') {
-          if (completed || frame.subtype !== 'success' || frame.is_error !== false
+          if (!started || completed || frame.subtype !== 'success' || frame.is_error !== false
             || (Array.isArray(frame.permission_denials) && frame.permission_denials.length > 0) || !record(frame.structured_output)) {
             stop(failure('Claude Code did not return a successful structured decision. Check native sign-in and model access.')); return;
           }
           structuredOutput = frame.structured_output; completed = true;
         } else if (frame.type === 'system' && frame.subtype === 'init') {
+          started = true;
           // StructuredOutput is the schema-response mechanism, not an execution tool.
           if (!Array.isArray(frame.tools) || frame.tools.some((tool: unknown) => tool !== 'StructuredOutput' && !claudeTools.includes(tool as string))
             || (Array.isArray(frame.mcp_servers) && frame.mcp_servers.some((server: unknown) => !tools || !record(server) || server.name !== tools.server))) stop(failure('Claude Code exposed tools during routing.'));
@@ -287,21 +269,23 @@ function collect(options: AutoPromptModelRequest, dependencies: AutoPromptNative
               && !(block.type === 'tool_use' && (block.name === 'StructuredOutput' || claudeTools.includes(block.name))))) stop(failure('Claude Code attempted a tool operation during routing.'));
         } else if (refused(frame)) {
           stop(failure('the model\'s safeguards stopped its answer (often because of what it was given to read), so nothing was decided.'));
-        } else if (!['user', 'rate_limit_event'].includes(frame.type) && !isClaudeRoutingProgress(frame)) {
+        } else if (frame.type === 'system' ? stopsRouting(frame) : !['user', 'rate_limit_event', 'keep_alive'].includes(frame.type)) {
           const name = eventName(frame.type) + (frame.subtype === undefined ? '' : `/${eventName(frame.subtype)}`);
           stop(failure(`Claude Code returned an unsupported routing event (${name}).`));
         }
         return;
       }
       if (['item.started', 'item.updated', 'item.completed'].includes(frame.type)) {
-        // Codex 0.153.4 represents this expected fail-closed startup warning as
-        // an error item. All other native errors still stop routing.
+        // Codex reports this expected notice as an error item. With the reviewer's tools it means they cannot be
+        // reached, and all other native errors stop routing.
         if (frame.type === 'item.completed' && record(frame.item) && frame.item.type === 'error') {
-          if (frame.item.message !== CODE_MODE_DISABLED_WARNING) stop(failure('Codex reported an unsupported routing configuration. Check CLI compatibility.'));
+          if (tools || typeof frame.item.message !== 'string' || !frame.item.message.startsWith(CODE_MODE_OFF_NOTICE)) stop(failure('Codex reported an unsupported routing configuration. Check CLI compatibility.'));
           return;
         }
-        const readTool = tools && record(frame.item) && frame.item.type === 'mcp_tool_call' && frame.item.server === tools.server && tools.tools.includes(frame.item.tool);
-        if (!record(frame.item) || !(['reasoning', 'agent_message'].includes(frame.item.type) || readTool)) { stop(failure('Codex attempted a tool operation during routing.')); return; }
+        const allowed = record(frame.item) && (['reasoning', 'agent_message'].includes(frame.item.type)
+          || frame.item.type === 'tool_call' && CODE_MODE_TOOLS.includes(frame.item.tool)
+          || tools && frame.item.type === 'mcp_tool_call' && frame.item.server === tools.server && tools.tools.includes(frame.item.tool));
+        if (!allowed) { stop(failure('Codex attempted a tool operation during routing.')); return; }
         if (frame.type === 'item.completed' && frame.item.type === 'agent_message' && typeof frame.item.text === 'string') finalText = frame.item.text;
       } else if (frame.type === 'turn.completed') completed = true;
       // Codex retries a dropped or refused model request itself (a 503, a lost stream) and says so with an error event

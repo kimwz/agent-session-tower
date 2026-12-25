@@ -4,6 +4,11 @@ Every release has a section here; it is published as that version's GitHub relea
 Versions follow [Semantic Versioning](https://semver.org): the CLI options, the state directory
 format, and saved browser preferences are the compatibility surface.
 
+## [1.190.1] - 2026-12-25
+
+- **권한 자동 검토가 Codex 0.178에서 다시 끝까지 판단합니다.** 검토자가 스크립트를 읽을 때마다 Codex가 새로 알리는 이벤트(`tool_call`)를 Tower가 금지된 도구 사용으로 보고 멈춰, 12월 21일부터 검토가 자주 실패하고 소유자에게 넘어왔습니다. 이제 다른 도구를 부르는 통로인 Codex 자체의 `exec`, `wait` 호출은 받아들이고, 그 안에서 부른 도구는 Codex가 알리는 대로 검사합니다. 셸, 파일 수정, 다른 서버의 도구, 목록에 없는 도구는 지금처럼 멈춥니다. Codex로 도는 Auto Prompt와 요약도 같은 이유로 멈추지 않습니다.
+- Claude Code가 새 버전에서 상태 알림을 추가해도 Auto Prompt, 권한 검토, 요약이 멈추지 않습니다. 예전에는 아는 알림만 받아들여 업데이트 때마다 멈출 수 있었습니다. 도구 사용, 대화 압축, 기억 불러오기, 훅 이벤트와 백그라운드 작업, 안전장치의 거부, 다른 모델로 넘어간 판단, 결과 없는 종료는 그대로 멈춥니다.
+
 ## [1.190.0] - 2026-12-21
 
 - **트리거 모니터가 종류별 탭으로 나뉘고, Slack이 맨 앞에 기본으로 열립니다.** 캔버스의 트리거 모니터와 옆 패널은 Slack 멘션과 트리거 실행을 시간순으로 섞어 보여 주어, 자주 도는 예약 실행이 자리를 다 차지하면 Slack 멘션이 보이지 않았습니다. 이제 Slack · 예약 · GitHub · HTTP 탭으로 나눠 각 탭에 그 종류만 보여 줍니다. (#252)
