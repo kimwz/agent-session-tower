@@ -3,7 +3,7 @@ import type { HttpMcpServer, SessionMcpServer } from '../../server/runs/session-
 
 /** An endpoint for tests that only look at which servers a turn gets: nothing listens there. */
 export const NO_ENDPOINT = {
-  server: (name: string, credential: string): HttpMcpServer => ({ url: `http://127.0.0.1:1/mcp/${name}`, headers: { Authorization: `Bearer ${credential}` } }),
+  server: (name: string, credential: string, toolPort = 1): HttpMcpServer => ({ url: `http://127.0.0.1:${toolPort}/mcp/${name}`, headers: { Authorization: `Bearer ${credential}` } }),
 };
 
 /** The credential a turn reaches one of Tower's own servers with. */

@@ -254,7 +254,7 @@ test('the master stays removable: only these existing files reach into it', asyn
   // The worker also serves those tools itself, bringing each call to the master host (api/turn-tools.ts).
   // Heartbeat's shared admission contract crosses HTTP and worker boundaries; no other runtime master module enters them.
   // A todo's issue master is started and closed with the todo, so the todo side knows the issue masters' folder.
-  const allowed = new Set(['server/index.ts', 'client/src/app/App.tsx', 'server/api/run-tools.ts', 'server/api/turn-tools.ts', 'server/runs/subscription.ts',
+  const allowed = new Set(['server/index.ts', 'server/web.ts', 'client/src/app/App.tsx', 'server/api/run-tools.ts', 'server/api/turn-tools.ts', 'server/runs/subscription.ts',
     'server/http/request-context.ts', 'server/http/server.ts', 'server/runs/admission.ts', 'server/runs/worker-rpc.ts', 'server/todo/agents.ts']);
   const offenders: string[] = [];
   const walk = async (directory: string): Promise<void> => {

@@ -7,28 +7,40 @@ import { SLACK_SESSION_TOOLS } from '../slack/channel.js';
 import { SESSION_TOOL_OPERATIONS } from './session-tools.js';
 import type { TowerApi } from './tower-api.js';
 import { TowerError } from '../../shared/errors.js';
-import type { TodoSlackThread } from '../../shared/todo/types.js';
+import { SlackThreadSchema } from '../../shared/todo/slack-thread.js';
 
-/** What a capability lets its holder do. The holder never chooses; the worker decides when it issues one. */
-export type Capability = { kind: 'owner-run'; runId: string; sessionId: string }
-  | { kind: 'slack-workflow'; workflowId: string; runId: string; sessionId: string } | { kind: 'github-workflow'; workflowId: string; runId: string; sessionId: string }
+const id = z.string().min(1), bound = { runId: id, sessionId: id };
+/** What each credential of one run opens. Strict: a field this version does not know may be a limit (CapabilityRegistry.restore). */
+const RUN_CAPABILITY = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('owner-run'), ...bound }),
+  z.strictObject({ kind: z.literal('slack-workflow'), workflowId: id, ...bound }),
+  z.strictObject({ kind: z.literal('github-workflow'), workflowId: id, ...bound }),
   /** Reports who started work through the local HTTP API; grants no API or owner approval rights. */
-  | { kind: 'caller-run'; runId: string; sessionId: string }
-  | { kind: 'secret-run'; runId: string; sessionId: string }
+  z.strictObject({ kind: z.literal('caller-run'), ...bound }),
+  z.strictObject({ kind: z.literal('secret-run'), ...bound }),
   /** One of a turn's tool servers that needs no authority of its own (see turn-tools.ts), with what the turn is bound to there. */
-  | { kind: 'session-tools'; runId: string; sessionId: string }
-  | { kind: 'todo-tools'; runId: string; sessionId: string; slackThread?: TodoSlackThread }
+  z.strictObject({ kind: z.literal('session-tools'), ...bound }),
+  z.strictObject({ kind: z.literal('todo-tools'), ...bound, slackThread: SlackThreadSchema.optional() }),
   /** The todo of the controlling Tower the turn's work is for (todo/host-tools.ts); which one, the run says (Run.hostTodo). */
-  | { kind: 'host-todo'; runId: string; sessionId: string }
-  | { kind: 'master-tools'; runId: string; sessionId: string; instance?: string }
+  z.strictObject({ kind: z.literal('host-todo'), ...bound }),
+  z.strictObject({ kind: z.literal('master-tools'), ...bound, instance: id.optional() }),
+]);
+type RunCapability = z.infer<typeof RUN_CAPABILITY>;
+/** What a capability lets its holder do. The holder never chooses; the worker decides when it issues one. */
+export type Capability = RunCapability
   /** The standing key of the session lookup tools every agent here gets (see session-tools.ts). */
   | { kind: 'session-reader' };
 const MAX_CAPABILITIES = 2000;
 
+const SAVED_CREDENTIAL = z.object({ token: z.string().regex(/^[a-f\d]{64}$/), capability: RUN_CAPABILITY });
+/** A credential of one run, as a turn host keeps it for the worker after this one. */
+export interface SavedCredential { token: string; capability: RunCapability }
+
 /**
  * Run-scoped credentials for the tool servers of provider turns. What each opens is known only here, in this worker's
  * memory. A turn holds its own in its provider's private configuration (a 0600 file, a Codex thread's settings) while it
- * runs; they never reach the user's configuration or an argument, and differ from the worker's own RPC credential.
+ * runs; they never reach the user's configuration or an argument, and differ from the worker's own RPC credential. A turn
+ * that outlives this worker takes them along in the memory of its host (`ofRun`, `restore`); they are never saved.
  */
 export class CapabilityRegistry {
   private readonly tokens = new Map<string, Capability>();
@@ -41,7 +53,26 @@ export class CapabilityRegistry {
     const existing = this.issued.get(key);
     if (existing) return existing;
     const token = randomBytes(32).toString('hex');
-    this.tokens.set(token, capability); this.issued.set(key, token);
+    this.keep(token, capability);
+    return token;
+  }
+  /** What `runId` was given, for the worker that takes its process over. Only for a turn host's memory: these open what they name. */
+  ofRun(runId: string): SavedCredential[] {
+    return [...this.tokens].flatMap(([token, capability]) => capability.kind !== 'session-reader' && capability.runId === runId ? [{ token, capability }] : []);
+  }
+  /**
+   * Takes over what `ofRun` gave an earlier worker, whichever version that was: each credential opens what it did, for as
+   * long as `live` says of its run here. One this worker does not fully understand, or knows as something else, is left out.
+   */
+  restore(saved: unknown): void {
+    for (const item of Array.isArray(saved) ? saved as unknown[] : []) {
+      if (!SAVED_CREDENTIAL.safeParse(item).success) continue;
+      const { token, capability } = item as SavedCredential;
+      if (!this.resolve(token)) this.keep(token, capability);
+    }
+  }
+  private keep(token: string, capability: Capability): void {
+    this.tokens.set(token, capability); this.issued.set(JSON.stringify(capability), token);
     if (this.tokens.size > MAX_CAPABILITIES) {
       for (const [stale, value] of [...this.tokens]) if (!this.live(value)) { this.tokens.delete(stale); this.issued.delete(JSON.stringify(value)); }
       // Only if every credential is still in use are the oldest forgotten; their holders then get a clear refusal.
@@ -50,7 +81,6 @@ export class CapabilityRegistry {
         this.tokens.delete(oldest); this.issued.delete(JSON.stringify(value));
       }
     }
-    return token;
   }
   /** A credential that is never forgotten, for tools that outlive any one run. */
   grant(token: string, capability: Capability): void { this.standing.set(token, capability); }

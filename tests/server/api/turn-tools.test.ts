@@ -176,6 +176,45 @@ test('a credential opens one server, for a turn that was given it, until the tur
   assert.deepEqual(await opened(credentialOf(agent.server('tower_todos'))), ['tower_todos'], 'another turn goes on');
 });
 
+test('a turn that outlives its worker keeps its credentials with the next one, each opening what it opened', async t => {
+  const f = await worker(t), next = await worker(t);
+  const own = f.turn(session('codex:mine')), slack = f.turn(session('codex:slack')), other = f.turn(session('codex:mine'));
+  const names = Object.keys(own.tools.servers!).filter(name => 'url' in own.tools.servers![name]!);
+  assert.deepEqual(names.sort(), ['tower', 'tower_local', 'tower_secrets', 'tower_sessions', 'tower_todos']);
+  // The next worker's endpoint is another, and its own turn's servers are only used for their addresses.
+  const there = next.turn(session('codex:unrelated'), { id: 'run-there' });
+  const opened = async (credential: string) => (await Promise.all(names.map(async name => [name, (await post({ url: there.server(name).url, headers: { Authorization: `Bearer ${credential}` } }, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status] as const)))
+    .filter(([, code]) => code === 200).map(([name]) => name);
+  // What the host keeps for the turn: nothing of another turn, and it survives being sent as JSON.
+  const kept = JSON.parse(JSON.stringify(f.capabilities.ofRun(own.run.id))) as unknown;
+  assert.ok(![credentialOf(other.server('tower')), credentialOf(slack.server('tower_slack'))].some(token => JSON.stringify(kept).includes(token)));
+  const run = { ...own.run };
+  next.records.push(run);
+  for (const name of names) assert.deepEqual(await opened(credentialOf(own.server(name))), [], 'not known yet');
+  next.capabilities.restore(kept);
+  for (const name of names) assert.deepEqual(await opened(credentialOf(own.server(name))), [name]);
+  assert.deepEqual(callerDelegation(next.capabilities, next.servingRun, own.tools.env!.TOWER_CALLER_CAPABILITY!).parentRunId, run.id);
+  assert.equal(next.capabilities.issue({ kind: 'owner-run', runId: run.id, sessionId: run.sessionId }), credentialOf(own.server('tower')), 'one credential for one authority');
+  assert.deepEqual(next.capabilities.ofRun(run.id), kept, 'and it can be handed on again');
+  run.ownerStopped = true;
+  for (const name of names) assert.deepEqual(await opened(credentialOf(own.server(name))), [], 'gone with the turn, as ever');
+});
+
+test('restored credentials widen nothing: what is not understood or already means something is left out', () => {
+  const registry = new CapabilityRegistry(), standing = 'a'.repeat(64), known = registry.issue({ kind: 'todo-tools', runId: 'one', sessionId: 'codex:mine' });
+  registry.grant(standing, { kind: 'session-reader' });
+  const owner = { kind: 'owner-run', runId: 'two', sessionId: 'codex:mine' }, token = (index: number) => index.toString(16).padStart(64, '0');
+  for (const nothing of [undefined, null, 'x', {}, [null, 'x', {}]]) registry.restore(nothing);
+  registry.restore([{ token: known, capability: owner }, { token: standing, capability: owner }, { token: 'short', capability: owner },
+    { token: token(1), capability: { kind: 'session-reader' } }, { token: token(2), capability: { ...owner, kind: 'later-kind' } }, { token: token(3), capability: { ...owner, sessionId: 1 } },
+    // A limit a later version added: without knowing it, the credential would open more than it did.
+    { token: token(4), capability: { ...owner, only: ['sessions_list'] } }, { token: token(5), capability: owner },
+    { token: token(6), capability: { kind: 'todo-tools', runId: 'two', sessionId: 'codex:slack', slackThread: THREAD } }]);
+  assert.deepEqual([known, standing, ...[1, 2, 3, 4, 5, 6].map(token)].map(item => registry.resolve(item)), [{ kind: 'todo-tools', runId: 'one', sessionId: 'codex:mine' }, { kind: 'session-reader' },
+    undefined, undefined, undefined, undefined, owner, { kind: 'todo-tools', runId: 'two', sessionId: 'codex:slack', slackThread: THREAD }]);
+  assert.deepEqual(registry.ofRun('three'), []);
+});
+
 test('a kept process’s credentials serve the run it serves now', async t => {
   const f = await worker(t);
   const first = f.turn(session('claude:mine'));

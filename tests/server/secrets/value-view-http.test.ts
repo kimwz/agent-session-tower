@@ -42,7 +42,7 @@ async function fixture(t: TestContext, account: 'configured' | 'unconfigured' | 
   if (account === 'configured') ({ auth, cookie } = await createRemoteAuthFixture(root));
   else if (account === 'unconfigured') { auth = new AuthStore(join(root, 'auth')); await auth.start(); }
   const actions: string[] = []; let olderWorker = false; const masterSecret = 'd'.repeat(64);
-  // The web's owner control in front of this worker, as server/index.ts wires it.
+  // The web's owner control in front of this worker, as server/web.ts wires it.
   const worker = { secretCall: async (operation: string, args: unknown[] = []) => {
     if (olderWorker) throw workerUpdatePending();
     if (operation === 'peers') return runtime.peers(); if (operation === 'device') return runtime.device();

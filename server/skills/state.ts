@@ -21,6 +21,8 @@ export interface SkillState {
   /** Requests before this were never read one by one; the 7-day analysis covers them. */
   startedAt: string;
   calls: { day: string; count: number };
+  /** The days of the analysis the owner asked for, until it is over: whichever worker runs meanwhile does it. */
+  backfillDays?: number;
   /** Default skills Tower made once (or found already there); never made again, even after the owner removed them. */
   seeded: string[];
   /**
@@ -148,6 +150,7 @@ function normalize(value: unknown): SkillState {
   if (Array.isArray(input.excluded)) state.excluded = input.excluded.filter((id): id is string => typeof id === 'string');
   if (input.reflected && typeof input.reflected === 'object') state.reflected = Object.fromEntries(Object.entries(input.reflected).filter(([, at]) => typeof at === 'string'));
   if (input.calls && typeof input.calls.day === 'string' && Number.isSafeInteger(input.calls.count)) state.calls = { day: input.calls.day, count: input.calls.count };
+  if (Number.isSafeInteger(input.backfillDays)) state.backfillDays = input.backfillDays;
   if (Array.isArray(input.seeded)) state.seeded = [...new Set(input.seeded.filter((name): name is string => typeof name === 'string'))];
   if (Array.isArray(input.madeDefaults)) state.madeDefaults = input.madeDefaults.filter(item => item && typeof item.name === 'string' && typeof item.dir === 'string' && Number.isSafeInteger(item.ino) && typeof item.digest === 'string')
     .map(item => ({ name: item.name, dir: item.dir, ino: item.ino, digest: item.digest }));

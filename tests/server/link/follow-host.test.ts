@@ -13,7 +13,7 @@ import { linkRequest } from '../../../server/link/transport.js';
 import { followedHostOrigin } from '../../../server/runs/origin.js';
 import { until } from '../../helpers/until.ts';
 
-/** A Tower with both link ends, the follow store and the managed-settings ends, as server/index.ts wires them. */
+/** A Tower with both link ends, the follow store and the managed-settings ends, as server/web.ts wires them. */
 async function computer(t: TestContext, name: string, options: { features?: string[]; refreshMs?: number; syncMs?: number } = {}) {
   const stateDir = await mkdtemp(join(tmpdir(), `tower-follow-${name}-`));
   const identity = await loadLinkIdentity(stateDir);
