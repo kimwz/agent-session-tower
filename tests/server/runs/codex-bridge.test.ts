@@ -317,6 +317,43 @@ test('connection loss after queue submission is reported once without retry or a
   assert.match(finished[0].error!, /자동으로 다시 보내지 않았습니다/);
 });
 
+test('an app that answers nonsense, or not at all, ends the bridge with its own words and is asked nothing again', async t => {
+  for (const [mode, error] of [
+    ['nonsense', 'Codex 데스크톱이 올바르지 않은 응답을 보냈습니다.'],
+    ['silence', 'Codex thread/queue/add 응답을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다. 원래 앱에서 확인하세요.'],
+  ] as const) await t.test(mode, async t => {
+    const fake = await fixture(t, (request, fake) => {
+      if (request.method !== 'thread/queue/add') return;
+      if (mode === 'nonsense') fake.socket.send('not json');
+      return true;
+    });
+    const run = await open(fake);
+    // The answer deadline runs on a fake clock from the start; the socket stays real.
+    if (mode === 'silence') t.mock.timers.enable({ apis: ['setTimeout'] });
+    const start = run.bridge.start();
+    if (mode === 'silence') {
+      await settle(() => fake.requests.some(request => request.method === 'thread/queue/add'));
+      t.mock.timers.tick(15_000);
+    }
+    await start; await run.bridge.done;
+    assert.deepEqual(run.finished, [{ status: 'error', error }]);
+    await until(() => fake.socket.readyState === fake.socket.CLOSED);
+    assert.equal(fake.requests.at(-1)!.method, 'thread/queue/add');
+  });
+});
+
+test('a request of the app\'s own (an approval) is left to the app, and a notification without parameters is passed over', async t => {
+  const fake = await fixture(t);
+  const run = await open(fake);
+  await run.bridge.start();
+  const turn = fake.turns[0];
+  fake.socket.send(JSON.stringify({ id: 1, method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: turn.id, itemId: 'tool', command: 'true' } }));
+  fake.socket.send(JSON.stringify({ method: 'skills/changed' }));
+  fake.complete(turn, 'Done'); await run.bridge.done;
+  assert.equal(run.finished[0].status, 'completed');
+  assert.ok(fake.requests.every(request => request.method), 'Tower only ever sent requests of its own');
+});
+
 test('closing the bridge only disconnects and never sends an interrupt or approval response', async t => {
   const fake = await fixture(t);
   const { bridge, finished } = await open(fake);

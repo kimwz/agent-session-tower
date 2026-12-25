@@ -78,12 +78,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'turn/start') {
     if (mode === 'lost-start') { process.exit(3); return; }
     if (mode === 'badframe') { process.stdout.write('null\\n'); return; }
+    if (mode === 'last-words') { process.stderr.write('codex: the provider fell over\\n', () => process.exit(3)); return; }
+    if (mode === 'silent-start') return;
+    if (mode === 'clock') send({ id: 0, method: 'currentTime/read', params: { threadId } });
     if (mode === 'early-approval') approval();
     if (mode === 'early-complete') finish();
     reply(request, { turn: { id: turnId, status: 'inProgress', startedAt: 1789516800, items: [] } });
     if (mode === 'early-approval' || mode === 'early-complete') return;
     if (mode === 'thread-closed') { notice('thread/closed', {}); return; }
-    if (mode.startsWith('steer-') || mode === 'hold' || mode === 'cancel-no-ack' || mode === 'ignore-stop') return;
+    if (mode.startsWith('steer-') || mode === 'hold' || mode === 'clock' || mode === 'cancel-no-ack' || mode === 'ignore-stop') return;
     if (mode === 'orphan') { spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', process.stdout, process.stderr] }); process.exit(0); return; }
     if (mode === 'premature-exit') { process.exit(0); return; }
     if (mode === 'image') notice('item/completed', { item: { id: 'image', type: 'imageGeneration', result: 'A'.repeat(3_000_000) } });
@@ -102,6 +105,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     if (mode !== 'cancel-no-ack') setTimeout(() => finish('interrupted'), 80);
     return;
   }
+  if (mode === 'clock' && request.id === 0) { finish(); return; }
   if (request.id === 'native-approval' || request.id === 0) {
     if (mode === 'resolved') return;
     if (!request.error) finish();
@@ -298,6 +302,47 @@ test('lost acknowledgement, invalid frames and exit without terminal status neve
   });
 });
 
+test('the owner reads why the connection to Codex ended, and that a request already sent was not sent again', async t => {
+  const sent = ' Codex may have received the request. It was not resent automatically; check the native conversation before retrying.';
+  for (const [mode, error] of [
+    ['lost-start', `Codex exited with code 3.${sent}`],
+    ['last-words', `codex: the provider fell over${sent}`],
+    ['badframe', 'Could not read the Codex protocol: Invalid protocol frame.'],
+  ] as const) await t.test(mode, async t => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.run.start(), { message: error });
+    await f.run.done;
+    assert.deepEqual(f.finished, [{ status: 'error', error }]);
+  });
+  await t.test('its input broke', async t => {
+    const f = await fixture(t, 'hold');
+    await f.run.start();
+    f.child().stdin.destroy(new Error('write EPIPE'));
+    await f.run.done;
+    assert.deepEqual(f.finished, [{ status: 'error', error: `write EPIPE${sent}` }]);
+  });
+  await t.test('no answer in time', async t => {
+    const f = await fixture(t, 'silent-start');
+    const start = assert.rejects(f.run.start(), { message: `Codex did not acknowledge turn/start within 15 seconds.${sent}` });
+    // Mocked before the turn is submitted: its 15 s deadline is on the fake clock, the provider process stays real.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await settle(() => f.sent.some(frame => frame.method === 'turn/start'));
+    t.mock.timers.tick(15_000);
+    await start; await f.run.done;
+    assert.equal(f.finished[0].status, 'error');
+    assert.equal(f.child().signalCode, 'SIGTERM', 'the owned process is stopped');
+  });
+});
+
+test('a Codex up to 0.170 that asks for the time, also before it confirmed the turn, is told', async t => {
+  const f = await fixture(t, 'clock');
+  const before = Math.floor(Date.now() / 1000);
+  await f.run.start(); await f.run.done;
+  const { currentTimeAt } = f.sent.find(frame => frame.id === 0)!.result;
+  assert.ok(currentTimeAt >= before && currentTimeAt <= Date.now() / 1000);
+  assert.equal(f.finished[0].status, 'completed');
+});
+
 test('a generated image frame larger than a text frame does not abort the turn', async t => {
   const f = await fixture(t, 'image');
   await f.run.start(); await f.run.done;
@@ -366,6 +411,16 @@ test('owned processes that ignore termination or leave stdout descendants are re
     assert.ok(f.child().exitCode !== null || f.child().signalCode !== null);
     if (mode === 'ignore-stop') assert.equal(f.child().signalCode, 'SIGKILL');
   });
+});
+
+test('a Codex that ended by itself is not signalled, as what its commands left in the background shares its process group', async t => {
+  const f = await fixture(t, 'premature-exit');
+  const kill = t.mock.method(process, 'kill');
+  // Its moment for last messages never passes on the fake clock: the run ends with the process itself.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.run.start().catch(() => {}); await f.run.done;
+  assert.equal(f.finished[0].status, 'error');
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments), []);
 });
 
 test('secret guidance and invalidation use hidden blocks on the existing native turn', async t => {
