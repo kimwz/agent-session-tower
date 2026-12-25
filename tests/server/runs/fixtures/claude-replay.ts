@@ -282,12 +282,13 @@ export class Replay {
   private leave(how: number | NodeJS.Signals): [code: number | null, signal: NodeJS.Signals | null] {
     const code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
     Object.assign(this.process!.child, { exitCode: code, signalCode: signal });
+    // As Node does: nothing can be written to a process that has ended.
+    this.process!.child.stdin.destroy();
     this.process!.child.emit('exit', code, signal);
     return [code, signal];
   }
   private exit(how: number | NodeJS.Signals): void {
     const { child } = this.process!, end = this.leave(how);
-    child.stdin.destroy();
     child.emit('close', ...end);
   }
 
@@ -384,6 +385,9 @@ export class Replay {
     if (this.closing) return;
     this.closing = true; this.held = false;
     this.waiting?.end('ok');
+    // One that left has no signal to end by.
+    const child = this.process?.child;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) child.emit('close', child.exitCode, child.signalCode);
     try { await this.manager.close(); } finally { this.time.restore(); await rm(this.directory, { recursive: true, force: true }); }
   }
 }

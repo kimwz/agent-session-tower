@@ -63,6 +63,20 @@ test('the lines of a step leave in order, and one the process does not take is t
   assert.deepEqual(heard.slice(1), [{ broke: 'read ECONNRESET' }]);
 });
 
+test('lines the process has not taken when it ends are lost, and say so before its end', async () => {
+  const { child, pipe, heard } = await opened();
+  // As a full pipe does: the first line waits there, and its write is told of only after the process is gone.
+  let told: ((error?: Error) => void) | undefined;
+  child.stdin._write = (_line, _encoding, done) => { told = done; };
+  const steps = [pipe.step({ seen: 0, key: 'answer', step: [{ in: 'yes' }] }), pipe.step({ seen: 0, key: 'message', step: [{ note: 'why' }, { in: 'more' }] })];
+  await child.close(1);
+  assert.deepEqual(heard.splice(0), [{ failed: { key: 'answer', line: 0 } }, { failed: { key: 'message', line: 1 } }, { exit: { code: 1, signal: null, stderr: '' } }]);
+  told!(Object.assign(new Error('write ECANCELED'), { code: 'ECANCELED' }));
+  child.stdin.destroy();
+  await Promise.all(steps);
+  assert.deepEqual(heard, []);
+});
+
 test('the input ends after the lines of its step, and only once', async () => {
   const { child, heard, step } = await opened();
   await step('last', { in: 'a' }, { end: true });

@@ -480,7 +480,7 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
   }
   private stopProcess(): void { this.claude.close(); this.stopSent = true; this.parts!.push({ stop: true }); }
 
-  private writable(): boolean { return this.input === 'open' && !this.gone && !this.state.ended; }
+  private writable(): boolean { return this.input === 'open' && !this.ended && !this.state.ended; }
   private loseInput(): void { if (this.input === 'open') this.input = 'lost'; }
   private write(message: Message, lost: () => void): void {
     const served = servedRun(this.state);

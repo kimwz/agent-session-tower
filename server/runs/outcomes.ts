@@ -78,7 +78,8 @@ export class Outcomes {
       if (left) this.table.append(run, `\n[Tower] Provider exit: code=${exit.code ?? 'none'}, signal=${exit.signal ?? 'none'}, result=${exit.sawCompletion}, inputClosedByTower=${exit.inputClosedByTower}, runningTasks=${exit.runningTasks}, unreadTasks=${exit.unreadTasks}.\n`);
       const error = exit.streamError || unfinished(exit, left);
       if (error || exit.code !== 0) {
-        const detail = `The provider exited ${exit.signal ? `with signal ${exit.signal}` : `with code ${exit.code ?? 'unknown'}`}.`;
+        // One that never started, or whose end nobody saw, has only the error to tell.
+        const detail = error && exit.code === null && !exit.signal ? undefined : `The provider exited ${exit.signal ? `with signal ${exit.signal}` : `with code ${exit.code ?? 'unknown'}`}.`;
         this.table.fail(run, this.withLimit(run, exit.limit, error, detail, exit.stderr.trim()));
         if (left && !exit.streamError && !exit.waitTimedOut && exit.sawSessionId && !exit.pendingApproval && !exit.pendingSteer && run.origin?.kind === 'owner' && !this.table.stopping) this.recover(run);
       } else {

@@ -19,7 +19,8 @@ export interface TurnPipe {
   start(spec: ProcessSpec): Promise<number | undefined>;
   /**
    * Carries out one step as a whole, after those before it: writes its lines, ends the input, or stops the process, which
-   * has three seconds to end by itself. Settles once its lines have left or are lost (`failed`); it never rejects.
+   * has three seconds to end by itself. Settles once its lines have left, are sure to be written in this order by whoever
+   * holds the process, or are lost (`failed`); it never rejects.
    */
   step(step: Step): Promise<void>;
 }
@@ -34,9 +35,12 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
   let child: ChildProcessWithoutNullStreams | undefined;
   let entries = 0, over = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Lines the process has not taken yet; those left when it ends did not reach it. */
+  const writing = new Set<{ key: string; line: number }>();
   const tell = (item: JournalItem): void => { if (!over) reader.take({ n: ++entries, at: Date.now(), ...item }); };
   const broke = (error: Error): void => { if (!over) reader.broke(errorMessage(error)); };
-  const end = (code: number | null, signal: NodeJS.Signals | null, stderr: string): void => { tell({ exit: { code, signal, stderr } }); over = true; clearTimeout(killTimer); };
+  const lost = (failed: { key: string; line: number }): void => { if (writing.delete(failed)) tell({ failed }); };
+  const end = (code: number | null, signal: NodeJS.Signals | null, stderr: string): void => { writing.forEach(lost); tell({ exit: { code, signal, stderr } }); over = true; clearTimeout(killTimer); };
 
   const listen = (child: ChildProcessWithoutNullStreams): void => {
     let rest = '', cut = false, stderr = '';
@@ -85,7 +89,11 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
       if (!child || over) return;
       const { stdin } = child, written: Promise<void>[] = [];
       for (const [line, part] of step.entries()) {
-        if ('in' in part) written.push(new Promise(resolve => { stdin.write(`${part.in}\n`, error => { if (error) tell({ failed: { key, line } }); resolve(); }); }));
+        if ('in' in part) {
+          const at = { key, line };
+          writing.add(at);
+          written.push(new Promise(resolve => { stdin.write(`${part.in}\n`, error => { if (error) lost(at); else writing.delete(at); resolve(); }); }));
+        }
         else if ('end' in part) { if (!stdin.writableEnded) stdin.end(); }
         else if ('stop' in part) { signal('SIGTERM'); killTimer ??= setTimeout(() => signal('SIGKILL'), 3000).unref(); }
       }
