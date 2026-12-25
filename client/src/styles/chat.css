@@ -298,6 +298,10 @@
   margin:3px 0;
   overflow-wrap:anywhere
 }
+.denied-actions li code {
+  color:#d4dfef;
+  font:10px/1.6 var(--font-mono,monospace)
+}
 .denied-action-retry {
   display:flex;
   flex-wrap:wrap;

@@ -6,11 +6,16 @@ import { clockTime } from '../common/lib';
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { approveDeniedRetry } from './chat-approvals';
 
-/** The conversation's latest turn, when some of its actions were refused. An inserted message is no turn of its own. */
+/**
+ * The conversation's latest turn, when some of its actions were refused. Only a run that started is one: not a message
+ * taken back while it waited, nor one inserted into a turn.
+ */
 export function refusedTurn(runs: readonly Run[]): Run | undefined {
-  const started = (run: Run) => Date.parse(run.startedAt || run.createdAt);
-  let latest: Run | undefined;
-  for (const run of runs) if (run.status !== 'queued' && !run.steering && (!latest || started(run) >= started(latest))) latest = run;
+  let latest: Run | undefined, latestAt = -Infinity;
+  for (const run of runs) {
+    const at = run.startedAt && !run.steering ? Date.parse(run.startedAt) : NaN;
+    if (at >= latestAt) { latest = run; latestAt = at; }
+  }
   return latest?.denied?.length ? latest : undefined;
 }
 
@@ -40,6 +45,7 @@ export function DeniedActions({ runId, denied, token, disabled = false, onSnapsh
     <ol>{denied.map(item => <li key={item.id}>
       <div className="denied-action-heading"><strong>{item.tool}</strong><span>{item.auto ? t('자동 거부') : t('거부됨')}</span><time dateTime={item.at}>{clockTime(item.at)}</time></div>
       {item.detail && <pre>{item.detail}</pre>}
+      {item.cwd && <p>{t('실행 폴더')} <code>{item.cwd}</code></p>}
       {item.reason && <p>{item.reason}</p>}
       {item.retry === 'open' && <div className="denied-action-retry"><small>{t('승인하면 에이전트가 이 동작만 한 번 더 시도할 수 있습니다. 다시 검토를 거칩니다.')}</small>
         <button type="button" disabled={disabled || !token || !!sending} onClick={() => { void retry(item.id); }}>{sending === item.id && <LoaderCircle size={11} className="spin" aria-hidden="true" />}{t('한 번 재시도 승인')}</button></div>}

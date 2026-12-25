@@ -6,7 +6,7 @@ import { validateApprovalResponse } from '../../shared/approval-interactions.js'
 import type { CodexApprovalsReviewer, RunApproval, RunApprovalResponse, RunDenial } from '../../shared/types.js';
 import { RequestRefused, stdioClient, type AppServerClient, type RequestId, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
-import { codexDenial, guardianDenialEvent, plainText, retryClosed } from './denials.js';
+import { codexDenial, guardianDenialEvent, isCut, plainText, retryClosed } from './denials.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_NAME, APP_TITLE, APP_VERSION } from '../../shared/app-identity.js';
 import type { CodexMcpServers } from './codex-mcp.js';
@@ -54,6 +54,8 @@ export interface CodexStdioOptions {
   onApprovalCancelled?(id: string): void;
   /** Codex's own reviewer refused an action; the turn goes on without it. */
   onDenied?(denial: RunDenial): void;
+  /** Codex started another turn for the goal: what was said of the turn before it is over. */
+  onContinued?(): void;
   onFinished(result: CodexStdioResult): void;
 }
 export interface CodexStdioRun {
@@ -125,8 +127,11 @@ class StdioRun implements CodexStdioRun {
   private killTimer?: ReturnType<typeof setTimeout>;
   private cancelTimer?: ReturnType<typeof setTimeout>;
   private approvals = new Map<string, PendingApproval>();
-  /** Refusals the owner may still have retried once, by review ID, with the event Codex wants back. */
-  private refused = new Map<string, { threadId: string; turnId: string; event: RecordValue }>();
+  /**
+   * Refusals of the turns that run, by review ID, with the event Codex wants back for as long as the owner may have one
+   * retried. A used one stays without it until its turn ends: Codex may report the same review again.
+   */
+  private refused = new Map<string, { threadId: string; turnId: string; event?: RecordValue }>();
   private early: ServerFrame[] = [];
   private earlyBytes = 0;
   private items = new Map<string, RecordValue>();
@@ -541,6 +546,7 @@ class StdioRun implements CodexStdioRun {
     this.goalTurns++;
     this.turnWorked = false;
     this.liveTurns.set(this.threadId!, { id: turnId, startedAt: typeof turn.startedAt === 'number' ? turn.startedAt : undefined, observed: true });
+    this.options.onContinued?.();
   }
 
   /** The owner's explicit `/goal resume`: what stopped the goal is theirs to lift. Nothing to lift means no turn at all. */
@@ -651,25 +657,27 @@ class StdioRun implements CodexStdioRun {
   }
 
   private reviewed(threadId: string, turnId: string, params: RecordValue): void {
-    const denial = codexDenial(params, new Date().toISOString());
+    const denial = codexDenial(params, new Date().toISOString(), this.options.cwd);
     if (!denial) return;
-    const event = guardianDenialEvent(params);
-    if (event) this.refused.set(denial.id, { threadId, turnId, event });
-    if (this.refused.size > MAX_RUN_DENIALS) this.refused.delete(this.refused.keys().next().value!);
+    // Nothing is offered that the owner would see only a part of.
+    const event = [denial.detail, denial.cwd].some(isCut) ? undefined : guardianDenialEvent(params);
+    if (event && !this.refused.has(denial.id)) this.refused.set(denial.id, { threadId, turnId, event });
+    const offered = [...this.refused.values()].filter(item => item.event);
+    if (offered.length > MAX_RUN_DENIALS) delete offered[0]!.event;
     this.options.onDenied?.(denial);
   }
 
   canApproveDenied(id: string): boolean {
     const denial = this.refused.get(id);
-    return !!denial && !this.result && !this.childClosed && !this.cancelRequested && !this.following && this.liveTurns.get(denial.threadId)?.id === denial.turnId;
+    return !!denial?.event && !this.result && !this.childClosed && !this.cancelRequested && !this.following && this.liveTurns.get(denial.threadId)?.id === denial.turnId;
   }
 
   /** Codex tells the agent that this one action may be tried again; the attempt is reviewed anew. */
   async approveDenied(id: string): Promise<void> {
     if (!this.canApproveDenied(id)) throw retryClosed();
-    const { threadId, event } = this.refused.get(id)!;
+    const denial = this.refused.get(id)!, { threadId, event } = denial;
     // Used up before it is sent, and whatever comes of it: an answer that got lost may have been a yes.
-    this.refused.delete(id);
+    delete denial.event;
     try { await this.codex.request('thread/approveGuardianDeniedAction', { threadId, event }, false); }
     catch (error) {
       throw new TowerError('conflict', error instanceof RequestRefused ? `Codex did not accept the retry: ${plainText(message(error), 300) ?? 'no reason given'}` : 'Codex did not confirm the retry. It was not sent again.');

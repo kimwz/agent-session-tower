@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import type { Run, RunApprovalReason, RunDenial } from '../../shared/types.js';
 import { TowerError } from '../../shared/errors.js';
 import { MAX_RUN_DENIALS } from '../../shared/run-denials.js';
@@ -21,6 +22,8 @@ export function plainText(value: unknown, max: number): string | undefined {
   if (plain.length <= max) return plain || undefined;
   return `${plain.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…`;
 }
+/** Whether plainText may have left out an end of it. */
+export const isCut = (plain: string | undefined): boolean => !!plain?.endsWith('…');
 
 /** Why Claude asks (`can_use_tool`): each of these fields is optional there. */
 export function claudeApprovalReason(request: Fields): RunApprovalReason | undefined {
@@ -50,10 +53,13 @@ function callDetail(input: unknown): string | undefined {
 /**
  * The refusals in one Claude process's events. Claude announces one it made itself (`permission_denied`), and names
  * every refusal of a turn, the owner's too, in its result. `answered` tells, by tool call ID, those that went through
- * Tower: the owner's or their reviewer's have no reason and are not listed; Tower's own (too large to show) have one.
+ * Tower: a no to a request that was up for an answer has no reason and is not listed; one Tower refused before anyone
+ * could see it (too large, too many) has one.
  */
 export class ClaudeDenials {
   private readonly calls = new Map<string, string>();
+  /** Every refusal this process was listed with, also those a run's short list has let go: a result names them all again. */
+  private readonly listed = new Set<string>();
   constructor(private readonly answered: (toolUseId: string) => { reason?: string } | undefined, private readonly now: () => string = () => new Date().toISOString()) {}
 
   /** Whether the event changed what the run lists. */
@@ -78,6 +84,8 @@ export class ClaudeDenials {
   }
 
   private add(run: Run, id: string, tool: string, detail: string | undefined, reason: string | undefined, auto: boolean): boolean {
+    if (this.listed.has(id)) return false;
+    this.listed.add(id);
     return recordDenial(run, { id, tool, ...(detail ? { detail } : {}), ...(reason ? { reason } : {}), ...(auto ? { auto: true as const } : {}), at: this.now() });
   }
 
@@ -94,8 +102,8 @@ export class ClaudeDenials {
 
 const list = (value: unknown): string | undefined => Array.isArray(value) ? value.filter(text).join(', ') : undefined;
 
-/** A Codex review (`item/autoApprovalReview/completed`) that let the action not run; undefined for any other. */
-export function codexDenial(params: Fields, at: string): RunDenial | undefined {
+/** A Codex review (`item/autoApprovalReview/completed`) that let the action not run; undefined for any other. `folder` is the conversation's own. */
+export function codexDenial(params: Fields, at: string, folder: string): RunDenial | undefined {
   const review = params.review, action = record(params.action) ? params.action : {};
   if (!validId(params.reviewId) || !record(review) || (review.status !== 'denied' && review.status !== 'timedOut')) return undefined;
   const [tool, what] = action.type === 'command' ? ['Codex command', action.command]
@@ -107,7 +115,9 @@ export function codexDenial(params: Fields, at: string): RunDenial | undefined {
     : action.type === 'requestPermissions' ? ['Codex permissions', action.reason]
     : ['Codex', undefined];
   const detail = plainText(what, MAX_TEXT), reason = plainText(review.rationale, MAX_TEXT);
-  return { id: params.reviewId, tool: plainText(tool, MAX_NAME)!, ...(detail ? { detail } : {}), ...(reason ? { reason } : {}), auto: true, at };
+  // The same command in another folder is another action, and the owner may be asked to allow one of them.
+  const cwd = text(action.cwd) && resolve(action.cwd) !== resolve(folder) ? plainText(action.cwd, MAX_TEXT) : undefined;
+  return { id: params.reviewId, tool: plainText(tool, MAX_NAME)!, ...(detail ? { detail } : {}), ...(cwd ? { cwd } : {}), ...(reason ? { reason } : {}), auto: true, at };
 }
 
 const SOURCES: Record<string, string> = { shell: 'shell', unifiedExec: 'unified_exec' };
@@ -141,7 +151,7 @@ export const retryClosed = () => new TowerError('conflict', 'The refused action 
 export function isSavedDenials(value: unknown): value is RunDenial[] {
   return Array.isArray(value) && value.length <= MAX_RUN_DENIALS && new Set(value.map(item => record(item) ? item.id : undefined)).size === value.length
     && value.every(item => record(item) && validId(item.id) && text(item.tool) && item.tool.length > 0 && item.tool.length <= MAX_NAME
-      && [item.detail, item.reason].every(field => field === undefined || (text(field) && field.length <= MAX_TEXT))
+      && [item.detail, item.cwd, item.reason].every(field => field === undefined || (text(field) && field.length <= MAX_TEXT))
       && (item.auto === undefined || item.auto === true) && text(item.at) && Number.isFinite(Date.parse(item.at))
       // An offer to retry belongs to the live turn it was made in.
       && (item.retry === undefined || item.retry === 'approved'));

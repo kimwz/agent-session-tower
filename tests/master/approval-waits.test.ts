@@ -176,6 +176,9 @@ test('why the provider asks is in the report as untrusted data, and decides noth
   turn.approvals = [asked];
   await h.session.follow(); h.advance(APPROVAL_REPORT_DELAY_MS); await h.session.follow();
   assert.match(h.reports()[0]!.prompt, /Untrusted request data: \{[^\n]*"reason":"The classifier could not tell/);
+  // The master leaves it to the owner, who is told why it was asked as well.
+  h.advance(APPROVAL_OWNER_DEADLINE_MS); await h.session.follow();
+  assert.deepEqual(h.notices, [{ key: `:${turn.id}:${PLAIN.id}`, sessionId: WORKER, title: `work ${turn.id}`, detail: PLAIN.description ?? PLAIN.toolName, reason: asked.reason!.text }]);
 });
 
 test('a wait that ends within the short delay reaches no one', async t => {

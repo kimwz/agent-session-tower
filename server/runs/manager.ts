@@ -519,7 +519,7 @@ export class RunManager extends EventEmitter {
   /** The run's refusals; the ones the owner can have retried now say so (see approveDenied). */
   private denials(run: Run): RunDenial[] {
     const stdio = run.status === 'running' && !this.stopping ? this.stdio.get(run.id) : undefined;
-    return run.denied!.map(denial => ({ ...denial, ...(stdio?.canApproveDenied?.(denial.id) ? { retry: 'open' as const } : {}) }));
+    return (run.denied ?? []).map(denial => ({ ...denial, ...(stdio?.canApproveDenied?.(denial.id) ? { retry: 'open' as const } : {}) }));
   }
 
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
@@ -1034,11 +1034,12 @@ export class RunManager extends EventEmitter {
     const run = this.runs.get(runId);
     if (!run) throw new RunError('Task not found.', 'not-found');
     const stdio = this.stdio.get(runId);
-    if (this.stopping || run.status !== 'running' || !stdio?.approveDenied || !this.denials(run).some(denial => denial.id === denialId && denial.retry === 'open')) throw retryClosed();
+    if (!stdio?.approveDenied || !this.denials(run).some(denial => denial.id === denialId && denial.retry === 'open')) throw retryClosed();
     try { await stdio.approveDenied(denialId); }
     // Its one use is gone either way, so the page is told.
     catch (error) { this.changed(run); throw error; }
-    run.denied = run.denied!.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
+    // Gone when a goal's next turn began meanwhile.
+    if (run.denied) run.denied = run.denied.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
     this.changed(run);
     return this.list().find(item => item.id === runId)!;
   }

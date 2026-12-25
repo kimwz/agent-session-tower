@@ -65,6 +65,18 @@ test('a refusal only the result names has no known source, and one without an id
   assert.equal(f.observe({ type: 'result', permission_denials: 'x' }), false);
 });
 
+test('a result that names every refusal again changes nothing, however many there were and whichever run is served', () => {
+  const f = claude();
+  const ids = Array.from({ length: MAX_RUN_DENIALS + 5 }, (_, index) => `t${index}`);
+  for (const id of ids) f.observe({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: id, decision_reason: `why ${id}` });
+  const listed = f.served.denied;
+  const result = { type: 'result', permission_denials: ids.map(id => ({ tool_name: 'Bash', tool_use_id: id, tool_input: { command: id } })) };
+  assert.equal(f.observe(result), false);
+  assert.equal(f.served.denied, listed); assert.equal(listed!.length, MAX_RUN_DENIALS); assert.equal(listed![0]!.reason, 'why t5');
+  const next = run();
+  assert.equal(f.denials.observe(next, result), false); assert.equal(next.denied, undefined, 'an earlier run of the kept process had them');
+});
+
 test('only the latest refusals are kept', () => {
   const served = run();
   for (let index = 0; index < MAX_RUN_DENIALS + 5; index++) recordDenial(served, denial(`t${index}`));
@@ -77,15 +89,22 @@ const review = (action: Record<string, unknown>, fields: Record<string, unknown>
   review: { status: 'denied', riskLevel: 'high', userAuthorization: 'low', rationale: 'Not asked for.' }, action, ...fields });
 
 test('a Codex review that refused is listed with its rationale; one that did not finish refused as well', () => {
-  assert.deepEqual(codexDenial(review({ type: 'command', source: 'unifiedExec', command: 'touch /x', cwd: '/w' }), AT), { id: 'rev-1', tool: 'Codex command', detail: 'touch /x', reason: 'Not asked for.', auto: true, at: AT });
-  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { review: { status: 'approved' } }), AT), undefined);
-  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { review: { status: 'aborted' } }), AT), undefined);
-  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { review: { status: 'timedOut', rationale: null } }), AT)?.auto, true);
-  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { reviewId: 5 }), AT), undefined);
-  assert.equal(codexDenial(review({ type: 'networkAccess', target: 'https://a.example:443', host: 'a.example', protocol: 'https', port: 443 }), AT)?.detail, 'https://a.example:443');
-  assert.equal(codexDenial(review({ type: 'mcpToolCall', server: 'slack', toolName: 'post' }), AT)?.tool, 'MCP: slack');
-  assert.equal(codexDenial(review({ type: 'applyPatch', cwd: '/w', files: ['/w/a', '/w/b'] }), AT)?.detail, '/w/a, /w/b');
-  assert.deepEqual(codexDenial(review({ type: 'something new' }), AT), { id: 'rev-1', tool: 'Codex', reason: 'Not asked for.', auto: true, at: AT });
+  assert.deepEqual(codexDenial(review({ type: 'command', source: 'unifiedExec', command: 'touch /x', cwd: '/w' }), AT, '/w'), { id: 'rev-1', tool: 'Codex command', detail: 'touch /x', reason: 'Not asked for.', auto: true, at: AT });
+  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { review: { status: 'approved' } }), AT, '/w'), undefined);
+  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { review: { status: 'aborted' } }), AT, '/w'), undefined);
+  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { review: { status: 'timedOut', rationale: null } }), AT, '/w')?.auto, true);
+  assert.equal(codexDenial(review({ type: 'command', command: 'x' }, { reviewId: 5 }), AT, '/w'), undefined);
+  assert.equal(codexDenial(review({ type: 'networkAccess', target: 'https://a.example:443', host: 'a.example', protocol: 'https', port: 443 }), AT, '/w')?.detail, 'https://a.example:443');
+  assert.equal(codexDenial(review({ type: 'mcpToolCall', server: 'slack', toolName: 'post' }), AT, '/w')?.tool, 'MCP: slack');
+  assert.equal(codexDenial(review({ type: 'applyPatch', cwd: '/w', files: ['/w/a', '/w/b'] }), AT, '/w')?.detail, '/w/a, /w/b');
+  assert.deepEqual(codexDenial(review({ type: 'something new' }), AT, '/w'), { id: 'rev-1', tool: 'Codex', reason: 'Not asked for.', auto: true, at: AT });
+});
+
+test('a Codex refusal says which folder it was for, unless it is the conversation\'s own', () => {
+  const folder = (cwd: unknown, own = '/w') => codexDenial(review({ type: 'command', source: 'shell', command: 'make clean', cwd }), AT, own)!.cwd;
+  assert.equal(folder('/w/other'), '/w/other'); assert.equal(folder('/w\u202e/other'), '/w/other');
+  assert.equal(folder('/w'), undefined); assert.equal(folder('/w/'), undefined); assert.equal(folder(undefined), undefined); assert.equal(folder(4), undefined);
+  assert.equal(codexDenial(review({ type: 'networkAccess', target: 't' }), AT, '/w')!.cwd, undefined);
 });
 
 test('the retry sends Codex its own event shape, and only for actions whose shape is known', () => {
@@ -101,10 +120,10 @@ test('the retry sends Codex its own event shape, and only for actions whose shap
 });
 
 test('a saved run keeps its refusals; a list that is not one is refused, and an offer to retry is never saved', () => {
-  const kept = [denial('t1', { detail: 'ls', reason: 'why', retry: 'approved' }), denial('t2', { auto: undefined })];
+  const kept = [denial('t1', { detail: 'ls', cwd: '/w/other', reason: 'why', retry: 'approved' }), denial('t2', { auto: undefined })];
   assert.equal(isSavedRun(run({ denied: kept })), true);
   assert.equal(isSavedRun(run()), true, 'an older worker saved none');
-  for (const denied of [{}, [null], [denial('t1'), denial('t1')], [denial('')], [denial('t', { reason: 'x'.repeat(501) })], [denial('t', { at: 'x' })], [denial('t', { auto: false as never })], [denial('t', { retry: 'open' })],
+  for (const denied of [{}, [null], [denial('t1'), denial('t1')], [denial('')], [denial('t', { reason: 'x'.repeat(501) })], [denial('t', { cwd: 'x'.repeat(501) })], [denial('t', { at: 'x' })], [denial('t', { auto: false as never })], [denial('t', { retry: 'open' })],
     Array.from({ length: MAX_RUN_DENIALS + 1 }, (_, index) => denial(`t${index}`))]) assert.equal(isSavedDenials(denied), false, JSON.stringify(denied).slice(0, 80));
   assert.equal(isSavedRun(run({ denied: [denial('t', { retry: 'open' })] })), false);
   const saved = JSON.parse(JSON.stringify(savedRun(run({ status: 'completed', finishedAt: AT, denied: kept }), { required: false, carried: false, retained: false })));

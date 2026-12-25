@@ -18,6 +18,8 @@ type Page<T> = { data: T[]; nextCursor?: string | null };
 export interface CodexBridgeOptions {
   codexHome: string;
   threadId: string;
+  /** The conversation's folder. */
+  cwd: string;
   runId: string;
   prompt: string;
   imagePaths?: readonly string[];
@@ -362,7 +364,7 @@ class BridgeRun implements CodexBridgeRun {
       this.output.set(params.itemId, (this.output.get(params.itemId) || '') + params.delta);
       this.options.onOutput(params.delta);
     } else if (method === 'item/completed' && params.item) this.itemComplete(params.item);
-    else if (method === 'item/autoApprovalReview/completed') { const denial = codexDenial({ ...params }, new Date().toISOString()); if (denial) this.options.onDenied?.(denial); }
+    else if (method === 'item/autoApprovalReview/completed') { const denial = codexDenial({ ...params }, new Date().toISOString(), this.options.cwd); if (denial) this.options.onDenied?.(denial); }
     else if (method === 'turn/completed' && params.turn) this.acceptTurn(params.turn);
   }
 

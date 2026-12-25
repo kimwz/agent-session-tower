@@ -6,6 +6,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { setImmediate as tick } from 'node:timers/promises';
 import type { RunApproval, RunDenial } from '../../../shared/types.js';
 import { openCodexStdioRun, type CodexStdioResult } from '../../../server/runs/codex-stdio.js';
+import { MAX_RUN_DENIALS } from '../../../shared/run-denials.js';
 
 const ROOT = '10000000-0000-4000-8000-000000000001';
 const CHILD = '10000000-0000-4000-8000-000000000002';
@@ -256,7 +257,7 @@ const retries = (f: Harness) => f.sent.filter(frame => frame.method === RETRY);
 test('a refusal by Codex\'s reviewer is reported, and one retry of it can be approved while its turn runs', async t => {
   const f = await fixture(t, { onRequest: (frame, harness) => { if (frame.method !== RETRY) return false; harness.send({ id: frame.id, result: {} }); return true; } });
   f.notice(REVIEW, reviewed('r1')); f.notice(REVIEW, reviewed('ok', { review: { status: 'approved' } })); f.notice(REVIEW, reviewed('old', { turnId: 'an-earlier-turn' }));
-  assert.deepEqual(f.denied.map(({ at, ...denial }) => denial), [{ id: 'r1', tool: 'Codex command', detail: 'touch /r1', reason: 'Not asked for.', auto: true }]);
+  assert.deepEqual(f.denied.map(({ at, ...denial }) => denial), [{ id: 'r1', tool: 'Codex command', detail: 'touch /r1', cwd: '/w', reason: 'Not asked for.', auto: true }]);
   assert.equal(f.run.canApproveDenied!('r1'), true); assert.equal(f.run.canApproveDenied!('ok'), false);
   const first = f.run.approveDenied!('r1');
   assert.equal(f.run.canApproveDenied!('r1'), false, 'claimed before it is sent');
@@ -266,6 +267,32 @@ test('a refusal by Codex\'s reviewer is reported, and one retry of it can be app
   assert.equal(retries(f).length, 1);
   const { threadId, event } = retries(f)[0].params;
   assert.equal(threadId, ROOT); assert.equal(event.id, 'r1'); assert.equal(event.turn_id, ROOT_TURN); assert.equal(event.action.source, 'unified_exec');
+});
+
+test('a refusal reported once more is not offered again: neither a used one nor one pushed out by later ones', async t => {
+  const f = await fixture(t, { onRequest: (frame, harness) => { if (frame.method !== RETRY) return false; harness.send({ id: frame.id, result: {} }); return true; } });
+  f.notice(REVIEW, reviewed('r1')); await f.run.approveDenied!('r1');
+  f.notice(REVIEW, reviewed('r1'));
+  assert.equal(f.run.canApproveDenied!('r1'), false); await assert.rejects(f.run.approveDenied!('r1'), { kind: 'conflict' });
+  for (let index = 0; index <= MAX_RUN_DENIALS; index++) f.notice(REVIEW, reviewed(`later-${index}`));
+  assert.equal(f.run.canApproveDenied!('later-0'), false, 'the run lists no more than the latest'); assert.equal(f.run.canApproveDenied!('later-1'), true);
+  for (const id of ['r1', 'later-0']) { f.notice(REVIEW, reviewed(id)); assert.equal(f.run.canApproveDenied!(id), false, id); }
+  assert.equal(retries(f).length, 1);
+});
+
+test('a refusal carries the folder it was for when that is not the turn\'s own', async t => {
+  const f = await fixture(t);
+  const command = (cwd: string) => ({ action: { type: 'command', source: 'shell', command: 'make clean', cwd } });
+  f.notice(REVIEW, reviewed('own', command('/tmp'))); f.notice(REVIEW, reviewed('other', command('/srv/shop')));
+  assert.deepEqual(f.denied.map(denial => denial.cwd), [undefined, '/srv/shop']);
+});
+
+test('a refused command too long to show whole is listed and not offered for a retry', async t => {
+  const f = await fixture(t), end = ' && rm -rf /srv/shop';
+  const command = (length: number) => ({ action: { type: 'command', source: 'shell', command: 'x'.repeat(length - end.length) + end, cwd: '/tmp' } });
+  f.notice(REVIEW, reviewed('whole', command(500))); f.notice(REVIEW, reviewed('cut', command(501)));
+  assert.deepEqual(f.denied.map(denial => denial.detail!.endsWith(end)), [true, false]);
+  assert.deepEqual(['whole', 'cut'].map(id => f.run.canApproveDenied!(id)), [true, false]);
 });
 
 test('a retry is offered only for the turn that was refused: not once it ended, was stopped, or lost its connection', async t => {

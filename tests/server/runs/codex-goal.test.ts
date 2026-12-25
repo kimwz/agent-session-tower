@@ -71,6 +71,12 @@ test('a run follows every turn Codex starts for an active goal and ends when the
   assert.equal((await ended(f)).status, 'completed');
   assert.match(f.text(), /reply 0/); assert.match(f.text(), /reply 2/);
 });
+test('each turn Codex starts for the goal is told of once it runs; the submitted one and the end are not', async t => {
+  let turns = 0;
+  const f = await fixture(t, [{ work: true, goal: 'active', next: true }, { work: true, goal: 'active', next: true }, { work: true, goal: 'complete' }], { onContinued: () => { turns++; } });
+  await ended(f);
+  assert.equal(turns, 2);
+});
 test('without an active goal the first finished turn ends the run, as it did', async t => {
   for (const goal of [undefined, 'blocked', 'paused', 'usageLimited', 'budgetLimited', 'complete', null]) {
     const f = await fixture(t, [{ work: true, goal, next: true }, { work: true, goal: 'active' }]);

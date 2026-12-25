@@ -858,7 +858,7 @@ export class MasterSession {
       if (!ownerNoticeDue(wait, { now, reportable: !this.heartbeatStopped(), ...(Number.isFinite(ended) ? { turnEndedAt: ended } : {}) })) continue;
       if (now - (this.noticeTried.get(wait.key) ?? -Infinity) < OWNER_NOTICE_RETRY_MS) continue;
       this.noticeTried.set(wait.key, now);
-      const response = await this.options.tower.call('POST', '/api/master/approval-notice', { key: wait.key, sessionId: wait.node ? `@${wait.node}/${wait.sessionId}` : wait.sessionId, title: wait.title, detail: wait.description || wait.toolName, ...(wait.question ? { question: true } : {}) }, { write: true })
+      const response = await this.options.tower.call('POST', '/api/master/approval-notice', { key: wait.key, sessionId: wait.node ? `@${wait.node}/${wait.sessionId}` : wait.sessionId, title: wait.title, detail: wait.description || wait.toolName, ...(wait.question ? { question: true } : wait.reason ? { reason: wait.reason } : {}) }, { write: true })
         .catch((error: unknown) => { console.error(`The owner could not be told of a waiting approval; it goes again: ${error instanceof Error ? error.message : String(error)}`); return undefined; });
       if (response?.state !== 'succeeded') continue;
       wait.ownerNoticeAt = new Date(now).toISOString();

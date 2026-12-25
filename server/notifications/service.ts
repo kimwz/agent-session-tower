@@ -174,10 +174,20 @@ const TITLES: Record<NotificationVariant, [string, string]> = {
   done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], needsOwner: ['확인 필요', 'Needs you'],
   blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
 };
+/** The line under the conversation's name. */
+const DETAIL_CHARS = 160;
+/** Of that line, what the reason keeps however long the description is. */
+const REASON_CHARS = 80;
+/** What an approval is about, then why it is asked. */
+function withReason(about: string, reason: string | undefined): string {
+  const what = clip(about, DETAIL_CHARS), link = ' — ';
+  const why = clip(reason ?? '', Math.max(REASON_CHARS, DETAIL_CHARS - link.length - what.length));
+  return why ? `${clip(what, DETAIL_CHARS - link.length - why.length)}${link}${why}` : what;
+}
 function waitingDetail(approval: RunApproval): string {
   const interaction = approval.interaction;
-  if (interaction?.type === 'questions') return interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / ');
-  return [approval.description || approval.toolName, approval.reason?.text].filter(Boolean).join(' — ');
+  if (interaction?.type === 'questions') return clip(interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / '), DETAIL_CHARS);
+  return withReason(approval.description || approval.toolName, approval.reason?.text);
 }
 
 export function notificationMessage(event: NotificationEvent, context: NotificationContext, language: NotificationLanguage, variant: NotificationVariant = defaultVariant(event)): NotificationPayload {
@@ -192,19 +202,19 @@ export function notificationMessage(event: NotificationEvent, context: Notificat
     const name = context.trigger(run.origin!.triggerId!) || (ko ? '트리거' : 'Trigger');
     return { title: `${status} · ${name}`, body: [project, clip(run.prompt, 140)].filter(Boolean).join(' — '), url, tag: event.key };
   }
-  const detail = clip(event.approval ? waitingDetail(event.approval) : run.status === 'error' ? run.error || '' : run.output, 160);
+  const detail = event.approval ? waitingDetail(event.approval) : clip(run.status === 'error' ? run.error || '' : run.output, DETAIL_CHARS);
   // A push with a tag already showing replaces it silently: what waits on the owner keeps a tag of its own, so it is heard.
   return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval ? event.key : `session:${session?.id ?? run.sessionId}` };
 }
 /** A master did not settle an approval, or could not be told of it; the owner is told it still waits. */
-export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; question?: boolean }
+export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; reason?: string; question?: boolean }
 export function approvalNoticeMessage(notice: ApprovalNotice, context: NotificationContext, language: NotificationLanguage): NotificationPayload {
   const session = context.session(notice.sessionId);
   const project = session ? context.project(session) : '';
   const ko = language === 'ko';
   const status = notice.question ? (ko ? '답변을 기다립니다' : 'Waiting for your answer') : (ko ? '승인을 기다립니다' : 'Waiting for your approval');
   return { title: project ? `${project} · ${status}` : status,
-    body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), clip(notice.detail, 160)].filter(Boolean).join('\n'),
+    body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), withReason(notice.detail, notice.reason)].filter(Boolean).join('\n'),
     url: `/?session=${encodeURIComponent(session?.id ?? notice.sessionId)}`, tag: `approval-notice:${notice.key}` };
 }
 /** A refused secret use: the conversation, why, and which secrets; it opens the conversation. */
@@ -368,7 +378,7 @@ export class NotificationService {
   approvalNotice(body: Record<string, unknown>): { ok: true } {
     this.ready();
     const text = (value: unknown, max: number) => typeof value === 'string' && value && value.length <= max;
-    if (!text(body.key, 800) || !text(body.sessionId, 500) || !text(body.title, 500) || !text(body.detail, 4000) || (body.question !== undefined && body.question !== true)) throw new TowerError('invalid', '승인 알림 형식이 올바르지 않습니다.');
+    if (!text(body.key, 800) || !text(body.sessionId, 500) || !text(body.title, 500) || !text(body.detail, 4000) || (body.reason !== undefined && !text(body.reason, 4000)) || (body.question !== undefined && body.question !== true)) throw new TowerError('invalid', '승인 알림 형식이 올바르지 않습니다.');
     const notice = body as unknown as ApprovalNotice;
     const key = `approval-notice:${notice.key}`;
     if (this.closed || this.delivered.has(key) || this.judging.has(key)) return { ok: true };

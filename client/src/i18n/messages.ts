@@ -1096,6 +1096,7 @@ export const english: Record<string, string> = {
   '재시도 승인 가능': 'Retry can be approved',
   '자동 거부': 'Refused automatically',
   '거부됨': 'Refused',
+  '실행 폴더': 'Runs in',
   '한 번 재시도 승인': 'Approve one retry',
   '재시도 승인함': 'Approved a retry',
   '승인하면 에이전트가 이 동작만 한 번 더 시도할 수 있습니다. 다시 검토를 거칩니다.': 'If you approve, the agent may try this one action again. It is reviewed anew.',

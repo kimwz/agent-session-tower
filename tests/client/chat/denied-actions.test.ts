@@ -36,17 +36,25 @@ test('a retry is offered only where the turn still can, and says when it was giv
   assert.match(render([denial('one', { retry: 'open' })], { token: '' }), /disabled=""/);
 });
 
+test('the same command refused in two folders can be told apart', () => {
+  const html = render([denial('one', { detail: 'make clean', retry: 'open' }), denial('two', { detail: 'make clean', cwd: '/w/<other>', retry: 'open' })]);
+  assert.equal(html.match(/실행 폴더/g)?.length, 1, 'only the one outside the conversation’s own folder says where');
+  assert.match(html, /<code>\/w\/&lt;other&gt;<\/code>/);
+});
+
 test('a full list says it holds only the latest', () => {
   assert.match(render(Array.from({ length: MAX_RUN_DENIALS }, (_, index) => denial(`d${index}`))), /최근 것만 표시/);
   assert.doesNotMatch(render([denial('one')]), /최근 것만 표시/);
 });
 
-test('the chat shows the refusals of its latest turn: not a queued message, an inserted one, or a run of an older worker', () => {
+test('the chat shows the refusals of its latest turn: not a queued message, an inserted one, one that never started, or a run of an older worker', () => {
   const older = run('older', { denied: [denial('x')] });
   const latest = run('latest', { startedAt: '2026-12-25T01:00:00.000Z', status: 'running', denied: [denial('y')] });
   const inserted = run('inserted', { startedAt: '2026-12-25T02:00:00.000Z', status: 'running', steering: { targetRunId: 'latest', state: 'delivered', requestedAt: at, deliveredAt: at } });
   const queued = run('queued', { startedAt: undefined, createdAt: '2026-12-25T03:00:00.000Z', status: 'queued' });
   assert.equal(refusedTurn([latest, queued, older, inserted])?.id, 'latest');
+  // A waiting message the owner took back, a permission notice nobody needed, a launch that failed: no turn of theirs ran.
+  for (const status of ['cancelled', 'error', 'running'] as const) assert.equal(refusedTurn([latest, run('never', { startedAt: undefined, createdAt: '2026-12-25T03:00:00.000Z', status })])?.id, 'latest', status);
   assert.equal(refusedTurn([older, run('new', { startedAt: '2026-12-25T01:00:00.000Z' })]), undefined, 'the next turn had none');
   assert.equal(refusedTurn([run('old')]), undefined); assert.equal(refusedTurn([]), undefined);
 });

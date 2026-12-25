@@ -383,6 +383,8 @@ export interface RunDenial {
   id: string;
   tool: string;
   detail?: string;
+  /** Where it would have run, when that is not the conversation's own folder (Codex). */
+  cwd?: string;
   reason?: string;
   /** Refused by the provider's own rules or reviewer, or by Tower itself. Absent when the source is not known. */
   auto?: true;

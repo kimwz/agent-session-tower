@@ -91,6 +91,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
       host.changed(run);
     },
     onDenied: denial => { if (!FINISHED.has(run.status) && recordDenial(run, denial)) host.changed(run); },
+    onContinued: () => { if (!FINISHED.has(run.status) && run.denied) { delete run.denied; host.changed(run); } },
     // The adapter reports completion only after its native child has closed.
     onFinished: result => { if (registered) end({ kind: 'codex', run, session, result, started }); },
   });

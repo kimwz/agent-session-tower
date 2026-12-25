@@ -77,7 +77,7 @@ test('a denied tool call does not fail a turn that Claude still completed', asyn
 
 test('what Claude refused by itself is listed and saved with the run; what the owner denied is not', async t => {
   const f = await fixture(t, 'auto-denied');
-  const pending = await until(() => f.manager.list().find(run => run.approvals?.length));
+  const pending = await until(() => f.manager.list().find(run => run.approvals?.length && run.denied?.length));
   assert.deepEqual(pending.denied?.map(({ at, ...denial }) => denial), [{ id: 'tool-0', tool: 'Bash', detail: 'curl example.com', reason: 'Sends data outside', auto: true }]);
   await f.manager.respondToApproval(f.accepted.id, 'permission-1', 'deny');
   const finished = await until(() => f.manager.list().find(run => run.id === f.accepted.id && run.status === 'completed'));
@@ -230,4 +230,29 @@ test('a Codex refusal offers its one retry only while the adapter still can, and
   open.add('listed-only');
   assert.deepEqual(retries()!.at(-1), ['listed-only', undefined], 'an ended run offers nothing');
   await assert.rejects(manager.approveDenied(accepted.id, 'listed-only'), { kind: 'conflict' });
+});
+
+test('the next turn of a Codex goal starts the same run without the refusals of the one before, and says so', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tower-denied-goal-'));
+  const session: Session = { id: `codex:${ID}`, nativeId: ID, provider: 'codex', title: 'Goal', cwd: directory, project: 'fixture', status: 'idle', statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 0, isSubagent: false, resumable: true };
+  let adapter!: Parameters<NonNullable<ConstructorParameters<typeof RunManager>[0]['openCodexStdio']>>[0], resolveDone!: () => void;
+  const done = new Promise<void>(resolve => { resolveDone = resolve; });
+  const deny = (id: string) => adapter.onDenied!({ id, tool: 'Codex command', detail: `touch /${id}`, auto: true, at: '2026-12-25T00:00:00.000Z' });
+  let changes = 0;
+  const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 20, findExecutable: async () => '/fixture/codex',
+    openCodexStdio: async options => { adapter = options; return { done, start: async () => { await options.onSession(ID); options.onStarted?.('turn'); deny('first'); },
+      // The answer comes back once the goal has already gone on.
+      canApproveDenied: () => true, approveDenied: async () => { options.onContinued!(); },
+      respondToApproval: async () => {}, cancel: async () => {}, close: () => resolveDone() }; } });
+  await manager.start(); t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
+  const accepted = await manager.enqueue(session.id, 'Work');
+  await until(() => manager.list()[0]?.denied?.length === 1);
+  assert.equal((await manager.approveDenied(accepted.id, 'first')).denied, undefined);
+  await assert.rejects(manager.approveDenied(accepted.id, 'first'), { kind: 'conflict' });
+  deny('second');
+  assert.deepEqual(manager.list()[0]!.denied!.map(denial => denial.id), ['second']);
+  manager.on('change', () => { changes++; });
+  adapter.onContinued!();
+  assert.equal('denied' in manager.list()[0]!, false); assert.equal(manager.list()[0]!.status, 'running');
+  assert.equal(changes, 1, 'the page is told'); adapter.onContinued!(); assert.equal(changes, 1, 'but not when there was nothing to clear');
 });

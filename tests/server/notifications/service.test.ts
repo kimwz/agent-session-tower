@@ -209,6 +209,7 @@ test('a master\'s word that an approval still waits reaches devices that hear wh
   // A joined computer's session is named by what the master sent, and opens by the id this page gives it.
   assert.deepEqual(approvalNoticeMessage({ ...notice, sessionId: `@${'a'.repeat(32)}/w` }, context, 'ko'), { title: '승인을 기다립니다', body: 'work\nReads the password', url: `/?session=${encodeURIComponent(`@${'a'.repeat(32)}/w`)}`, tag: 'approval-notice::r1:a1' });
   assert.throws(() => service.approvalNotice({ key: 'x' }), { kind: 'invalid' });
+  assert.throws(() => service.approvalNotice({ ...notice, reason: 7 }), { kind: 'invalid' });
   service.approvalNotice(notice); service.approvalNotice(notice);
   await new Promise(resolve => setTimeout(resolve, 20));
   service.approvalNotice(notice);
@@ -227,6 +228,15 @@ test('a master\'s word that an approval still waits reaches devices that hear wh
   assert.match(notificationMessage(wait!, context, 'ko').body, /Bash$/);
   const [why] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Read', input: {}, reason: { text: 'Path is outside the folder', type: 'workingDir' } }] })], 0, new Set());
   assert.match(notificationMessage(why!, context, 'ko').body, /Read — Path is outside the folder$/);
+  // A long description leaves the reason its share, and a long reason leaves the description its own.
+  const about = (description: string, reason: string) => {
+    const [event] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Bash', input: {}, description, reason: { text: reason } }] })], 0, new Set());
+    return [notificationMessage(event!, context, 'ko').body, approvalNoticeMessage({ key: 'k', sessionId: 's1', title: 'work', detail: description, reason }, context, 'ko').body].map(body => body.split('\n').at(-1)!);
+  };
+  for (const line of about('d'.repeat(900), 'Outside the folder')) { assert.match(line, /^d{100,}… — Outside the folder$/); assert.equal(line.length, 160); }
+  for (const line of about('d'.repeat(900), 'r'.repeat(900))) { assert.match(line, /^d{70,}… — r{70,}…$/); assert.equal(line.length, 160); }
+  for (const line of about('Reads a file', 'r'.repeat(900))) { assert.match(line, /^Reads a file — r{120,}…$/); assert.equal(line.length, 160); }
+  for (const line of about('Reads a file', '> **')) assert.equal(line, 'Reads a file', 'a reason with nothing to read adds nothing');
   assert.equal(notificationMessage(done!, context, 'ko').tag, 'session:s1');
 });
 
