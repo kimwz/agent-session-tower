@@ -85,7 +85,7 @@ export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, on
     leave: () => !draft || window.confirm(t('저장하지 않은 변경 사항을 버릴까요?')),
   });
   const followed = useFollowedHost();
-  const tabs = draft || !overview || secondary[view] ? undefined : [{ id: 'mine' as View, label: <>{t('내 스킬')}<span className="skills-segment-count">{overview.stored?.length ?? 0}</span></> },
+  const tabs = draft || !overview || secondary[view] ? undefined : [{ id: 'mine' as View, label: <>{t('내 스킬')}<span className="skills-segment-count">{overview.stored.length}</span></> },
     { id: 'proposals' as View, label: t('추천'), count: ready.length }];
   return <SettingsPane title={t('스킬')} scope="auth-panel skills-scope" chip={cwd ? <FolderChip cwd={cwd} onClear={onClearFolder} /> : undefined}
     description={t('자주 하는 작업 방식을 에이전트가 같은 순서로 따르게 합니다')} actions={!draft && overview && <MoreMenu view={view} onChoose={setView} />} tabs={tabs} tab={view} onTab={setView}>
@@ -163,7 +163,7 @@ const targetsLabel = (targets: SkillTargets) => targets.all ? t('모든 프로�
 export function TowerSkills({ overview, cwd, busy, proposals, onNew, onEdit, onToggle, onProposals, onAll }: { overview: SkillOverview; cwd?: string; busy: boolean; proposals: number; onNew: () => void; onEdit: (skill: Skill) => void; onToggle: (skill: Skill, on: boolean) => void; onProposals: () => void; onAll: () => void }) {
   const { t } = useI18n();
   const [filter, setFilter] = useState('');
-  const stored = overview.stored ?? [];
+  const stored = overview.stored;
   const needle = filter.trim().toLowerCase();
   const shown = stored.filter(skill => !needle || `${skill.name} ${skill.description}`.toLowerCase().includes(needle)).sort((a, b) => a.name.localeCompare(b.name));
   return <section className="tower-skills">
@@ -318,11 +318,10 @@ function AdvisorSettings({ overview, busy, onChange, onBackfill, onRefresh }: { 
 function GuidanceEditor({ overview, busy, onSave }: { overview: SkillOverview; busy: boolean; onSave: (owner: string, revision: string) => void }) {
   const { t } = useI18n();
   const guidance = overview.guidance;
-  const [owner, setOwner] = useState(guidance?.owner ?? '');
-  const [saved, setSaved] = useState(guidance?.owner ?? '');
+  const [owner, setOwner] = useState(guidance.owner);
+  const [saved, setSaved] = useState(guidance.owner);
   // A newer saved text replaces the editor only while it holds no edits of its own; a draft survives a failed save.
-  useEffect(() => { const next = guidance?.owner ?? ''; setOwner(current => current === saved ? next : current); setSaved(next); }, [guidance?.owner, guidance?.revision]);
-  if (!guidance) return <p className="auth-empty">{t('실행 워커가 새 버전으로 바뀌면 지침을 관리할 수 있습니다.')}</p>;
+  useEffect(() => { const next = guidance.owner; setOwner(current => current === saved ? next : current); setSaved(next); }, [guidance.owner, guidance.revision]);
   return <section className="skills-guidance">
     <p className="auth-hint">{t('모든 Claude Code와 Codex 대화가 받는 내 지침입니다. 타워 폴더(guidance/owner.md)에 있어 백업하고 옮길 수 있습니다. 요청과 프로젝트 지침이 먼저입니다.')}</p>
     {!guidance.installed && <p className="auth-hint">{t('이 타워는 기본 상태 폴더가 아니어서 에이전트 지침에 넣지 않고 저장만 합니다.')}</p>}
@@ -335,9 +334,9 @@ function GuidanceEditor({ overview, busy, onSave }: { overview: SkillOverview; b
 /** Chosen skills and guidance out to a file, and back in on this or another computer. */
 function Backup({ overview, token, projects, busy, onImport, onError }: { overview: SkillOverview; token: string; projects: string[]; busy: boolean; onImport: (body: Record<string, unknown>) => Promise<boolean>; onError: (message: string) => void }) {
   const { t } = useI18n();
-  const stored = overview.stored ?? [];
+  const stored = overview.stored;
   const [chosen, setChosen] = useState<Set<string>>(() => new Set(stored.map(skill => skill.dir)));
-  const [withGuidance, setWithGuidance] = useState(Boolean(overview.guidance?.owner.trim()));
+  const [withGuidance, setWithGuidance] = useState(Boolean(overview.guidance.owner.trim()));
   const [working, setWorking] = useState(false);
   const [bundle, setBundle] = useState<SkillBundle | null>(null);
   const [plan, setPlan] = useState<SkillImportPlan | null>(null);
@@ -382,7 +381,7 @@ function Backup({ overview, token, projects, busy, onImport, onError }: { overvi
       onChange={event => setChosen(value => { const next = new Set(value); if (event.target.checked) next.add(skill.dir); else next.delete(skill.dir); return next; })} />
       <strong>{skill.name}</strong><span className="skill-badge">{place(skill)}</span>{skill.pinned && <span className="skill-badge pinned">{t('항상 확인')}</span>}</label></li>)}</ul>
       : <p className="auth-empty">{t('타워 폴더에 있는 스킬이 아직 없습니다.')}</p>}
-    <label className="skill-pinned"><input type="checkbox" checked={withGuidance} disabled={busy || working || !overview.guidance?.owner.trim()} onChange={event => setWithGuidance(event.target.checked)} />{t('내 지침도 함께')}</label>
+    <label className="skill-pinned"><input type="checkbox" checked={withGuidance} disabled={busy || working || !overview.guidance.owner.trim()} onChange={event => setWithGuidance(event.target.checked)} />{t('내 지침도 함께')}</label>
     <div className="skills-toolbar"><span /><button className="primary-button" disabled={busy || working || (!chosen.size && !withGuidance)} onClick={() => void download()}>{working ? <LoaderCircle className="spin" size={14} /> : <Download size={14} />}{t('선택한 것 내보내기')}</button></div>
     <h3>{t('가져오기')}</h3>
     <label className="secondary-button skills-file"><Upload size={14} />{t('백업 파일 고르기')}<input type="file" accept="application/json,.json" disabled={busy || working} onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void read(file); }} /></label>

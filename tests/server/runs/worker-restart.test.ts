@@ -187,7 +187,7 @@ test('until a new worker answers, pages and the master keep the last state inste
   await until(() => web.spawned.length === 1);
   assert.equal(web.attached(), crashed.instance);
   assert.deepEqual([...web.client.settledRunIds()], ['run-1']);
-  assert.equal(web.client.runnerVersion(), '1.12.3');
+  assert.equal(web.client.runnerVersion(), '1.180.0');
   // That start fails after its 200 ms, and the next try is planned.
   f.pass(200);
   await until(() => web.recovery()!.nextAt > 0);
@@ -199,8 +199,7 @@ test('until a new worker answers, pages and the master keep the last state inste
 test('"update now" reaches only the worker the owner saw, never one that took its place meanwhile', async t => {
   const f = await fixture(t);
   const standIn = await stand(t);
-  const capabilities: Content['capabilities'] = ['handoff', 'forceUpdate'];
-  const old = await f.worker(standIn.identity, { capabilities });
+  const old = await f.worker(standIn.identity);
   let hold: (() => void) | undefined, asked = false;
   const web = await f.web(() => {}, { version: '2.0.0', handoffHeld: () => asked ? new Promise(resolve => { hold = () => resolve(false); }) : Promise.resolve(true) });
   asked = true;
@@ -211,7 +210,7 @@ test('"update now" reaches only the worker the owner saw, never one that took it
   await standIn.end();
   await old.close();
   await web.silent();
-  const other = await f.worker(undefined, { capabilities });
+  const other = await f.worker();
   await until(() => web.attached() === other.instance);
   release();
   await forced;
@@ -252,7 +251,7 @@ test('a second web takes the worker another web started in place of the one that
   await standIn.end();
   await crashed.close();
   await web.silent();
-  const started = await f.worker(undefined, { capabilities: ['handoff'] });
+  const started = await f.worker();
   await until(() => web.attached() === started.instance);
   assert.equal(web.spawned.length, 0);
   await until(() => started.methods.includes('requestHandoff'));

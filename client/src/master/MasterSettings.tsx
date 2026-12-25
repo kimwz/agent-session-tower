@@ -122,8 +122,7 @@ function HeartbeatModel({ token }: { token: string }) {
     if (!draft) return;
     setBusy(true); setError('');
     try {
-      const fresh = await loadModelSettings(token, undefined, true);
-      if (!fresh?.roles['master.heartbeat']) throw new Error(words('실행 워커를 업데이트한 뒤 모델을 저장할 수 있습니다.', 'Update the execution worker before saving the model.'));
+      const fresh = (await loadModelSettings(token, undefined, true))!;
       await saveModelSettings(token, { ...fresh, roles: { ...fresh.roles, 'master.heartbeat': draft } });
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setBusy(false); }

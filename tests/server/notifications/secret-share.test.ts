@@ -44,7 +44,7 @@ test('each share request is pushed once, to devices that hear what waits on the 
 test('the host keeps each following computer’s secret state for its card, and tells of its locked vault once per ten minutes', async () => {
   let now = 1_000_000; const listeners = new Map<string, (id: string) => void>();
   const following = new FollowingSecrets({ controller: { list: () => [], following: () => true, on: (event, listener) => { listeners.set(event, listener); } },
-    worker: { supports: () => true, secretCall: async () => { throw new Error('not asked'); } }, link: async () => undefined, canonical: async path => path, now: () => now });
+    worker: { secretCall: async () => { throw new Error('not asked'); } }, link: async () => undefined, canonical: async path => path, now: () => now });
   following.start();
   try {
     assert.equal(following.status('node'), undefined, 'not known before it was checked');

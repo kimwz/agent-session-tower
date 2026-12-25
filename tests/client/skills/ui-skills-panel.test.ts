@@ -12,7 +12,7 @@ test.afterEach(() => setLanguage(original));
 
 const skill = (name: string, targets: SkillTargets, patch: Partial<Skill> = {}): Skill => ({ dir: `/state/skills/global/${name}`, name, description: `${name} 설명`, scope: 'global',
   providers: ['claude', 'codex'], pinned: true, external: false, managed: true, revision: 'r', targets, ...patch });
-const overview = (stored: Skill[]): SkillOverview => ({ skills: [], stored, proposals: [], notes: [], settings: { enabled: true, provider: 'claude' }, advisor: { running: false } });
+const overview = (stored: Skill[]): SkillOverview => ({ skills: [], stored, guidance: { tower: '', owner: '', revision: '', installed: true }, proposals: [], notes: [], settings: { enabled: true, provider: 'claude' }, advisor: { running: false } });
 const noop = () => {};
 const list = (stored: Skill[], extra: { cwd?: string; proposals?: number } = {}) => renderToStaticMarkup(createElement(TowerSkills, {
   overview: overview(stored), busy: false, proposals: 0, onNew: noop, onEdit: noop, onToggle: noop, onProposals: noop, onAll: noop, ...extra }));

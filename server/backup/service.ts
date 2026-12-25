@@ -7,7 +7,7 @@ import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { BackupError, checkPassphrase, decryptBackup, encryptBackup, readBackupHeader, type BackupHeader } from './crypto.js';
 import { stageLegacyImport } from './secrets.js';
 import { deferredSecretParts, encryptedVaultOf, machineKeyOf, stageVaultImport } from '../secrets/imports.js';
-import { collectTriggers, collectWorkerFiles, parsePayload, payloadParts, WORKER_FILES, type BackupPayload, type WorkerSqlSettings } from './payload.js';
+import { collectWorkerFiles, parsePayload, payloadParts, WORKER_FILES, type BackupPayload, type WorkerSqlSettings } from './payload.js';
 import type { TriggerBackup } from '../triggers/backup.js';
 import type { SkillBackup } from '../skills/backup.js';
 import { keepBefore, readReport, removePendingWorker, writePendingWorker, writeReport } from './restore-files.js';
@@ -28,8 +28,6 @@ export interface BackupServiceOptions {
   skills(): Promise<SkillBackup>;
   triggers(): Promise<TriggerBackup | undefined>;
   settings?: () => Promise<WorkerSqlSettings>;
-  /** Why no backup can be made right now, if so. */
-  unavailable?: () => string | undefined;
   /** Asks the worker to hand over to a new worker at its next quiet moment; false when it cannot. */
   restartWorker(): Promise<boolean>;
   stores: {
@@ -178,9 +176,8 @@ export class BackupService {
   async overview(): Promise<BackupOverview> {
     const { passphrase, remote: { secretAccessKey, ...remote }, ...settings } = this.saved.settings;
     const restore = await readReport(this.options.stateDir);
-    const unavailable = this.options.unavailable?.();
     return { settings: { ...settings, remote: { ...remote, secretSet: Boolean(secretAccessKey) }, passphraseSet: Boolean(passphrase) },
-      status: { ...this.saved.status, running: Boolean(this.running) }, ...(restore ? { restore } : {}), ...(unavailable ? { unavailable } : {}) };
+      status: { ...this.saved.status, running: Boolean(this.running) }, ...(restore ? { restore } : {}) };
   }
 
   saveSettings(value: unknown): Promise<BackupOverview> {
@@ -204,7 +201,7 @@ export class BackupService {
   private async payload(todos?: TodoBackupSnapshot, saved: SavedSettings = this.saved.settings): Promise<BackupPayload> {
     const stateDir = this.options.stateDir;
     const skills = await this.options.skills();
-    const triggers = await collectTriggers(this.options.triggers);
+    const triggers = await this.options.triggers();
     // Missing is "none"; unreadable fails the backup rather than record a key as absent (a restore would remove it).
     const optional = (path: string) => readPrivateJson(path).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -465,7 +462,7 @@ export class BackupService {
     const stateDir = this.options.stateDir;
     if (!this.options.settings) throw new Error('Worker SQL settings owner is unavailable.');
     const settingsBefore = await this.options.settings();
-    const triggersBefore = await collectTriggers(this.options.triggers);
+    const triggersBefore = await this.options.triggers();
     const targetHasVault = Boolean(await encryptedVaultOf(stateDir));
     const before = await keepBefore(stateDir, targetHasVault ? REPLACED.filter(name => name !== 'trigger-secrets.json') : REPLACED, new Date(this.now()), triggersBefore, settingsBefore);
     // A worker part still waiting from an earlier restore is replaced by this one.

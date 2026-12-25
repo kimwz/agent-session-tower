@@ -20,7 +20,7 @@ export interface Skill {
   pinned: boolean;
   /** Installed by the `skills` command; a reinstall replaces edits made here. */
   external: boolean;
-  /** Kept in Tower's own folder (`<state>/skills`), so it is backed up and moved with Tower. Absent from older workers. */
+  /** Kept in Tower's own folder (`<state>/skills`), so it is backed up and moved with Tower. */
   managed?: boolean;
   /** Hash of the SKILL.md this listing read; a save sends it back so a newer edit is never overwritten. */
   revision: string;
@@ -31,7 +31,7 @@ export interface Skill {
   copies?: SkillCopy[];
   /** The copies' contents differ (usually each names its own agent), so they are not merged. */
   copiesDiffer?: boolean;
-  /** For a skill kept in Tower: the projects it applies to. Absent from older workers and for other skills. */
+  /** For a skill kept in Tower: the projects it applies to. */
   targets?: SkillTargets;
 }
 /** Where a Tower skill applies: linked for the agents there, and named at the start of Tower's turns there when pinned. */
@@ -115,9 +115,8 @@ export interface SkillImportChoice { index: number; action: 'add' | 'replace' | 
 export interface SkillOverview {
   skills: Skill[];
   /** Every skill kept in Tower's own folder, whatever project it belongs to: what a backup can hold. */
-  stored?: Skill[];
-  /** Absent from workers older than Tower's own skill folder. */
-  guidance?: GuidanceOverview;
+  stored: Skill[];
+  guidance: GuidanceOverview;
   proposals: SkillProposal[];
   notes: SkillNote[];
   settings: SkillAdvisorSettings;
@@ -129,8 +128,8 @@ export interface SkillOverview {
 }
 export interface SkillSummary {
   proposals: number;
-  /** Project folders a ready proposal belongs to. Absent from older workers. */
-  projects?: string[];
+  /** Project folders a ready proposal belongs to. */
+  projects: string[];
 }
 
 export const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;

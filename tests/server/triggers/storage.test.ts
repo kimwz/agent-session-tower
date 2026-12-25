@@ -21,7 +21,6 @@ import { TriggerStore } from '../../../server/triggers/store.js';
 import { TriggerService, type TriggerExecutor } from '../../../server/triggers/service.js';
 import { writeRows, empty, pruneState, serializeState, type EngineState } from '../../../server/triggers/state.js';
 import { ACCEPT_TRIGGER_BYTES, MAX_TRIGGER_BYTES, changesOf, logicalBytes, rowsOf, stateOf } from '../../../server/triggers/storage-codec.js';
-import { collectTriggers } from '../../../server/backup/payload.js';
 import { keepBefore, takeWorkerRestore, writePendingWorker } from '../../../server/backup/restore-files.js';
 import { MAX_AUDIT } from '../../../server/triggers/limits.js';
 import { triggerBackupOf } from '../../../server/triggers/backup.js';
@@ -128,9 +127,9 @@ test('SQL authority settings backup uses the worker owner DTO when trigger JSON 
   const service = new TriggerService({ stateDir: f.stateDir,storage: f.client,now,tickMs: 3_600_000,executor: { runs: () => [],session: () => undefined,getAutoPrompt: () => undefined } as never });
   t.after(() => service.close()); await service.start();
   await assert.rejects(readFile(join(f.stateDir,'trigger-engine.json')),{ code: 'ENOENT' });
-  assert.deepEqual(await collectTriggers(() => service.backup()),triggerBackupOf(JSON.parse(serializeState(state))));
+  assert.deepEqual(await service.backup(),triggerBackupOf(JSON.parse(serializeState(state))));
   await service.updateSettings({ ...state.settings,maxConcurrentRuns: 4 },{ kind: 'owner',via: 'ui' });
-  assert.equal(((await collectTriggers(() => service.backup()))!.settings as { maxConcurrentRuns: number }).maxConcurrentRuns,4);
+  assert.equal(((await service.backup()).settings as { maxConcurrentRuns: number }).maxConcurrentRuns,4);
   for (const stale of [false,true]) {
     if (stale) await writeFile(join(f.stateDir,'trigger-engine.json'),'stale JSON',{ mode: 0o600 });
     const dto = await service.backup();

@@ -62,7 +62,6 @@ export const EDGE: ReadonlyMap<string, string> = new Map([
   ['server/public-agents/listener.ts', 'public agent listener'],
   ['server/remote/router.ts', 'remote HTTP router'],
   ['server/runs/durable-runner.ts', 'web side of the runner wire'], ['server/runs/runner-protocol.ts', 'runner wire format'], ['server/runs/worker.ts', 'worker socket listener and wire'],
-  ['server/slack/mcp-bridge.ts', 'Slack MCP bridge over HTTP'],
   ['server/terminals/client.ts', 'web side of the terminal host wire'], ['server/terminals/host.ts', 'terminal host listener and wire'],
   ['server/tower-tools/live-state.ts', 'client of Tower over HTTP'], ['server/tower-tools/tower-client.ts', 'client of Tower over HTTP'],
   ['server/triggers/http.ts', 'HTTP trigger requests'],

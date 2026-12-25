@@ -103,10 +103,6 @@ export class RunsRepository {
     if (instructions !== undefined) changes.push({ kind: 'instruction', id: previous.id, json: canonical(instructions ?? previousInstructions), previous: previousInstructions === null ? null : canonical(previousInstructions), ...(instructions === null ? { remove: true } : {}) });
     return this.update(changes,'markers',id);
   }
-  /** Explicit dependency deletion; no generic foreign-domain SQL or provider object. */
-  async deleteRows(rows: readonly RunRow[], id: string): Promise<RunWriteIdentity | undefined> {
-    return this.update(rows.map(row => ({ ...row, previous: row.json, remove: true })),'delete',id);
-  }
   async restore(documents: RunDocuments, id: string, expectedGeneration?: number): Promise<RunWriteIdentity | undefined> {
     const rows = rowsOf(documents), digest = documentsHash(documents), head = await this.head();
     if (!head.authority || (expectedGeneration !== undefined && head.authority.generation !== expectedGeneration)) throw new Error('Runs restore belongs to another authority generation.');

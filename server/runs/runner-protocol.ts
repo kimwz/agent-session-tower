@@ -10,8 +10,16 @@ import type { ProcessIdentity } from '../instance/process-start.js';
 export const RUNNER_PROTOCOL = 1;
 export const MAX_RPC_BYTES = 40 * 1024 * 1024;
 /**
- * Optional operations this worker build serves. A web process checks the attached worker's list
- * before calling one, because an older worker keeps running until it is idle.
+ * The oldest worker the web works with in full. A worker keeps running until it is idle, so an updated web can meet one
+ * older than this: that one is only asked for `OLD_WORKER_OPERATIONS` until it hands over (`DurableRunManager.call`).
+ */
+export const MIN_WORKER_VERSION = '1.181.0';
+/** Reads, stops, approval answers, storage repair and the handover itself: what every worker still in use does alike. */
+export const OLD_WORKER_OPERATIONS: ReadonlySet<string> = new Set(['snapshot', 'sessionHistory', 'cancel', 'cancelAutoPrompt', 'compactionGet', 'compactionCancel', 'respondToApproval',
+  'storageRetry', 'storageRecovery', 'requestHandoff', 'forceHandoff']);
+/**
+ * Optional operations this worker build serves. A web asks only about those newer than `MIN_WORKER_VERSION`; the rest
+ * stay listed for an older web that an undone update leaves on this worker, which checks each one before it calls.
  */
 export const RUNNER_CAPABILITIES = ['heartbeatAdmission', 'sessionHistory', 'origins', 'handoff', 'triggers', 'toolCapabilities', 'remoteOrigins', 'remoteTriggers', 'publicAgents', 'autoPromptTargets', 'steerTargets', 'subscriptionOnly', 'skills', 'towerSkills', 'skillTargets', 'forceUpdate', 'backup', 'models', 'delegation', 'masterWorker', 'secrets', 'attachmentReferences', 'workerClosed', 'retention', 'compaction', 'storage', 'secretSharing', 'secretExclusions', 'secretValueView', 'managedSettings', 'secretMachines', 'masterOrigin', 'slackSummary'] as const;
 export type RunnerCapability = typeof RUNNER_CAPABILITIES[number];

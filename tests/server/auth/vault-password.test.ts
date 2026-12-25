@@ -10,7 +10,7 @@ import { SecretRuntime } from '../../../server/secrets/runtime.js';
 import { SecretService } from '../../../server/secrets/service.js';
 import { VIEW_IDLE_MS, ViewGrants } from '../../../server/secrets/view-grants.js';
 import type { SecretSettingsView, SecretValue } from '../../../shared/secrets.js';
-import { FixtureRuns, secretService, vaultTemplate } from '../../helpers/secrets.js';
+import { FixtureRuns, secretService, vaultTemplate, workerUpdatePending } from '../../helpers/secrets.js';
 import { fastVaultKdf } from '../../helpers/fast-kdf.js';
 import { fastScrypt } from '../../helpers/fast-scrypt.js';
 
@@ -29,7 +29,7 @@ type Auth = NonNullable<ConstructorParameters<typeof VaultPassword>[0]>;
 type Refusal = Error & { kind?: string; code?: string };
 const refused = (kind: string, code?: string) => (error: Refusal) => error.kind === kind && error.code === code && !/fixture-tower-password|fixture-vault-password/.test(error.message);
 
-async function fixture(t: TestContext, options: { vault?: 'open' | 'locked' | 'none'; valueView?: boolean; account?: boolean } = {}) {
+async function fixture(t: TestContext, options: { vault?: 'open' | 'locked' | 'none'; olderWorker?: boolean; account?: boolean } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'tower-vault-password-')));
   const authDir = join(directory, 'auth'), stateDir = join(directory, 'state');
   const store = new AuthStore(authDir); await store.start(); if (options.account !== false) await store.setCredentials(USER, password(0));
@@ -37,8 +37,9 @@ async function fixture(t: TestContext, options: { vault?: 'open' | 'locked' | 'n
   t.after(async () => { await store.flush(); store.close(); await rm(directory, { recursive: true, force: true }); });
   const service = options.vault === 'none' ? await secretService(stateDir) : await vaults.open(stateDir);
   const runtime = new SecretRuntime({ stateDir, service, runs: new FixtureRuns() }); t.after(() => runtime.close());
-  const valueView = options.valueView ?? true; const actions: string[] = [];
-  const worker = { supports: (capability: string) => capability !== 'secretValueView' || valueView, secretCall: async (operation: string, args: unknown[] = []) => {
+  const actions: string[] = [];
+  const worker = { secretCall: async (operation: string, args: unknown[] = []) => {
+    if (options.olderWorker) throw workerUpdatePending();
     if (operation === 'peers') return runtime.peers(); if (operation === 'device') return runtime.device();
     actions.push(String(args[0])); return runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]);
   } };
@@ -180,11 +181,11 @@ test('a change while the vault is locked asks for the recovery password once; wi
   assert.equal(await none.vault.changeCredentials(USER, password(1)), 'unavailable');
   assert.equal(none.service.status().initialized, false);
 
-  const older = await fixture(t, { valueView: false });
+  const older = await fixture(t, { olderWorker: true });
   const before = older.store.currentCredentialId()!; older.actions.length = 0;
   assert.equal(await older.vault.changeCredentials(USER, password(1)), 'unavailable');
   assert.notEqual(older.store.currentCredentialId(), before, 'the login changes anyway');
-  assert.deepEqual(older.actions, [], 'nothing new is sent to an older worker');
+  assert.deepEqual(older.actions, [], 'nothing reaches an older worker');
   assert.equal(older.service.vault.hasTower(before), true, 'its wrapper stays for an update undone');
   const signedIn = await older.signIn(password(1));
   await assert.rejects(older.vault.viewUnlock(signedIn, { password: password(1) }, () => {}), refused('unavailable', 'worker-update-pending'));

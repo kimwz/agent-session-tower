@@ -38,7 +38,7 @@ export function useTriggerEvents(overview: TriggerOverview | undefined, token: s
       if (/no longer in trigger history/.test(String(error))) { if (current()) setKept(list => list.filter(item => item.id !== id)); return; }
       throw error;
     }
-  }, { permanent: error => /Unknown Tower operation/.test(String(error)) }));
+  }));
   // Started with the component and stopped with it (development mounts twice, so it must start again).
   useEffect(() => { recheck.start(); return () => recheck.stop(); }, [recheck]);
   useEffect(() => {

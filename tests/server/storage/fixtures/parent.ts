@@ -10,7 +10,6 @@ export { jsonBytesWith, writeResult } from '../../../../server/storage/contract.
 export { storageFs, storageLayout } from '../../../../server/storage/paths.js';
 export { proveRecoveryBarrier, readStorageIdentity, recordStorageIdentity } from '../../../../server/storage/recovery.js';
 
-export { acquireStrictStateLock } from '../../../../server/instance/state-lock.js';
 export { PermissionsRepository } from '../../../../server/permissions/storage-repository.js';
 
 export { runLinkCommand } from '../../../../server/link/cli.js';

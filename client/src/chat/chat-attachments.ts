@@ -56,7 +56,7 @@ export async function prepareDraftAttachments(files: readonly DraftAttachment[],
           method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: item.name, mimeType: item.mimeType, size: item.file.size }),
         });
       } catch (error) {
-        // Preserve bounded attachments while an active worker or joined computer waits for its update.
+        // Preserve bounded attachments while a joined computer waits for its update.
         if (!legacyCompatible || !(error instanceof ApiError) || !(error.status === 404 || (error.status === 503 && error.disposition === 'not-admitted'))) throw error;
         const bytes = new Uint8Array(await item.file.arrayBuffer());
         const chunks: string[] = [];

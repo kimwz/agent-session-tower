@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import type { RemoteNodes } from '../../../server/link/nodes.js';
 import type { SecretPeer, SecretTarget } from '../../../shared/secrets.js';
-import { handleSecretLink, ownerSecretControl, WORKER_UPDATE_PENDING } from '../../../server/link/secret-routes.js';
+import { handleSecretLink, ownerSecretControl } from '../../../server/link/secret-routes.js';
 import { SECRET_EXCLUSIONS_FEATURE, SECRET_SHARING_FEATURE } from '../../../server/secrets/folders.js';
 
 const NODE = 'f'.repeat(32);
@@ -14,10 +14,10 @@ const target: SecretTarget = { hostId: 'node-device', sessionId: 'codex:fixture-
 const subject = { hostId: 'node-device', sessionId: target.sessionId, root: target.root, taskId, usage: [] };
 const peer = (direction: 'node' | 'controller', routeId = NODE): SecretPeer => ({ device: { id: 'node-device', name: 'Fixture node', signingKey: 'public', encryptionKey: 'public', fingerprint: 'public' }, routeId, direction, enabled: true });
 type Call = { operation: string; args: unknown[] };
-/** A worker that serves per-secret sharing unless told otherwise, recording each call; `answer` decides what it returns. */
-const worker = (answer: (call: Call) => unknown, supports = true) => {
+/** A worker recording each call; `answer` decides what it returns. */
+const worker = (answer: (call: Call) => unknown) => {
   const calls: Call[] = [];
-  return { calls, supports: () => supports, secretCall: async (operation: string, args: unknown[] = []) => { const call = { operation, args }; calls.push(call); return answer(call); } };
+  return { calls, secretCall: async (operation: string, args: unknown[] = []) => { const call = { operation, args }; calls.push(call); return answer(call); } };
 };
 
 async function incoming(body: unknown, approved = true, denyTask = false) {
@@ -26,7 +26,7 @@ async function incoming(body: unknown, approved = true, denyTask = false) {
   Object.assign(req, { method: 'POST', url: '/secret-connection-notice', headers: {} });
   let status = 0; let answer = '';
   const res = { writeHead(code: number) { status = code; }, end(value: string) { answer = value; } } as unknown as Http2ServerResponse;
-  const handled = await handleSecretLink(req, res, NODE, { supports: () => true, secretCall: async (operation, args) => {
+  const handled = await handleSecretLink(req, res, NODE, { secretCall: async (operation, args) => {
     calls.push({ operation, args });
     if (operation === 'peers') return approved ? [peer('controller')] : [];
     if (denyTask) throw Object.assign(new Error('fixture stale task'), { statusCode: 403 });
@@ -136,66 +136,22 @@ test('viewing a joined computer’s session never starts a task there, and asks 
   assert.deepEqual(await ownerSecretControl(link.nodes, untrusted, 'session', { nodeId: NODE, sessionId: target.sessionId }), { view: { error: 'not-eligible' } });
 });
 
-test('nothing new reaches an execution worker that predates per-secret sharing', async () => {
-  const old = worker(({ args }) => ({ status: { initialized: true, locked: args[0] === 'lock' }, projects: [], groups: [], secrets: [{ id: 'old' }], rules: [] }), false);
-  for (const action of ['sharing', 'create', 'session-connect', 'session-disconnect', 'session-reallow', 'remove', 'trust', 'untrust', 'password', 'import', 'initialize', 'preview', 'view-unlock', 'value', 'value-update', 'tower-status', 'tower-wrap', 'tower-prune']) {
-    await assert.rejects(ownerSecretControl(undefined, old, action, { sessionId: 'codex:local', secretIds: ['x'], name: 'x', kind: 'scalar', value: 'v' }), (error: Error & { code?: string; kind?: string }) => error.code === WORKER_UPDATE_PENDING && error.kind === 'unavailable');
-  }
-  assert.equal(old.calls.length, 0);
-  // The owner can still lock or unlock during the handoff; the answer carries only the older worker's status.
-  assert.deepEqual(await ownerSecretControl(undefined, old, 'lock', { sessionId: 'codex:local' }), { status: { initialized: true, locked: true }, peers: [], secrets: [], workerUpdatePending: true });
-  assert.deepEqual(await ownerSecretControl(undefined, old, 'unlock', { password: 'fixture-password', sessionId: 'codex:local' }), { status: { initialized: true, locked: false }, peers: [], secrets: [], workerUpdatePending: true });
-  assert.deepEqual(old.calls.map(call => call.args), [['lock', {}], ['unlock', { password: 'fixture-password' }]]);
-  // Settings and sessions read only the vault's status, from the older worker's overview, so lock and unlock are offered.
-  assert.deepEqual(await ownerSecretControl(undefined, old, 'settings', {}), { status: { initialized: true, locked: false }, peers: [], secrets: [], workerUpdatePending: true });
-  assert.deepEqual(await ownerSecretControl(undefined, old, 'session', { sessionId: 'codex:local', nodeId: NODE }), { status: { initialized: true, locked: false }, available: [], connectable: [], usage: [], unavailableSources: [], updatePendingSources: [], error: WORKER_UPDATE_PENDING, permanent: false });
-  assert.deepEqual(old.calls.slice(2).map(call => call.args), [['overview', {}], ['overview', {}]]);
-  const silent = worker(() => { throw new Error('fixture overview failed'); }, false);
-  await assert.rejects(ownerSecretControl(undefined, silent, 'settings', {}), (error: Error & { code?: string }) => error.code === WORKER_UPDATE_PENDING);
-});
-
-test('value viewing reaches only a worker that serves it; one that serves sharing without it is not asked', async () => {
-  const calls: Call[] = [];
-  const sharing = { supports: (capability: string) => capability !== 'secretValueView', secretCall: async (operation: string, args: unknown[] = []) => { calls.push({ operation, args }); return { status: { initialized: true, locked: true } }; } };
-  for (const action of ['view-unlock', 'value', 'value-update', 'tower-status', 'tower-wrap', 'tower-prune']) {
-    await assert.rejects(ownerSecretControl(undefined, sharing, action, { password: 'fixture-password-1234', credentialId: 'a'.repeat(64) }), (error: Error & { code?: string }) => error.code === WORKER_UPDATE_PENDING, action);
-  }
-  assert.equal(calls.length, 0);
-  await ownerSecretControl(undefined, sharing, 'lock', {}); assert.deepEqual(calls.map(call => call.args[0]), ['lock']);
+test('value viewing goes to the worker as the page sent it', async () => {
   const current = worker(() => ({ generation: 'fixture-generation' }));
   assert.deepEqual(await ownerSecretControl(undefined, current, 'view-unlock', { password: 'fixture-password-1234', credentialId: 'a'.repeat(64) }), { generation: 'fixture-generation' });
   assert.deepEqual(current.calls.map(call => call.args), [['view-unlock', { password: 'fixture-password-1234', credentialId: 'a'.repeat(64) }]]);
 });
 
-test('a relay poll passes on only the features this worker knows, and a joined computer answers a view only with a new worker', async () => {
-  const ask = async (path: string, headers: Record<string, string>, supports = true) => {
-    const calls: { operation: string; args?: unknown[] }[] = []; let status = 0;
+test('a relay poll passes on only the features this worker knows, and a joined computer answers a view with exclusions only when asked for them', async () => {
+  const ask = async (path: string, headers: Record<string, string>) => {
+    const calls: { operation: string; args?: unknown[] }[] = [];
     const req = { method: 'GET', url: path, headers } as unknown as Http2ServerRequest;
-    const res = { writeHead(code: number) { status = code; }, end() {} } as unknown as Http2ServerResponse;
-    await handleSecretLink(req, res, NODE, { supports: () => supports, secretCall: async (operation, args) => { calls.push({ operation, args }); return operation === 'peers' ? [peer('controller')] : {}; } });
-    return { calls: calls.slice(1), status };
+    const res = { writeHead() {}, end() {} } as unknown as Http2ServerResponse;
+    await handleSecretLink(req, res, NODE, { secretCall: async (operation, args) => { calls.push({ operation, args }); return operation === 'peers' ? [peer('controller')] : {}; } });
+    return calls.slice(1);
   };
-  assert.deepEqual((await ask('/secret-relay', { 'x-tower-secret-features': 'available, list,unknown' })).calls, [{ operation: 'poll', args: [NODE, ['available']] }]);
-  assert.deepEqual((await ask('/secret-relay', {})).calls, [{ operation: 'poll', args: [NODE, []] }]);
-  assert.deepEqual((await ask(`/secret-session?sessionId=${encodeURIComponent(target.sessionId)}`, {})).calls, [{ operation: 'session-subject', args: [target.sessionId, false] }]);
-  assert.deepEqual((await ask(`/secret-session?sessionId=${encodeURIComponent(target.sessionId)}&exclusions=1`, {})).calls, [{ operation: 'session-subject', args: [target.sessionId, true] }], 'only a controller that reads exclusions gets them');
-  const older = await ask(`/secret-session?sessionId=${encodeURIComponent(target.sessionId)}`, {}, false);
-  assert.equal(older.status, 503); assert.deepEqual(older.calls, []);
-});
-
-test('a remote chat value saved for all my machines is checked as the page sent it, and only the older worker gets GLOBAL', async t => {
-  const link = await node(t);
-  const calls: Call[] = [];
-  const older = { supports: (capability: string) => capability !== 'secretMachines', secretCall: async (operation: string, args: unknown[] = []) => {
-    calls.push({ operation, args });
-    if (operation === 'peers') return [peer('node')];
-    if (args[0] === 'session') return { view: true };
-    return { connectedTarget: target };
-  } };
-  await ownerSecretControl(link.nodes, older, 'create', { nodeId: NODE, sessionId: target.sessionId, name: 'SAVED', kind: 'scalar', value: 'v', connect: 'session', sharing: { allMachines: true, machines: [], folders: [] } });
-  const created = calls.find(call => call.args[0] === 'create')!;
-  assert.deepEqual((created.args[1] as { sharing: unknown }).sharing, { global: true, folders: [] });
-  assert.deepEqual(created.args[2], target);
-  await assert.rejects(ownerSecretControl(link.nodes, older, 'create', { nodeId: NODE, sessionId: target.sessionId, name: 'ONE', kind: 'scalar', value: 'v', connect: 'session', sharing: { allMachines: false, machines: ['node-device'], folders: [] } }), { code: WORKER_UPDATE_PENDING });
-  assert.equal(calls.filter(call => call.args[0] === 'create').length, 1, 'nothing sent for a share the older worker cannot keep');
+  assert.deepEqual(await ask('/secret-relay', { 'x-tower-secret-features': 'available, list,unknown' }), [{ operation: 'poll', args: [NODE, ['available']] }]);
+  assert.deepEqual(await ask('/secret-relay', {}), [{ operation: 'poll', args: [NODE, []] }]);
+  assert.deepEqual(await ask(`/secret-session?sessionId=${encodeURIComponent(target.sessionId)}`, {}), [{ operation: 'session-subject', args: [target.sessionId, false] }]);
+  assert.deepEqual(await ask(`/secret-session?sessionId=${encodeURIComponent(target.sessionId)}&exclusions=1`, {}), [{ operation: 'session-subject', args: [target.sessionId, true] }], 'only a controller that reads exclusions gets them');
 });

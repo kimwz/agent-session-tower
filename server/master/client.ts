@@ -111,12 +111,6 @@ export class MasterClient {
     return (await this.exchange(method, args)).result;
   }
 
-  /** Whether the host (started if none runs) is this build's: an older one, still busy, would drop what it does not know. */
-  async sameBuild(): Promise<boolean> {
-    await this.ensureHost();
-    return (await this.exchange('ping')).version === APP_VERSION;
-  }
-
   /** The running host's version, without starting one: null when none runs; a failure to ask is an error. */
   async hostVersion(): Promise<string | null> {
     try { return (await this.exchange('ping')).version; }

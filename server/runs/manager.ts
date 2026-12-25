@@ -506,10 +506,6 @@ export class RunManager extends EventEmitter {
   list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map((run) => ({ ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}) })); }
-  async attachment(id: string) {
-    const { metadata, content, sessionId } = await this.attachments.readLegacyDownload(id);
-    return { metadata, content, sessionId };
-  }
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
 
   private sessionWithContext(session: Session): Session {

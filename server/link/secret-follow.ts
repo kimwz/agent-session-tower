@@ -2,7 +2,6 @@ import { EventEmitter } from 'node:events';
 import type { NodeSummary } from '../../shared/link.js';
 import type { ManagedFolder } from '../../shared/managed.js';
 import type { NodeSecretStatus, SecretAlignment, SecretDevice, SecretPeer, SecretShareNotice } from '../../shared/secrets.js';
-import type { RunnerCapability } from '../runs/runner-protocol.js';
 import { remoteUrlOf } from '../repositories/remote-url.js';
 import { SECRET_MACHINES_FEATURE } from '../secrets/folders.js';
 
@@ -19,7 +18,7 @@ interface Controller {
   following(id: string): boolean;
   on(event: 'connected' | 'followChanged' | 'disconnected', listener: (id: string) => void): unknown;
 }
-interface Worker { secretCall(operation: string, args?: unknown[]): Promise<unknown>; supports(capability: RunnerCapability): boolean }
+interface Worker { secretCall(operation: string, args?: unknown[]): Promise<unknown> }
 /** One request to a joined computer over its link; undefined when it cannot be asked now. */
 export type NodeLink = (nodeId: string, path: string, body: unknown) => Promise<{ status: number; json: unknown } | undefined>;
 
@@ -103,7 +102,7 @@ export class FollowingSecrets extends EventEmitter {
 
   private async alignNow(id: string): Promise<void> {
     const worker = this.options.worker; const epoch = this.epochs.get(id) ?? 0; this.epochs.set(id, epoch);
-    if (!worker.supports('secretMachines') || !this.current(id, epoch)) return;
+    if (!this.current(id, epoch)) return;
     const own = alignment(await worker.secretCall('align', [{ routeId: id, direction: 'node' }]));
     if (!own) throw new Error('The worker answered the trust check in a form this build does not read.');
     const offer = own.vault === 'open' && !own.untrusted && own.device ? { device: own.device } : {};
@@ -133,7 +132,7 @@ export class FollowingSecrets extends EventEmitter {
   async shareFolders(id: string, folders: readonly ManagedFolder[]): Promise<void> {
     const worker = this.options.worker;
     const clones = folders.filter((folder): folder is Required<ManagedFolder> => typeof folder.remoteUrl === 'string');
-    if (!clones.length || !worker.supports('secretMachines') || !this.targets().some(node => node.id === id)) return;
+    if (!clones.length || !this.targets().some(node => node.id === id)) return;
     const peer = (await worker.secretCall('peers') as SecretPeer[]).find(item => item.enabled && item.direction === 'node' && item.routeId === id);
     if (!peer) return;
     // Each with the sharing revision it was read at: the vault adds nothing to sharing the owner changed meanwhile.

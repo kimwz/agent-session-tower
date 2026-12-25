@@ -20,9 +20,8 @@ test('remote chunks bind canonical sessions and controller ownership and recheck
   const uploads = new AttachmentUploads(root, stores); await uploads.start();
   const exclusions = new RemoteExclusionStore(root); await exclusions.start();
   const session: Session = { id: 'codex:canonical', nativeId: 'alias', provider: 'codex', title: 'Fixture', cwd, project: 'p', status: 'idle', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 0, isSubagent: false, resumable: true };
-  let capable = true;
   const router = createRemoteRouter({ attachmentStores: stores, attachmentUploads: uploads, exclusions, mutationsPerMinute: 8, backend: {
-    attachmentReferences: () => capable, coordinators: () => new Set(), session: id => ['codex:canonical', 'codex:alias'].includes(id) ? session : undefined,
+    coordinators: () => new Set(), session: id => ['codex:canonical', 'codex:alias'].includes(id) ? session : undefined,
     snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: '' }),
     enqueue: async () => { throw new Error('unused'); }, detail: async () => undefined, subscribe: () => () => {}, cancel: async () => {},
   } });
@@ -36,7 +35,6 @@ test('remote chunks bind canonical sessions and controller ownership and recheck
   const full = await start(1); assert.equal(full.status, 507);
   assert.equal((await full.json()).error, '첨부 파일을 저장할 디스크 여유 공간이 부족합니다.');
   uploads.start = originalStart;
-  capable = false; assert.equal((await start(1)).status, 503); capable = true;
   const bytes = Buffer.alloc(21 * 1024 * 1024 + 1, 47);
   const started = await start(bytes.length); assert.equal(started.status, 201);
   const { id } = await started.json();

@@ -79,7 +79,6 @@ export function TriggerEventDetail({ eventId, initial, token, onRead, onUpdate, 
   const { t } = useI18n();
   const [full, setFull] = useState<TriggerEvent | undefined>();
   const [loadError, setLoadError] = useState('');
-  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!token) return;
     let disposed = false;
@@ -92,20 +91,16 @@ export function TriggerEventDetail({ eventId, initial, token, onRead, onUpdate, 
         if (triggerEventWorking(next)) timer = setTimeout(() => void load(), 5000);
       } catch (cause) {
         if (disposed) return;
-        const message = cause instanceof Error ? cause.message : String(cause);
-        setLoadError(message);
-        // A worker from before this view cannot answer until it is updated; asking again would not help.
-        if (!/Unknown Tower operation/.test(message)) timer = setTimeout(() => void load(), 15_000);
+        setLoadError(cause instanceof Error ? cause.message : String(cause));
+        timer = setTimeout(() => void load(), 15_000);
       }
     };
     void load();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [token, eventId, attempt]);
-  const unsupported = /Unknown Tower operation/.test(loadError);
-  const retry = unsupported && <button className="slack-monitor-back" onClick={() => setAttempt(value => value + 1)}>{t('다시 불러오기')}</button>;
+  }, [token, eventId]);
   const current = full && (!initial || full.updatedAt >= initial.updatedAt) ? full : initial;
   useEffect(() => { if (current) onRead?.(current); }, [current?.status, current?.updatedAt, onRead]);
-  if (!current) return loadError ? <><p role="alert">{unsupported ? t('실행 워커가 새 버전으로 교체되면 볼 수 있습니다.') : translateMessage(loadError)}</p>{retry}</> : <p>{t('불러오는 중')}</p>;
+  if (!current) return loadError ? <p role="alert">{translateMessage(loadError)}</p> : <p>{t('불러오는 중')}</p>;
   const Icon = current.kind === 'http' ? Globe : current.kind === 'github' ? CircleDot : current.kind === 'manual' ? Play : CalendarClock;
   const link = current.payload && typeof current.payload === 'object' && typeof (current.payload as { url?: unknown }).url === 'string' && /^https:\/\/github\.com\//.test((current.payload as { url: string }).url) ? (current.payload as { url: string }).url : undefined;
   const sessionId = current.dispatch?.sessionId;
@@ -113,7 +108,7 @@ export function TriggerEventDetail({ eventId, initial, token, onRead, onUpdate, 
   const payload = full?.payload ?? initial?.payload;
   return <>
     <div className={`slack-monitor-state ${triggerEventWorking(current) ? 'working' : ''}`} role="status">{eventStatusLabel(current.status, t)}</div>
-    {loadError && <p role="alert">{unsupported ? t('실행 워커가 새 버전으로 교체되면 자세한 내용을 볼 수 있습니다.') : `${t('실행 기록을 불러오지 못했습니다. 잠시 뒤 다시 시도합니다.')} ${translateMessage(loadError)}`}</p>}{retry}
+    {loadError && <p role="alert">{`${t('실행 기록을 불러오지 못했습니다. 잠시 뒤 다시 시도합니다.')} ${translateMessage(loadError)}`}</p>}
     <section><h3><Icon size={13} /> {current.triggerName}</h3>
       <p className="slack-monitor-muted">{t(KIND_LABELS[current.kind])} · {absoluteTime(current.occurredAt)}</p>
       <p className="slack-monitor-text">{current.summary}</p>

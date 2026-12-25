@@ -86,8 +86,7 @@ function PrivateHosts({ token }: { token: string }) {
   const { t } = useI18n();
   const { settings, status, save } = useTriggerSettings(token);
   const [hosts, setHosts] = useState<string | null>(null);
-  // A worker from before HTTP triggers has no such setting.
-  if (!settings?.privateHosts) return null;
+  if (!settings) return null;
   const text = hosts ?? settings.privateHosts.join('\n');
   return <Card icon={<Globe size={16} />} title={t('HTTP 트리거가 부를 수 있는 내부 주소')}>
     <form className="trigger-hosts" onSubmit={event => { event.preventDefault(); void save({ privateHosts: text.split('\n').map(line => line.trim()).filter(Boolean) }, t('저장했습니다.')); }}>

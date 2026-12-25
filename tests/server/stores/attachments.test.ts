@@ -40,6 +40,13 @@ test('attachments persist privately, preserve names and verify content after res
   assert.ok(prompt.includes(JSON.stringify(resolved[0].path)));
 });
 
+test('a large original is read as an excerpt', async t => {
+  const { store } = await fixture(t);
+  const saved = await store.upload('one', 'large.bin', 'application/octet-stream', (async function* () { yield Buffer.alloc(MAX_IMAGE_ATTACHMENT_BYTES + 1, 193); })());
+  const read = await store.read(saved.id);
+  assert.deepEqual([read.metadata.size, read.content.length], [MAX_IMAGE_ATTACHMENT_BYTES + 1, 4000]);
+});
+
 test('attachment IDs are scoped to the original session and cannot reference arbitrary files', async t => {
   const { store } = await fixture(t);
   const saved = await store.prepare('one', { attachments: [upload()] });

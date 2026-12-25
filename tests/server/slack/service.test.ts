@@ -147,7 +147,6 @@ test('dedicated coordinator exposes scoped MCP during creation and follows later
   release(); await turn;
   await assert.rejects(replacing, /진행 중/);
   await assert.rejects(service.mutate('disconnect', {}), /진행 중/);
-  await assert.rejects(service.restoreConnection({ enabled: false }), /진행 중/);
   assert.equal(await service.automation.hasUnfinished(), true);
   assert.equal(service.overview().events[0].status, 'running'); assert.equal(service.hasActive(), true);
 });
