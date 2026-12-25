@@ -70,7 +70,7 @@ function Nodes({ token, overview, busy, run, invite, known, onInvite }: { token:
         ? hub.listening ? t('포트 {0}에서 연결을 기다립니다. 같은 네트워크나 Tailscale로 이 컴퓨터에 닿을 수 있어야 합니다.', { 0: hub.port }) : t('연결을 받을 수 없습니다: {0}', { 0: translateMessage(hub.error ?? '') })
         : t('켜면 이 컴퓨터가 연결용 포트({0})를 엽니다. 이 화면의 주소(localhost)는 계속 이 컴퓨터에서만 열립니다.', { 0: hub.port })}</p>
       {!hub.listening && <form className="remote-port" onSubmit={changePort}>
-        <label>{t('연결용 포트')}<input type="number" min={1024} max={65535} inputMode="numeric" value={port} placeholder={String(hub.port)} onChange={event => setPort(event.target.value)} /></label>
+        <label>{t('연결용 포트')}<input type="number" min={1024} max={65535} inputMode="numeric" disabled={busy} value={port} placeholder={String(hub.port)} onChange={event => setPort(event.target.value)} /></label>
         <button className="secondary-button" disabled={busy || !port}>{t('포트 변경')}</button>
         {overview.nodes.length > 0 && <small>{t('포트를 바꾸면 이미 연결한 컴퓨터는 새 명령으로 다시 연결해야 합니다.')}</small>}
       </form>}
@@ -143,7 +143,7 @@ function NodeRow({ token, node, version, busy, run }: { token: string; node: Nod
     <span className={`remote-dot ${node.status}`} aria-hidden="true" />
     <div className="slack-rule-text">
       {editing ? <form className="remote-rename" onSubmit={save} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setEditing(false); } }}>
-        <input autoFocus maxLength={80} value={label} placeholder={node.name} onChange={event => setLabel(event.target.value)} aria-label={t('표시 이름')} />
+        <input autoFocus maxLength={80} disabled={busy} value={label} placeholder={node.name} onChange={event => setLabel(event.target.value)} aria-label={t('표시 이름')} />
         <button className="secondary-button" disabled={busy}>{t('저장')}</button><button type="button" className="secondary-button" onClick={() => { setLabel(node.label ?? ''); setEditing(false); }}>{t('취소')}</button></form>
         : <strong>{name}</strong>}
       <small>{status}{node.version ? ` · v${node.version}` : ''}{worker ? ` · ${t('작업 실행기 v{0} (진행 중인 작업이 끝나면 바뀜)', { 0: worker })}` : ''}{terminalHost ? ` · ${t('터미널 호스트 v{0} (열린 터미널이 모두 닫히면 바뀜)', { 0: terminalHost })}` : ''} · {t('지문')} {node.fingerprint}{node.status !== 'connected' && node.lastSeenAt ? ` · ${t('마지막 연결')} ${relativeTime(node.lastSeenAt)}` : ''}{lowDisk ? ` · ${t('디스크 여유 {0}GB', { 0: lowDisk })}` : ''}</small>
@@ -164,7 +164,7 @@ function Controllers({ token, overview, busy, run }: { token: string; overview: 
   return <section className="remote-section">
     <p className="trigger-note">{t('여기 있는 컴퓨터는 이 컴퓨터의 세션, 파일, 터미널을 이 컴퓨터 사용자 권한으로 다룰 수 있습니다. 공유 제외 탭의 폴더는 보이지 않습니다.')}</p>
     <form className="remote-join" onSubmit={event => { event.preventDefault(); void run(() => sendChange('/api/link/join', token, { code })).then(ok => { if (ok) setCode(''); }); }}>
-      <label>{t('연결 코드 붙여넣기')}<input value={code} placeholder="tower-link:…" onChange={event => setCode(event.target.value)} spellCheck={false} autoComplete="off" /></label>
+      <label>{t('연결 코드 붙여넣기')}<input value={code} disabled={busy} placeholder="tower-link:…" onChange={event => setCode(event.target.value)} spellCheck={false} autoComplete="off" /></label>
       <button className="primary-button" disabled={busy || !code.trim()}>{t('연결')}</button>
     </form>
     {overview.controllers.length ? <ol className="slack-rule-list">{overview.controllers.map(item => <li key={item.id} className="slack-rule-row remote-row">
@@ -223,7 +223,7 @@ function Exclusions({ token, overview, projects, busy, run }: { token: string; o
     {overview.exclusions.error && <div className="remote-command" role="alert"><p>{translateMessage(overview.exclusions.error)}</p>
       <button type="button" className="secondary-button" disabled={busy} onClick={() => { if (window.confirm(t('목록을 비우고 새로 시작할까요? 제외할 폴더를 다시 추가해야 합니다.'))) void run(() => sendChange('/api/remote/exclusions', token, { reset: true })); }}>{t('목록 초기화')}</button></div>}
     <form className="remote-join" onSubmit={event => { event.preventDefault(); void run(() => sendChange('/api/remote/exclusions', token, { add: path.trim() })).then(ok => { if (ok) setPath(''); }); }}>
-      <label>{t('제외할 폴더')}<input list="remote-exclusion-projects" value={path} placeholder="/Users/…" onChange={event => setPath(event.target.value)} spellCheck={false} autoComplete="off" /></label>
+      <label>{t('제외할 폴더')}<input list="remote-exclusion-projects" disabled={busy} value={path} placeholder="/Users/…" onChange={event => setPath(event.target.value)} spellCheck={false} autoComplete="off" /></label>
       <datalist id="remote-exclusion-projects">{projects.filter(([cwd]) => !folders.includes(cwd)).map(([cwd, name]) => <option key={cwd} value={cwd}>{name}</option>)}</datalist>
       <button className="primary-button" disabled={busy || !path.trim().startsWith('/')}>{t('제외')}</button>
     </form>

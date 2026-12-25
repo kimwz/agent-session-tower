@@ -38,11 +38,13 @@ export function BackupPanel({ token }: { token: string }) {
   const { t } = useI18n();
   const { active } = useContext(SettingsFrameContext);
   // While the worker's part waits, the report is looked at again until it is applied.
-  const { value: overview, error: unread, during, renew } = useRead<BackupOverview>('/api/backup', { on: active, every: value => value?.restore?.status === 'waiting-worker' || value?.restore?.status === 'waiting-secrets' ? 5000 : undefined });
+  const { value: overview, error: unread, loading, during, renew } = useRead<BackupOverview>('/api/backup', { on: active, every: value => value?.restore?.status === 'waiting-worker' || value?.restore?.status === 'waiting-secrets' ? 5000 : undefined });
   const { busy, error, notice, run } = useChange();
   /** The automatic backup as edited here, until it is saved or a restore brings another. */
   const [edited, setEdited] = useState<RemoteForm | null>(null);
   const form = edited ?? (overview && formOf(overview));
+  /** Saved whole, so only what was read last is changed and saved: a restore may have brought another meanwhile. */
+  const locked = Boolean(busy) || loading || Boolean(unread);
   const [exportPass, setExportPass] = useState(['', '']);
   const [file, setFile] = useState<File | null>(null);
   const [restorePass, setRestorePass] = useState('');
@@ -79,7 +81,7 @@ export function BackupPanel({ token }: { token: string }) {
   };
   const listRemote = () => run(async () => { setRemote((await sendChange<{ backups: RemoteBackup[] }>('/api/backup/remote', token)).backups); }, '', 'list');
   const date = (at?: string) => at ? new Date(at).toLocaleString(locale(), { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
-  const field = (key: keyof RemoteForm) => ({ value: String(form?.[key] ?? ''), disabled: Boolean(busy), onChange: (event: { target: { value: string } }) => { if (form) setEdited({ ...form, [key]: event.target.value }); } });
+  const field = (key: keyof RemoteForm) => ({ value: String(form?.[key] ?? ''), disabled: locked, onChange: (event: { target: { value: string } }) => { if (form) setEdited({ ...form, [key]: event.target.value }); } });
   const spin = (name: string) => busy === name ? <LoaderCircle className="spin" size={14} /> : null;
 
   return <SettingsPane title={t('백업')} scope="auth-panel backup-scope" description={t('이 컴퓨터의 Tower 설정을 암호화한 파일로 내보내고 복원')}>
@@ -114,7 +116,7 @@ export function BackupPanel({ token }: { token: string }) {
       {form && <section><h3>{t('자동 백업')}</h3>
         <p className="auth-hint">{t('Cloudflare R2 같은 S3 호환 저장소에 주기적으로 암호화한 백업을 올립니다. 이 컴퓨터가 올린 백업 중 오래된 것은 보관 개수만 남기고 지웁니다.')}</p>
         <form className="backup-form" onSubmit={saveRemote}>
-          <label className="settings-row"><span>{t('자동 백업')}</span><input type="checkbox" role="switch" className="settings-switch" checked={form.enabled} disabled={Boolean(busy)} onChange={event => setEdited({ ...form, enabled: event.target.checked })} /></label>
+          <label className="settings-row"><span>{t('자동 백업')}</span><input type="checkbox" role="switch" className="settings-switch" checked={form.enabled} disabled={locked} onChange={event => setEdited({ ...form, enabled: event.target.checked })} /></label>
           <label>{t('엔드포인트')}<input type="url" placeholder="https://<account>.r2.cloudflarestorage.com" spellCheck={false} {...field('endpoint')} /></label>
           <label>{t('버킷')}<input spellCheck={false} {...field('bucket')} /></label>
           <label>{t('경로 접두어')}<input spellCheck={false} {...field('prefix')} /></label>
@@ -126,7 +128,7 @@ export function BackupPanel({ token }: { token: string }) {
           <label>{t('보관 개수')}<input type="number" min={1} max={100} {...field('keep')} /></label>
           <small>{t('비밀 키와 암호는 이 컴퓨터의 상태 폴더에만 저장되고 화면에 다시 표시되지 않습니다.')}</small>
           <div className="backup-actions">
-            <button className="primary-button" type="submit" disabled={Boolean(busy)}>{spin('save')}{t('저장')}</button>
+            <button className="primary-button" type="submit" disabled={locked}>{spin('save')}{t('저장')}</button>
             <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet} onClick={() => void run(() => sendChange('/api/backup/test', token), t('저장소에 쓰고 지울 수 있습니다.'), 'test')}>{spin('test')}{t('연결 테스트')}</button>
             <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet || !overview.settings.passphraseSet}
               onClick={() => void run(() => during(() => sendChange('/api/backup/run', token)), t('백업을 올렸습니다.'), 'run')}>{spin('run') ?? <CloudUpload size={14} />}{t('지금 백업')}</button>

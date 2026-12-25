@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement as h, Fragment } from 'react';
 import { summarizeSlackStatus, type SlackPublicStatus, type SlackRule, type SlackWorkflow } from '../../../shared/slack.js';
-import { livePage, refused } from '../../helpers/live-page.js';
+import { later, livePage, refused } from '../../helpers/live-page.js';
 
 const page = await livePage();
 const [{ SlackPanel }, { SlackConversationBanner }, { SlackTonePanel }, { useSlackMonitor }, { setLanguage }] = await Promise.all([import('../../../client/src/slack/SlackPanel.js'), import('../../../client/src/slack/SlackReplyProposals.js'),
@@ -58,6 +58,37 @@ test('rules being edited are never overwritten; saving them asks again and a dis
   assert.match(page.text(), /지침을 저장했습니다/);
   assert.match(page.text(), /mine/);
   assert.doesNotMatch(page.text(), /저장하지 않은 변경 사항/);
+});
+
+test('rules that were saved stay on the page when what is read after them fails, and the next change adds to them', async t => {
+  let answer: unknown = slack(['bugs']);
+  const saved: [string, boolean][][] = [];
+  const { pass } = page.serve(t, ({ method, body }) => { if (method === 'POST') { saved.push(body.rules.map((item: SlackRule) => [item.name, item.enabled])); answer = refused('no worker'); return {}; } return answer; });
+  await page.render(panel()); await page.settle();
+  const save = async () => { await page.fire(form('slack-rules-form'), 'onSubmit', submit); await page.settle(); };
+  await page.fire(page.find('button').find(item => item['aria-expanded'] === false)!, 'onClick');
+  await page.fire(page.find('input').find(item => item.required && item.type === undefined)!, 'onChange', { target: { value: 'mine' } });
+  await save();
+  assert.match(page.text(), /no worker/);
+  assert.match(page.text(), /mine/);
+  assert.doesNotMatch(page.text(), /저장하지 않은 변경 사항/);
+  await page.fire(page.find('input').find(item => item['aria-label'] === '활성')!, 'onChange', { target: { checked: false } });
+  await save();
+  assert.deepEqual(saved, [[['mine', true]], [['mine', false]]]);
+  answer = slack(['mine', 'added elsewhere']);
+  await pass(5_000);
+  assert.match(page.text(), /added elsewhere/, 'what the server says follows');
+});
+
+test('while Slack is being connected its tokens are not typed over', async t => {
+  const slow = later();
+  page.serve(t, ({ method }) => method === 'POST' ? slow.answer : slack([], { connected: false }));
+  await page.render(panel()); await page.settle();
+  assert.equal(page.usable('input').length, 2);
+  await page.fire(page.find('form')[0]!, 'onSubmit', submit);
+  assert.equal(page.usable('input').length, 0);
+  slow.give(refused('Slack said no')); await page.settle();
+  assert.equal(page.usable('input').length, 2);
 });
 
 test('a Slack change that failed says why and keeps what was typed', async t => {

@@ -181,7 +181,7 @@ function TriggerRow({ trigger, summary, busy, remote, onToggle, onRun, onEdit, o
       <button type="button" className="icon-button" aria-label={polled ? t('지금 확인') : t('지금 실행')} disabled={busy || !trigger.enabled || (Boolean(remote) && trigger.handler.kind === 'coordinator')} onClick={onRun}
         title={remote && trigger.handler.kind === 'coordinator' ? t('코디네이터 트리거는 {0}의 Tower에서 실행합니다.', { 0: remote }) : trigger.enabled ? polled ? t('지금 확인') : t('지금 실행') : t('켜야 실행할 수 있습니다.')}><Play size={15} /></button>
       <button type="button" className="icon-button" aria-label={t('편집')} title={t('편집')} onClick={onEdit}><Pencil size={15} /></button>
-      {confirm ? <button type="button" className="slack-danger" onClick={() => { setConfirm(false); onDelete(); }} onBlur={() => setConfirm(false)}>{t('삭제 확인')}</button>
+      {confirm ? <button type="button" className="slack-danger" disabled={busy} onClick={() => { setConfirm(false); onDelete(); }} onBlur={() => setConfirm(false)}>{t('삭제 확인')}</button>
         : <button type="button" className="icon-button" aria-label={t('삭제')} title={t('삭제')} onClick={() => setConfirm(true)}><Trash2 size={15} /></button>}
     </div>
   </div></li>;
@@ -200,7 +200,7 @@ function TriggerHistory({ token, overview, coordinators = new Set(), onChanged }
     return { audit, events, deleted: triggers };
   } });
   const { audit, events, deleted } = value ?? { audit: [], events: overview.recent, deleted: [] };
-  const { error, run } = useChange();
+  const { busy: changing, error, run } = useChange(), busy = Boolean(changing);
   const act = (operation: string, input: unknown) => run(() => during(async () => { await towerOperation(token, operation, input, node); await onChanged(); }));
   const currentRevision = new Map(overview.triggers.map(item => [item.id, item.revision]));
   return <section className="trigger-history">
@@ -219,11 +219,11 @@ function TriggerHistory({ token, overview, coordinators = new Set(), onChanged }
         : entry.actor.kind === 'owner' ? entry.actor.controllerId ? t('원격 제어') : t('나') : t('시스템')}</small>
       {!SELF_EVIDENT.has(entry.action) && <small className="trigger-detail" title={entry.summary}>{entry.summary}</small>}</div>
       {entry.fromRevision && currentRevision.has(entry.triggerId) && !coordinators.has(entry.triggerId) && ['update', 'revert'].includes(entry.action) &&
-        <button type="button" className="secondary-button" onClick={() => void act('triggers.revert', { id: entry.triggerId, revision: entry.fromRevision, expectedRevision: currentRevision.get(entry.triggerId) })}><RotateCcw size={13} />{t('이 변경 전으로 되돌리기')}</button>}
+        <button type="button" className="secondary-button" disabled={busy} onClick={() => void act('triggers.revert', { id: entry.triggerId, revision: entry.fromRevision, expectedRevision: currentRevision.get(entry.triggerId) })}><RotateCcw size={13} />{t('이 변경 전으로 되돌리기')}</button>}
     </li>)}</ol> : <p className="trigger-note">{t('아직 변경 기록이 없습니다.')}</p>}
     {deleted.length > 0 && <><h3>{t('삭제한 트리거')}</h3><ol className="trigger-log">{deleted.map(trigger => { const Icon = KIND_ICONS[trigger.source.kind]; return <li key={`${trigger.id}:${trigger.revision}`}>
       <Icon size={14} /><div><p><strong>{trigger.name}</strong><span>{kindLabel(trigger.source.kind, t)}</span></p><small>{relativeTime(trigger.updatedAt)}</small></div>
-      {!(node && trigger.handler.kind === 'coordinator') && <button type="button" className="secondary-button" onClick={() => void act('triggers.restore', { id: trigger.id })}><RotateCcw size={13} />{t('복원 (꺼진 상태)')}</button>}
+      {!(node && trigger.handler.kind === 'coordinator') && <button type="button" className="secondary-button" disabled={busy} onClick={() => void act('triggers.restore', { id: trigger.id })}><RotateCcw size={13} />{t('복원 (꺼진 상태)')}</button>}
     </li>; })}</ol></>}
   </section>;
 }

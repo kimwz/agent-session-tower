@@ -44,12 +44,13 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
   function edit(next: SlackRule[]) { setEdited(next); say({ error }); }
   function add(rule: Omit<SlackRule, 'id'>) { const id = crypto.randomUUID(); edit([...rules, { id, ...rule }]); setExpanded(id); }
   function discard() { setEdited(undefined); say({}); }
-  const mutate = async (action: string, body: unknown, done = '') => Boolean(await run(() => during(async () => { await slackPost(action, token, body); slackChanged(); }), done));
+  /** `answer` is what is known to be saved, shown should reading it again fail. */
+  const mutate = async (action: string, body: unknown, done = '', answer?: () => SlackStatusSummary | undefined) => Boolean(await run(() => during(async () => { await slackPost(action, token, body); slackChanged(); }, answer), done));
   function save() {
     // Collapsed editors are not rendered, so browser validation cannot reach them; open the first incomplete one.
     const missing = rules.find(incomplete);
     if (missing) { setExpanded(missing.id); say({ error: t('필수 항목을 입력하세요.') }); return; }
-    void mutate('rules', { rules }, t('지침을 저장했습니다.')).then(ok => { if (ok) setEdited(undefined); });
+    void mutate('rules', { rules }, t('지침을 저장했습니다.'), () => overview && { ...overview, rules }).then(ok => { if (ok) setEdited(undefined); });
   }
   const tabs: Array<[Tab, string, number?]> = [['rules', t('처리 지침'), rules.length], ['account', t('연결 및 감시')], ['activity', t('처리 기록'), overview?.events.length]];
   return createPortal(<dialog ref={dialog} className="slack-dialog" aria-labelledby="slack-title" onCancel={event => { event.preventDefault(); close(); }}><div className="slack-panel">
@@ -69,7 +70,7 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
         </div>
         <p>{t('상태')}: {overview.status}</p>{overview.error && <p role="alert" className="slack-error">{overview.error}</p>}
         <button className="secondary-button" disabled={busy} onClick={() => void mutate('disconnect', {})}>{t('연결 해제')}</button>
-      </> : <form className="slack-connect" onSubmit={event => { event.preventDefault(); void mutate('connect', { appToken, userToken }).then(ok => { if (ok) { setAppToken(''); setUserToken(''); } }); }}><p>{t('Slack 앱의 Socket Mode 토큰과 사용자 OAuth 토큰을 입력하세요.')}</p><SlackSetupGuide /><label>App token (xapp)<input type="password" required autoComplete="off" value={appToken} onChange={event => setAppToken(event.target.value)} /></label><label>User OAuth token (xoxp)<input type="password" required autoComplete="off" value={userToken} onChange={event => setUserToken(event.target.value)} /></label><button className="primary-button" disabled={busy}>{t('계정 연결')}</button></form>}</section>
+      </> : <form className="slack-connect" onSubmit={event => { event.preventDefault(); void mutate('connect', { appToken, userToken }).then(ok => { if (ok) { setAppToken(''); setUserToken(''); } }); }}><p>{t('Slack 앱의 Socket Mode 토큰과 사용자 OAuth 토큰을 입력하세요.')}</p><SlackSetupGuide /><label>App token (xapp)<input type="password" required autoComplete="off" disabled={busy} value={appToken} onChange={event => setAppToken(event.target.value)} /></label><label>User OAuth token (xoxp)<input type="password" required autoComplete="off" disabled={busy} value={userToken} onChange={event => setUserToken(event.target.value)} /></label><button className="primary-button" disabled={busy}>{t('계정 연결')}</button></form>}</section>
       : current === 'activity' ? <section><SlackActivity events={overview.events} /></section>
       : <form id="slack-rules-form" onSubmit={event => { event.preventDefault(); save(); }}><fieldset disabled={busy} className="slack-rules">
         <div className="slack-rules-intro"><p>{t('위에서부터 확인하여 처음 일치하는 활성 지침으로 작업합니다. 저장한 지침만 적용됩니다.')}</p><SlackRuleActions rules={rules} onAdd={add} /></div>

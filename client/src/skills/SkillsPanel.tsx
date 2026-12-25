@@ -37,9 +37,13 @@ export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, on
   const { t } = useI18n();
   const { active } = useContext(SettingsFrameContext);
   // Asked again when shown again: proposals arrive while the owner looks elsewhere. The 7-day analysis takes minutes; the panel follows it until it ends.
-  const { value: overview, error: unread, during } = useRead<SkillOverview>(`/api/skills${query(cwd)}`, { on: active, every: value => value?.advisor.backfill?.running ? 4000 : undefined });
+  const { value: read, error: unread, refresh, during } = useRead<SkillOverview>(`/api/skills${query(cwd)}`, { on: active, every: value => value?.advisor.backfill?.running ? 4000 : undefined });
   const { busy: changing, error, notice, run, say } = useChange(), busy = Boolean(changing);
   const [view, setView] = useState<View>('mine');
+  // Guidance and what a backup can hold are the same in every folder: what is typed or chosen there stays while another folder is read.
+  const last = useRef<SkillOverview>(undefined);
+  if (read) last.current = read;
+  const overview = read ?? (view === 'guidance' || view === 'backup' ? last.current : undefined);
   const [draft, setDraft] = useState<Draft | null>(null);
   async function act(action: () => Promise<SkillOverview>, done = '') {
     const made = await run(() => during(action, value => value), done);
@@ -114,7 +118,7 @@ export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, on
       {view === 'guidance' && <GuidanceEditor overview={overview} busy={busy} onSave={(owner, revision) => void mutate('guidance', { owner, revision }, t('지침을 저장했습니다. 새로 시작하는 대화부터 적용됩니다.'))} />}
       {view === 'backup' && <Backup overview={overview} token={token} projects={projects} busy={busy} onImport={body => mutate('import', body, t('백업을 가져왔습니다.'))} onError={error => say({ error })} />}
       {view === 'settings' && <AdvisorSettings overview={overview} busy={busy} onChange={body => void mutate('settings', body)}
-        onBackfill={() => void mutate('backfill', { days: 7 }, t('최근 7일 요청을 분석하기 시작했습니다. 몇 분 걸립니다.'))} onRefresh={() => void act(async () => api<SkillOverview>(`/api/skills${query(cwd)}`))} />}
+        onBackfill={() => void mutate('backfill', { days: 7 }, t('최근 7일 요청을 분석하기 시작했습니다. 몇 분 걸립니다.'))} onRefresh={() => void refresh()} />}
     </>}
   </SettingsPane>;
 }
@@ -382,9 +386,9 @@ function Backup({ overview, token, projects, busy, onImport, onError }: { overvi
           <option value="">{t('프로젝트 고르기')}</option>{[...new Set([...(item.cwd ? [item.cwd] : []), ...projects])].map(path => <option key={path} value={path}>{folderName(path)} · {path}</option>)}</select>}
       </li>; })}</ul>
       {plan.guidance && <details className="skills-guidance-preview"><summary>{t('백업에 든 지침 보기')}</summary><pre className="skill-preview">{bundle.guidance}</pre></details>}
-      {plan.guidance && <fieldset className="skill-scope"><legend>{t('백업에 든 지침')}</legend>
+      {plan.guidance && <fieldset className="skill-scope" disabled={busy || working}><legend>{t('백업에 든 지침')}</legend>
         {(['skip', 'append', 'replace'] as const).map(mode => <label key={mode}><input type="radio" name="guidance-mode" checked={guidanceMode === mode} onChange={() => setGuidanceMode(mode)} />{mode === 'skip' ? t('가져오지 않기') : mode === 'append' ? t('내 지침 뒤에 붙이기') : t('내 지침을 바꾸기')}</label>)}</fieldset>}
-      <label className="skill-pinned"><input type="checkbox" checked={pins} onChange={event => setPins(event.target.checked)} />{t('“항상 확인”도 그대로')}</label>
+      <label className="skill-pinned"><input type="checkbox" checked={pins} disabled={busy || working} onChange={event => setPins(event.target.checked)} />{t('“항상 확인”도 그대로')}</label>
       <div className="skills-toolbar"><span /><button className="primary-button" disabled={busy || working || !taking} onClick={async () => {
         const selected = Object.values(choices).filter(choice => choice.action !== 'skip');
         if (await onImport({ bundle, choices: selected, guidance: guidanceMode, pins })) { setPlan(null); setBundle(null); }

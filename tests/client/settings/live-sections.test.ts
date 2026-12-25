@@ -3,17 +3,18 @@ import test, { type TestContext } from 'node:test';
 import { createElement as h, type ReactElement } from 'react';
 import type { AuthOverview } from '../../../shared/auth.js';
 import { DEFAULT_BACKUP_SETTINGS, type BackupOverview, type RestoreReport } from '../../../shared/backup.js';
-import type { LinkOverview } from '../../../shared/link.js';
+import type { LinkOverview, NodeSummary } from '../../../shared/link.js';
 import type { PermissionOverview, PermissionRequest } from '../../../shared/permissions.js';
-import type { SkillOverview } from '../../../shared/skills.js';
+import type { RemoteMcpOverview } from '../../../shared/remote-mcp.js';
+import type { SkillImportPlan, SkillOverview } from '../../../shared/skills.js';
 import type { TriggerComputer } from '../../../client/src/triggers/TriggerPanel.js';
 import { english } from '../../../client/src/i18n/messages.js';
 import { later, livePage, refused, type Asked } from '../../helpers/live-page.js';
 
 const page = await livePage();
-const [{ SettingsFrameContext }, { PermissionsPanel }, { SkillsPanel }, { BackupPanel }, { RemotePanel, RemoteChanges }, { useSettingsAttention }, { useSkillSummary }, { setLanguage }, { AccountPanel }] = await Promise.all([
+const [{ SettingsFrameContext }, { PermissionsPanel }, { SkillsPanel }, { BackupPanel }, { RemotePanel, RemoteChanges }, { useSettingsAttention }, { useSkillSummary }, { setLanguage }, { AccountPanel }, { RemoteMcpPanel }] = await Promise.all([
   import('../../../client/src/settings/SettingsPane.js'), import('../../../client/src/permissions/PermissionsPanel.js'), import('../../../client/src/skills/SkillsPanel.js'), import('../../../client/src/backup/BackupPanel.js'),
-  import('../../../client/src/remote/RemotePanel.js'), import('../../../client/src/settings/use-settings-attention.js'), import('../../../client/src/skills/skills-open.js'), import('../../../client/src/i18n/i18n.js'), import('../../../client/src/auth/AccountPanel.js')]);
+  import('../../../client/src/remote/RemotePanel.js'), import('../../../client/src/settings/use-settings-attention.js'), import('../../../client/src/skills/skills-open.js'), import('../../../client/src/i18n/i18n.js'), import('../../../client/src/auth/AccountPanel.js'), import('../../../client/src/remote-mcp/RemoteMcpPanel.js')]);
 setLanguage('ko');
 test.afterEach(() => page.render(null));
 
@@ -73,7 +74,7 @@ test('permissions are followed every 4 seconds while a request is being reviewed
   assert.doesNotMatch(page.text(), /to deploy/, 'where the owner went stays, though a request waits');
 });
 
-test('a permission poll that fails says nothing; a first look that fails does, and is tried again', async t => {
+test('a look at the permissions that failed says so until one works, beside the rules read before', async t => {
   let fail = true;
   const { pass } = serve(t, () => fail ? refused('no worker') : { result: rules('make lint') });
   await section(permissions());
@@ -82,14 +83,30 @@ test('a permission poll that fails says nothing; a first look that fails does, a
   fail = false;
   await pass(15_000);
   assert.match(page.text(), /make lint/);
+  assert.doesNotMatch(page.text(), /no worker/);
   fail = true;
   await pass(15_000);
+  assert.match(page.text(), /no worker/);
   assert.match(page.text(), /make lint/);
+  fail = false;
+  await pass(15_000);
+  assert.doesNotMatch(page.text(), /no worker/);
+});
+
+for (const away of [false, true]) test(`a decision whose conversation could not be told ${away ? 'is not spoken of on another computer' : 'says so'}`, async t => {
+  const slow = later();
+  serve(t, ({ path }) => path.endsWith('permissions.decide') ? slow.answer : { result: path.includes(NODE) ? rules('npm publish') : { ...rules(), pending: 1, requests: [request()] } });
+  await section(permissions({ computers, pending: 1 })); await page.settle();
+  await page.press('허용'); await page.settle();
+  if (away) { await page.fire(page.find('select')[0]!, 'onChange', { target: { value: NODE } }); await page.settle(); }
+  slow.give({ result: { ...rules('make deploy'), resumed: { error: 'that chat is closed' } } }); await page.settle();
+  if (away) assert.doesNotMatch(page.text(), /that chat is closed/); else assert.match(page.text(), /대화에 알리지 못했습니다: that chat is closed/);
+  assert.doesNotMatch(page.text(), /규칙을 허용했습니다/);
 });
 
 test('each computer’s permissions are its own, and a change it only confirms is read again', async t => {
   const calls: string[] = [];
-  const { pass } = serve(t, ({ path, body }) => {
+  serve(t, ({ path }) => {
     calls.push(path.split('/').at(-1)!);
     if (path.endsWith('permissions.delete')) return { result: { ok: true } };
     return path.includes(NODE) ? { result: rules(calls.includes('permissions.delete') ? 'npm publish' : 'npm run ship') } : { result: rules('make lint') };
@@ -108,7 +125,6 @@ test('each computer’s permissions are its own, and a change it only confirms i
   assert.deepEqual(calls, ['permissions.delete', 'permissions.overview']);
   assert.match(page.text(), /npm publish/);
   assert.match(page.text(), /규칙을 삭제했습니다/);
-  await pass(1_000);
 });
 
 const skills = (patch: Partial<SkillOverview> = {}, ...names: string[]): SkillOverview => ({ skills: [], stored: names.map(name => ({ dir: `/s/${name}`, name, description: '', scope: 'global', providers: ['claude'], pinned: true, external: false, managed: true, revision: 'r', targets: { all: true, projects: [] } })),
@@ -132,6 +148,28 @@ test('skills are read when shown, and followed only while the 7-day analysis run
   await section(skillsPanel(), false);
   await section(skillsPanel());
   assert.equal(times('/api/skills'), 4, 'shown again it asks at once');
+});
+
+const view = async (label: string) => { await page.fire(page.find('button').find(item => item['aria-label'] === '더 보기')!, 'onClick'); await page.press(label); };
+test('guidance being written stays when the folder is let go, and so does what was chosen for a backup', async t => {
+  const slow = later();
+  let folder = true;
+  serve(t, () => folder ? skills({ guidance: { tower: '', owner: 'saved', revision: '1', installed: true } }, 'review', 'release') : slow.answer);
+  await section(skillsPanel('/w')); await page.settle();
+  await view('내 지침');
+  const writing = () => page.usable('textarea').map(item => item.value);
+  await page.fire(page.find('textarea')[0]!, 'onChange', { target: { value: 'typed' } });
+  folder = false;
+  await section(skillsPanel()); await page.settle();
+  assert.deepEqual(writing(), ['typed']);
+  slow.give(skills({ guidance: { tower: '', owner: 'saved', revision: '1', installed: true } }, 'review', 'release')); await page.settle();
+  assert.deepEqual(writing(), ['typed']);
+  await view('백업');
+  const chosen = () => page.find('input').filter(item => item.type === 'checkbox').map(item => item.checked);
+  await page.fire(page.find('input').find(item => item.type === 'checkbox')!, 'onChange', { target: { checked: false } });
+  assert.deepEqual(chosen(), [false, true, true]);
+  await section(skillsPanel('/w')); await page.settle();
+  assert.deepEqual(chosen(), [false, true, true]);
 });
 
 const report = (status: RestoreReport['status']): RestoreReport => ({ id: 'r', status, requestedAt: '2026-12-25T00:00:00Z', from: 'studio', createdAt: '2026-12-25T00:00:00Z', applied: [], worker: ['triggers'], errors: [] });
@@ -178,6 +216,74 @@ test('a saved backup setting and a restore fill the form again; a restore also l
   await page.settle();
   assert.ok(input('bucket-restored'));
   assert.doesNotMatch(page.text(), /stored-one/);
+});
+
+/** A restore that brings another automatic backup, answered while the owner looks at another section; `read` is what is read on coming back. */
+async function restoreMeanwhile(t: TestContext, read: () => unknown) {
+  const slow = later();
+  let restored = false;
+  const server = serve(t, ({ path }) => path === '/api/backup' ? restored ? read() : backup('bucket-before') : path === '/api/backup/restore/apply' ? slow.answer
+    : path === '/api/backup/restore/check' ? { id: 'p', from: 'studio', createdAt: '2026-12-25T00:00:00Z', towerVersion: '1.0.0', parts: ['backup'], skills: 0 } : path === '/api/backup/settings' ? backup('bucket-saved') : new Promise(() => {}));
+  const panel = h(BackupPanel, { token: 'token' });
+  await section(panel); await page.settle();
+  await page.fire(page.find('input').find(item => item.type === 'file')!, 'onChange', { target: { files: [{ text: async () => 'file' }] } });
+  await page.fire(page.find('input').find(item => item.autoComplete === 'off')!, 'onChange', { target: { value: 'passphrase' } });
+  await page.fire(page.find('form')[1]!, 'onSubmit', { preventDefault: nothing }); await page.settle();
+  await page.press('이 백업으로 복원');
+  await section(panel, false);
+  restored = true;
+  slow.give(report('applied')); await page.settle();
+  await section(panel); await page.settle();
+  return server;
+}
+/** The bucket of the automatic backup as shown, and whether it can be changed or saved. */
+const automatic = () => ({ bucket: page.find('input').filter(item => /^bucket/.test(item.value)).map(item => item.value), usable: page.usable('input').some(item => /^bucket/.test(item.value)), saves: page.usable('button').some(item => item.type === 'submit' && item.className === 'primary-button' && JSON.stringify(item.children).includes('저장')) });
+
+test('after a restore applied while another section was open, the automatic backup is not changed or saved until it is read again', async t => {
+  const slow = later();
+  const { asked } = await restoreMeanwhile(t, () => slow.answer);
+  assert.deepEqual(automatic(), { bucket: ['bucket-before'], usable: false, saves: false });
+  slow.give(backup('bucket-restored', report('applied'))); await page.settle();
+  assert.deepEqual(automatic(), { bucket: ['bucket-restored'], usable: true, saves: true });
+  await page.fire(page.find('form')[2]!, 'onSubmit', { preventDefault: nothing }); await page.settle();
+  assert.equal(asked.find(item => item.path === '/api/backup/settings')?.body.remote.bucket, 'bucket-restored');
+});
+
+test('nor while reading it again fails, which is tried again', async t => {
+  let answer: unknown = refused('no answer');
+  const { pass } = await restoreMeanwhile(t, () => answer);
+  assert.match(page.text(), /no answer/);
+  assert.deepEqual(automatic(), { bucket: ['bucket-before'], usable: false, saves: false });
+  answer = backup('bucket-restored', report('applied'));
+  await pass(15_000);
+  assert.deepEqual(automatic(), { bucket: ['bucket-restored'], usable: true, saves: true });
+});
+
+const joined = (patch: Partial<NodeSummary> = {}): NodeSummary => ({ id: NODE, name: 'office', fingerprint: 'aa', status: 'offline', features: [], pairedAt: '2026-12-25T00:00:00Z', ...patch });
+const submit = (index: number) => () => page.fire(page.find('form')[index]!, 'onSubmit', { preventDefault: nothing });
+const PLAN: SkillImportPlan = { items: [{ index: 0, name: 'review', scope: 'global', conflict: 'new', pinned: true, description: '' }], guidance: true, exportedAt: '', from: 'studio' };
+for (const { of, panel, at, answer, open, change } of [
+  { of: 'the account', panel: () => h(AccountPanel, { token: 'token', onChanged: async () => {} }), at: '/api/auth/overview', answer: { configured: true, username: 'owner', attempts: [], blockedIps: [], attemptLimit: 5, historyLimit: 1000 } satisfies AuthOverview, change: submit(0) },
+  { of: 'a remote MCP key', panel: () => h(RemoteMcpPanel, { token: 'token' }), at: '/api/remote-mcp', answer: { keys: [], endpoints: [], passwordRequired: true } satisfies RemoteMcpOverview, change: submit(0) },
+  { of: 'the port and a computer’s name', panel: () => h(RemotePanel, { token: 'token', projects: [] }), at: '/api/link', answer: { ...link, nodes: [joined()] }, open: () => page.press('이름 변경'), change: submit(0) },
+  { of: 'joining another Tower', panel: () => h(RemotePanel, { token: 'token', projects: [], initialTab: 'controllers' }), at: '/api/link', answer: link, change: submit(0) },
+  { of: 'the folders never shared', panel: () => h(RemotePanel, { token: 'token', projects: [], initialTab: 'exclusions' }), at: '/api/link', answer: link, change: submit(0) },
+  { of: 'importing skills', panel: () => skillsPanel(), at: '/api/skills', answer: skills({}, 'release'), change: () => page.press('가져오기'), open: async () => {
+    await view('백업');
+    await page.fire(page.find('input').find(item => item.type === 'file')!, 'onChange', { target: { value: '', files: [{ text: async () => '{}' }] } }); await page.settle();
+  } },
+] as { of: string; panel: () => ReactElement; at: string; answer: unknown; open?: () => Promise<unknown>; change: () => Promise<unknown> }[]) test(`nothing is typed or chosen for ${of} while a change is made, and it can be again after it`, async t => {
+  const slow = later();
+  page.serve(t, ({ method, path }) => path === '/api/skills/import-plan' ? PLAN : method === 'POST' ? slow.answer : path === at ? answer : link);
+  await section(panel()); await page.settle();
+  await open?.();
+  const fields = () => ['input', 'select', 'textarea'].flatMap(name => page.usable(name)).length;
+  const before = fields();
+  assert.ok(before);
+  await change(); await page.settle();
+  assert.equal(fields(), 0);
+  slow.give(refused('no')); await page.settle();
+  assert.equal(fields(), before);
 });
 
 test('the remote computers are followed every 2 seconds while their section is shown, and a failed look says so until one works', async t => {

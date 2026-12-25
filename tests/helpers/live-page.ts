@@ -31,7 +31,6 @@ export async function livePage() {
     settle,
     hide: () => see(true),
     show: () => see(false),
-    focus: () => settle(() => { dispatchEvent(new Event('focus')); }),
     /** Starts a clock and a server that answers with `reply`: a value, `refused`, or a promise the test settles. */
     serve(t: TestContext, reply: (asked: Asked) => unknown) {
       t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });

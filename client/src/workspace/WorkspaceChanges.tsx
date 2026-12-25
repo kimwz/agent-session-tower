@@ -134,8 +134,9 @@ export function WorkspaceChanges({ cwd, session, request, onOpenFile }: { cwd: s
   const { value, error, loading, renew } = useRead<Changes>(workspacePath(cwd, '/api/workspace/changes'), { when: request });
   const changes = error ? undefined : value;
   const base = changes?.base?.commit ?? EMPTY_BASE;
-  // A conversation of another computer edited nothing here, and marks that cannot be read are only missing.
-  const { value: edits, renew: renewEdits } = useRead<ConversationEdits>(session && nodeOf(session) === nodeOf(cwd) ? workspacePath(cwd, '/api/workspace/changes/edited', { session: localPart(session) }) : undefined, { when: request });
+  // A conversation of another computer edited nothing here. Marks that cannot be read are only missing: the ones before may not be true of this list.
+  const { value: read, error: unread, renew: renewEdits } = useRead<ConversationEdits>(session && nodeOf(session) === nodeOf(cwd) ? workspacePath(cwd, '/api/workspace/changes/edited', { session: localPart(session) }) : undefined, { when: request });
+  const edits = unread ? undefined : read;
   const again = useCallback(() => { void renew(); void renewEdits(); }, [renew, renewEdits]);
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = (path: string) => setOpened(previous => { const next = new Set(previous); if (next.has(path)) next.delete(path); else next.add(path); return next; });

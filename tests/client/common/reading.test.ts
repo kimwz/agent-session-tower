@@ -130,6 +130,38 @@ test('when to read next can depend on the answer and on failures, or be never', 
   assert.deepEqual(f.clock.waits(), []);
 });
 
+test('one read only when asked is tried again 15 seconds after it failed, while somebody sees the page, and then left alone', async () => {
+  for (const every of [undefined, () => undefined]) {
+    const f = fixture<string>({ every });
+    f.requests[0]!.reject(new Error('no worker')); await flush();
+    assert.deepEqual(f.clock.waits(), [15_000]);
+    f.clock.off = true; f.reading.look();
+    f.clock.advance(60_000);
+    assert.equal(f.requests.length, 1);
+    f.clock.off = false; f.reading.look();
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.reading.state.loading, false);
+    f.requests[1]!.reject(new Error('no worker')); await flush();
+    f.clock.advance(15_000);
+    f.requests[2]!.resolve('a'); await flush();
+    assert.deepEqual(f.shown, ['no worker', 'a']);
+    assert.deepEqual(f.clock.waits(), []);
+  }
+});
+
+test('what was asked for with nobody there to read for is read once somebody is', async () => {
+  const f = fixture<string>({ every: undefined });
+  f.requests[0]!.resolve('a'); await flush();
+  const ends: Array<(value: string) => void> = [];
+  const send = () => f.reading.during(() => new Promise<string>(resolve => ends.push(resolve)), result => result);
+  const both = [send(), send()];
+  f.reader.on = false; f.reading.look();
+  ends[0]!('first'); ends[1]!('second'); await Promise.all(both);
+  assert.equal(f.requests.length, 1);
+  f.reader.on = true; f.reading.look();
+  assert.equal(f.requests.length, 2, 'neither answer has both changes');
+});
+
 test('an unchanged answer and an unchanged failure draw nothing; only a look somebody asked for says it is loading', async () => {
   const f = fixture<string>();
   let draws = 0;

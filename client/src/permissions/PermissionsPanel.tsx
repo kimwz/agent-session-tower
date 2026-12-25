@@ -51,7 +51,7 @@ export function PermissionsPanel({ token, cwd: place, projects: ownProjects, com
   const host = followed.host;
   const [tab, setTab] = useState<Tab>('rules');
   const [draft, setDraft] = useState<Draft | null>(null);
-  const { busy: changing, error, notice, run, say } = useChange(node), busy = Boolean(changing);
+  const { busy: changing, error, notice, run } = useChange(node), busy = Boolean(changing);
   const [resume, setResume] = useState(true);
   const shown = (all: PermissionOverview): PermissionOverview => cwd ? { ...all, rules: all.rules.filter(rule => rule.scope === 'global' || rule.cwd === cwd), requests: all.requests.filter(request => request.cwd === cwd),
     targets: all.targets.filter(target => target.scope === 'global' || target.cwd === cwd), pending: all.requests.filter(request => request.cwd === cwd && waiting(request)).length } : all;
@@ -72,12 +72,10 @@ export function PermissionsPanel({ token, cwd: place, projects: ownProjects, com
   async function act(name: string, input: unknown, done = '') {
     // A change another computer had already made answers only that it was done: it is read again.
     const made = await run(() => during(() => permissionOperation<PermissionOverview>(token, name, input, target), next => Array.isArray(next?.rules) ? shown(next) : undefined),
-      ({ resumed, replaced }) => done && `${resumed ? `${done} ${t("요청한 대화에 알렸습니다.")}` : done}${replaced?.length ? ` ${t('겹치던 자동 허용 규칙 {0}을(를) 지웠습니다.', { 0: replaced.join(', ') })}` : ''}`);
-    if (!made) return false;
-    onChanged();
-    const { resumed } = made.value;
-    if (resumed && 'error' in resumed) say({ error: t('결정은 저장했지만 대화에 알리지 못했습니다: {0}', { 0: translateMessage(resumed.error) }) });
-    return true;
+      ({ resumed, replaced }) => resumed && 'error' in resumed ? { error: t('결정은 저장했지만 대화에 알리지 못했습니다: {0}', { 0: translateMessage(resumed.error) }) }
+        : done && `${resumed ? `${done} ${t("요청한 대화에 알렸습니다.")}` : done}${replaced?.length ? ` ${t('겹치던 자동 허용 규칙 {0}을(를) 지웠습니다.', { 0: replaced.join(', ') })}` : ''}`);
+    if (made) onChanged();
+    return Boolean(made);
   }
   const pending = overview?.requests.filter(request => request.status === 'pending') ?? [];
   const decided = overview?.requests.filter(request => request.status !== 'pending') ?? [];
@@ -106,8 +104,7 @@ export function PermissionsPanel({ token, cwd: place, projects: ownProjects, com
     {!target && <FollowedHostNote host={host} />}
     <p className="auth-hint">{cwd ? t('이 프로젝트에서 Claude Code와 Codex가 묻지 않고 할 수 있는 일입니다. 이 프로젝트의 규칙과 모든 프로젝트에 쓰이는 규칙이 함께 보입니다.')
       : t('Claude Code와 Codex가 묻거나 막지 않고 할 수 있는 일을 한곳에서 관리합니다. 에이전트가 막힌 작업에 필요한 권한을 요청하면 여기서 허용합니다.')}</p>
-    {/* A look in between that fails says nothing: the next one, or the owner's next step, does. */}
-    {(error || (!overview && unread)) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
+    {(error || unread) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
     {notice && <p className="notification-notice" role="status">{notice}</p>}
     {overview?.lost && <div className="permission-warning" role="alert"><TriangleAlert size={15} /><div><p>{t('이전 권한 기록을 읽지 못해 {0}에 옮겨 두었습니다. Tower가 전에 쓴 Codex tower.rules 파일이 남아 있을 수 있으니 ~/.codex/rules와 프로젝트의 .codex/rules를 확인하세요.', { 0: overview.lost })}</p>
       <button type="button" className="secondary-button" disabled={busy} onClick={() => void act('acknowledge', {})}>{t('확인했습니다')}</button></div></div>}

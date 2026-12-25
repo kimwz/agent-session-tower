@@ -10,7 +10,7 @@ export interface Reader<T> {
   read?(signal: AbortSignal): Promise<T>;
   /** Off, what was read stays and nothing more is asked; on again, it is read at once. */
   on?: boolean;
-  /** How long after an answer, or that many failures in a row, to read again. Undefined: only when asked. */
+  /** How long after an answer, or that many failures in a row, to read again. Undefined: when asked, or a while after a failure. */
   every?: number | ((value: T | undefined, failures: number) => number | undefined);
   /** How long to wait for an answer. */
   deadline?: number;
@@ -20,10 +20,12 @@ export interface Page { hidden(): boolean; now(): number; setTimeout(run: () => 
 
 /** Longer than the 60 s after which the link gives up on a joined computer, so its own answer is the one shown. */
 const DEADLINE_MS = 65_000;
+/** Tower restarting, a computer away for a moment: what could not be read then is read without the owner asking. */
+const RETRY_MS = 15_000;
 
 /**
  * The latest content of one thing on the server, asked for once however many parts of the page show it. One look at a
- * time, and after the first none while nobody sees the page. What a look given up, or asked for before a change made
+ * time, and none by the clock while nobody sees the page. What a look given up, or asked for before a change made
  * here, answers never shows.
  */
 export class Reading<T> {
@@ -53,6 +55,7 @@ export class Reading<T> {
     if (this.active || this.changes) return;
     if (this.endedAt === undefined) { void this.start(); return; }
     const waits = readers.map(({ every }) => typeof every === 'function' ? every(this.state.value, this.failures) : every).filter(wait => wait !== undefined);
+    if (!waits.length && this.failures) waits.push(RETRY_MS);
     if (!waits.length || this.page.hidden()) return;
     const left = this.endedAt + Math.min(...waits) - this.page.now();
     if (left <= 0) void this.start(true); else this.timer = this.page.setTimeout(() => this.look(), left);
@@ -89,7 +92,7 @@ export class Reading<T> {
     this.asked = false;
     this.page.clearTimeout(this.timer);
     const reader = this.readers()[0];
-    if (!reader) return Promise.resolve();
+    if (!reader) { this.endedAt = undefined; return Promise.resolve(); }
     const controller = new AbortController();
     const mine: NonNullable<typeof this.active> = { controller, done: Promise.resolve() };
     this.active = mine;

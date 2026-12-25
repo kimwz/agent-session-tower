@@ -175,7 +175,7 @@ function AgentDetail({ agent, listener, busy, token, onBack, onEdit, onMutate }:
     <form className="trigger-section" onSubmit={event => { event.preventDefault(); void onMutate('password', { id: agent.id, password }).then(ok => { if (ok) setPassword(''); }); }}>
       <h4><KeyRound size={14} />{agent.passwordSet ? t('비밀번호가 설정되어 있습니다') : t('비밀번호 없음')}</h4>
       <div className="public-agent-actions">
-        <input type="password" autoComplete="new-password" aria-label={t('새 비밀번호')} placeholder={t('새 비밀번호 (8자 이상)')} minLength={8} maxLength={256} value={password} onChange={event => setPassword(event.target.value)} />
+        <input type="password" autoComplete="new-password" aria-label={t('새 비밀번호')} placeholder={t('새 비밀번호 (8자 이상)')} minLength={8} maxLength={256} disabled={busy} value={password} onChange={event => setPassword(event.target.value)} />
         <button type="submit" className="secondary-button" disabled={busy || password.length < 8}>{agent.passwordSet ? t('바꾸기') : t('설정')}</button>
         {agent.passwordSet && <button type="button" className="secondary-button" disabled={busy} onClick={() => void onMutate('password', { id: agent.id, password: null })}>{t('비밀번호 없애기')}</button>}
       </div>

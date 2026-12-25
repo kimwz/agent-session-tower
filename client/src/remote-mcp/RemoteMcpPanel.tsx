@@ -79,12 +79,12 @@ export function RemoteMcpPanel({ token }: { token: string }) {
       </section>
       <section><h3>{t('새 키 만들기')}</h3>
         <form className="remote-mcp-form" onSubmit={event => void create(event)}>
-          <label>{t('이름')}<input value={name} maxLength={60} required placeholder={t('예: 노트북 Claude Code')} onChange={event => setName(event.target.value)} /></label>
-          <fieldset><legend>{t('권한')}</legend>
+          <label>{t('이름')}<input value={name} maxLength={60} required disabled={busy} placeholder={t('예: 노트북 Claude Code')} onChange={event => setName(event.target.value)} /></label>
+          <fieldset disabled={busy}><legend>{t('권한')}</legend>
             <label><input type="radio" name="remote-mcp-scope" checked={scope === 'read'} onChange={() => setScope('read')} />{t('읽기 전용')}<small>{t('조회만 합니다. 바꾸는 요청은 거절합니다.')}</small></label>
             <label><input type="radio" name="remote-mcp-scope" checked={scope === 'write'} onChange={() => setScope('write')} />{t('읽기·쓰기')}<small>{t('세션 시작, 메시지, 트리거, 터미널 입력처럼 바꾸는 요청도 합니다.')}</small></label>
           </fieldset>
-          {overview.passwordRequired && <label>{t('Tower 비밀번호')}<input type="password" autoComplete="current-password" value={password} required onChange={event => setPassword(event.target.value)} /></label>}
+          {overview.passwordRequired && <label>{t('Tower 비밀번호')}<input type="password" autoComplete="current-password" value={password} required disabled={busy} onChange={event => setPassword(event.target.value)} /></label>}
           <button type="submit" className="secondary-button" disabled={busy || !name.trim() || (overview.passwordRequired && !password)}>{busy ? <LoaderCircle className="spin" size={14} /> : <KeyRound size={14} />}{t('키 만들기')}</button>
         </form>
       </section>

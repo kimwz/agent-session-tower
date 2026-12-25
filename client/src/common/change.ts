@@ -32,8 +32,11 @@ export function useChange(shown?: unknown) {
   const running = useRef(false), place = useRef(shown);
   place.current = shown;
   const say = useCallback((words: Partial<typeof quiet>) => setSaid({ ...quiet, ...words, of: place.current }), []);
-  /** Answers what the change did, or nothing when it failed or another one is under way. `name` is what `busy` says meanwhile. */
-  const run = useCallback(async <R,>(work: () => Promise<R>, done: string | ((value: R) => string) = '', name = 'change'): Promise<{ value: R } | undefined> => {
+  /**
+   * Answers what the change did, or nothing when it failed. `done` is what to say of it. While one runs another does
+   * nothing, so what asks for one, and what is cleared after it, is disabled while `busy`, which says `name`.
+   */
+  const run = useCallback(async <R,>(work: () => Promise<R>, done: string | ((value: R) => string | Partial<typeof quiet>) = '', name = 'change'): Promise<{ value: R } | undefined> => {
     if (running.current) return undefined;
     running.current = true;
     const from = place.current;
@@ -41,7 +44,8 @@ export function useChange(shown?: unknown) {
     setBusy(name); say({});
     try {
       const value = await work();
-      end({ notice: typeof done === 'function' ? done(value) : done });
+      const words = typeof done === 'function' ? done(value) : done;
+      end(typeof words === 'string' ? { notice: words } : words);
       return { value };
     } catch (error) { end({ error: error instanceof Error ? error.message : String(error) }); return undefined; }
     finally { running.current = false; setBusy(''); }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement as h, type ReactElement } from 'react';
 import type { PublicAgentOverview } from '../../../shared/public-agents.js';
-import type { Trigger, TriggerEvent, TriggerOverview, TriggerSummary } from '../../../shared/triggers.js';
+import type { Trigger, TriggerAuditEntry, TriggerEvent, TriggerOverview, TriggerSecret, TriggerSummary } from '../../../shared/triggers.js';
 import type { SessionDetail } from '../../../shared/types.js';
 import type { TriggerComputer } from '../../../client/src/triggers/TriggerPanel.js';
 import { later, livePage, refused } from '../../helpers/live-page.js';
@@ -76,6 +76,73 @@ test('what a change on one computer said is not shown under another', async t =>
   outcome.give(refused('that computer said no')); await page.settle();
   assert.doesNotMatch(page.text(), /that computer said no/);
   assert.match(page.text(), /local-job/);
+});
+
+const audited = (id: string): TriggerAuditEntry => ({ id: `audit-${id}`, at: '2026-12-25T00:00:00Z', actor: { kind: 'owner', via: 'ui' }, action: 'update', triggerId: id, triggerName: id, fromRevision: 1, toRevision: 2, summary: `changed ${id}` });
+const secret = (name: string): TriggerSecret => ({ id: name, name, origin: 'https://api.example.com', triggerIds: [], createdAt: '' });
+const labelled = (label: string) => page.usable('button').filter(item => item['aria-label'] === label);
+const deleted = (...triggers: Trigger[]) => ({ result: { triggers } });
+
+test('while a trigger is restored no other change can be asked for, and afterwards the next one is made', async t => {
+  const slow = later();
+  let gone = [trigger('first', { enabled: false }), trigger('second', { enabled: false })];
+  const { asked } = page.serve(t, ({ path, body }) => path === LIST ? listed(trigger('nightly')) : path.endsWith('triggers.audit') ? { result: { audit: [audited('nightly')] } } : path.endsWith('triggers.events') ? { result: { events: [] } }
+    : path.endsWith('triggers.deleted') ? deleted(...gone) : body.id === 'first' ? slow.answer : {});
+  const restored = () => asked.filter(item => item.path.endsWith('triggers.restore')).map(item => item.body.id);
+  await triggers([trigger('nightly')]); await page.settle();
+  await page.press('기록'); await page.settle();
+  const changes = () => page.usable('button').filter(item => item.className === 'secondary-button').length;
+  assert.equal(changes(), 3, 'one to revert and two to restore');
+  await page.press('복원 (꺼진 상태)'); await page.settle();
+  assert.equal(changes(), 0);
+  gone = [trigger('second', { enabled: false })];
+  slow.give({}); await page.settle();
+  assert.equal(changes(), 2);
+  await page.press('복원 (꺼진 상태)'); await page.settle();
+  assert.deepEqual(restored(), ['first', 'second']);
+});
+
+test('while a secret is saved nothing is typed or deleted beside it, so nothing typed is lost', async t => {
+  const slow = later();
+  page.serve(t, ({ path }) => path === LIST ? listed(trigger('nightly')) : path.endsWith('secrets.list') ? { result: { secrets: [secret('kept')] } } : path.endsWith('secrets.create') ? slow.answer : refused('not here', 404));
+  await triggers([trigger('nightly')]); await page.settle();
+  await page.press('연결'); await page.settle();
+  await page.press('삭제');
+  const fields = () => page.usable('input').length, confirms = () => page.usable('button').filter(item => item.className === 'slack-danger').length;
+  assert.deepEqual([fields(), confirms()], [3, 1]);
+  await page.fire(page.find('form').find(item => item.className === 'trigger-secret-form')!, 'onSubmit', { preventDefault: nothing });
+  assert.deepEqual([fields(), confirms()], [0, 0]);
+  slow.give({}); await page.settle();
+  assert.deepEqual([fields(), confirms()], [3, 1]);
+});
+
+test('a trigger is not deleted while another change is made', async t => {
+  page.serve(t, ({ path }) => path === LIST ? listed(trigger('nightly')) : new Promise(() => {}));
+  await triggers([trigger('nightly')]); await page.settle();
+  await page.fire(labelled('삭제')[0]!, 'onClick');
+  const confirms = () => page.usable('button').filter(item => item.className === 'slack-danger').length;
+  assert.equal(confirms(), 1);
+  await page.fire(labelled('지금 실행')[0]!, 'onClick'); await page.settle();
+  assert.equal(confirms(), 0);
+});
+
+for (const [of, tab, path, answer, shows] of [
+  ['the triggers', '트리거', LIST, listed(trigger('nightly')), /nightly/],
+  ['their history', '기록', '/api/v1/triggers.audit', { result: { audit: [audited('nightly')] } }, /changed nightly/],
+  ['the saved secrets', '연결', '/api/v1/secrets.list', { result: { secrets: [secret('kept')] } }, /kept/],
+] as const) test(`a look at ${of} that failed because Tower restarted is made again with the token of the new one`, async t => {
+  const { asked, pass } = page.serve(t, item => item.headers['X-Agent-Monitor-Token'] !== 'new' ? refused('Invalid request token.', 403) : item.path === path ? answer
+    : item.path === LIST ? listed() : item.path.endsWith('triggers.events') ? { result: { events: [] } } : item.path.endsWith('triggers.deleted') ? deleted() : new Promise(() => {}));
+  const show = (token: string) => page.render(h(SettingsFrameContext.Provider, { value: frames.true }, h(TriggerPanel, { token, overview: overview(trigger('nightly')), providers: [], projects: [], computers: [], onOpenSlack: nothing })));
+  await show('old'); await page.press(tab); await page.settle();
+  assert.match(page.text(), /Invalid request token/);
+  await show('new');
+  await pass(15_000);
+  assert.match(page.text(), shows);
+  assert.doesNotMatch(page.text(), /Invalid request token/);
+  const looks = asked.length;
+  await pass(60_000);
+  assert.equal(asked.length, looks, 'one that worked is not on a clock');
 });
 
 const agents = (...names: string[]) => ({ agents: names.map(name => ({ id: name, name, slug: name, cwd: '/w', description: '', scope: '', workInstructions: '', provider: 'claude', intakeProvider: 'claude', conversation: 'visitor', enabled: true, passwordSet: false, createdAt: '', updatedAt: '', conversations: [], requests: [] })), listener: { port: 0, publicUrl: '', listening: false } }) as unknown as PublicAgentOverview;
@@ -183,6 +250,18 @@ test('a trigger change on a joined computer that failed says why, whatever is re
   assert.match(page.text(), /no worker there/);
   await pass(10_000);
   assert.match(page.text(), /no worker there/);
+});
+
+test('while a public agent’s password is set none is typed over it', async t => {
+  const slow = later();
+  page.serve(t, ({ method }) => method === 'POST' ? slow.answer : agents('intake'));
+  await page.render(h(PublicAgentsPanel, { token: 'token', providers: [], projects: [], onClose: nothing })); await page.settle();
+  await page.fire(page.find('button').find(item => item.className === 'slack-rule-summary')!, 'onClick');
+  assert.equal(page.usable('input').length, 1);
+  await page.fire(page.find('form')[0]!, 'onSubmit', { preventDefault: nothing });
+  assert.equal(page.usable('input').length, 0);
+  slow.give(agents('intake')); await page.settle();
+  assert.equal(page.usable('input').length, 1);
 });
 
 test('a public agent change that failed says why, whatever is read after it', async t => {

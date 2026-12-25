@@ -21,7 +21,7 @@ afterEach(() => page.render(null));
 
 const commit = (letter: string) => letter.repeat(40);
 /** A Tower whose folder /repo has changed `files` since `base`, and which conversation edited what; returns what it is asked. */
-function tower(t: TestContext, answers: { base: string; files: string[]; edited?: Record<string, string[]>; change?: (base: string | null) => Partial<WorkspaceFileChange> | Response }) {
+function tower(t: TestContext, answers: { base: string; files: string[]; edited?: Record<string, string[] | Response>; change?: (base: string | null) => Partial<WorkspaceFileChange> | Response }) {
   const asked: string[] = [];
   t.mock.method(globalThis, 'fetch', async (address: string) => {
     const { pathname, searchParams: query } = new URL(address, 'http://tower.test');
@@ -31,7 +31,7 @@ function tower(t: TestContext, answers: { base: string; files: string[]; edited?
       asked.push('list');
       return Response.json({ repository: true, base: { kind: 'commit', commit: answers.base }, files: answers.files.map(path => ({ path, status: 'modified', added: 1, removed: 0 })) } satisfies WorkspaceChanges);
     }
-    if (pathname === '/api/workspace/changes/edited') return Response.json({ paths: answers.edited?.[query.get('session')!] ?? [], outside: 0 });
+    if (pathname === '/api/workspace/changes/edited') { const paths = answers.edited?.[query.get('session')!] ?? []; return paths instanceof Response ? paths : Response.json({ paths, outside: 1 }); }
     if (pathname === '/api/workspace/changes/file') {
       asked.push(`${query.get('path')} since ${query.get('base')?.[0]}`);
       const answer = answers.change!(query.get('base'));
@@ -73,6 +73,20 @@ test('“this chat” is the conversation open next to the changes, not the one 
   await show();
   assert.match(page.text(), /b\.ts/, 'the changes stay open without a conversation');
   assert.doesNotMatch(page.text(), /이 대화/);
+});
+
+test('what this chat edited that cannot be read again is not told of as before', async t => {
+  const answers = { base: commit('a'), files: ['a.ts', 'b.ts'], edited: { 'claude:a': ['a.ts'] as string[] | Response } };
+  tower(t, answers);
+  await show('claude:a');
+  await page.press('open from claude:a');
+  await says(/a\.ts이 대화/);
+  assert.match(page.text(), /이 폴더 밖/);
+  answers.edited['claude:a'] = Response.json({ error: 'no transcript' }, { status: 500 });
+  answers.files = ['a.ts', 'c.ts'];
+  await page.fire(page.find('button').filter(button => button['aria-label'] === '새로고침').at(-1)!, 'onClick');
+  await says(/c\.ts/);
+  await until(async () => { await page.render(shown); return !marked().length && !/이 폴더 밖/.test(page.text()); });
 });
 
 const openFirst = () => page.fire(page.find('button').find(button => button.className === 'workspace-change-row')!, 'onClick', { currentTarget: {} });
