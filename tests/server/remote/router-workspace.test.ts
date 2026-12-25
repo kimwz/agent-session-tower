@@ -50,7 +50,7 @@ async function fixture(t: TestContext, options: { oldHost?: boolean; onSnapshot?
   const ptys: Pty[] = [];
   const shells = new WorkspaceTerminals({ keepAliveOnDisconnect: true, spawnPty: () => { const pty = new Pty(); ptys.push(pty); return pty; } });
   const terminals = options.oldHost ? { ...shells, create: shells.create.bind(shells), attach: shells.attach.bind(shells), input: shells.input.bind(shells), resize: shells.resize.bind(shells), close: shells.close.bind(shells), dispose: shells.dispose.bind(shells), list: () => undefined } : shells;
-  const backend: Backend = { snapshot, subscribe: () => () => {}, detail: options.detail ?? (async id => options.messages && { session, messages: options.messages.filter(message => message.id.startsWith(id)), hasMore: false }), session: id => [session, ...options.sessions ?? []].find(item => item.id === id), coordinators: () => new Set(), cancel: async () => {},
+  const backend: Backend = { snapshot, subscribe: () => () => {}, detail: options.detail ?? (async id => options.messages && { session, messages: options.messages.filter(message => message.id.startsWith(id)), hasMore: false }), session: id => [session, ...options.sessions ?? []].find(item => item.id === id), coordinators: () => new Set(),
     enqueue: async () => { throw new Error('unused'); } };
   const store = options.attachments && { openVerified: options.attachments } as unknown as AttachmentStore;
   const router = createRemoteRouter({ backend, exclusions, terminals, ...(store ? { attachmentStores: { chat: store, auto: store } } : {}) });

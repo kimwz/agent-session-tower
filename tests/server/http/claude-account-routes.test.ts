@@ -21,7 +21,7 @@ test('only the owner’s own page lists, switches or adds Claude accounts; the m
   } as unknown as ClaudeAccountRoutes;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, claudeAccounts: routes, master: { callerSecret: 'fixture-master-secret', handle: async () => false },
     backend: { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: new Date().toISOString() }),
-      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, cancel: async () => {}, subscribe: () => () => {} } });
+      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -50,7 +50,7 @@ test('a joined computer’s accounts cross its link only from the owner’s page
   const nodes = { known: (id: string) => id === node, session: () => undefined, setView: async () => {}, on: () => {}, off: () => {} } as unknown as Parameters<typeof createMonitorServer>[0]['nodes'];
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, nodes, master: { callerSecret: 'fixture-master-secret', handle: async () => false },
     backend: { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: new Date().toISOString() }),
-      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, cancel: async () => {}, subscribe: () => () => {} } });
+      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;

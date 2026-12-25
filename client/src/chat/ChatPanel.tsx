@@ -13,6 +13,7 @@ import { SessionContextIcon } from '../sessions/SessionContextIcon';
 import { CompactButton, CompactionStatus, compactBlock, useSessionCompaction } from './SessionCompaction';
 import { ResumeCommandButton } from '../sessions/ResumeCommandButton';
 import { resumeCommand } from '../sessions/resume-command';
+import { sendAction } from '../common/change';
 import { absoluteTime, api, copyText, providerLabels, sessionState, statusLabels } from '../common/lib';
 import { appendNewerPage, mergeLatestPage, pageAround, prependOlderPage, type ChatHistory, type ChatPlace } from './chat-history';
 import { ChatTranscript } from './ChatTranscript';
@@ -25,7 +26,7 @@ import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutRe
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
-import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
+import { confirmSend, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, writeAgain, type ChatDraft } from './chat-drafts';
 import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
 import { withAsked } from './chat-questions';
@@ -285,7 +286,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const cancelRun = useCallback(async (id: string) => {
     if (!token || !attached) return;
     setCancelling(id); setSendError('');
-    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/cancel`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); onSnapshotRefresh(); }
+    try { await sendAction('runs.cancel', id, token); onSnapshotRefresh(); }
     catch (error) { setSendError(error instanceof Error ? error.message : t("작업을 중지하지 못했습니다.")); }
     finally { setCancelling(''); }
   }, [attached, onSnapshotRefresh, setSendError, token]);
@@ -294,7 +295,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     const requestedSession = sessionRef.current;
     setSteering(id); setSendError('');
     try {
-      await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/steer`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction('runs.steer', id, token);
       onSnapshotRefresh();
     } catch (error) {
       if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("요청을 끼워넣지 못했습니다."));
@@ -305,7 +306,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (!token || !reachable) return;
     const requestedSession = sessionRef.current;
     setResuming(id); setSendError('');
-    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/resume`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); }
+    try { await sendAction('runs.resume', id, token); }
     catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("작업을 이어가지 못했습니다.")); }
     finally { setResuming(''); onSnapshotRefresh(); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
@@ -314,15 +315,14 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     const requestedSession = sessionRef.current;
     setDismissing(id); setSendError('');
     try {
-      await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/dismiss`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction('runs.dismiss', id, token);
       onSnapshotRefresh();
     } catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("실패 내역을 지우지 못했습니다.")); }
     finally { setDismissing(''); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
   const retryPrompt = useCallback((run: Run) => {
     if (getComposerState(sessionId).stage) return;
-    const next = draftFromRun(run);
-    setComposerDraft(sessionId, next); setComposerError(sessionId, ''); composer.current?.focus();
+    writeAgain(sessionId, run); composer.current?.focus();
   }, [sessionId]);
 
   let composerHint: ReactNode = <><kbd>⌘</kbd><kbd>Enter</kbd><span>{t("전송")}</span></>;

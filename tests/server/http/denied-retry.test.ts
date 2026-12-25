@@ -20,8 +20,8 @@ async function fixture(t: TestContext) {
   const nodes = { known: (id: string) => id === NODE, session: () => session, setView: async () => {}, on: () => {}, off: () => {} } as unknown as Parameters<typeof createMonitorServer>[0]['nodes'];
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, nodes, master: { callerSecret: 'fixture-master-secret', handle: async () => false },
     backend: { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: run.createdAt }),
-      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, cancel: async () => {}, subscribe: () => () => {},
-      approveDenied: async (runId, denialId) => { approved.push([runId, denialId]); return run; } } });
+      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, subscribe: () => () => {},
+      actions: { 'runs.retryDenied': async ids => { approved.push(ids); return run; } } } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;

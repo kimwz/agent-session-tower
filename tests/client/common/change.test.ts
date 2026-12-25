@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { sendChange } from '../../../client/src/common/change.js';
+import { sendAction, sendChange } from '../../../client/src/common/change.js';
 
 const NODE = 'a'.repeat(32), ID = 'X-Tower-Request-Id';
 interface Failure { status: number; disposition?: string }
@@ -50,4 +50,19 @@ test('a changed body is a new request, and what is asked of two computers never 
   answers.push(uncertain, uncertain, uncertain);
   for (const [node, body] of [[NODE, { a: 1 }], [NODE, { a: 2 }], ['b'.repeat(32), { a: 2 }]] as const) await assert.rejects(sendChange('/api/x', 'token', body, { node, once: 'same' }));
   assert.equal(new Set(ids()).size, 3);
+});
+
+test('an action goes to the computer its conversation or run is on, by the path both computers match, and names a request there only when it starts work', async t => {
+  const { sent, ids } = server(t);
+  await sendAction('sessions.setTitle', 'codex:a/b', 'token', { title: 'x' });
+  await sendAction('runs.answerApproval', `@${NODE}/run-1`, 'token', { decision: 'allow' }, 'item/1');
+  await sendAction('sessions.compact', 'codex:a', 'token');
+  await sendAction('sessions.cancelCompaction', `@${NODE}/codex:a`, 'token');
+  for (let press = 0; press < 2; press++) await sendAction('sessions.compact', `@${NODE}/codex:a`, 'token');
+  assert.deepEqual(sent.map(item => [item.path, item.init.method, item.init.body]), [['/api/sessions/codex%3Aa%2Fb/title', 'POST', '{"title":"x"}'], [`/api/nodes/${NODE}/runs/run-1/approvals/item%2F1`, 'POST', '{"decision":"allow"}'],
+    ['/api/sessions/codex%3Aa/compaction', 'POST', '{}'], [`/api/nodes/${NODE}/sessions/codex%3Aa/compaction/cancel`, 'POST', '{}'], ...Array(2).fill([`/api/nodes/${NODE}/sessions/codex%3Aa/compaction`, 'POST', '{}'])]);
+  assert.ok(sent.every(item => (item.init.headers as Record<string, string>)['X-Agent-Monitor-Token'] === 'token'));
+  assert.deepEqual(ids().slice(0, 4), [undefined, undefined, undefined, undefined]);
+  const [first, second] = ids().slice(4);
+  assert.ok(first && second && first !== second, 'each press is a request of its own');
 });

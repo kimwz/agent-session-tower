@@ -5,7 +5,7 @@ import { dismissRestoredNotice, restoredNotice, type getComposerState } from './
 /** Above a composer whose words came back after a reload: what did not come back with them, and whether they may already have been sent. */
 export function RestoredDraft({ sessionId, state }: { sessionId: string; state: ReturnType<typeof getComposerState> }) {
   const { t } = useI18n();
-  const notice = restoredNotice(state);
+  const notice = restoredNotice(sessionId, state);
   if (!notice) return null;
   return <div className="restored-draft" role="status"><History size={15} aria-hidden="true" />
     <div>

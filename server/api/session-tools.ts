@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { OPERATIONS } from '../../shared/api/operations.js';
 import { callWorkerTools, serveToolBridge } from '../mcp/stdio.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 
@@ -9,7 +10,7 @@ import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
  * agent's shell could not, so no turn goes without them; only the tool-less routing and public intake calls have none.
  */
 export const SESSION_TOOLS_SERVER = 'tower_sessions';
-export const SESSION_TOOL_OPERATIONS: ReadonlySet<string> = new Set(['sessions.list', 'sessions.read', 'sessions.search', 'models.get']);
+export const SESSION_TOOL_OPERATIONS: ReadonlySet<string> = new Set(Object.entries(OPERATIONS).flatMap(([name, operation]) => 'everyTurn' in operation ? [name] : []));
 const KEY_FILE = 'session-tools-key.json';
 
 /** The worker's standing credential for these tools; it opens nothing else. Made once, kept owner-only. */

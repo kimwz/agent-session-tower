@@ -40,6 +40,8 @@ import { SessionTitleStore } from '../stores/session-titles.js';
 import { WorktreeJanitor } from '../worktrees/janitor.js';
 import { openCodexBridgeRun } from './codex-bridge.js';
 import { RunManager, type RunAdmission } from './manager.js';
+import { OwnRequests } from './own-requests.js';
+import { shown } from './run-records.js';
 import { inMasterFolder, withoutMasterFolder } from './subscription.js';
 import { parseRunOrigin, parseRunSenderMaster, PUBLIC_TRIGGER_PREFIX } from './origin.js';
 import { autoUpdateEnabled, ToolUpdates } from '../updates/tools.js';
@@ -263,6 +265,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     if (!options.ledger || !admitted.requestId) throw new TowerError('invalid', '원격 요청에는 요청 ID가 필요합니다.');
     return options.ledger.once(controllerId, operation, admitted.requestId, content, execute, record, replay);
   };
+  const ownRequests = new OwnRequests(id => options.runs.requested(id));
   const findRun = (id: string) => options.runs.list().find(run => run.id === id);
   /** The run a calling-turn credential serves now: the one its Claude process serves (see RunManager.servingRun). */
   const callerRun = (id: string) => options.runs.servingRun(id);
@@ -404,7 +407,12 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       }
       case 'create': {
         const admitted = admit(args[1]);
-        return remote(admitted, 'create', args[0], undefined, async () => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), admitted),
+        const create = async (once: RunAdmission) => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), once);
+        if (!admitted.origin?.controllerId) return ownRequests.once(admitted, ['create', args[0]], create, run => {
+          const session = options.runs.getSession(run.sessionId);
+          return session && { session, run: shown(run) };
+        });
+        return remote(admitted, 'create', args[0], undefined, () => create(admitted),
           value => ({ kind: 'session', sessionId: value.session.id, runId: value.run.id }),
           result => {
             if (result.kind !== 'session') return undefined;
@@ -420,15 +428,16 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         }
         // Only the owner's own message may carry Slack send approval; the origin decides, never a correlation ID.
         const owner = admitted.origin?.kind === 'owner' && !admitted.delegation;
-        const enqueueOwner = async () => {
+        const enqueueOwner = async (once: RunAdmission) => {
         const slackTurn = options.slack && owner ? await options.slack.ownerChat(args[0] as string, args[1] as string) : { prompt: args[1] as string };
         // The same holds in a GitHub coordinator conversation: only the owner's message can approve a comment.
         const turn = options.github && owner ? await options.github.ownerChat(args[0] as string, slackTurn.prompt) : slackTurn;
         // The receipts Tower adds reach the agent as instructions the conversation does not show, and never without them.
         const instructions = [slackTurn.instructions, turn === slackTurn ? undefined : turn.instructions].filter(Boolean).join('\n\n');
-        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...admitted, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...once, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
         };
-        return options.slack && owner ? options.slack.withOwnerTurnAdmission(enqueueOwner) : enqueueOwner();
+        // Asked before the approval is read: once its run is saved, a message sent again approves nothing a second time.
+        return ownRequests.once(admitted, ['enqueue', args[0], args[1], args[2]], once => options.slack && owner ? options.slack.withOwnerTurnAdmission(() => enqueueOwner(once)) : enqueueOwner(once), shown);
       }
       case 'steer': {
         const target = (args[1] as { targetRunId?: unknown } | undefined)?.targetRunId;

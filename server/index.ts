@@ -73,6 +73,7 @@ import { overlapsRepository } from '../shared/repositories.js';
 import { RemoteExclusionStore } from './remote/exclusions.js';
 import { createRemoteRouter } from './remote/router.js';
 import type { RequestContext } from './http/request-context.js';
+import { actionPath } from '../shared/api/actions.js';
 import { errorDisposition } from './http/requests.js';
 import type { Backend } from './http/server.js';
 import { loadLinkIdentity } from './link/identity.js';
@@ -522,37 +523,61 @@ async function main() {
   const publicListener = new PublicListener({ stateDir, backend: runs, reservedPorts: () => [port] });
   /** A conversation as the lists show it: by the name the owner gave it, and whether it was closed. */
   const listed = (id: string) => { const found = runs.getSession(id); return found && runs.applyClosed(titles.apply(found)); };
+  const setClosed = async (id: string, closed: boolean) => {
+    const session = runs.getSession(id);
+    if (closed) { if (!session) return undefined; await runs.secretCall('close-session', [session.id]); }
+    // Reopening is the worker's to answer: it brings back a session moved to compressed storage, which this web does not list.
+    const updated = await runs.setClosed(session?.id ?? id, closed);
+    if (!updated) return undefined;
+    // Closing a conversation also stops what its agent planned to do in it later.
+    if (closed) for (const run of runs.list()) if (run.sessionId === updated.id && run.status === 'queued' && run.scheduled) await runs.cancel(run.id).catch(() => {});
+    // Its rules for this conversation go now. A worker busy handing off is asked again for a few minutes.
+    if (closed) void forgetConversation(updated.id);
+    changed();
+    return titles.apply(updated);
+  };
+  const compaction = (action: 'start' | 'get' | 'cancel', id: string, context?: RequestContext) => {
+    // The title the owner sees, which may be one only this web process keeps.
+    const session = runs.getSession(id);
+    const title = session && titles.apply(session);
+    return runs.compaction(action, id, title ? { title: title.customTitle || title.title } : {}, admit(context));
+  };
   const backend: Backend = {
     storageStatus: () => runs.storageStatus(), storageRetry: () => runs.storageRetry(), storageRecovery: (action, input) => runs.storageRecovery(action, input),
     snapshot, detail, sessionSearch: async input => asListed(await runs.sessionSearch(input), listed),
     retention: (action, value, extra) => runs.retention(action, value, extra),
     session: listed,
     coordinators: () => runs.coordinators(),
-    setTitle: async (id, title) => {
-      const session = runs.getSession(id);
-      if (!session) return undefined;
-      const updated = await titles.set(session, title);
-      changed();
-      return runs.applyClosed(updated);
-    },
-    setClosed: async (id, closed) => {
-      const session = runs.getSession(id);
-      if (closed) { if (!session) return undefined; await runs.secretCall('close-session', [session.id]); }
-      // Reopening is the worker's to answer: it brings back a session moved to compressed storage, which this web does not list.
-      const updated = await runs.setClosed(session?.id ?? id, closed);
-      if (!updated) return undefined;
-      // Closing a conversation also stops what its agent planned to do in it later.
-      if (closed) for (const run of runs.list()) if (run.sessionId === updated.id && run.status === 'queued' && run.scheduled) await runs.cancel(run.id).catch(() => {});
-      // Its rules for this conversation go now. A worker busy handing off is asked again for a few minutes.
-      if (closed) void forgetConversation(updated.id);
-      changed();
-      return titles.apply(updated);
-    },
-    acknowledgeOutcome: async id => {
-      const session = sessionViews().find(item => item.id === id);
-      if (!session) return undefined;
-      if (outcomes.acknowledge(session)) changed();
-      return outcomes.apply(session);
+    actions: {
+      'sessions.setTitle': async ([id], title) => {
+        const session = runs.getSession(id);
+        if (!session) return undefined;
+        const updated = await titles.set(session, title);
+        changed();
+        return runs.applyClosed(updated);
+      },
+      'sessions.close': ([id]) => setClosed(id, true),
+      'sessions.reopen': ([id]) => setClosed(id, false),
+      'sessions.acknowledge': async ([id]) => {
+        const session = sessionViews().find(item => item.id === id);
+        if (!session) return undefined;
+        if (outcomes.acknowledge(session)) changed();
+        return outcomes.apply(session);
+      },
+      'sessions.compact': ([id], _, context) => compaction('start', id, context),
+      'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
+      'runs.cancel': ([id]) => runs.cancel(id),
+      'runs.steer': ([id], target) => runs.steer(id, target),
+      'runs.resume': ([id]) => runs.resumeLimited(id),
+      'runs.dismiss': async ([id]) => {
+        const list = runs.list(), run = list.find(item => item.id === id);
+        await dismissedRuns.dismiss(id, run);
+        // The page showed this one in place of the turns the usage limit ended before it; they do not come back for it.
+        for (const before of limitedBefore(list, run)) await dismissedRuns.dismiss(before.id, before);
+        changed();
+      },
+      'runs.answerApproval': ([id, approvalId], response) => runs.respondToApproval(id, approvalId, response),
+      'runs.retryDenied': ([id, denialId]) => runs.approveDenied(id, denialId),
     },
     createSession: async (input, context) => {
       await repositories.prepareRun(input.cwd);
@@ -561,12 +586,7 @@ async function main() {
       todoAgents.recordFamily(created.run);
       return created;
     },
-    compaction: async (action, id, context) => {
-      // The title the owner sees, which may be one only this web process keeps.
-      const session = runs.getSession(id);
-      const title = session && titles.apply(session);
-      return runs.compaction(action, id, title ? { title: title.customTitle || title.title } : {}, admit(context));
-    },
+    compaction: id => compaction('get', id),
     startAutoPrompt: (input, context) => runs.submitAutoPrompt(input, admit(context)),
     getAutoPrompt: id => runs.getAutoPrompt(id),
     cancelAutoPrompt: id => runs.cancelAutoPrompt(id),
@@ -635,16 +655,6 @@ async function main() {
       return run;
     },
     repositoryAction: (cwd, action) => repositories.act(cwd, action),
-    cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options), resumeRun: id => runs.resumeLimited(id),
-    respondToApproval: (runId, approvalId, decision) => runs.respondToApproval(runId, approvalId, decision),
-    approveDenied: (runId, denialId) => runs.approveDenied(runId, denialId),
-    dismiss: async id => {
-      const list = runs.list(), run = list.find(item => item.id === id);
-      await dismissedRuns.dismiss(id, run);
-      // The page showed this one in place of the turns the usage limit ended before it; they do not come back for it.
-      for (const before of limitedBefore(list, run)) await dismissedRuns.dismiss(before.id, before);
-      changed();
-    },
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };
   // Issue masters follow their todos (todo/agents.ts): their sessions are handed to retention and taken back here.
@@ -654,7 +664,7 @@ async function main() {
     sessions: () => runs.sessionsKnown() ? sessionViews() : undefined,
     run: id => runs.list().find(run => run.id === id),
     jobs: () => runs.autoPromptList(),
-    reopen: id => backend.setClosed!(id, false),
+    reopen: id => setClosed(id, false),
     // The worker's retention moves them (and their sub-agents) to compressed storage once their work is over.
     requestArchive: ids => runs.retention('requestArchive', ids),
     withdrawArchive: ids => runs.retention('withdrawRequest', ids),
@@ -838,7 +848,7 @@ async function main() {
         const session = nodes.session(nodeId);
         if (!session) throw Object.assign(new Error('The joined computer is not connected.'), { disposition: 'rejected' });
         let answer: { status: number; json: unknown };
-        try { answer = await linkRequest(session, 'POST', `/api/runs/${encodeURIComponent(runId)}/steer`, { targetRunId }, 30_000); }
+        try { answer = await linkRequest(session, 'POST', actionPath('runs.steer', runId), { targetRunId }, 30_000); }
         catch (error) { throw Object.assign(new Error(`The joined computer did not confirm the insert: ${error instanceof Error ? error.message : String(error)}`), { disposition: 'uncertain' }); }
         const body = (answer.json ?? {}) as { run?: Run; error?: string; disposition?: string };
         if (answer.status === 200 && body.run) return body.run;

@@ -1,11 +1,11 @@
 import type { Run } from '../../../shared/types';
 import { clearDrafts, dropDraft, readDraft, saveDraft } from '../common/draft-storage';
-import { nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
+import { forgetRequest, forgetRequests, nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
 import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
 export interface ChatDraft { prompt: string; attachments: DraftAttachment[]; model?: string; effort?: string }
-/** A message on its way or without an answer. One to this computer has no request ID; its conversation is looked at instead (`confirmSend`). */
+/** A message on its way or without an answer; its conversation may show that it arrived (`confirmSend`). */
 interface SentMessage extends Unconfirmed {
   /** Fingerprint of the text, which the conversation's run repeats. */
   text: string;
@@ -32,7 +32,7 @@ const emptyState: ComposerState = { draft: emptyDraft(), error: '' };
 const states = new Map<string, ComposerState>();
 const listeners = new Map<string, Set<() => void>>();
 
-/** Under what name a conversation's message to a joined computer keeps its request ID. */
+/** Under what name a conversation's message keeps its request ID. */
 const messageKey = (id: string) => `message:${id}`;
 
 export function getComposerState(id: string): ComposerState { return states.get(id) || emptyState; }
@@ -66,9 +66,10 @@ function restore(id: string) {
   const sent = stillUnconfirmed(saved.sent);
   show(id, { draft, error: '', restored: { files }, ...(sent ? { unconfirmed: sent } : {}) });
 }
-/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back. */
+/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back; the same words later are a new request. */
 export function forgetDrafts(): void {
   clearDrafts();
+  forgetRequests();
   states.clear();
   for (const subscribers of listeners.values()) subscribers.forEach(listener => listener());
 }
@@ -89,15 +90,20 @@ export function restoreComposerEffort(id: string, runs: Run[], supported: (effor
 }
 export function setComposerDraft(id: string, draft: ChatDraft) {
   const { restored, unconfirmed, ...current } = getComposerState(id);
-  // Once emptied, the composer has nothing left to say about what it held.
+  // Once emptied, the composer has nothing left to say about what it held, and the same words later are a new request.
   const emptied = unwritten(draft) && !unwritten(current.draft);
+  if (emptied) forgetRequest(nodeOf(id), messageKey(id));
   update(id, { ...current, draft, ...(restored && !emptied ? { restored } : {}), ...(unconfirmed && !emptied ? { unconfirmed } : {}) });
 }
 export function setComposerError(id: string, error: string) { update(id, { ...getComposerState(id), error }); }
 
-/** Retrying restores the submitted model and effort, including the absence of an override. */
-export function draftFromRun(run: Run): ChatDraft {
-  return { prompt: run.prompt, attachments: (run.attachments || []).map(savedAttachmentDraft), ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) };
+/**
+ * Puts what `run` asked back in the composer, with its model and effort or the absence of a choice. It is asked anew:
+ * whatever was sent before, also this very request, is not what is sent next.
+ */
+export function writeAgain(id: string, run: Run) {
+  forgetRequest(nodeOf(id), messageKey(id));
+  update(id, { draft: { prompt: run.prompt, attachments: (run.attachments || []).map(savedAttachmentDraft), ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) }, error: '' });
 }
 
 export function startComposerSend(id: string): ChatDraft | undefined {
@@ -152,12 +158,12 @@ export function confirmSend(id: string, runs: readonly Run[]): void {
   update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
 }
 
-/** What the owner should know about a draft that came back after a reload, if anything. */
-export function restoredNotice(state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
+/** What the owner should know about the draft that came back to `id` after a reload, if anything. */
+export function restoredNotice(id: string, state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
   if (!state.restored || state.stage) return undefined;
   const { files } = state.restored;
   const { unconfirmed, draft } = state;
-  const sent = unconfirmed && unchanged(state) ? unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
+  const sent = unconfirmed && unchanged(state) ? nodeOf(id) && unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
   return files.length || sent ? { files, ...(sent ? { sent } : {}) } : undefined;
 }
 export function dismissRestoredNotice(id: string) {

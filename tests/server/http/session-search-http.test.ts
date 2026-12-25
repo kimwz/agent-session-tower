@@ -21,7 +21,7 @@ async function fixture(t: test.TestContext, backend: Partial<Backend>) {
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(directory);
   const snapshot: Snapshot = { sessions: [], groups: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: directory, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {}, ...backend } });
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {}, ...backend } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(directory, { recursive: true, force: true }); });

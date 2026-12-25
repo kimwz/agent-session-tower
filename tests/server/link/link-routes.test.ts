@@ -36,7 +36,7 @@ async function tower(t: TestContext, name: string, audit?: (stateDir: string) =>
   const recorded = await audit?.(stateDir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: stateDir, exclusions, auth: auth.auth, remote: { origins: auth.origins },
     links: { identity, hostname, controller, node, exclusions, ...recorded },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); } } });
+    backend: { snapshot: () => snapshot, detail: async () => undefined, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); } } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => {

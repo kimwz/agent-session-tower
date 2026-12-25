@@ -164,7 +164,7 @@ test('group HTTP validates authentication, commits before SSE and allows groups 
     snapshot: () => ({ sessions: [native], groups: store.list(), runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: native.updatedAt }),
     detail: async () => undefined,
     setGroup: async patch => { const group = await store.set(patch); saves++; notify(); return group; },
-    enqueue: async () => { throw new Error('must not enqueue'); }, cancel: async () => { throw new Error('must not cancel'); },
+    enqueue: async () => { throw new Error('must not enqueue'); }, actions: { 'runs.cancel': async () => { throw new Error('must not cancel'); } },
     subscribe: listener => { notify = listener; return () => {}; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

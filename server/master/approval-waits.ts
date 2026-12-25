@@ -1,3 +1,4 @@
+import { actionPath } from '../../shared/api/actions.js';
 import type { Run, RunApproval } from '../../shared/types.js';
 
 /** Waits shorter than this resolve by themselves and are not worth waking a master for. */
@@ -117,7 +118,7 @@ const FLAG_NAMES: Record<ApprovalFlag, string> = { secret: 'reads or handles a s
 /** A wait as the master reads it. Everything the agent wrote goes in JSON, marked as data. */
 export function approvalReportLine(wait: ApprovalWait, now: number): string {
   const where = `session ${wait.sessionId}${wait.node ? ` on node ${wait.node}` : ''}`;
-  const route = `POST /api/runs/${encodeURIComponent(wait.runId)}/approvals/${encodeURIComponent(wait.approvalId)}${wait.node ? ` with node ${wait.node}` : ''}`;
+  const route = `POST ${actionPath('runs.answerApproval', wait.runId, wait.approvalId)}${wait.node ? ` with node ${wait.node}` : ''}`;
   const owner = wait.question ? 'It asks a question or a form: the owner answers it.'
     : wait.flags.length ? `Tower marks it owner-only (${wait.flags.map(flag => FLAG_NAMES[flag]).join(', ')}): Tower refuses your allow until the owner has told you to.`
       : 'You may allow it with {"decision":"allow"} if it is clearly within what the owner asked.';

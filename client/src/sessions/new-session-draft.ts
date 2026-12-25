@@ -40,5 +40,5 @@ export function startOf(session: SessionRequest, earlier: SentSession | undefine
 }
 /** The owner is done with a start whose outcome was unknown: the same words are a new session from here on. */
 export function forgetStart(sent: SentSession | undefined): void {
-  if (sent?.machine) forgetRequest(sent.machine, requestKey(sent.body));
+  if (sent) forgetRequest(sent.machine, requestKey(sent.body));
 }

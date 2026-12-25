@@ -106,6 +106,16 @@ test('a start whose answer was lost stays the same request over an edit that cha
   assert.deepEqual(page.shown(), FRESH, 'a started session leaves nothing behind');
 });
 
+test('on this computer a start whose answer was lost is the same request too, but the owner still looks first', async t => {
+  const page = owner(t);
+  await page.open(); await page.write('fix the shop');
+  const first = await page.start('lost');
+  await page.reload(); await page.open();
+  assert.match(screen.text(), /세션 목록에 없을 때만/);
+  assert.equal((await page.start({ status: 409, disposition: 'uncertain' })).id, first.id);
+  assert.notEqual((await page.start()).id, first.id, 'told to look first, they start it anew');
+});
+
 test('a changed start that is refused does not take the place of the one that may have run', async t => {
   const page = owner(t);
   await page.open(); await page.aim(THERE); await page.write('fix the shop');
@@ -173,7 +183,7 @@ test('a start older than the joined computer remembers is not offered as the sam
 test('on this computer the owner is told to look first, and a prepared request neither shows nor replaces the draft', async t => {
   const page = owner(t);
   await page.open(); await page.write('look around');
-  assert.equal((await page.start('lost')).id, undefined);
+  await page.start('lost');
   await page.open(undefined, { draft: { title: 'Prepared', prompt: 'prepared words' } });
   assert.deepEqual([page.shown().title, page.shown().prompt], ['Prepared', 'prepared words']);
   await page.write('prepared words, changed');

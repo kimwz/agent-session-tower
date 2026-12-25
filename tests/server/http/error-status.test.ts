@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { Snapshot } from '../../../shared/types.js';
 import { parseModelSettings } from '../../../shared/models.js';
 import { errorDisposition, errorStatus, httpError } from '../../../server/http/requests.js';
-import { normalizeSessionTitle } from '../../../server/stores/session-titles.js';
+import { normalizeSessionTitle } from '../../../shared/session-title.js';
 import { requestedEffort, requestedModel } from '../../../server/providers/models.js';
 import { requestedApprovalsReviewer } from '../../../server/providers/approvals.js';
 import { newWorkerSession } from '../../../server/models/worker.js';
