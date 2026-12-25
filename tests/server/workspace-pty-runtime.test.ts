@@ -4,6 +4,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadWorkspacePty, ptyLoader } from '../../server/workspace-pty-runtime.js';
+import { until } from '../helpers/until.js';
 
 test('real PTY starts an isolated shell in the workspace with terminal dimensions', { skip: process.platform === 'win32' }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'tower-pty-check-'));
@@ -21,9 +22,10 @@ test('real PTY starts an isolated shell in the workspace with terminal dimension
       child.onExit(event => { clearTimeout(timeout); resolve(event.exitCode); });
     });
     assert.equal(code, 0, output);
+    // The exit may be told before the last output.
+    await until(() => output.includes('PTY_OK'));
     assert.equal(await realpath(output.split(/\r?\n/)[0]), await realpath(directory));
     assert.match(output, /27\s+93/);
-    assert.match(output, /PTY_OK/);
   } finally { try { child.kill(); } catch { /* Already exited. */ } await rm(directory, { recursive: true, force: true }); }
 });
 
