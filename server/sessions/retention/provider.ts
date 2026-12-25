@@ -85,13 +85,13 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       ...(member.sidecars ? { sidecars: await Promise.all(member.sidecars.map(async file => ({ ...file, originalPath: await here(file.originalPath, native), coldPath: await here(file.coldPath, stored) }))) } : {}) };
   }
   /** Whether a file of the conversation is neither in storage nor in its own place, nor where Codex keeps it by now. */
-  async function gone(saved: RetentionMember): Promise<boolean> {
+  async function gone(saved: RetentionMember, rows?: ReturnType<typeof codexRows>): Promise<boolean> {
     const member = await local(saved);
     const nowhere = async (...paths: string[]) => { for (const path of paths) if (await exists(path)) return false; return true; };
     if (member.provider === 'claude') { for (const file of [member, ...member.sidecars || []]) if (await nowhere(file.originalPath, file.coldPath!)) return true; return false; }
     const plainOrCompressed = (path: string) => [path, `${path}.zst`];
     if (!await nowhere(...[member.coldPath!, member.originalPath].flatMap(plainOrCompressed))) return false;
-    const row = codexRows(options!.codexHome, [member.nativeId]).get(member.nativeId);
+    const row = (rows ?? codexRows(options!.codexHome, [member.nativeId])).get(member.nativeId);
     return !row || nowhere(...plainOrCompressed(row.path));
   }
   async function protectedNow(records: RetentionRecord[], context: RetentionOperationContext): Promise<boolean> {
@@ -145,7 +145,11 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
             else if (observed) sidecar.identity = observed;
           }
         }
-      } catch (error) { issues.push(`${member.sessionId}: ${error instanceof Error ? error.message : 'Cold inspection failed.'}`); }
+      } catch (error) {
+        // One that is nowhere any more is that conversation's loss alone: the others are read in full all the same.
+        try { if (!await gone(member, metadata)) throw error; member.state = 'conflict'; member.error = RESTORE_REFUSED.missing; }
+        catch (error) { issues.push(`${member.sessionId}: ${error instanceof Error ? error.message : 'Cold inspection failed.'}`); }
+      }
       members.push(member);
     } return { complete: !issues.length, members, issues };
   }
@@ -290,7 +294,7 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       try {
         for (const saved of members) { const member = structuredClone(saved);
           try {
-            // First, as an original that is gone also keeps the records from ever being read in full.
+            // First: waiting for the records to be read in full brings back nothing that is gone.
             if (await gone(member)) throw new Error(RESTORE_REFUSED.missing);
             const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error(RESTORE_REFUSED.unread);
             const clear = (aliases: string[]) => {

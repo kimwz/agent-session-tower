@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -227,19 +227,28 @@ test('a record with other content is never taken for the archived one, nor repla
   assert.equal(await readFile(join(f.moved, f.claude), 'utf8'), 'other  words'); assert.deepEqual(service.restoreProblems(), {});
 });
 
-test('a missing original is said, and one archived path that leads outside the home stays refused', async t => {
+for (const lost of ['claude', 'codex'] as const) test(`a missing ${lost} original is said, and the others still come back`, async t => {
   const f = await movableHome(t); await f.move();
-  const { service, adapter } = await f.tower(f.moved, []);
+  const { service } = await f.tower(f.moved, []);
+  const ids = { claude: 'claude:master', codex: 'codex:thread' }, other = lost === 'claude' ? 'codex' : 'claude';
+  await rm(lost === 'claude' ? join(f.moved, f.members()[0]!.coldPath!.slice(f.old.length)) : join(f.moved, '.codex/archived_sessions', basename(f.codex)));
+  await service.restoreSession('claude:unknown');
+  await service.reconcileCold(true);
+  assert.deepEqual(service.coldInspectionIssues(), [], 'the records are read in full without it');
+  assert.equal(f.members().find(member => member.sessionId === ids[lost])!.state, 'conflict');
+  await service.restoreSession(ids[other]);
+  assert.equal(f.members().find(member => member.sessionId === ids[other])!.state, 'restored');
+  // Said even while the records cannot be read in full: waiting for that would not bring it back.
+  f.seen.complete = false;
+  await assert.rejects(service.restoreSession(ids[lost]), { kind: 'gone', message: 'The archived conversation could not be brought back. Its stored original is missing.' });
+});
+
+test('an archived path that leads outside the home stays refused', async t => {
+  const f = await movableHome(t); await f.move();
+  const { adapter } = await f.tower(f.moved, []);
   const [claude] = f.members() as [RetentionMember];
   const outside = join(f.root, 'outside'); await mkdir(outside); await writeFile(join(outside, 'master.jsonl'), 'outside'); await symlink(outside, join(f.root, 'link'));
   const forged = await adapter.inspectCold([{ ...claude, coldPath: join(f.root, 'link/master.jsonl') }]);
   assert.equal(forged.complete, false); assert.match(forged.issues.join(), /Invalid managed cold path/);
-  await rm(join(f.moved, claude.coldPath!.slice(f.old.length)));
-  await service.restoreSession('claude:unknown');
-  const missing = { kind: 'gone', message: 'The archived conversation could not be brought back. Its stored original is missing.' };
-  await rm(join(f.moved, '.codex/archived_sessions', basename(f.codex)));
-  await service.reconcileCold(true);
-  assert.equal(service.coldInspectionIssues().length, 2, 'they keep the records from being read in full');
-  await assert.rejects(service.restoreSession('claude:master'), missing); await assert.rejects(service.restoreSession('codex:thread'), missing);
-  await appendFile(join(outside, 'master.jsonl'), '.'); assert.equal(await readFile(join(outside, 'master.jsonl'), 'utf8'), 'outside.');
+  assert.equal(await readFile(join(outside, 'master.jsonl'), 'utf8'), 'outside');
 });
