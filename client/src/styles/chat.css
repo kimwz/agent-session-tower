@@ -979,6 +979,7 @@
 }
 .agent-question button>span {
   min-width:0;
+  white-space:pre-wrap;
   overflow-wrap:anywhere
 }
 .agent-question button>svg {

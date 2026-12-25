@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentQuestions, answerText, answerTo, MAX_OPTION_CHARS, MAX_OPTIONS, MAX_QUESTIONS, MAX_TITLE_CHARS, questionId, questionsText } from '../../shared/questions.js';
+import { agentQuestions, answerText, answerTo, MAX_OPTIONS, MAX_QUESTIONS, MAX_TEXT_CHARS, questionId, questionsText } from '../../shared/questions.js';
 
 test('questions are read from untrusted values, and only whole ones are kept', () => {
   assert.deepEqual(agentQuestions([{ title: 'Which\r\ncolour?', options: ['Red', 'Blue'] }, { title: 'Anything else?', options: null }]),
@@ -10,15 +10,20 @@ test('questions are read from untrusted values, and only whole ones are kept', (
 });
 
 test('the number of questions and options and the length of their text are limited', () => {
-  const questions = agentQuestions(Array.from({ length: MAX_QUESTIONS + 5 }, (_, index) => ({ title: `${index} ${'t'.repeat(MAX_TITLE_CHARS)}`,
-    options: Array.from({ length: MAX_OPTIONS + 5 }, (_, option) => `${option} ${'o'.repeat(MAX_OPTION_CHARS)}`) })))!;
+  const questions = agentQuestions(Array.from({ length: MAX_QUESTIONS + 5 }, (_, index) => ({ title: `${index} ${'t'.repeat(MAX_TEXT_CHARS)}`,
+    options: Array.from({ length: MAX_OPTIONS + 5 }, (_, option) => `${option} ${'o'.repeat(MAX_TEXT_CHARS)}`) })))!;
   assert.equal(questions.length, MAX_QUESTIONS);
   for (const question of questions) {
-    assert.equal(question.title.length, MAX_TITLE_CHARS);
+    assert.equal(question.title.length, MAX_TEXT_CHARS);
     assert.ok(question.title.endsWith('…'));
     assert.equal(question.options!.length, MAX_OPTIONS);
-    assert.ok(question.options!.every(option => option.length === MAX_OPTION_CHARS && option.endsWith('…')));
+    assert.ok(question.options!.every(option => option.length === MAX_TEXT_CHARS && option.endsWith('…')));
   }
+});
+
+test('long options that differ only at the end stay as they were written', () => {
+  const folder = `/work/${'nested/'.repeat(100)}`, options = [`${folder}a.ts`, `${folder}b.ts`];
+  assert.deepEqual(agentQuestions([{ title: 'Which file?', options: [...options, options[0]] }]), [{ title: 'Which file?', options }]);
 });
 
 test('questions read as text the way Codex writes them, and each has an ID of its own', () => {

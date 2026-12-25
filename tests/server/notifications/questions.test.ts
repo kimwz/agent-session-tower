@@ -68,6 +68,8 @@ test('a question answered before it is told of, asked in the master\'s own chat,
   const cases: [string, Run[], Partial<NotificationContext>, number][] = [
     ['waiting', [run('a', { asked: [asked('call_1', 1, [colour, size])] }), reply(colour, 2)], {}, 1],
     ['answered', [run('a', { asked: [asked('call_1', 1, [colour, size])] }), reply(colour, 2), reply(size, 2)], {}, 0],
+    ['answered by a message that was stopped before it went out', [run('a', { asked: [asked('call_1', 1)] }), { ...reply(colour, 2), status: 'cancelled', startedAt: undefined }], {}, 1],
+    ['answered by a turn that was stopped later', [run('a', { asked: [asked('call_1', 1)] }), { ...reply(colour, 2), status: 'cancelled' }], {}, 0],
     ['asked again after an answer', [run('a', { asked: [asked('call_1', 3)] }), reply(colour, 2)], {}, 1],
     ['master', [run('a', { asked: [asked('call_1', 1)] })], { session: () => ({ ...session, master: true }) }, 0],
     ['stopped', [run('a', { asked: [asked('call_1', 1)], status: 'cancelled', finishedAt: at(2) })], {}, 0],

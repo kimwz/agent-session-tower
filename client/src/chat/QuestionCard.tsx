@@ -4,22 +4,27 @@ import type { AgentQuestion, ChatMessage, Run } from '../../../shared/types';
 import { questionId } from '../../../shared/questions';
 import { translate as t, useI18n } from '../i18n/i18n';
 import { absoluteTime } from '../common/lib';
-import { forgetUnsentAnswers, questionStates, sendAnswer, sentAnswers, subscribeAnswers, type QuestionState } from './chat-questions';
+import { questionStates, sendAnswer, sendingAnswers, subscribeSending, type QuestionState } from './chat-questions';
 
 interface Answering { states: ReadonlyMap<string, QuestionState>; answer?: (id: string, question: AgentQuestion, answer: string) => void }
 /** Where nothing provides it, questions are shown and cannot be answered. */
 const AnsweringContext = createContext<Answering>({ states: new Map() });
 const MAX_ANSWER_CHARS = 2000;
 
-/** Lets the question cards of one conversation be answered. `delivered`: the runs whose message the history shows. */
+/** Lets the question cards of one conversation be answered; `key` it by that conversation. `delivered`: the runs whose message the history shows. */
 export function QuestionAnswers({ sessionId, token, disabled, messages, runs, delivered, onError, onSent, children }: { sessionId: string; token: string; disabled: boolean;
   messages: readonly ChatMessage[]; runs: readonly Run[]; delivered: ReadonlySet<string>; onError: (error: string) => void; onSent: () => void; children: ReactNode }) {
-  const answers = useSyncExternalStore(subscribeAnswers, sentAnswers, sentAnswers);
-  const states = useMemo(() => questionStates(sessionId, messages, runs, delivered, answers), [sessionId, messages, runs, delivered, answers]);
-  useEffect(() => forgetUnsentAnswers(sessionId, runs), [sessionId, runs]);
+  const sending = useSyncExternalStore(subscribeSending, sendingAnswers, sendingAnswers);
+  // Only for the moment until the run list has the answer's run: from then on it and the history tell, as in any other browser.
+  const [sent, setSent] = useState<Readonly<Record<string, string>>>({});
+  useEffect(() => setSent(sent => {
+    const missing = Object.entries(sent).filter(([, id]) => !runs.some(run => run.id === id));
+    return missing.length < Object.keys(sent).length ? Object.fromEntries(missing) : sent;
+  }), [runs]);
+  const states = useMemo(() => questionStates(sessionId, messages, runs, delivered, sending, sent), [sessionId, messages, runs, delivered, sending, sent]);
   const answer = useCallback((id: string, question: AgentQuestion, text: string) => {
     onError('');
-    void sendAnswer(sessionId, id, question, text, token).then(onSent, error => onError(error instanceof Error ? error.message : t('요청을 보내지 못했습니다.')));
+    void sendAnswer(sessionId, id, question, text, token, run => setSent(sent => ({ ...sent, [id]: run }))).then(onSent, error => onError(error instanceof Error ? error.message : t('요청을 보내지 못했습니다.')));
   }, [sessionId, token, onError, onSent]);
   const value = useMemo(() => ({ states, ...(disabled ? {} : { answer }) }), [states, disabled, answer]);
   return <AnsweringContext.Provider value={value}>{children}</AnsweringContext.Provider>;

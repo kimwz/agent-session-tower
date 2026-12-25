@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { questionStates, settledQuestions, unsentAnswer, withAsked } from '../../../client/src/chat/chat-questions.js';
+import { questionStates, settledQuestions, withAsked } from '../../../client/src/chat/chat-questions.js';
 import type { AgentQuestion, ChatMessage, Run } from '../../../shared/types.js';
-import { answerText } from '../../../shared/questions.js';
+import { answerText, unsentAnswer } from '../../../shared/questions.js';
 
 const at = (second: number) => new Date(Date.UTC(2026, 11, 20, 0, 0, second)).toISOString();
 const colour: AgentQuestion = { title: 'Which colour?', options: ['Red', 'Blue'] }, size: AgentQuestion = { title: 'Which size?' };
@@ -10,8 +10,8 @@ const asking = (id: string, second: number, questions = [colour]): ChatMessage =
 const result = (id: string, text: string, second: number): ChatMessage => ({ id: `fco_${id}:result`, callId: id, role: 'tool', toolName: 'result', text, timestamp: at(second) });
 const said = (id: string, role: 'user' | 'assistant', text: string, second: number): ChatMessage => ({ id, role, text, timestamp: at(second) });
 const run = (id: string, fields: Partial<Run> = {}): Run => ({ id, sessionId: 's', prompt: 'Paint it', status: 'running', createdAt: at(0), startedAt: at(0), output: '', ...fields });
-const none = { delivered: new Set<string>(), answers: { sent: {}, sending: new Set<string>() } };
-const states = (messages: ChatMessage[], runs: Run[] = [], options: Partial<typeof none> = {}) => Object.fromEntries(questionStates('s', messages, runs, options.delivered ?? none.delivered, options.answers ?? none.answers));
+const states = (messages: ChatMessage[], runs: Run[] = [], { delivered = new Set<string>(), sending = new Set<string>(), sent = {} as Record<string, string> } = {}) =>
+  Object.fromEntries(questionStates('s', messages, runs, delivered, sending, sent));
 
 test('the receipt of a question is not shown as work, and a refused question is a tool call again', () => {
   const plain = [said('u', 'user', 'Paint it', 0), said('a', 'assistant', 'Yes', 1)];
@@ -21,6 +21,16 @@ test('the receipt of a question is not shown as work, and a refused question is 
   assert.deepEqual(settledQuestions(messages).map(message => [message.id, message.role, message.toolName, !!message.questions]), [
     ['call_1', 'assistant', undefined, true], ['fco_other:result', 'tool', 'result', false],
     ['call_2', 'tool', 'request_user_input_async', false], ['fco_call_2:result', 'tool', 'result', false]]);
+});
+
+test('a question counts as asked by its receipt alone, whatever words refuse it, and before the receipt is there', () => {
+  const asked = (receipt?: string) => settledQuestions([asking('call_1', 1), ...(receipt === undefined ? [] : [result('call_1', receipt, 2)])]);
+  for (const receipt of ['{"accepted":true}', '{\n  "accepted": true\n}', undefined]) assert.deepEqual(asked(receipt).map(message => !!message.questions), [true], receipt);
+  for (const receipt of ['options must contain at least one non-empty answer', 'request_user_input_async is unavailable in this mode', '{"accepted":false}', '']) {
+    const [call, why] = asked(receipt);
+    assert.deepEqual([call.role, call.toolName, call.text, call.questions], ['tool', 'request_user_input_async', 'Which colour?', undefined], receipt);
+    assert.equal(why.text, receipt, 'and why is shown');
+  }
 });
 
 test('a question asked just now is shown before the history has it, and once when it does', () => {
@@ -53,12 +63,14 @@ test('an answer still waiting to be delivered locks its question, and one that n
   assert.deepEqual(states([asking('call_1', 5)], [answer]), {}, 'sent before it was asked');
   for (const status of ['cancelled', 'error'] as const) {
     assert.equal(unsentAnswer({ ...answer, status }), true);
-    assert.deepEqual(states([asking('call_1', 1)], [{ ...answer, status }], { answers: { sent: { 's\ncall_1:0': 'answer' }, sending: new Set() } }), {});
+    assert.deepEqual(states([asking('call_1', 1)], [{ ...answer, status }], { sent: { 'call_1:0': 'answer' } }), {});
   }
   assert.equal(unsentAnswer(answer), false);
   assert.equal(unsentAnswer({ ...answer, status: 'cancelled', startedAt: at(5) }), false, 'the agent had it before it was stopped');
 });
 
-test('what this browser sent stays answered when nothing else tells of it, and shows as on its way while it is sent', () => {
-  assert.deepEqual(states([asking('call_1', 1, [colour, size])], [], { answers: { sent: { 's\ncall_1:0': 'gone' }, sending: new Set(['s\ncall_1:1']) } }), { 'call_1:0': {}, 'call_1:1': { sending: true } });
+test('an answer on its way locks its question, and one Tower took does until the run list shows its run', () => {
+  const messages = [asking('call_1', 1, [colour, size])];
+  assert.deepEqual(states(messages, [], { sent: { 'call_1:0': 'answer' }, sending: new Set(['s\ncall_1:1', 'other\ncall_1:0']) }), { 'call_1:0': {}, 'call_1:1': { sending: true } });
+  assert.deepEqual(states(messages, [run('answer', { prompt: 'Something else' })], { sent: { 'call_1:0': 'answer' } }), {}, 'the list decides');
 });

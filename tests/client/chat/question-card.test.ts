@@ -10,7 +10,6 @@ const page = await mountRoot();
 Object.assign(globalThis, { localStorage: new FakeStorage(), sessionStorage: new FakeStorage(), location: new URL('http://tower.test/') });
 const { ChatTranscript } = await import('../../../client/src/chat/ChatTranscript.js');
 const { QuestionAnswers } = await import('../../../client/src/chat/QuestionCard.js');
-const { forgetUnsentAnswers } = await import('../../../client/src/chat/chat-questions.js');
 const { setComposerDraft, getComposerState } = await import('../../../client/src/chat/chat-drafts.js');
 const { setLanguage } = await import('../../../client/src/i18n/i18n.js');
 setLanguage('ko');
@@ -24,12 +23,13 @@ function chat(t: TestContext, sessionId: string, messages: ChatMessage[], respon
     requests.push({ url, body: JSON.parse(String(init.body)), headers: init.headers as Record<string, string> });
     return respond();
   });
-  const show = (options: { runs?: Run[]; disabled?: boolean } = {}) => page.render(h(QuestionAnswers, { sessionId, token: 'token', disabled: options.disabled ?? false, messages, runs: options.runs ?? [],
+  const show = (options: { runs?: Run[]; disabled?: boolean } = {}) => page.render(h(QuestionAnswers, { key: sessionId, sessionId, token: 'token', disabled: options.disabled ?? false, messages, runs: options.runs ?? [],
     delivered: new Set<string>(), onError: (error: string) => { errors.push(error); }, onSent: () => {}, children: h(ChatTranscript, { messages, provider: 'codex' }) }));
   return { requests, errors, show };
 }
 const button = (label: string) => page.find('button').find(item => [item.children].flat(3).some(child => child?.props?.children === label));
 const accepted = (id: string) => Response.json({ run: { id } }, { status: 202 });
+const sentOnce = (show: () => Promise<void>) => until(async () => { await show(); return /답을 보냈습니다/.test(page.text()); });
 
 test('one tap sends the answer as an ordinary message with the composer\'s choices, and locks only that question', async t => {
   const id = 'codex:tap';
@@ -45,7 +45,7 @@ test('one tap sends the answer as an ordinary message with the composer\'s choic
   assert.equal(page.find('input').length, 1);
   assert.ok(!page.find('input')[0].disabled, 'the other question stays open');
   release();
-  await until(async () => { await f.show(); return button('Red')!['aria-pressed'] !== undefined && /답을 보냈습니다/.test(page.text()); });
+  await sentOnce(f.show);
   assert.equal(f.requests[0].url, `/api/sessions/${encodeURIComponent(id)}/messages`);
   assert.deepEqual(f.requests[0].body, { prompt: '"Which <b>colour</b>?" → "Red"', model: 'gpt-x', effort: 'high' });
   assert.equal(f.requests.length, 1, 'tapped twice, sent once');
@@ -71,21 +71,60 @@ test('an answer that was refused says why and can be tried again; one whose run 
   assert.equal(button('Red')!.disabled, false);
   refuse = false;
   await page.fire(button('Red')!, 'onClick');
-  await until(async () => { await f.show(); return button('Red')!.disabled; });
+  await sentOnce(f.show);
   const stopped: Run = { id: 'run-2', sessionId: 'codex:retry', prompt: '"Which <b>colour</b>?" → "Red"', status: 'cancelled', createdAt: '2026-12-20T00:00:02.000Z', output: '' };
   await f.show({ runs: [stopped] });
-  forgetUnsentAnswers('codex:retry', [stopped]);
-  await f.show();
   assert.equal(button('Red')!.disabled, false);
+  await f.show();
+  assert.equal(button('Red')!.disabled, false, 'also once that run is listed no more');
 });
 
-test('a reload still shows what was answered here, and a conversation that takes no message shows its questions only', async t => {
-  const f = chat(t, 'codex:kept', [asking('call_1')], () => accepted('run-3'));
+test('an answer stopped before it went out while its conversation was closed leaves the question open', async t => {
+  const f = chat(t, 'codex:closed', [asking('call_1')], () => accepted('run-3'));
   await f.show();
   await page.fire(button('Blue')!, 'onClick');
-  await until(async () => { await f.show(); return button('Blue')!.disabled; });
-  assert.ok([...(localStorage as unknown as FakeStorage).entries.values()].some(value => value.includes('call_1:0') && value.includes('run-3')), 'kept in the browser like read marks');
-  await page.render(h(ChatTranscript, { messages: [asking('call_1')], provider: 'codex' }));
+  await sentOnce(f.show);
+  await page.render(null);
+  await f.show();
+  assert.equal(button('Blue')!.disabled, false);
+  assert.deepEqual([...(localStorage as unknown as FakeStorage).entries.values()].filter(value => value.includes('call_1')), [], 'and nothing of it is kept in the browser');
+});
+
+test('an answer still on its way is known where its conversation is opened again', async t => {
+  let release!: () => void;
+  const answered = new Promise<Response>(resolve => { release = () => resolve(accepted('run-4')); });
+  const f = chat(t, 'codex:reopened', [asking('call_1')], () => answered);
+  await f.show();
+  await page.fire(button('Blue')!, 'onClick');
+  await page.render(null);
+  await f.show();
+  assert.equal(button('Blue')!.disabled, true);
+  assert.match(page.text(), /답을 보내는 중/);
+  release();
+  await until(async () => { await f.show(); return !/답을 보내는 중/.test(page.text()); });
+});
+
+test('an answer that fails leaves another that was sent meanwhile as it is', async t => {
+  let fail!: () => void;
+  const failed = new Promise<Response>(resolve => { fail = () => resolve(Response.json({ error: 'The queue is full.' }, { status: 409 })); });
+  const f = chat(t, 'codex:two', [asking('call_1')], () => f.requests.length === 1 ? failed : accepted('run-5'));
+  await f.show();
+  await page.fire(button('Red')!, 'onClick');
+  await page.fire(page.find('input')[0], 'onChange', { target: { value: 'Large' } });
+  await page.fire(page.find('form')[0], 'onSubmit', { preventDefault() {} });
+  await sentOnce(f.show);
+  fail();
+  await until(() => f.errors.includes('The queue is full.'));
+  await f.show();
+  assert.equal(button('Red')!.disabled, false, 'the failed one can be answered again');
+  assert.equal(page.find('input').length, 0, 'the other one stays answered');
+});
+
+test('a conversation that takes no message shows its questions only', async t => {
+  const f = chat(t, 'codex:closed-to-messages', [asking('call_1')], () => accepted('run-6'));
+  await f.show();
+  assert.equal(button('Red')!.disabled, false);
+  await f.show({ disabled: true });
   assert.equal(button('Red')!.disabled, true);
   assert.equal(page.find('input').length, 0);
 });

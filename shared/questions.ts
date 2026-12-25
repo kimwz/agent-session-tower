@@ -1,4 +1,4 @@
-import type { AgentQuestion } from './types.js';
+import type { AgentQuestion, Run } from './types.js';
 
 /*
  * Questions Codex asks while it goes on working. Nothing waits for them: the answer is an ordinary message that names its
@@ -9,21 +9,21 @@ import type { AgentQuestion } from './types.js';
 export const QUESTION_TOOL = 'request_user_input_async';
 export const MAX_QUESTIONS = 10;
 export const MAX_OPTIONS = 12;
-export const MAX_TITLE_CHARS = 2000;
-export const MAX_OPTION_CHARS = 300;
+/** Of a question and of each option: an option is sent as the answer, so none anyone would write is cut. */
+export const MAX_TEXT_CHARS = 2000;
 
-function plainText(value: unknown, max: number): string {
+function plainText(value: unknown): string {
   if (typeof value !== 'string') return '';
   const text = value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS - 1)}…` : text;
 }
 
 /** The questions in what a provider sent or recorded, within bounds; undefined when it asks nothing. */
 export function agentQuestions(value: unknown): AgentQuestion[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const questions = value.slice(0, MAX_QUESTIONS).flatMap((item): AgentQuestion[] => {
-    const title = plainText(item?.title, MAX_TITLE_CHARS);
-    const options = Array.isArray(item?.options) ? [...new Set<string>(item.options.slice(0, MAX_OPTIONS).map((option: unknown) => plainText(option, MAX_OPTION_CHARS)).filter(Boolean))] : [];
+    const title = plainText(item?.title);
+    const options = Array.isArray(item?.options) ? [...new Set<string>(item.options.slice(0, MAX_OPTIONS).map(plainText).filter(Boolean))] : [];
     return title ? [{ title, ...(options.length ? { options } : {}) }] : [];
   });
   return questions.length ? questions : undefined;
@@ -46,3 +46,6 @@ export function answerTo(question: AgentQuestion, text: string): string | undefi
   const rest = message.slice(at + start.length), end = rest.search(/"(?=\n|$)/);
   return end < 0 ? undefined : rest.slice(0, end);
 }
+
+/** Whether a message ended before the agent had it: what it answered is still open. */
+export const unsentAnswer = (run: Run): boolean => (run.status === 'cancelled' || run.status === 'error') && !run.startedAt;

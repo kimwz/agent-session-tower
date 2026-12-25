@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AskedQuestions, Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
-import { answerTo } from '../../shared/questions.js';
+import { answerTo, unsentAnswer } from '../../shared/questions.js';
 import { DEFAULT_NOTIFICATION_EVENTS, type NotificationDevice, type NotificationEvents, type NotificationLanguage, type NotificationOverview, type NotificationPayload } from '../../shared/notifications.js';
 import { TowerError } from '../../shared/errors.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
@@ -408,7 +408,7 @@ export class NotificationService {
     const { run } = event;
     if (event.asked) {
       const { askedAt, questions } = event.asked;
-      const later = this.context.runs().filter(other => other.sessionId === run.sessionId && other.createdAt >= askedAt);
+      const later = this.context.runs().filter(other => other.sessionId === run.sessionId && other.createdAt >= askedAt && !unsentAnswer(other));
       return current()?.status === 'cancelled' || questions.every(question => later.some(other => answerTo(question, other.prompt) !== undefined)) ? undefined : 'asked';
     }
     // A failure is always news, even when another message already waits.
