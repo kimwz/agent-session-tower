@@ -14,7 +14,7 @@ import { settleRunsRetirements, unsettledRunsRetirements } from '../storage/stra
 import type { HeartbeatAdmission } from '../../shared/master.js';
 import { newWorkerSession } from '../models/worker.js';
 import { latestNativeUserMessage } from './native-user-message.js';
-import { heartbeatRunProtected, noticeAdmission } from './continuations.js';
+import { heartbeatRunProtected, noticeAdmission, noticeTiming } from './continuations.js';
 import { installLaunchShims, launchMarksDir } from '../sessions/launch-marks.js';
 import { finishedAutomationSessionIds } from '../../shared/automation-sessions.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -437,6 +437,12 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
+      case 'resumeLimited': {
+        const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
+        if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);
+        if (provider !== 'claude' && provider !== 'codex') throw new TowerError('invalid', 'Invalid task.');
+        return options.runs.resumeProviderLimits(provider);
+      }
       case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
       case 'approveDenied': return options.runs.approveDenied(args[0] as string, args[1] as string);
       case 'sessionHistory': return sessionHistory(options.sessions, args);
@@ -1366,12 +1372,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
       // Nobody left to tell, or the owner closed the conversation: nothing is sent, and it is not tried again.
       if (!run?.origin || !runs.getSession(request.sessionId) || await closedNow(request.sessionId)) { await permissions.markTold(request.id); return 'done'; }
-      // Sent only once the conversation has nothing running or waiting, so a close meanwhile is seen before it starts a turn.
-      const own = runs.list().filter(item => item.sessionId === request.sessionId);
-      if (own.some(item => item.status === 'running' || (item.status === 'queued' && !item.scheduled))) return 'later';
-      // A conversation that set itself a wakeup comes back on its own and reads the result then: a message now would
-      // replace that wakeup, so none is sent.
-      if (own.some(item => item.status === 'queued' && item.scheduled)) { await permissions.markTold(request.id); return 'done'; }
+      const timing = noticeTiming(runs.list().filter(item => item.sessionId === request.sessionId));
+      if (timing === 'later') return 'later';
+      if (timing === 'unneeded') { await permissions.markTold(request.id); return 'done'; }
       const result = now.run.status === 'failed' ? `실패: ${now.run.error ?? '알 수 없는 이유'}` : now.run.timedOut ? '시간 제한으로 중단됨' : `종료 코드 ${now.run.exitCode ?? now.run.signal ?? '?'}${now.run.error ? `, ${now.run.error}` : ''}`;
       await runs.enqueue(request.sessionId, `${TOWER_NOTICE} 한 번 실행을 요청한 명령이 끝났습니다 (${result}). permissions_runResult에 id "${request.id}"를 주면 출력을 받습니다.`, {},
         noticeAdmission(run));

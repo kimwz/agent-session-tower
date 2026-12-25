@@ -41,7 +41,7 @@ export interface DrainHost {
   touch(...ids: string[]): void;
   pump(): void;
   /** A forced update carries the turn on once: a permission continuation waiting for it becomes the update's. */
-  mergePermission(run: Run, resumeNotice: string, resumeWait: string): boolean;
+  mergePermission(run: Run, scheduled: NonNullable<Run['scheduled']>, resumeNotice: string, resumeWait: string): boolean;
 }
 
 /**
@@ -172,14 +172,15 @@ export class UpdateDrain {
     if (target.delegated || this.host.ownerStopped(run.id)) return;
     // A stop the deadline asked for counts only once confirmed ('cancelled'): an unconfirmed one may still be running there.
     if (!((target.stopping && run.status === 'cancelled') || (run.status === 'completed' && target.reached))) return;
-    if (this.host.mergePermission(run, RESUME_NOTICE, UPDATE_RESUME_WAIT)) return;
+    const now = new Date().toISOString();
+    const scheduled = { at: now, afterRunId: run.id, resume: 'update' as const };
+    if (this.host.mergePermission(run, scheduled, RESUME_NOTICE, UPDATE_RESUME_WAIT)) return;
     for (const other of [...this.host.runs.values()]) {
       if (other.status === 'queued' && other.scheduled?.afterRunId === run.id && other.scheduled.resume !== 'update') { this.host.runs.delete(other.id); this.host.touch(other.id); }
     }
-    const now = new Date().toISOString();
     const id = randomUUID();
     this.host.touch(id);
     this.host.runs.set(id, { id, sessionId: run.sessionId, ...inheritedRunFields(run), prompt: RESUME_NOTICE, status: 'queued',
-      createdAt: now, output: UPDATE_RESUME_WAIT, scheduled: { at: now, afterRunId: run.id, resume: 'update' } });
+      createdAt: now, output: UPDATE_RESUME_WAIT, scheduled });
   }
 }

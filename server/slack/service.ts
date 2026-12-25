@@ -24,6 +24,7 @@ import type { SlackStatusSummary, SlackWorkflow } from '../../shared/slack.js';
 import { found, tagged, type Tagged } from './reads.js';
 import { StorageCommandError } from '../storage/contract.js';
 import { MAX_PROMPT } from '../runs/run-records.js';
+import { followedRun } from '../runs/continuations.js';
 
 type Account = { teamId: string; userId: string; teamName?: string; userName?: string };
 type Settings = { enabled: boolean; allowSelfMentions?: boolean; language?: 'ko' | 'en'; workingReaction?: string; appToken?: string; userToken?: string; account?: Account };
@@ -124,7 +125,7 @@ export class SlackService extends EventEmitter {
       },
       submitAutoPrompt: async (request, workflowId) => { await options.refresh(); return options.autoPrompts.submit(request, { origin: slackOrigin(workflowId), untrustedInput: true }); },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => options.runs.list().find(run => run.id === id),
+      getRun: id => followedRun(options.runs.list(), id),
       composeReply: async input => {
         const model = await resolveModel(options.stateDir, 'slack.replyDraft', { provider: input.rule.provider });
         await this.effectsGate();

@@ -1,4 +1,14 @@
 import type { Run } from '../../shared/types.js';
+import { FINISHED } from './run-records.js';
+
+/**
+ * Whether this continuation goes on with the work of the run it comes after, as Tower's own do: after a forced update,
+ * an approved permission or a usage limit. Everything that follows a run follows it into these; an agent's own wakeup
+ * and a background recovery are work of their own.
+ */
+export function carriesOn(scheduled: Run['scheduled']): scheduled is NonNullable<Run['scheduled']> {
+  return scheduled?.resume === 'update' || scheduled?.resume === 'permission' || scheduled?.resume === 'limit';
+}
 
 /** Heartbeat authority follows only this same-session managed work; incomplete ancestry is unknown. */
 export function heartbeatRunLineage(runs: readonly Run[], run: Run): Run[] | undefined {
@@ -8,7 +18,7 @@ export function heartbeatRunLineage(runs: readonly Run[], run: Run): Run[] | und
     if (lineage.length >= 32 || lineage.some(item => item.id === current!.id) || current.sessionId !== run.sessionId) return undefined;
     lineage.push(current);
     const parent: string | undefined = current.steering?.state === 'delivered' ? current.steering.targetRunId
-      : current.scheduled?.resume === 'update' || current.scheduled?.resume === 'permission' ? current.scheduled.afterRunId : undefined;
+      : carriesOn(current.scheduled) ? current.scheduled.afterRunId : undefined;
     if (!parent) return lineage;
     current = runs.find(item => item.id === parent);
     if (!current) return undefined;
@@ -23,32 +33,48 @@ export function heartbeatRunProtected(runs: readonly Run[], run: Run | undefined
 }
 
 /**
- * The run that carries on `run`'s work: a turn a forced worker update ended goes on in Tower's continuation for it
- * (`scheduled.resume` is `update` or `permission`), possibly more than once. Watchers that follow one run ID follow this one.
+ * The runs that carried on what `id` began, in order: a turn a forced worker update or a usage limit ended goes on in
+ * Tower's continuation for it (see carriesOn), possibly more than once. Until a run is over it speaks for itself, and
+ * so it does when the continuation was taken back before it started. The run's own record may have left the history.
  */
+export function continuationsOf(runs: readonly Run[], id: string): Run[] {
+  const chain: Run[] = [];
+  for (let before = runs.find(item => item.id === id); !before || FINISHED.has(before.status);) {
+    const next = runs.find(item => carriesOn(item.scheduled) && item.scheduled.afterRunId === id && !(item.status === 'cancelled' && !item.startedAt));
+    if (!next || chain.includes(next)) break;
+    chain.push(next); before = next; id = next.id;
+  }
+  return chain;
+}
+
+/** Whether `run` belongs to `work`: that run itself, an instruction sent into it, or its continuation, also one taken back before it started. */
+export function partOf(run: Run, work: Run): boolean {
+  return run.id === work.id || run.steering?.targetRunId === work.id || (carriesOn(run.scheduled) && run.scheduled.afterRunId === work.id);
+}
+
+/** The run that carries on `run`'s work now, or `run` itself. Watchers that follow one run ID follow this one. */
 export function continuedRun(runs: readonly Run[], run: Run | undefined): Run | undefined {
-  const seen = new Set<string>();
-  // An instruction delivered into a turn is answered by that turn, and so by whatever carries the turn on; the turn's
-  // own record may already have left the history.
-  if (run?.steering?.state === 'delivered') {
-    const targetId = run.steering.targetRunId;
-    const next = runs.find(item => (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && item.scheduled.afterRunId === targetId);
-    if (next) run = next;
-  }
-  while (run && !seen.has(run.id)) {
-    seen.add(run.id);
-    const id = run.id;
-    const next = runs.find(item => (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && item.scheduled.afterRunId === id);
-    if (!next) break;
-    run = next;
-  }
-  return run;
+  // An instruction delivered into a turn is answered by that turn, and so by whatever carries the turn on.
+  return run && (continuationsOf(runs, run.steering?.state === 'delivered' ? run.steering.targetRunId : run.id).at(-1) ?? run);
 }
 
 /** Like `continuedRun`, from a run ID whose own record may already be pruned. */
 export function continuedRunById(runs: readonly Run[], id: string | undefined): Run | undefined {
   if (!id) return undefined;
-  return continuedRun(runs, runs.find(item => item.id === id) ?? runs.find(item => (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && item.scheduled.afterRunId === id));
+  const own = runs.find(item => item.id === id);
+  // Without the run, a continuation that never started is still what is known of it.
+  return own ? continuedRun(runs, own) : continuationsOf(runs, id).at(-1) ?? runs.find(item => carriesOn(item.scheduled) && item.scheduled.afterRunId === id);
+}
+
+/**
+ * A run as one that follows it by ID sees it: its own identity, with the outcome and output of whatever carries it on.
+ * So a workflow that started a run waits while a continuation is queued (`scheduled` says for what), and reads what that
+ * ended with.
+ */
+export function followedRun(runs: readonly Run[], id: string): Run | undefined {
+  const own = runs.find(item => item.id === id), last = continuedRunById(runs, id);
+  if (!last || last.id === id) return own;
+  return { ...last, id, ...(own ? { prompt: own.prompt, createdAt: own.createdAt } : {}), ...(own?.autoPromptId ? { autoPromptId: own.autoPromptId } : {}) };
 }
 
 /**
@@ -73,4 +99,15 @@ export function inheritedRunFields(after: Run, options: { reviewer?: boolean } =
 export function noticeAdmission(about: Run | undefined): Pick<Run, 'origin' | 'delegation' | 'unattended'> {
   if (!about?.origin) return { origin: { kind: 'owner' } };
   return { origin: about.origin, ...(about.delegation ? { delegation: { ...about.delegation } } : {}), ...(about.unattended ? { unattended: true } : {}) };
+}
+
+/**
+ * When such a notice may be sent into a conversation with these runs. `later`: something runs or waits there, so a close
+ * meanwhile is seen before the notice starts a turn; or the usage limit is waited for, which would end that turn too.
+ * `unneeded`: a conversation that set itself a wakeup comes back on its own and reads the result then, and a message now
+ * would replace that wakeup.
+ */
+export function noticeTiming(own: readonly Run[]): 'now' | 'later' | 'unneeded' {
+  if (own.some(item => item.status === 'running' || (item.status === 'queued' && (!item.scheduled || item.scheduled.resume === 'limit')))) return 'later';
+  return own.some(item => item.status === 'queued') ? 'unneeded' : 'now';
 }

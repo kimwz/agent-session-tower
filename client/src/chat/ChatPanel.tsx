@@ -20,7 +20,7 @@ import { PinnedPrompt } from './PinnedPrompt';
 import { SessionTasks } from './SessionTasks';
 import { WorktreeCleanupNote } from './WorktreeCleanupNote';
 import { DeniedActions, refusedTurn } from './DeniedActions';
-import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl } from './RunControl';
+import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from './RunControl';
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
@@ -76,6 +76,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const [cancelling, setCancelling] = useState('');
   const [dismissing, setDismissing] = useState('');
   const [steering, setSteering] = useState('');
+  const [resuming, setResuming] = useState('');
   const [copied, setCopied] = useState(false);
   const [following, setFollowing] = useState(true);
   const [showMetadata, setShowMetadata] = useState(false);
@@ -198,7 +199,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const currentRuns = useMemo(() => runs.filter(run => run.sessionId === sessionId), [runs, sessionId]);
   useEffect(() => { restoreComposerEffort(sessionId, currentRuns, effort => supportedEffort(provider, current?.model || provider?.defaultModel, effort)); }, [sessionId, currentRuns, provider, current?.model]);
   useEffect(() => { if (unconfirmed && !stage) confirmSend(sessionId, currentRuns); }, [sessionId, currentRuns, unconfirmed, stage]);
-  const controlRuns = useMemo(() => currentRuns.filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
+  const controlRuns = useMemo(() => withoutResumed(currentRuns).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
   const approvalKey = controlRuns.flatMap(run => run.status === 'error' ? [] : run.approvals?.map(approval => `${run.id}:${approval.id}`) || []).join('|');
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
   const refused = useMemo(() => refusedTurn(currentRuns), [currentRuns]);
@@ -299,6 +300,14 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       onSnapshotRefresh();
     } finally { setSteering(''); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
+  const resumeRun = useCallback(async (id: string) => {
+    if (!token || !reachable) return;
+    const requestedSession = sessionRef.current;
+    setResuming(id); setSendError('');
+    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/resume`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); }
+    catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("작업을 이어가지 못했습니다.")); }
+    finally { setResuming(''); onSnapshotRefresh(); }
+  }, [reachable, onSnapshotRefresh, setSendError, token]);
   const dismissRun = useCallback(async (id: string) => {
     if (!token || !reachable) return;
     const requestedSession = sessionRef.current;
@@ -375,7 +384,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       {current?.resumable === false && current.parentId && <button className="parent-session-link" onClick={() => onNavigate(current.parentId!)}><GitBranch size={14} /><span>{t("부모 세션에서 이어가기")}</span><ArrowUp size={13} /></button>}
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
-      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} onResume={resumeRun} resuming={resuming === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering || !!resuming} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}
       <form className={`composer ${disabled ? 'disabled' : ''} ${dragging ? 'composer-dragging' : ''}`} onSubmit={event => { event.preventDefault(); void sendPrompt(); }}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = disabled || sending ? 'none' : 'copy'; if (!disabled && !sending) setDragging(true); } }}

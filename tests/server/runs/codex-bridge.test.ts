@@ -11,7 +11,7 @@ import { settle, until } from '../../helpers/until.ts';
 
 type Request = { id: number; method: string; params: any };
 type QueueItem = { id: string; clientUserMessageId: string; input: unknown[] };
-type FakeTurn = { id: string; status: string; items: any[]; error?: { message: string } };
+type FakeTurn = { id: string; status: string; items: any[]; error?: { message: string; codexErrorInfo?: string } };
 
 async function fixture(t: TestContext, hook?: (request: Request, fake: Fake) => boolean | void) {
   // macOS Unix socket paths are limited to 104 bytes; its usual TMPDIR is long.
@@ -399,6 +399,38 @@ test('missing notifications recover a desktop-started completed turn and its ful
   assert.equal(output.join(''), 'Complete answer from persisted history\n\n');
   assert.deepEqual(finished, [{ status: 'completed' }]);
   assert.equal(fake.requests.some(request => request.method === 'thread/queue/start'), false);
+});
+
+test('a turn the usage limit ended asks the app once when it resets, however often the end is reported', async t => {
+  let asked: Request | undefined;
+  const fake = await fixture(t, (request, _fake) => { if (request.method === 'account/rateLimits/read') { asked = request; return true; } });
+  const { bridge, finished } = await open(fake);
+  t.after(() => bridge.close());
+  await bridge.start();
+  const turn = fake.turns[0];
+  Object.assign(turn, { status: 'failed', error: { message: 'fixture limit', codexErrorInfo: 'usageLimitExceeded' } }); fake.active = false;
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  await until(() => asked);
+  assert.equal(bridge.canSteer!(), false, 'the turn is over');
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  fake.reply(asked!, { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1789520000 }, secondary: null } });
+  await bridge.done;
+  assert.deepEqual(finished, [{ status: 'error', error: 'fixture limit', limit: { resetsAt: 1789520000_000, progressed: false } }]);
+  assert.equal(fake.requests.filter(request => request.method === 'account/rateLimits/read').length, 1);
+});
+
+test('a turn stopped while the app is asked when the limit resets ends as the limit ended it', async t => {
+  let asked = false;
+  const fake = await fixture(t, request => { if (request.method === 'account/rateLimits/read') return asked = true; });
+  const { bridge, finished } = await open(fake);
+  await bridge.start();
+  const turn = fake.turns[0];
+  Object.assign(turn, { status: 'failed', error: { message: 'fixture limit', codexErrorInfo: 'usageLimitExceeded' } }); fake.active = false;
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  await until(() => asked);
+  await bridge.cancel();
+  assert.deepEqual(finished, [{ status: 'error', error: 'fixture limit' }]);
+  assert.equal(fake.requests.some(request => request.method === 'turn/interrupt'), false, 'there is no turn left to stop');
 });
 
 test('a thread unloaded after opening is not resumed by start and no prompt is submitted', async t => {

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { continuedRunById } from '../runs/continuations.js';
+import { carriesOn, continuedRunById } from '../runs/continuations.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
+import { ownerMessage } from '../runs/run-records.js';
 import { join } from 'node:path';
 import { MASTER_FOLDER, MASTER_MESSAGE_MARK, masterName, masterRequestId, type MasterBinding, type MasterRef, type MasterSpeak, type MasterTaskState, type MasterUnspoken } from '../../shared/master.js';
 import type { AutoPromptJob, ChatMessage, Provider, Run, RunReply, SessionDetail, SessionOutcome, Snapshot } from '../../shared/types.js';
@@ -93,6 +95,8 @@ export interface Followed {
   /** Spoken or report runs that share one turn (steered into it) are read aloud once, as that turn's answer. */
   turn?: string;
   spoke?: true;
+  /** The run a usage limit ended, once the voice said that its answer waits for the reset. */
+  limited?: string;
   answer?: string;
   /** Its answer was longer than kept: reading it aloud ends saying the rest is on the screen. */
   cut?: true;
@@ -553,7 +557,7 @@ export class MasterSession {
         // Another master's turn is followed (and reported) when it is this master's, but never calls on its behalf.
         if (!after(item.createdAt) || otherSession(item.sessionId)) continue;
         const id = 'sessionId' in item && 'output' in item ? item.id : (item as AutoPromptJob).runId;
-        const continuation = 'scheduled' in item && (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && callers.has(item.scheduled.afterRunId);
+        const continuation = 'scheduled' in item && carriesOn(item.scheduled) && callers.has(item.scheduled.afterRunId);
         if (id && !callers.has(id) && (ours(item) || continuation)) { callers.add(id); added = true; }
         if (id && callers.has(id) && 'steering' in item && item.steering?.state === 'delivered' && !callers.has(item.steering.targetRunId) && !otherRun(item.steering.targetRunId)) {
           callers.add(item.steering.targetRunId); added = true;
@@ -569,8 +573,8 @@ export class MasterSession {
       changed = true;
     }
     for (const run of snapshot.runs ?? []) {
-      // Tower's continuation after a forced update carries on a run already followed; it is not new work.
-      if (run.scheduled?.resume === 'update' || run.scheduled?.resume === 'permission' || run.permissionNotice || run.permissionRequestIds?.length || run.updateWrapUp || !ours(run) || !after(run.createdAt) || run.sessionId === binding.sessionId || this.file.followed.some(item => item.runId === run.id)) continue;
+      // Tower's continuation carries on a run already followed; it is not new work.
+      if (carriesOn(run.scheduled) || run.permissionNotice || run.permissionRequestIds?.length || run.updateWrapUp || !ours(run) || !after(run.createdAt) || run.sessionId === binding.sessionId || this.file.followed.some(item => item.runId === run.id)) continue;
       this.add({ id: randomUUID(), kind: 'delegated', title: truncate(run.prompt, 80), ...(run.delegation ? { rootRunId: run.delegation.rootRunId } : run.origin?.runId ? { rootRunId: run.origin.runId } : {}), runId: run.id, sessionId: run.sessionId, ...(otherSession(run.sessionId) ? { master: true as const } : {}), prompt: run.prompt, createdAt: run.createdAt, state: 'running' });
       changed = true;
     }
@@ -582,7 +586,7 @@ export class MasterSession {
     return response.state === 'succeeded' ? response.body as Snapshot : undefined;
   }
 
-  /** Whether something followed ended now; what happens next depends on what it was. */
+  /** Whether something followed ended now, or the voice said it waits; what happens next depends on what it was. */
   private async check(item: Followed, snapshot: Snapshot): Promise<boolean> {
     let ended: MasterTaskState | undefined;
     if (item.jobId && !item.runId) {
@@ -600,7 +604,7 @@ export class MasterSession {
       if (run && (run.status === 'completed' || run.status === 'error' || run.status === 'cancelled')) ended = run.status;
     }
     if (!ended && Date.now() - Date.parse(item.createdAt) > UNKNOWN_MS && !run && !(item.jobId && !item.runId && (snapshot.autoPrompts ?? []).some(entry => entry.id === item.jobId))) ended = 'unknown';
-    if (!ended) return false;
+    if (!ended) return waitsForLimit(run) && this.speakLimit(item, run!.scheduled!.afterRunId);
     // Messages steered into one turn share its answer, given after the last of them.
     const target = run ? run.steering?.targetRunId ?? run.id : undefined;
     // Only messages steered in after this one come after it in the history, before the turn's answer.
@@ -620,8 +624,31 @@ export class MasterSession {
       item.report = 'pending';
       if (found && 'outcome' in found && found.outcome) item.outcome = found.outcome;
       if (!found && run?.error) item.answer = `Error: ${truncate(run.error, 500)}`;
-    } else this.speak(item, ended, turnRun);
+    // Told already when the limit ended it; the owner's next words then took the place of what would have gone on.
+    } else if (!item.limited || turnRun?.id !== item.limited) this.speak(item, ended, turnRun);
     return true;
+  }
+
+  /**
+   * The turn a spoken request or a report waits on stopped at the usage limit: said once, as what comes of it may be
+   * hours away. A turn several of them were steered into is told of once.
+   */
+  private speakLimit(item: Followed, limited: string): boolean {
+    if (!this.voice || (item.kind !== 'spoken' && item.kind !== 'report') || item.limited === limited) return false;
+    const speak = this.file.followed.some(other => other.limited === limited) ? undefined : this.speakState(item);
+    item.limited = limited;
+    if (speak) {
+      this.options.room?.add({ kind: 'event', text: '사용 한도에 도달해 멈췄습니다. 한도가 풀리면 이어서 답하겠습니다.', speak });
+      this.voice.deliver();
+    }
+    return true;
+  }
+
+  /** Whether the voice reads something about this aloud, and for which request; nothing while it does not. */
+  private speakState(item: Followed): MasterSpeak | undefined {
+    const report = item.kind === 'report', state = this.voice?.speaks(report);
+    // Not read aloud because no voice page is there to read it: the owner is told when voice is on again.
+    return state && { state, ...(state === 'unspoken' ? { reason: this.voice?.quiet?.() ?? 'away' } : {}), ...(item.voice && !report ? { session: item.voice } : {}) };
   }
 
   /** A spoken request's answer, or the answer to a report while voice is on, handed to the voice to read aloud. */
@@ -632,10 +659,8 @@ export class MasterSession {
     const turn = item.turn ?? item.runId;
     if (turn && this.file.followed.some(other => other !== item && other.spoke && (other.turn ?? other.runId) === turn)) return;
     const report = item.kind === 'report';
-    const state = voice.speaks(report);
-    // Not read aloud because no voice page is there to read it: the owner is told when voice is on again.
-    const speak: MasterSpeak | undefined = state && { state, ...(state === 'unspoken' ? { reason: voice.quiet?.() ?? 'away' } : {}), ...(item.voice && !report ? { session: item.voice } : {}), timing: timingKey(item),
-      ...(item.cut && ended === 'completed' ? { cut: true as const } : {}) };
+    const state = this.speakState(item);
+    const speak: MasterSpeak | undefined = state && { ...state, timing: timingKey(item), ...(item.cut && ended === 'completed' ? { cut: true as const } : {}) };
     const request = !report && item.key ? { request: item.key } : {};
     const data: MasterEntryData | undefined = !speak ? undefined : ended === 'completed' && item.answer
       ? report ? { kind: 'event', text: item.answer, speak } : { kind: 'master', text: item.answer, turnId: item.id, final: true, speak, ...request }
@@ -1056,16 +1081,6 @@ export class MasterSession {
     await this.following?.catch(() => {});
     await this.writes;
   }
-}
-
-/**
- * Whether a run in a master's session is the owner speaking to it, spoken or written. Tower's reports and notices,
- * its continuations and permission decision records (which it files as the owner's), work other turns sent, and
- * messages other masters sent (marked by the worker, `senderMaster`) are not.
- */
-function ownerMessage(run: Run): boolean {
-  return !run.delegation && !run.senderMaster && !run.scheduled && !run.permissionNotice && !run.permissionRequestIds?.length && !run.updateWrapUp
-    && !run.prompt.startsWith(REPORT_MARK) && !run.prompt.startsWith(TOWER_NOTICE) && !run.prompt.startsWith(MASTER_MESSAGE_MARK) && (!run.origin || run.origin.kind === 'owner');
 }
 
 /** The run whose words answer `run`: the turn it was steered into, when it was. */

@@ -3,7 +3,7 @@ import type { EventEmitter } from 'node:events';
 import type { PermissionRequest } from '../../shared/permissions.js';
 import { TOWER_NOTICE } from '../../shared/task-notification.js';
 import type { Run, Session } from '../../shared/types.js';
-import { inheritedRunFields } from './continuations.js';
+import { carriesOn, inheritedRunFields } from './continuations.js';
 import { FINISHED, finishedTime, RunError, admissionUncertain } from './run-records.js';
 
 export interface PermissionHost {
@@ -51,6 +51,9 @@ export class PermissionContinuations {
   }
 
   private async checkUserMessage(run: Run): Promise<void> {
+    // The limit's continuation stands on its own, whatever Tower's turns or inserted messages came since the request; the
+    // owner going on elsewhere is looked for when it is due (RunManager.continuedOutside).
+    if (run.scheduled?.resume === 'limit') return;
     const observed = this.host.getSession(run.sessionId)?.lastRequestAt;
     let latest: { text: string; timestamp: string } | undefined;
     try { latest = await this.host.latestUserMessage(run.sessionId); }
@@ -92,15 +95,15 @@ export class PermissionContinuations {
     if (!target || target.sessionId !== request.sessionId) throw new RunError('The requesting turn can no longer be reached.', 'conflict');
     const now = new Date().toISOString();
     const approved = request.status === 'approved' && request.rule.kind !== 'run';
-    const updateResume = [...this.host.runs.values()].find(run => run.status === 'queued' && run.sessionId === target!.sessionId && run.scheduled?.afterRunId === target!.id && run.scheduled.resume === 'update');
+    const resumed = [...this.host.runs.values()].find(run => run.status === 'queued' && run.sessionId === target!.sessionId && run.scheduled?.afterRunId === target!.id && (run.scheduled.resume === 'update' || run.scheduled.resume === 'limit'));
     const session = this.host.getSession(target.sessionId);
     // A latest native outcome is usable only when its user message falls inside this exact provider turn.
     const finishedTask = this.goalFinished(target);
     const superseded = [...this.host.runs.values()].some(run => run.sessionId === target!.sessionId && !run.permissionNotice && !run.permissionRequestIds?.length
-      && !run.steering && run.id !== target!.id && Date.parse(run.createdAt) > Date.parse(request.createdAt) && run.origin?.kind === 'owner');
+      && !carriesOn(run.scheduled) && !run.steering && run.id !== target!.id && Date.parse(run.createdAt) > Date.parse(request.createdAt) && run.origin?.kind === 'owner');
     const stopped = options.closed || session?.closed || finishedTask || superseded || target.ownerStopped
-      || (target.status === 'cancelled' && !updateResume) || target.status === 'error';
-    const merge = approved && !stopped ? [...this.host.runs.values()].find(run => run.status === 'queued' && run.sessionId === target!.sessionId && run.scheduled?.afterRunId === target!.id && (run.scheduled.resume === 'permission' || run.scheduled.resume === 'update')) : undefined;
+      || ((target.status === 'cancelled' || target.status === 'error') && !resumed);
+    const merge = approved && !stopped ? [...this.host.runs.values()].find(run => run.status === 'queued' && run.sessionId === target!.sessionId && run.scheduled?.afterRunId === target!.id && carriesOn(run.scheduled)) : undefined;
     const continuation: Run = merge ?? { id: request.id, sessionId: target.sessionId, ...inheritedRunFields(target, { reviewer: true }),
       prompt: `${TOWER_NOTICE} ${prompt.replace(/the next provider turn/g, 'this provider turn')}\nFirst inspect the conversation, existing artifacts and task results. Continue only unfinished work; do not repeat completed actions.`,
       status: approved && !stopped ? 'queued' : 'cancelled', createdAt: now, output: 'Permission decision recorded.',
@@ -183,15 +186,15 @@ export class PermissionContinuations {
   sweep(): void {
     for (const run of this.host.runs.values()) if (run.status === 'queued' && run.permissionRequestIds?.length && run.scheduled) {
       const parent = this.host.runs.get(run.scheduled.afterRunId);
-      if (parent && (parent.ownerStopped || parent.status === 'error' || (parent.status === 'cancelled' && run.scheduled.resume !== 'update'))) { run.status = 'cancelled'; run.finishedAt = new Date().toISOString(); run.error = 'The requesting turn stopped; permission continuation was not started.'; this.host.touch(run.id); }
+      if (parent && (parent.ownerStopped || (parent.status === 'error' && run.scheduled.resume !== 'limit') || (parent.status === 'cancelled' && run.scheduled.resume !== 'update'))) { run.status = 'cancelled'; run.finishedAt = new Date().toISOString(); run.error = 'The requesting turn stopped; permission continuation was not started.'; this.host.touch(run.id); }
     }
   }
 
-  /** A forced update carries the turn on once: a permission continuation waiting for it becomes the update's. */
-  mergeIntoUpdate(run: Run, resumeNotice: string, resumeWait: string): boolean {
+  /** A turn is carried on once: a permission continuation waiting for it becomes the forced update's or the limit's (`scheduled`). */
+  mergeInto(run: Run, scheduled: NonNullable<Run['scheduled']>, notice: string, wait: string): boolean {
     const permission = [...this.host.runs.values()].find(other => other.status === 'queued' && other.scheduled?.afterRunId === run.id && other.scheduled.resume === 'permission');
     if (!permission) return false;
-    permission.scheduled!.resume = 'update'; permission.prompt = `${resumeNotice}\n\n${permission.prompt}`; permission.output = resumeWait; this.host.touch(permission.id);
+    permission.scheduled = scheduled; permission.prompt = `${notice}\n\n${permission.prompt}`; permission.output = wait; this.host.touch(permission.id);
     return true;
   }
 }

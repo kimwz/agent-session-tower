@@ -1,3 +1,4 @@
+import { MASTER_MESSAGE_MARK, REPORT_MARK, TOWER_NOTICE } from '../../shared/task-notification.js';
 import type { Run } from '../../shared/types.js';
 import { TowerError, type ErrorKind, type TowerErrorOptions } from '../../shared/errors.js';
 
@@ -19,6 +20,16 @@ export const MAX_OUTPUT = 64_000;
 export const FINISHED = new Set<Run['status']>(['completed', 'error', 'cancelled']);
 /** When a run finished, for keeping the most recently finished ones. */
 export const finishedTime = (run: Run) => Date.parse(run.finishedAt ?? run.createdAt) || 0;
+/**
+ * Whether a run is the owner speaking to its conversation, spoken or written. Tower's reports and notices, its
+ * continuations and permission decision records (which it files as the owner's), work other turns sent, and messages
+ * other masters sent (marked by the worker, `senderMaster`) are not.
+ */
+export function ownerMessage(run: Run): boolean {
+  return !run.delegation && !run.senderMaster && !run.heartbeat && !run.scheduled && !run.permissionNotice && !run.permissionRequestIds?.length && !run.updateWrapUp
+    && (!run.origin || run.origin.kind === 'owner') && ![TOWER_NOTICE, REPORT_MARK, MASTER_MESSAGE_MARK].some(mark => run.prompt.startsWith(mark));
+}
+
 /** A run as anything outside the worker sees it: without its hidden instructions. */
 export function shown(run: Run): Run { const { instructions: _hidden, ...rest } = run; return { ...rest }; }
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }

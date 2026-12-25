@@ -599,7 +599,7 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       await stillVisible(found.sessionId);
       return json(res, 200, { run: remoteRun(answered) });
     }
-    const runAction = path.match(/^\/api\/runs\/([^/]+)\/(steer|cancel|dismiss)$/);
+    const runAction = path.match(/^\/api\/runs\/([^/]+)\/(steer|resume|cancel|dismiss)$/);
     if (runAction) {
       const found = await run(runAction[1]);
       const body = await readJson(req);
@@ -612,6 +612,13 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
         note('steer', about(backend.session?.(found.sessionId)));
         await stillVisible(found.sessionId);
         return json(res, 200, { run: remoteRun(steered) });
+      }
+      if (runAction[2] === 'resume') {
+        if (!backend.resumeRun) throw httpError(503, '이 실행기는 한도 대기 작업을 지원하지 않습니다.');
+        const resumed = await backend.resumeRun(found.id);
+        note('resume', about(backend.session?.(found.sessionId)));
+        await stillVisible(found.sessionId);
+        return json(res, 200, { run: remoteRun(resumed) });
       }
       if (runAction[2] === 'cancel') { await backend.cancel(found.id); note('cancel', about(backend.session?.(found.sessionId))); return json(res, 200, { ok: true }); }
       if (!backend.dismiss) throw httpError(503, '실패 기록을 지울 수 없습니다.');

@@ -37,6 +37,7 @@ import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitt
 import { MAX_RUNS, RunHistory, SCHEDULED_OUTPUT } from './run-history.js';
 import { PermissionContinuations, retainedReceipts, type DecisionOptions } from './permission-continuation.js';
 import { inheritedRunFields, heartbeatRunProtected } from './continuations.js';
+import { continuedForLimit, LimitContinuations, waitsForLimit, type LimitStop } from './limit-resume.js';
 import { CreatedSessionRegistry } from './session-registry.js';
 import { UPDATE_WAIT, UpdateDrain } from './update-drain.js';
 import { prepareClaudeTurn } from './claude-turn.js';
@@ -266,7 +267,11 @@ export class RunManager extends EventEmitter {
     steer: (runId, options) => this.steer(runId, options), cancel: (runId, reason) => this.cancel(runId, reason),
     changed: (...runs) => this.changed(...runs), pump: () => { void this.pump(); },
     touch: (...ids) => this.touch(...ids),
-    mergePermission: (run, notice, wait) => this.permissions.mergeIntoUpdate(run, notice, wait),
+    mergePermission: (run, scheduled, notice, wait) => this.permissions.mergeInto(run, scheduled, notice, wait),
+  });
+  private readonly limits = new LimitContinuations({
+    runs: this.runs, touch: (...ids) => this.touch(...ids), changed: (...runs) => this.changed(...runs), pump: () => { void this.pump(); },
+    mergePermission: (run, scheduled, notice, wait) => this.permissions.mergeInto(run, scheduled, notice, wait),
   });
   private storageHeld = false;
   /** Storage failure pauses durable starts without disposing providers or their approvals. */
@@ -304,7 +309,7 @@ export class RunManager extends EventEmitter {
       changed: (...runs) => this.changed(...runs), touch: run => this.touch(run.id), append: (run, text) => this.append(run, text), notifyOutput: run => { this.touch(run.id); this.notifyOutput(); }, flush: () => this.flush(), runSaved: run => this.runSaved(run),
       stopping: () => this.stopping, updating: () => this.updating, goalMayContinue: run => this.goalMayContinue(run), stop: (id, owned) => this.stopOwned(id, owned),
       prepareLaunch: run => this.prepareLaunch(run), refusedAtLaunch: (run, session) => this.refusedAtLaunch(run, session),
-      release: sessionId => { this.reservedSessions.delete(sessionId); }, exited: exit => this.exited(exit), answered: (run, _owned, error) => this.answered(run, error),
+      release: sessionId => { this.reservedSessions.delete(sessionId); }, exited: exit => this.exited(exit), answered: (run, _owned, error, limit) => this.answered(run, error, limit),
       runTools: (run, session) => this.runTools(run, session), executable: provider => this.executable(provider),
       getSession: id => this.getSession(id), isWorking: session => this.isWorking(session),
       validateSession: session => this.validateSession(session), masterSession: session => this.masterSession(session),
@@ -513,7 +518,7 @@ export class RunManager extends EventEmitter {
   /** Runs an automation still has to report: kept through pruning and restarts. */
   setRetained(retained: () => Iterable<string>): void { this.history.setRetained(retained); }
 
-  private retainedIds(): Set<string> { return this.history.retainedIds(this.runs, retainedReceipts(this.runs.values())); }
+  private retainedIds(): Set<string> { return this.history.retainedIds(this.runs, [...retainedReceipts(this.runs.values()), ...continuedForLimit(this.runs)]); }
 
   /** Copies of the runs, or only one session's: the filter comes before the copying. */
   list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map((run) => ({ ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
@@ -730,6 +735,8 @@ export class RunManager extends EventEmitter {
         try { this.history.linkTrigger(run.id,internal.triggerLink); }
         catch (error) { await this.attachments.rollback(prepared.createdIds); throw error; }
       }
+      // Only what waits by now gives way: a limit reached from here on ends work this message was sent beside.
+      const replaced = this.limits.replacedBy(run);
       this.admissions.add(run.id);
       this.runs.set(run.id, run); this.touch(run.id);
       this.prune();
@@ -742,8 +749,10 @@ export class RunManager extends EventEmitter {
       finally { if (!this.uncertainAdmissions.has(run.id)) this.admissions.delete(run.id); }
       await this.retainAttachments(run);
       // An accepted instruction replaces the continuation the agent planned; its next turn can schedule again.
-      // Tower's own continuation after an update is not the agent's plan: it runs first, then this instruction.
-      for (const other of this.runs.values()) if (other.sessionId === sessionId && other.status === 'queued' && other.scheduled && (other.scheduled.resume !== 'update' || other.permissionRequestIds?.length)) this.supersede(other, 'A newer instruction was sent before the scheduled time.');
+      // Tower's own continuation after an update is not the agent's plan: it runs first, then this instruction. One that
+      // waits for a usage limit gives way only to the owner's own words (`replaced`).
+      for (const other of this.runs.values()) if (other.sessionId === sessionId && other.status === 'queued' && !other.handedToApp && other.scheduled
+        && (other.scheduled.resume === 'limit' ? replaced.includes(other) : other.scheduled.resume !== 'update' || other.permissionRequestIds?.length)) this.supersede(other, 'A newer instruction was sent before the scheduled time.');
       void this.pump();
       return shown(run);
     } finally { this.incomingAttachments.delete(incoming); }
@@ -761,9 +770,10 @@ export class RunManager extends EventEmitter {
   private steering(run: Run): { target: Run; adapter: SteerableAdapter } | { blocked: SteerBlock } | undefined {
     if (this.resolvingLinks) return undefined;
     if (this.retentionHeld(run.sessionId) || this.permissions.noticeBlocked(run)) return undefined;
-    if (this.stopping || run.status !== 'queued' || run.steering || run.scheduled || this.admissions.has(run.id) || this.bridged.has(run.id)) return undefined;
+    if (this.stopping || run.status !== 'queued' || run.steering || (run.scheduled && !(run.scheduled.resume === 'limit' && due(run))) || this.admissions.has(run.id) || this.bridged.has(run.id)) return undefined;
     const target = [...this.runs.values()].find(item => item.sessionId === run.sessionId && item.status === 'running' && !item.steering) ?? this.keptRun(run.sessionId);
-    if (!target) return undefined;
+    // Tower's continuation after a usage limit goes into a kept process as a turn of its own, never into a running turn.
+    if (!target || (run.scheduled && !FINISHED.has(target.status))) return undefined;
     // A turn of its own carries its instructions; inserted text reaches the running turn alone, and would lose them.
     if (run.instructions?.required && !this.adoptable(target)) return { blocked: 'instructions' };
     if (run.model && run.model !== (target.model ?? this.getSession(run.sessionId)?.model)) return { blocked: 'model' };
@@ -1164,10 +1174,7 @@ export class RunManager extends EventEmitter {
         if (run.status !== 'queued' || this.admissions.has(run.id) || !due(run) || run.permissionNotice) continue;
         if (this.retentionWait(run)) continue;
         if (!this.permissions.launchable(run)) continue;
-        // Someone continued the conversation outside Tower after the agent scheduled this.
-        // Tower's continuation after an update follows its own wrap-up message, which counts as a request.
-        const requested = run.scheduled && run.scheduled.resume !== 'update' && run.scheduled.resume !== 'permission' && this.getSession(run.sessionId)?.lastRequestAt;
-        if (requested && Date.parse(requested) > Date.parse(run.createdAt)) { this.supersede(run, 'The conversation continued before the scheduled time.'); continue; }
+        if (this.continuedOutside(run)) { this.supersede(run, 'The conversation continued before the scheduled time.'); continue; }
         // Each run's own look, taken now: an earlier run's start may have taken a while.
         await this.prepareLaunch(run);
         await this.flush();
@@ -1239,9 +1246,9 @@ export class RunManager extends EventEmitter {
   private insertIntoWaitingTurns(): void {
     const seen = new Set<string>();
     for (const run of this.runs.values()) {
-      if (run.status !== 'queued' || seen.has(run.sessionId)) continue;
+      if (run.status !== 'queued' || seen.has(run.sessionId) || waitsForLimit(run)) continue;
       seen.add(run.sessionId);
-      const target = run.permissionNotice || run.scheduled ? undefined : this.steeringTarget(run)?.target;
+      const target = run.permissionNotice || this.continuedOutside(run) ? undefined : this.steeringTarget(run)?.target;
       // Into a turn that still waits only the owner's own message goes; a kept process takes its origin's next run.
       if (!target?.backgroundWait || (run.origin?.kind !== 'owner' && !FINISHED.has(target.status))) continue;
       // steer reserves the run synchronously, so a later pass cannot insert it twice.
@@ -1333,12 +1340,12 @@ export class RunManager extends EventEmitter {
    * A Claude run ended at its answer while its process stays for background work no run waits for (see claudeProcess):
    * it is settled now, and its conversation is free for its next run, which goes into that process (adopt).
    */
-  private answered(run: Run, error?: string): void {
+  private answered(run: Run, error?: string, limit?: LimitStop): void {
     if (FINISHED.has(run.status)) return;
     this.settledRuns.add(run.id);
     this.locallySettled.delete(run.sessionId); this.locallySettled.set(run.sessionId, Date.now());
     if (this.locallySettled.size > 1000) this.locallySettled.delete(this.locallySettled.keys().next().value!);
-    if (error) this.fail(run, error);
+    if (error) this.fail(run, [error, this.continueAtLimit(run, limit)].filter(Boolean).join('\n'));
     else { run.status = 'completed'; run.finishedAt = new Date().toISOString(); this.changed(run); }
     if (!this.stopping) void this.pump();
   }
@@ -1375,7 +1382,7 @@ export class RunManager extends EventEmitter {
         else if (!streamError && (outstanding || noticePending)) streamError = 'Claude Code exited before it took the results of background work it started in this turn.';
         if (streamError || code !== 0) {
           const detail = `The provider exited ${signal ? `with signal ${signal}` : `with code ${code ?? 'unknown'}`}.`;
-          this.fail(run, [streamError, detail, summary.stderr.trim()].filter(Boolean).join('\n'));
+          this.fail(run, [streamError, detail, summary.stderr.trim(), this.continueAtLimit(run, summary.limit)].filter(Boolean).join('\n'));
           if (recover) {
             const attempt = (run.scheduled?.backgroundRecoveryAttempt ?? 0) + 1;
             if (attempt <= 3) {
@@ -1402,7 +1409,7 @@ export class RunManager extends EventEmitter {
         if (this.locallySettled.size > 1000) this.locallySettled.delete(this.locallySettled.keys().next().value!);
       }
       if (!FINISHED.has(run.status)) {
-        run.status = result.status; run.error = result.error; run.finishedAt = result.finishedAt ?? new Date().toISOString();
+        run.status = result.status; run.error = [result.error, this.continueAtLimit(run, result.limit)].filter(Boolean).join('\n') || undefined; run.finishedAt = result.finishedAt ?? new Date().toISOString();
       }
       this.changed(run);
       if (!this.stopping) void this.options.refreshSessions().catch(() => {}).finally(() => this.pump());
@@ -1422,7 +1429,7 @@ export class RunManager extends EventEmitter {
         this.locallySettled.set(session.id, Date.now());
       }
       if (!FINISHED.has(run.status)) {
-        run.status = result.status; run.error = result.error; run.finishedAt = new Date().toISOString();
+        run.status = result.status; run.error = [result.error, this.continueAtLimit(run, result.limit)].filter(Boolean).join('\n') || undefined; run.finishedAt = new Date().toISOString();
         this.changed(run);
       }
       if (!this.stopping) void this.options.refreshSessions().catch(() => {}).finally(() => this.pump());
@@ -1446,7 +1453,7 @@ export class RunManager extends EventEmitter {
     const live = [...this.runs.values()].filter(run => run.status === 'queued' || run.status === 'running');
     // An instruction inserted into the finished turn still mirrors it until the next change; it is part of that turn.
     if (live.some(run => run.sessionId === after.sessionId && run.steering?.targetRunId !== after.id)
-      || live.filter(run => run.scheduled && run.scheduled.resume !== 'update').length >= MAX_QUEUED) return;
+      || live.filter(run => run.scheduled && run.scheduled.resume !== 'update' && run.scheduled.resume !== 'limit').length >= MAX_QUEUED) return;
     // Instructions the turn could not go without (receipts, policy) go on with it; a first turn's notes do not.
     const run: Run = { id: randomUUID(), sessionId: after.sessionId, ...inheritedRunFields(after), prompt: wakeup.prompt, status: 'queued',
       createdAt: new Date().toISOString(), output: SCHEDULED_OUTPUT, scheduled: { at: new Date(wakeup.at).toISOString(), afterRunId: after.id, ...(backgroundRecoveryAttempt ? { backgroundRecoveryAttempt } : {}) } };
@@ -1457,6 +1464,46 @@ export class RunManager extends EventEmitter {
     this.runs.set(run.id, run); this.touch(run.id);
     this.prune();
     this.changed(run);
+  }
+
+  /** Queues what continues a run the usage limit is ending, or says why nothing does (see LimitContinuations.schedule). */
+  private continueAtLimit(run: Run, limit: LimitStop | undefined): string | undefined {
+    // Its conversation was never confirmed: there is nothing to continue in.
+    if (this.stopping || this.ownerStopped.has(run.id) || this.registry.unconfirmed(run.sessionId)) return undefined;
+    return this.limits.schedule(run, limit);
+  }
+
+  /** The owner does not wait for the limit to reset: this continuation starts now. */
+  async resumeLimited(runId: string): Promise<Run> {
+    const run = this.runs.get(runId);
+    if (!run) throw new RunError('Task not found.', 'not-found');
+    if (run.status !== 'queued' || run.scheduled?.resume !== 'limit') throw new RunError('This task does not wait for a usage limit any more. Refresh the conversation.', 'conflict');
+    this.limits.bringForward(item => item === run);
+    await this.flush();
+    return this.list(run.sessionId).find(item => item.id === runId)!;
+  }
+
+  /**
+   * Another account answers for `provider` on this computer now, so what waited for the last one's limit starts. Not where
+   * a process kept from before the switch would take it: that one still uses the last account, whose limit has not reset.
+   */
+  async resumeProviderLimits(provider: Provider): Promise<number> {
+    const count = this.limits.bringForward(run => this.providerOf(run.sessionId) === provider && !this.keptRun(run.sessionId));
+    if (count) await this.flush();
+    return count;
+  }
+
+  /**
+   * Someone continued the conversation outside Tower after this was scheduled. Tower's continuation after an update
+   * follows its own wrap-up message, which counts as a request; Tower's own turns while a limit is waited for (a Slack
+   * message, say) are requests there too.
+   */
+  private continuedOutside(run: Run): boolean {
+    if (!run.scheduled || run.scheduled.resume === 'update' || run.scheduled.resume === 'permission') return false;
+    const requested = Date.parse(this.getSession(run.sessionId)?.lastRequestAt ?? '');
+    if (!(requested > Date.parse(run.createdAt))) return false;
+    return run.scheduled.resume !== 'limit' || ![...this.runs.values()].some(item => item.sessionId === run.sessionId && item.startedAt && Date.parse(item.createdAt) <= requested
+      && (!item.finishedAt || requested <= Date.parse(item.finishedAt)));
   }
 
   /** The owner asked Tower to switch to its new version now (see UpdateDrain). */
@@ -1615,9 +1662,8 @@ export class RunManager extends EventEmitter {
    * waited.
    */
   holdProvider(provider: Provider): (() => void) | undefined {
-    const of = (sessionId: string) => (this.getSession(sessionId) ?? this.registry.created(sessionId))?.provider ?? sessionId.split(':')[0];
-    const inFlight = [...this.reservedSessions].some(id => of(id) === provider)
-      || [...this.runs.values()].some(run => run.status === 'running' && of(run.sessionId) === provider);
+    const inFlight = [...this.reservedSessions].some(id => this.providerOf(id) === provider)
+      || [...this.runs.values()].some(run => run.status === 'running' && this.providerOf(run.sessionId) === provider);
     if (inFlight || this.heldProviders.has(provider)) return undefined;
     this.heldProviders.add(provider);
     let released = false;
@@ -1628,6 +1674,8 @@ export class RunManager extends EventEmitter {
       void this.pump();
     };
   }
+
+  private providerOf(sessionId: string): string { return (this.getSession(sessionId) ?? this.registry.created(sessionId))?.provider ?? sessionId.split(':')[0]; }
 
   /** True while any provider process, desktop turn or admission is still live, whatever the run status says. */
   busy(): boolean { return this.owned.size + this.bridged.size + this.stdio.size + this.admissions.size + this.reservedSessions.size + this.toolNotices.sending > 0 || this.pumping || Boolean(this.pendingAdmission()); }

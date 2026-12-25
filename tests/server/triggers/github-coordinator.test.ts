@@ -92,7 +92,7 @@ async function fixture(t: TestContext, options: { login?: string; postStatus?: n
   await coordinator.start(); await coordinator.startRuntimeEffects();
   t.after(async () => { coordinator.close(); service!.close(); await service!.settle(); await sql.client.close(); await rm(directory, { recursive: true, force: true }); });
   const settle = async () => { for (let index = 0; index < 5; index++) { await service!.tick(); await coordinator.automation.tick(); } };
-  return { directory, project, clock, runs, created, submitted, posts, issues, requested, service, coordinator, settle };
+  return { directory, project, clock, runs, jobs, created, submitted, posts, issues, requested, service, coordinator, settle };
 }
 
 const coordinatorTrigger = (values: Partial<TriggerInput> = {}): TriggerInput => ({
@@ -309,6 +309,30 @@ test('a trigger that allows comment reviews only posts no verdict, and says so b
   assert.deepEqual(f.posts, [{ path: '/repos/octo/app/pulls/12/reviews', body: { event: 'COMMENT', body: 'Two small notes on naming.' } }]);
 });
 
+
+test('an issue whose delegated work waits for a usage limit takes no place from another', async t => {
+  const f = await fixture(t);
+  await f.service.updateSettings({ maxConcurrentRuns: 1 }, OWNER);
+  const trigger = await f.service.create(coordinatorTrigger(), OWNER);
+  await assert.rejects(f.service.run(trigger.id, OWNER), /noted the issues already open/);
+  f.issues.push({ number: 2 }); await f.service.run(trigger.id, OWNER);
+  f.issues.push({ number: 3 }); f.clock.now += 600_000;
+  await f.settle();
+  assert.equal(f.created.length, 1, 'one place');
+  // The coordinator handed the work out and ended its turn; that work met the limit.
+  await f.coordinator.tool(f.service.events().find(event => event.dispatch)!.dispatch!.workflowId!, 'tower_auto_prompt', { requestKey: 'fix', ruleId: 'triage', prompt: 'Fix it.' });
+  Object.assign(f.runs[0], { status: 'completed', output: 'Handed out.' });
+  const job = f.submitted[0].request.requestId, base = { sessionId: 'codex:work', prompt: 'Fix it.', createdAt: new Date().toISOString(), output: '' };
+  const limited: Run = { ...base, id: randomUUID(), status: 'running', autoPromptId: job }; f.runs.push(limited);
+  Object.assign(f.jobs.get(job)!, { status: 'completed', runId: limited.id, sessionId: limited.sessionId });
+  await f.settle();
+  assert.equal(f.created.length, 1, 'its place is kept while the work runs');
+  Object.assign(limited, { status: 'error', error: 'limit' });
+  f.runs.push({ ...base, id: randomUUID(), status: 'queued', scheduled: { at: new Date(Date.now() + 3_600_000).toISOString(), afterRunId: limited.id, resume: 'limit' } });
+  await f.settle();
+  assert.equal(f.created.length, 2, 'the other issue is taken meanwhile');
+  assert.deepEqual(f.service.events().map(event => event.status), ['running', 'running'], 'the first is still open');
+});
 
 test('actual admission loss reaches coordinator trigger event once without a new workflow or retry', async t => {
   const stateDir = await realpath(await mkdtemp(join(tmpdir(),'tower-github-sql-receipt-')));

@@ -47,6 +47,8 @@ export type ClaudeAccountsOptions = {
   onChange: () => void;
   /** Asks the meter to read the (new) active account at once. */
   refreshMeter?: () => void;
+  /** Another account is in use now. */
+  onSwitched?: () => void;
   home?: string;
 };
 
@@ -264,6 +266,7 @@ export class ClaudeAccounts {
       await this.save();
       this.options.onChange();
       this.options.refreshMeter?.();
+      this.options.onSwitched?.();
       return this.list();
     });
   }
