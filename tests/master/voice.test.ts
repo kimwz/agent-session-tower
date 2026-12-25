@@ -690,7 +690,7 @@ test('a later part that comes back without sound is asked for again, never skipp
 });
 
 test('voice records from GPT-Live calls become dollars once, counted and not yet counted, and settings keep everything but their old voice keys', async t => {
-  const now = Date.now();
+  const now = new Date().setHours(12, 0, 0, 0);
   const today = new Date(now);
   const day = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const old = { attempts: [
