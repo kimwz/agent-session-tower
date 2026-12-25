@@ -4,9 +4,9 @@ import { translateMessage, useI18n } from '../i18n/i18n';
 import { ChatTranscript } from './ChatTranscript';
 
 /** The latest messages of the session that did an automation's work, with a way into the full session. */
-export function SessionTail({ sessionId, selection, onNavigate }: { sessionId: string; selection: string; onNavigate: (id: string) => void }) {
+export function SessionTail({ sessionId, onNavigate }: { sessionId: string; onNavigate: (id: string) => void }) {
   const { t } = useI18n();
-  const { detail, error } = useSessionTail(sessionId, selection);
+  const { detail, error } = useSessionTail(sessionId);
   return <section><h3>{t('에이전트 응답')}</h3>
     <button className="slack-monitor-back" onClick={() => onNavigate(sessionId)}><ExternalLink size={14} />{t('실행 세션 열기')}</button>
     {error && <p role="alert">{translateMessage(error)}</p>}

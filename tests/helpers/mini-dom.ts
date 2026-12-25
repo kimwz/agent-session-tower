@@ -76,12 +76,15 @@ export async function mountRoot() {
   const container = body.appendChild(document.createElement('div'));
   const root = createRoot(container as unknown as Element, { onCaughtError: () => {} });
   const all = (from: MiniNode): MiniNode[] => [from, ...from.childNodes.flatMap(all)];
+  const off = (node: MiniNode) => { for (let at: MiniNode | null = node; at; at = at.parentNode) if ((at === node || at.nodeName === 'FIELDSET') && propsOf(at)?.disabled) return true; return false; };
   return {
     render: (element: ReactNode) => act(async () => { root.render(element); }),
     /** What the page says, dialogs drawn over it included. */
     text: () => body.textContent,
     /** The shown elements of one kind. */
     find: (name: string): ElementProps[] => all(body).filter(node => node.nodeName === name.toUpperCase()).flatMap(node => propsOf(node) ?? []),
+    /** Of those, the ones the owner could use now: neither disabled nor inside a disabled group. */
+    usable: (name: string): ElementProps[] => all(body).filter(node => node.nodeName === name.toUpperCase() && !off(node)).flatMap(node => propsOf(node) ?? []),
     /** An element by its classes (`.a.b`), to read or set where it is scrolled. */
     element: (selector: string) => { const found = body.querySelector(selector); if (!found) throw new Error(`No ${selector}`); return found; },
     /** Says how far from the top of the window elements are, by the same selectors. */

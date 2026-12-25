@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindWorkspaceTerminal, savedWorkspaceTerminal, settleTerminalRequest, terminalRequest, workspaceTerminalSession, forgetWorkspaceTerminal, MAX_TERMINAL_TABS, nextTerminalTab, readTerminalTabs, saveTerminalTabs, terminalSlot } from '../../../client/src/workspace/terminal-session.js';
+import { bindWorkspaceTerminal, savedWorkspaceTerminal, settleTerminalRequest, terminalRequest, workspaceTerminalSession, forgetWorkspaceTerminal, MAX_TERMINAL_TABS, nextTerminalTab, readTerminalTabs, saveTerminalTabs, shellMayRun, terminalSlot } from '../../../client/src/workspace/terminal-session.js';
 import { workspacePath } from '../../../client/src/remote/scope.js';
 
 const firstId = '10000000-0000-4000-8000-000000000001';
@@ -51,6 +51,24 @@ test('a connection failure never creates a replacement for a possibly running sh
   assert.equal(await workspaceTerminalSession(cwd, async () => { throw Object.assign(new Error('gone'), { status: 404 }); }, create), secondId);
   assert.equal(creations, 1);
   forgetWorkspaceTerminal(cwd, secondId);
+});
+
+test('a shell that could not be reached is offered again, not replaced', () => {
+  const local = '/fixture/away', joined = `@${'b'.repeat(32)}//fixture/away`;
+  const error = (status?: number, extra: object = {}) => Object.assign(new Error('no'), { status, ...extra });
+  for (const slot of [local, joined]) {
+    assert.equal(shellMayRun(slot, error()), true, 'no answer');
+    assert.equal(shellMayRun(slot, error(504)), true);
+    assert.equal(shellMayRun(slot, error(502, { disposition: 'uncertain' })), true);
+    assert.equal(shellMayRun(slot, error(503, { code: 'node-offline' })), true);
+    assert.equal(shellMayRun(slot, error(404)), false);
+    assert.equal(shellMayRun(slot, error(429)), false);
+  }
+  assert.equal(shellMayRun(local, error(503)), true);
+  assert.equal(shellMayRun(joined, error(503)), false, 'that computer answered that it opens no shell');
+  bindWorkspaceTerminal(joined, firstId);
+  assert.equal(shellMayRun(joined, error(503)), true, 'its terminal host is out of reach for a moment; the shell runs on');
+  forgetWorkspaceTerminal(joined, firstId);
 });
 
 test('terminal tabs persist per folder, keep the first tab on the pre-tab slot and give later tabs their own shells', async t => {

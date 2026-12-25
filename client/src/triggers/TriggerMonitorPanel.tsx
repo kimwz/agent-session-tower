@@ -7,6 +7,7 @@ import { useChatAppearance } from '../chat/chat-appearance';
 import { PanelResizeHandle } from '../common/panel-resize';
 import { SessionTail } from '../chat/SessionTail';
 import { absoluteTime } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import { SlackMentionDetail, SlackOverview } from '../slack/SlackMonitorPanel';
 import { eventStatusLabel, issueActionsLabel, towerOperation } from './trigger-helpers';
@@ -77,27 +78,10 @@ const KIND_LABELS: Record<TriggerEvent['kind'], string> = { schedule: '예약 �
  */
 export function TriggerEventDetail({ eventId, initial, token, onRead, onUpdate, onNavigate }: { eventId: string; initial?: TriggerEvent; token: string; onRead?: (event: TriggerEvent) => void; onUpdate?: (event: TriggerEvent) => void; onNavigate: (id: string) => void }) {
   const { t } = useI18n();
-  const [full, setFull] = useState<TriggerEvent | undefined>();
-  const [loadError, setLoadError] = useState('');
-  useEffect(() => {
-    if (!token) return;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = async () => {
-      try {
-        const next = (await towerOperation<{ event: TriggerEvent }>(token, 'triggers.event', { id: eventId })).event;
-        if (disposed) return;
-        setFull(next); setLoadError(''); onUpdate?.(next);
-        if (triggerEventWorking(next)) timer = setTimeout(() => void load(), 5000);
-      } catch (cause) {
-        if (disposed) return;
-        setLoadError(cause instanceof Error ? cause.message : String(cause));
-        timer = setTimeout(() => void load(), 15_000);
-      }
-    };
-    void load();
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [token, eventId]);
+  const { value: full, error } = useRead<TriggerEvent>(token ? `trigger run ${eventId}` : undefined, { read: async signal => (await towerOperation<{ event: TriggerEvent }>(token, 'triggers.event', { id: eventId }, undefined, signal)).event,
+    every: (event, failures) => failures ? 15_000 : event && triggerEventWorking(event) ? 5000 : undefined });
+  const loadError = error?.message;
+  useEffect(() => { if (full) onUpdate?.(full); }, [full]);
   const current = full && (!initial || full.updatedAt >= initial.updatedAt) ? full : initial;
   useEffect(() => { if (current) onRead?.(current); }, [current?.status, current?.updatedAt, onRead]);
   if (!current) return loadError ? <p role="alert">{translateMessage(loadError)}</p> : <p>{t('불러오는 중')}</p>;
@@ -119,7 +103,7 @@ export function TriggerEventDetail({ eventId, initial, token, onRead, onUpdate, 
       {instructions && <details><summary>{t('전달한 지시')}</summary><p className="slack-monitor-text">{instructions}</p></details>}
       {payload !== undefined && <details><summary>{link ? t('받은 이슈') : t('받은 응답')}</summary><pre className="slack-monitor-text">{JSON.stringify(payload, null, 2)}</pre></details>}
     </section>
-    {sessionId ? <SessionTail sessionId={sessionId} selection={current.id} onNavigate={onNavigate} />
+    {sessionId ? <SessionTail sessionId={sessionId} onNavigate={onNavigate} />
       : triggerEventWorking(current) && <p>{t('아직 실행 세션이 생성되지 않았습니다.')}</p>}
   </>;
 }
