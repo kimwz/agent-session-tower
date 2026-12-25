@@ -297,6 +297,8 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
             // First: waiting for the records to be read in full brings back nothing that is gone.
             if (await gone(member)) throw new Error(RESTORE_REFUSED.missing);
             const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error(RESTORE_REFUSED.unread);
+            // The reading that allows it holds until it is done: on a busy computer another may not be had, and would make a finished restore a failed one.
+            const allowed = async () => processes;
             const clear = (aliases: string[]) => {
               if (aliases.some(alias => fresh.protectedIds.has(alias) || processes.activeIds.has(alias))) throw new Error(RESTORE_REFUSED.active);
               if (aliases.some(alias => fresh.blockedIds?.has(alias))) throw new Error(RESTORE_REFUSED.unclear);
@@ -314,7 +316,7 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
               }
             }
             if (member.provider === 'codex') {
-              const observation = await coldInspection([member]); if (!observation.complete) throw new Error(observation.issues.join('; '));
+              const observation = await coldInspection([member], allowed); if (!observation.complete) throw new Error(observation.issues.join('; '));
               if (observation.members[0]!.state !== 'restored') { maintenance ||= client(); await maintenance.unarchive(member.nativeId); }
             } else {
               // The record keeps its paths; only the files are looked for where this home has them.
@@ -346,7 +348,7 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
                 if (cold) { await sync(dirname(file.originalPath)); await unlink(file.coldPath); await sync(dirname(file.coldPath)); }
               }
             }
-            const restored = await coldInspection([{ ...member, state: 'intent' }]); if (!restored.complete || restored.members[0]!.state !== 'restored') throw new Error('Native restoration not confirmed.'); member.state = 'restored'; delete member.error;
+            const restored = await coldInspection([{ ...member, state: 'intent' }], allowed); if (!restored.complete || restored.members[0]!.state !== 'restored') throw new Error('Native restoration not confirmed.'); member.state = 'restored'; delete member.error;
           } catch (error) { member.state = 'conflict'; member.error = error instanceof Error ? error.message : 'Native restore failed.'; }
           await context.commitMember(member); result.push(member);
         }
