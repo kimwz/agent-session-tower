@@ -34,7 +34,7 @@ test('workspace media streams to a signed-in page with ranges, and never as a pa
   t.after(() => rm(authDir, { recursive: true, force: true }));
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(authDir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: cwd, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(cwd, { recursive: true, force: true }); });
@@ -93,7 +93,7 @@ test('a player leaving mid-file, or a sign-out while the file opens, ends the an
     backend: {
       // Reading the folder list is the media route's first step; signing out there lands while the file is opened.
       snapshot: () => { if (signOutOnRead) { signOutOnRead = false; auth.logout(cookie.slice('tower_session='.length)); } return snapshot; },
-      detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+      detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
     },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

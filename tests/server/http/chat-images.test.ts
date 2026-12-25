@@ -51,7 +51,7 @@ test('image endpoint requires authentication and serves exact bytes with safe he
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(join(root, 'auth'));
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: root, auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' }),
-    detail: async () => page, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => page, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
@@ -74,7 +74,7 @@ test('an image link opened from another site opens again from Tower; embeds, rea
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(join(root, 'auth'));
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: root, auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' }),
-    detail: async () => page, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => page, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
@@ -142,7 +142,7 @@ test('joined-computer image access rechecks excluded files and session visibilit
     snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' }),
     session: id => id === session.id ? session : undefined, coordinators: () => new Set(coordinator ? [session.id] : []),
     detail: async () => ({ ...page, messages: [{ ...page.messages[0], text: `![icon](${path})` }] }),
-    enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
   } });
   const server = createServer((req, res) => { void router.handle(req, res, { controllerId: 'fixture' }); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

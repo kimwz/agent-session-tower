@@ -249,7 +249,7 @@ test('only the owner\'s own page links or unlinks a repository', async t => {
   const unused = () => { throw new Error('unused'); };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString(), todoRevision: 0 }),
-    detail: async () => undefined, enqueue: async () => unused(), cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => unused(), subscribe: () => () => {},
     todos: { overview: unused, detail: unused, completed: unused, search: unused, apply: unused,
       github: { check: async repo => ({ login: 'kimwz', repo, private: true, canPush: true }), link: async input => { linkedNow.push(input); return { id: 'b', scope: { kind: input.kind, id: input.id }, repo: input.repo, account: 'kimwz', error: null, createdAt: '' }; }, unlink: id => { linkedNow.push(id); },
         importIssue: async (_request, taskId) => { linkedNow.push(`import ${taskId}`); return { taskId }; } } },

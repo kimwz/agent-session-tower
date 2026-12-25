@@ -13,6 +13,7 @@ import { RemoteAudit } from '../../../server/remote/audit.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { createRemoteRouter } from '../../../server/remote/router.js';
 import { CALLER_CAPABILITY_HEADER } from '../../../server/runs/session-mcp.js';
+import { ACTIONS, actionAt, actionPath, actionsText, type ActionName } from '../../../shared/api/actions.js';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity.js';
 import { TowerError } from '../../../shared/errors.js';
 import { OWNER_PAGE_CHECKED } from '../../../shared/link.js';
@@ -21,7 +22,7 @@ import type { Run, Session, SessionCompaction, Snapshot } from '../../../shared/
 /**
  * What the page asks of one conversation or run, on this computer and through a link on a joined one: who may, what is
  * answered in each case, what reaches this computer's code and what a joined computer records. Written down as it was
- * before the actions shared one definition, and to be read as the promise a change of that definition must keep.
+ * before the actions shared one definition, to be read as the promise a change of that definition must keep.
  */
 const NODE = 'a'.repeat(32), CONTROLLER = 'controllera1b2c3d4e5f6', MASTER = 'fixture-master-secret', at = '2026-12-25T00:00:00.000Z';
 const run = (id: string, sessionId: string): Run => ({ id, sessionId, prompt: 'p', status: 'running', createdAt: at, output: '' });
@@ -43,18 +44,21 @@ function computer(folders: { open: string; secret: string }, absent: boolean) {
   };
   const snapshot = (): Snapshot => ({ sessions, runs, providers: [], scanning: false, hostname: 'b', version: 'test', updatedAt: at });
   const backend: Backend = { snapshot, subscribe: () => () => {}, detail: async () => undefined, session: id => sessions.find(item => item.id === id), coordinators: () => new Set(),
-    enqueue: async () => { throw new Error('No message is sent here.'); }, cancel: async id => act('cancel', id),
-    ...(absent ? {} : {
-      setTitle: async (id, title) => { await act('title', id, title); return changed(id); },
-      setClosed: async (id, closed) => { await act(closed ? 'close' : 'reopen', id); return changed(id); },
-      acknowledgeOutcome: async id => { await act('acknowledge', id); return changed(id); },
-      compaction,
-      respondToApproval: async (id, approval, response) => { await act('approve', id, approval, response); return runs[0]; },
-      approveDenied: async (id, denial) => { await act('retry', id, denial); return runs[0]; },
-      steerRun: async (id, target) => { await act('steer', id, target); return runs[0]; },
-      resumeRun: async id => { await act('resume', id); return runs[0]; },
-      dismiss: async id => act('dismiss', id),
-    }) };
+    enqueue: async () => { throw new Error('No message is sent here.'); },
+    ...(absent ? {} : { compaction: id => compaction('get', id), actions: {
+      'sessions.setTitle': async ([id], title) => { await act('title', id, title); return changed(id); },
+      'sessions.close': async ([id]) => { await act('close', id); return changed(id); },
+      'sessions.reopen': async ([id]) => { await act('reopen', id); return changed(id); },
+      'sessions.acknowledge': async ([id]) => { await act('acknowledge', id); return changed(id); },
+      'sessions.compact': ([id], _, context) => compaction('start', id, context),
+      'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
+      'runs.answerApproval': async ([id, approval], response) => { await act('approve', id, approval, response); return runs[0]; },
+      'runs.retryDenied': async ([id, denial]) => { await act('retry', id, denial); return runs[0]; },
+      'runs.steer': async ([id], target) => { await act('steer', id, target); return runs[0]; },
+      'runs.resume': async ([id]) => { await act('resume', id); return runs[0]; },
+      'runs.cancel': async ([id]) => act('cancel', id),
+      'runs.dismiss': async ([id]) => act('dismiss', id),
+    } }) };
   return Object.assign(f, { backend });
 }
 
@@ -137,7 +141,7 @@ const PINNED: Record<string, Pinned> = {
   compaction: { about: 'sessions', path: 'compaction', did: ['compaction', 'start'], there: ['compaction', 'start', { origin: OWNER, requestId: 'given' }], answer: 'compaction', status: 202, bodies: [[{ extra: 1 }, COMPACT]],
     absent: '세션을 압축할 수 없습니다.', owner: ['agents', COMPACT_OWNER], note: { action: 'compact' }, unshared: 404, named: true },
   'compaction cancel': { about: 'sessions', path: 'compaction/cancel', did: ['compaction', 'cancel'], there: ['compaction', 'cancel', { origin: OWNER }], answer: 'compaction', bodies: [[{ extra: 1 }, COMPACT]],
-    absent: '세션을 압축할 수 없습니다.', owner: ['agents', COMPACT_OWNER], note: { action: 'compact-cancel' }, unshared: 200 },
+    absent: '세션을 압축할 수 없습니다.', owner: ['agents', COMPACT_OWNER], note: { action: 'compact-cancel' }, unshared: 404 },
   approval: { about: 'runs', path: 'approvals/item%2F1', body: { decision: 'allow' }, did: ['approve', 'item/1', 'allow'], answer: 'run',
     bodies: [[{}, APPROVAL], [{ decision: 'always' }, APPROVAL], [{ decision: 'allow', input: {} }, APPROVAL], [{ action: 'accept', content: [] }, APPROVAL], [{ action: 'cancel', content: {} }, APPROVAL], [{ answers: { q: { answers: 'one' } } }, APPROVAL]],
     absent: '이 실행기의 승인 요청을 처리할 수 없습니다.', note: { action: 'approval', detail: 'allow' }, unshared: 404 },
@@ -146,7 +150,7 @@ const PINNED: Record<string, Pinned> = {
   steer: { about: 'runs', path: 'steer', did: ['steer'], answer: 'run', bodies: [[{ extra: 1 }, STEER], [{ targetRunId: 'turn' }, STEER]], bodiesThere: [[{ extra: 1 }, STEER], [{ targetRunId: 5 }, STEER], [{ targetRunId: '' }, STEER], [{ targetRunId: 'turn', extra: 1 }, STEER]],
     absent: '이 실행기는 요청 끼워넣기를 지원하지 않습니다.', note: { action: 'steer' }, unshared: 404 },
   resume: { about: 'runs', path: 'resume', did: ['resume'], answer: 'run', bodies: ignored, absent: '이 실행기는 한도 대기 작업을 지원하지 않습니다.', note: { action: 'resume' }, unshared: 404 },
-  cancel: { about: 'runs', path: 'cancel', did: ['cancel'], answer: 'ok', bodies: ignored, note: { action: 'cancel' }, unshared: 200 },
+  cancel: { about: 'runs', path: 'cancel', did: ['cancel'], answer: 'ok', bodies: ignored, absent: '작업을 중지할 수 없습니다.', note: { action: 'cancel' }, unshared: 200 },
   dismiss: { about: 'runs', path: 'dismiss', did: ['dismiss'], answer: 'ok', bodies: ignored, absent: '실패 기록을 지울 수 없습니다.', note: { action: 'dismiss' }, unshared: 200 },
 };
 const [OPEN, SHARED_GONE, SECRET] = [{ sessions: 'codex:open', runs: 'run-open' }, { sessions: 'codex:gone', runs: 'run-busy' }, { sessions: 'codex:secret', runs: 'run-secret' }];
@@ -287,12 +291,26 @@ test('an action named for a joined computer never runs here', async t => {
   assert.deepEqual([f.here.take(), f.there.take()], [[], [['cancel', 'run-open']]]);
 });
 
-test('an id written with an encoded percent sign is decoded twice here for an insert and a resume, once everywhere else', async t => {
-  const f = await towers(t), twice = 'runs/run%252Dopen';
-  for (const [action, id] of [['steer', 'run-open'], ['resume', 'run-open'], ['cancel', 'run%2Dopen'], ['dismiss', 'run%2Dopen']]) {
-    assert.equal((await f.here.send(`${twice}/${action}`)).status, 200);
-    assert.deepEqual(f.here.take(), [[action, id]]);
-    assert.equal((await f.there.send(`${twice}/${action}`)).status, 404);
+test('an id is decoded once, on this computer and on a joined one', async t => {
+  const f = await towers(t);
+  for (const action of ['steer', 'resume', 'cancel', 'dismiss']) {
+    assert.equal((await f.here.send(`runs/run%252Dopen/${action}`)).status, 200);
+    assert.deepEqual(f.here.take(), [[action, 'run%2Dopen']]);
+    assert.equal((await f.there.send(`runs/run%252Dopen/${action}`)).status, 404);
   }
   assert.deepEqual(f.there.take(), []);
+});
+
+test('what an action’s path names is read back from it, and nothing from a path that cannot be read', () => {
+  for (const name of Object.keys(ACTIONS) as ActionName[]) {
+    const raw = 'raw' in ACTIONS[name] && ACTIONS[name].raw, ids = [raw ? 'a/b%2F한' : 'a:b%2F한', 'c/d'].slice(0, ACTIONS[name].path.split(':').length - 1);
+    assert.deepEqual(actionAt(actionPath(name, ...ids)), { name, ids });
+    assert.equal(actionAt(actionPath(name, ...ids).replace('/api/', '/api/%')), undefined);
+  }
+  assert.equal(actionAt(actionPath('sessions.close', 'a/b')), undefined);
+});
+
+test('agents are told of every action but the owner’s own', () => {
+  const told = actionsText();
+  for (const [name, { path, who }] of Object.entries(ACTIONS)) assert.equal(told.includes(`/api/${path.replace(/:(\w+)/g, '{$1}')} `), !who, name);
 });

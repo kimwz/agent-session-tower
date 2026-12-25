@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock } from '../../shared/types.js';
 import { attachmentPrompt, AttachmentStore, claudeImageBlocks, imagePaths } from '../stores/attachments.js';
-import { normalizeSessionTitle } from '../stores/session-titles.js';
+import { normalizeSessionTitle } from '../../shared/session-title.js';
 import type { CodexBridgeRun, CodexBridgeOptions } from './codex-bridge.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { movesForegroundAside, SteeringError } from './steering.js';

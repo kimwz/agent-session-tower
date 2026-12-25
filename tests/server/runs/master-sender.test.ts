@@ -26,7 +26,7 @@ test('only a request that proves it is the master is marked as sent by the maste
   const masterCredential = 'fixture-master-credential';
   const app = createMonitorServer({ port: 0, clientDir: dir, auth, master: { callerSecret: masterCredential, handle: async () => false }, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: '' }),
-    detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, subscribe: () => () => {},
     createSession: async (_input, context) => { contexts.create.push(context); return { session: { id: 'codex:new' }, run: { id: 'fixture-run' } } as never; },
     enqueue: async (_id, _prompt, _attachments, context) => { contexts.enqueue.push(context); return { id: 'fixture-run' } as never; },
     api: async (_operation, _input, context) => { contexts.api.push(context); return {}; },

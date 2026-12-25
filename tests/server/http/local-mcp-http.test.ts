@@ -21,7 +21,7 @@ async function serve(t: test.TestContext) {
   let port: number | undefined;
   const localMcp = ownerMcpOverHttp(dir, () => port);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, localMcp,
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as { port: number }).port;
   const base = `http://127.0.0.1:${port}`;

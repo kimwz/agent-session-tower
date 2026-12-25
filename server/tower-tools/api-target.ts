@@ -1,4 +1,5 @@
 import { isOperationName, OPERATIONS } from '../../shared/api/operations.js';
+import { actionAt } from '../../shared/api/actions.js';
 import { TowerError } from '../../shared/errors.js';
 
 export interface ApiTarget {
@@ -26,9 +27,6 @@ export const AGENT_REFUSED: readonly RegExp[] = [/^\/api\/auth\/(login|logout|st
   /^\/api\/master\/events$/, /^\/api\/workspace\/terminals\/[^/]+\/events$/];
 /** The master also keeps off its own routes. */
 export const MASTER_REFUSED: readonly RegExp[] = [/^\/api\/master(\/|$)/, ...AGENT_REFUSED];
-/** Provider request IDs are opaque and may hold an encoded slash; the server matches this route on the raw path. */
-const APPROVAL = /^\/api\/(?:nodes\/[a-f0-9]{32}\/)?runs\/[^/]+\/approvals\/[^/]+$/;
-
 /**
  * Checks a path the model gave and describes it the way Tower's server will see it. Anything that could be read
  * differently by the server (encoded slashes outside an approval's IDs, dot segments, doubled slashes) is refused.
@@ -39,7 +37,8 @@ export function apiTarget(method: string, path: string, node?: string | null, re
   // Dot segments are refused as written, before URL parsing quietly resolves them.
   if (/\/(?:\.|%2e){1,2}(?:\/|\?|$)/i.test(path)) throw refusal('경로가 올바르지 않습니다.');
   const url = new URL(path, 'http://tower.invalid');
-  const approval = APPROVAL.test(node ? `/api/nodes/${node}/${url.pathname.slice('/api/'.length)}` : url.pathname);
+  // Provider request IDs are opaque and may hold an encoded slash; the server matches this route on the raw path.
+  const approval = actionAt(url.pathname.replace(NODE_PREFIX, '/api$2'))?.name === 'runs.answerApproval';
   if (/%2f|%5c/i.test(url.pathname) && !approval) throw refusal('경로에 인코딩된 구분자를 쓸 수 없습니다.');
   let route: string;
   try { route = approval ? url.pathname : decodeURIComponent(url.pathname); } catch { throw refusal('경로를 읽을 수 없습니다.'); }

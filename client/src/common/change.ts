@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
+import { ACTIONS, actionPath, type ActionAnswers, type ActionKind, type ActionName } from '../../../shared/api/actions';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest } from '../remote/scope';
+import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest, splitScopedId } from '../remote/scope';
 import { api } from './lib';
 
 /**
@@ -19,6 +20,16 @@ export async function sendChange<T>(path: string, token: string, body: unknown =
     if (key) { if (outcomeUnknownThere(error)) forgetRequest(node, key); else settleRequest(node, key, error); }
     throw error;
   }
+}
+
+/**
+ * Does something to one conversation or run (shared/api/actions.ts), named as this page names it, on the computer it is
+ * on; `ids` are what else the action's path names. A joined computer asks for a request ID with what starts work. Each
+ * press is a request of its own: what must not happen twice there is told by what it is about.
+ */
+export async function sendAction<Name extends ActionName>(name: Name, scoped: string, token: string, body: unknown = {}, ...ids: string[]): Promise<Pick<ActionAnswers, ActionKind<Name>>> {
+  const { node, id } = splitScopedId(scoped), plain = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };
+  return api(nodePath(node, actionPath(name, id, ...ids)), { method: 'POST', headers: ACTIONS[name].startsWork ? nodeHeaders(node, plain) : plain, body: JSON.stringify(body) });
 }
 
 const quiet = { error: '', notice: '' };

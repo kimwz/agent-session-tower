@@ -24,7 +24,7 @@ async function fixture(t: TestContext, detail?: Backend['detail']) {
   t.after(() => rm(authDir, { recursive: true, force: true }));
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(authDir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: cwd, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: detail ?? (async id => id === session.id ? { session, messages, hasMore: false } : undefined), enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+    backend: { snapshot: () => snapshot, detail: detail ?? (async id => id === session.id ? { session, messages, hasMore: false } : undefined), enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(cwd, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
