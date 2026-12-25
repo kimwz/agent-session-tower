@@ -81,7 +81,7 @@ else if (provider === 'claude') {
 }
 else {
   send({type:'thread.started',thread_id:'fixture-only'}); send({type:'turn.started'});
-  if (mode === 'safe-warning') send({type:'item.completed',item:{type:'error',message:'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable \u0060features.code_mode_host\u0060 and install \u0060codex-code-mode-host\u0060.',severity:'warning'}});
+  if (mode === 'safe-warning') send({type:'item.completed',item:{type:'error',message:'Code Mode is unavailable because a later release says why. Code mode will fail closed.',severity:'warning'}});
   if (mode === 'other-warning') send({type:'item.completed',item:{type:'error',message:'A setting was replaced.',severity:'warning'}});
   if (mode === 'startup-error') send({type:'item.completed',item:{type:'error',message:'Unknown unsupported isolation setting.'}});
   // Codex 0.162 before retrying a model request it lost (seen live: a 503 during a permission review).
@@ -97,6 +97,9 @@ else {
   if (mode === 'review-code-mode') { const read = {id:'item_2',type:'mcp_tool_call',server:'tower_review',tool:'read_file',arguments:{path:'/x/clean.sh'},result:null,error:null,status:'in_progress'};
     for (const [type, item] of [['item.started',{id:'item_0',type:'tool_call',tool:'exec'}],['item.completed',{id:'item_0',type:'tool_call',tool:'exec'}],['item.started',{id:'item_1',type:'tool_call',tool:'exec'}],
       ['item.started',read],['item.completed',{...read,result:{content:[{type:'text',text:'{}'}],structured_content:null},status:'completed'}],['item.completed',{id:'item_3',type:'tool_call',tool:'wait'}],['item.completed',{id:'item_1',type:'tool_call',tool:'exec'}]]) send({type,item}); }
+  // A model that tries Code Mode where routing turned it off: Codex answers it with an error, and it decides without.
+  if (mode === 'code-mode-off') for (const type of ['item.started','item.completed']) send({type,item:{id:'item_1',type:'tool_call',tool:'exec'}});
+  if (mode === 'code-mode-patch') { send({type:'item.started',item:{id:'item_0',type:'tool_call',tool:'exec'}}); send({type:'item.completed',item:{id:'item_1',type:'file_change',changes:[{path:'/x/a',kind:'add'}],status:'failed'}}); }
   if (mode === 'review-code-mode-shell') { send({type:'item.started',item:{id:'item_0',type:'tool_call',tool:'exec'}}); send({type:'item.started',item:{id:'item_1',type:'command_execution',command:'id'}}); }
   if (mode === 'review-named-tool') send({type:'item.completed',item:{id:'item_0',type:'tool_call',tool:'mcp__tower_review__write_file'}});
   if (mode === 'review-other-tool') send({type:'item.started',item:{id:'item_0',type:'mcp_tool_call',server:'other',tool:'read_file',arguments:{},status:'in_progress'}});
@@ -253,7 +256,7 @@ test('Claude events that change what the model reads, or say something ran, stop
     { ...status, subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 1000 } },
     { ...status, subtype: 'memory_recall', mode: 'select', memories: [{ path: '/private/memory.md', scope: 'personal' }] },
     { ...status, subtype: 'hook_started', hook_name: 'fixture' }, { ...status, subtype: 'task_started', task_id: 'fixture' },
-    { ...status, subtype: undefined }, { ...status, type: 'tool_progress', tool_name: 'Bash' },
+    { ...status, subtype: 'model_fallback', original_model: 'fixture-a', fallback_model: 'fixture-b' }, { ...status, subtype: undefined }, { ...status, type: 'tool_progress', tool_name: 'Bash' },
   ]) {
     const refused = await fixture(t, 'claude', 'success', [frame]);
     await assert.rejects(runAutoPromptModel(refused.request, refused.dependencies), /unsupported routing event/, JSON.stringify(frame));
@@ -398,13 +401,16 @@ test('the permission reviewer gets only Tower\'s read-only file tools: Codex wit
   assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
   const coded = await fixture(t, 'codex', 'review-code-mode');
   assert.deepEqual(await runAutoPromptModel({ ...coded.request, readTools: READ_TOOLS }, coded.dependencies), DECISION, 'the read it makes through code mode');
-  await assert.rejects(runAutoPromptModel(coded.request, coded.dependencies), /tool operation/, 'a call without tools has nothing to run there');
-  for (const mode of ['review-other-tool', 'review-unlisted-tool', 'review-named-tool', 'review-code-mode-shell', 'tools']) {
+  for (const mode of ['review-other-tool', 'review-unlisted-tool', 'review-named-tool', 'review-code-mode-shell', 'code-mode-patch', 'tools']) {
     const g = await fixture(t, 'codex', mode);
     await assert.rejects(runAutoPromptModel({ ...g.request, readTools: READ_TOOLS }, g.dependencies), /tool operation/, mode);
   }
-  const plain = await fixture(t, 'codex', 'review-read');
-  await assert.rejects(runAutoPromptModel(plain.request, plain.dependencies), /tool operation/);
+  const off = await fixture(t, 'codex', 'code-mode-off');
+  assert.deepEqual(await runAutoPromptModel(off.request, off.dependencies), DECISION);
+  for (const mode of ['review-read', 'review-code-mode', 'review-named-tool', 'review-code-mode-shell', 'code-mode-patch', 'tools']) {
+    const plain = await fixture(t, 'codex', mode);
+    await assert.rejects(runAutoPromptModel(plain.request, plain.dependencies), /tool operation/, `${mode}, without tools`);
+  }
   const routing = await fixture(t, 'codex');
   await runAutoPromptModel(routing.request, routing.dependencies);
   assert.ok(routing.launched().args.includes('features.code_mode=false') && !routing.launched().args.some(arg => arg.startsWith('mcp_servers.')), 'other routing calls are unchanged');
@@ -413,7 +419,8 @@ test('the permission reviewer gets only Tower\'s read-only file tools: Codex wit
 
 test('a review the model\'s safeguards stop fails with that reason, never as approval and never as an unknown event', async t => {
   for (const frame of [{ type: 'system', subtype: 'informational', content: "Opus 5.5's safeguards stopped the response above · continuing once with that noted", level: 'notice' },
-    { type: 'system', subtype: 'model_refusal_fallback', trigger: 'refusal', direction: 'retry', original_model: 'claude-opus-5-5', fallback_model: 'claude-opus-4-8' }]) {
+    { type: 'system', subtype: 'model_refusal_fallback', trigger: 'refusal', direction: 'retry', original_model: 'claude-opus-5-5', fallback_model: 'claude-opus-4-8' },
+    { type: 'system', subtype: 'model_refusal_no_fallback', trigger: 'refusal' }]) {
     const f = await fixture(t, 'claude', 'success', [{ ...frame, uuid: '11111111-1111-4111-8111-111111111111', session_id: 'fixture-session' }]);
     await assert.rejects(runAutoPromptModel(f.request, f.dependencies), /safeguards stopped its answer/);
   }

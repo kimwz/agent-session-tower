@@ -52,7 +52,8 @@ const MAX_PROMPT = 512_000;
 const CODE_MODE_OFF_NOTICE = 'Code Mode is unavailable because ';
 /**
  * Code Mode's own two tools, through which a model reaches every other one. Codex (0.178) reports a call of them as a
- * `tool_call` item before the tools it reaches, and each of those as an item of its own (`mcp_tool_call`).
+ * `tool_call` item before the tools it reaches, and each of those as an item of its own (`mcp_tool_call`,
+ * `command_execution`, `file_change`), which is judged by itself. Models try them also where routing turned it off.
  */
 const CODE_MODE_TOOLS = ['exec', 'wait'];
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -69,12 +70,13 @@ const codexError = (value: unknown): string => {
 /**
  * Claude Code adds system events with nearly every release, and a list of the known ones stopped routing each time. An
  * event decides nothing: the tools are checked when the run starts and at every call, and the final result is still
- * required. So only the ones that change what the model reads, or say something ran, stop routing: a compaction
- * replaces the prompt with a summary, recalled memory adds to it, and hooks and background tasks never run here.
+ * required. So only these stop routing: a change of what the model reads (a compaction replaces the prompt with a
+ * summary, recalled memory adds to it), something that ran (hooks and background tasks never do here), and another
+ * model taking over, whose decision would pass for the chosen model's.
  */
 const stopsRouting = (frame: Record<string, any>): boolean => frame.subtype === 'compact_boundary' || frame.subtype === 'memory_recall'
   || frame.subtype === 'status' && (frame.status === 'compacting' || frame.compact_result !== undefined || frame.compact_error !== undefined)
-  || typeof frame.subtype !== 'string' || /^(?:hook|task)_/.test(frame.subtype);
+  || typeof frame.subtype !== 'string' || /^(?:hook|task|model)_/.test(frame.subtype);
 
 // Installed Codex 0.153.4 exposes these config controls. Its own temporary
 // structured-thread path disables the same execution and utility features.
@@ -195,10 +197,10 @@ async function routeWith(options: AutoPromptModelRequest, dependencies: AutoProm
 }
 
 /**
- * Claude Code (2.1.293) says the model's safeguards stopped a response: a notice, then a retry on another model. The
- * routing stops there with that reason, rather than as an unknown event.
+ * Claude Code (2.1.293) says the model's safeguards stopped a response: a notice, then a retry on another model or,
+ * without one, the end. The routing stops there with that reason, rather than as an unknown event.
  */
-const refused = (frame: Record<string, any>) => frame.type === 'system' && (frame.subtype === 'model_refusal_fallback'
+const refused = (frame: Record<string, any>) => frame.type === 'system' && (/^model_refusal_/.test(String(frame.subtype))
   || frame.subtype === 'informational' && typeof frame.content === 'string' && /safeguards stopped/i.test(frame.content));
 
 const claudeToolNames = (tools: ReadTools) => tools.tools.map(tool => `mcp__${tools.server}__${tool}`);
@@ -279,9 +281,10 @@ function collect(options: AutoPromptModelRequest, dependencies: AutoPromptNative
           if (tools || typeof frame.item.message !== 'string' || !frame.item.message.startsWith(CODE_MODE_OFF_NOTICE)) stop(failure('Codex reported an unsupported routing configuration. Check CLI compatibility.'));
           return;
         }
-        const readTool = tools && record(frame.item) && (frame.item.type === 'mcp_tool_call' ? frame.item.server === tools.server && tools.tools.includes(frame.item.tool)
-          : frame.item.type === 'tool_call' && CODE_MODE_TOOLS.includes(frame.item.tool));
-        if (!record(frame.item) || !(['reasoning', 'agent_message'].includes(frame.item.type) || readTool)) { stop(failure('Codex attempted a tool operation during routing.')); return; }
+        const allowed = record(frame.item) && (['reasoning', 'agent_message'].includes(frame.item.type)
+          || frame.item.type === 'tool_call' && CODE_MODE_TOOLS.includes(frame.item.tool)
+          || tools && frame.item.type === 'mcp_tool_call' && frame.item.server === tools.server && tools.tools.includes(frame.item.tool));
+        if (!allowed) { stop(failure('Codex attempted a tool operation during routing.')); return; }
         if (frame.type === 'item.completed' && frame.item.type === 'agent_message' && typeof frame.item.text === 'string') finalText = frame.item.text;
       } else if (frame.type === 'turn.completed') completed = true;
       // Codex retries a dropped or refused model request itself (a 503, a lost stream) and says so with an error event
