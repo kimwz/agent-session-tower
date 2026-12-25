@@ -231,17 +231,6 @@
   flex-shrink:0;
   margin-top:3px
 }
-@media (max-width:480px) {
-  .run-approval-field input:not([type=radio]):not([type=checkbox]),.run-approval-field select {
-    font-size:16px
-  }
-  .run-approval-actions>span {
-    flex-basis:100%
-  }
-  .run-approval-actions>button {
-    min-height:36px
-  }
-}
 .run-control {
   padding:5px 0;
   color:#8fabae;
@@ -369,4 +358,61 @@
 .delivered-steers-list>li {
   padding:2px 0;
   overflow-wrap:anywhere
+}
+@media (max-width:680px), (pointer:coarse) {
+  /* One scroll holds all that waits (chat-layout.css gives it its height). */
+  .run-approval-details {
+    max-height:none;
+    overflow:visible
+  }
+  .run-approval-actions>button {
+    min-height:44px;
+    padding:5px 14px;
+    font-size:14px
+  }
+  .run-approval-option {
+    min-height:44px
+  }
+  .run-approval-field input:not([type=radio]):not([type=checkbox]),.run-approval-field select {
+    min-height:44px;
+    font-size:16px
+  }
+  .run-control-actions>button {
+    min-height:40px;
+    padding:3px 6px;
+    font-size:13px
+  }
+  .delivered-steers-line {
+    min-height:40px
+  }
+}
+/* What waits is read before it is acted on: how it stands, up to three lines of the message, then its buttons. */
+@media (max-width:680px) {
+  .run-controls {
+    max-height:30dvh
+  }
+  .run-control {
+    font-size:12px
+  }
+  .run-control-line:not(.delivered-steers-line) {
+    flex-wrap:wrap
+  }
+  .run-control-line:not(.delivered-steers-line)>.run-control-preview {
+    display:-webkit-box;
+    flex:1 1 100%;
+    white-space:normal;
+    overflow-wrap:anywhere;
+    -webkit-line-clamp:3;
+    -webkit-box-orient:vertical
+  }
+  /* The card below says what is asked. */
+  .run-control.awaiting-approval .run-control-preview {
+    display:none
+  }
+  .run-control-error {
+    font-size:12px
+  }
+  .run-approval-actions>span {
+    flex:1 1 60px
+  }
 }

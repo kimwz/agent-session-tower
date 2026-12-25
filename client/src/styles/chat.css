@@ -1247,4 +1247,7 @@
     min-height:44px;
     font-size:16px
   }
+  .load-older {
+    min-height:40px
+  }
 }
