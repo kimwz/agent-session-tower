@@ -8,7 +8,7 @@ class MiniNode {
   childNodes: MiniNode[] = [];
   parentNode: MiniNode | null = null;
   attributes = new Map<string, string>();
-  style: Record<string, unknown> = { setProperty() {} };
+  style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
   namespaceURI = 'http://www.w3.org/1999/xhtml';
   ownerDocument: unknown;
   nodeValue: string | null = null;

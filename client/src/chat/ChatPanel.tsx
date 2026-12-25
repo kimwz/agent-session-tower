@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, Check, ChevronDown, Copy, Folder, GitBranch, LoaderCircle, MessageSquare, Paperclip, RefreshCw, Send, Terminal, TriangleAlert, X } from 'lucide-react';
 import type { ChatMessage, ProviderHealth, Run, Session, SessionDetail } from '../../../shared/types';
 import { WorkspaceActions } from '../workspace/WorkspaceActions';
-import { useOpenWorkspace } from '../workspace/WorkspaceOverlay';
+import { useOpenWorkspace, useWorkspaceConversation } from '../workspace/WorkspaceOverlay';
 import { resolveWorkspaceFile, workspaceRoots } from '../workspace/workspace-paths';
 import { WorkspaceFilesContext, type WorkspaceFiles } from './WorkspacePath';
 import { SessionTitleEditor } from '../sessions/SessionTitleEditor';
@@ -182,6 +182,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
 
   const current = session || detail?.session;
   const openWorkspace = useOpenWorkspace();
+  useWorkspaceConversation(sessionId);
   const node = nodeOf(sessionId);
   const roots = useMemo(() => workspaceRoots(node, [current?.cwd, ...workspaceFolders]), [node, current?.cwd, workspaceFolders]);
   // The same conditions as the folder's own editor button.
