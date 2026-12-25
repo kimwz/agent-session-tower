@@ -53,8 +53,8 @@ export class DurableRunManager extends EventEmitter {
   private gone?: string;
   /** Set once the silent worker is proven gone (handed off, or its process ended); retried with backoff until a worker answers. */
   private recovery?: { nextAt: number; delay: number };
-  /** One worker took over from another: how long nobody answered, and the turns that ran, until it says how they fared. */
-  private replaced?: { ms: number; running: string[] };
+  /** One worker took over from another: how long after its record, and the turns left to it, until it says how they fared. */
+  private replaced?: { ms: number; turns: string[] };
   /** The last worker started that way, and the pause before the next one if it ends soon as well. */
   private restarted?: { at: number; delay: number };
   private timer?: ReturnType<typeof setInterval>;
@@ -99,17 +99,20 @@ export class DurableRunManager extends EventEmitter {
   }
 
   /**
-   * Asks an outdated worker to start this build's worker at its next quiet moment. Running turns and
-   * approvals are never interrupted; the worker waits for them to finish on its own.
+   * Asks an outdated worker (or with `force` one of this build as well) to start this build's worker at its next quiet
+   * moment. Running turns and approvals are never interrupted; the worker waits for those that would end with it.
    */
   async requestHandoff(force = false, options: { patient?: boolean } = {}): Promise<boolean> {
     const own = this.options.version ?? APP_VERSION;
-    // A worker newer than this build (left by an update that was then undone) is never handed back to it.
-    // One that says no version predates handing over.
-    const worker = this.snapshot?.version;
-    if (!worker || (!force && (worker === own || newerVersion(worker, own)))) return false;
-    await this.call('requestHandoff', [await this.workerCommand(), ...(options.patient ? [{ patient: true }] : [])]);
-    return true;
+    return this.resending(async () => {
+      const { version: worker, instance } = this.snapshot ?? {};
+      // A worker newer than this build (left by an update that was then undone) is never handed back to it.
+      // One that says no version predates handing over.
+      if (!worker || newerVersion(worker, own) || !force && worker === own) return false;
+      // Meant for the worker just looked at: one that took its place meanwhile is looked at first.
+      await this.call('requestHandoff', [await this.workerCommand(), ...(options.patient ? [{ patient: true }] : [])], instance);
+      return true;
+    });
   }
 
   /**
@@ -119,10 +122,8 @@ export class DurableRunManager extends EventEmitter {
    */
   async restartWorker(): Promise<boolean> {
     await this.refuseWhileHeld('Tower is still verifying an update. Try again in a few minutes.');
-    // A worker newer than this build (left by an update that was undone) is never handed back to it.
-    if (this.snapshot?.version && newerVersion(this.snapshot.version, this.options.version ?? APP_VERSION)) return false;
-    // Only a worker of this same build waits patiently; an older one is replaced by the ordinary update handoff anyway.
-    return this.requestHandoff(true, { patient: this.snapshot?.version === (this.options.version ?? APP_VERSION) });
+    // Also said to one that hands over for an update already: for that alone it would leave turns that run by the settings from before.
+    return this.requestHandoff(true, { patient: true });
   }
 
   /**
@@ -141,6 +142,8 @@ export class DurableRunManager extends EventEmitter {
 
   /** Running turns the worker waits for before it hands over; undefined of an older one, which waits for every turn. */
   endingTurns(): number | undefined { return this.supports('turnHost') ? this.snapshot?.endingTurns : undefined; }
+  /** Whether the worker's handover waits for something, rather than being a matter of seconds; undefined of an older one. */
+  heldUp(): boolean | undefined { return this.supports('turnHost') ? this.snapshot?.heldUp : undefined; }
 
   /** While a forced update waits for running turns to wrap up. */
   updateDrain(): UpdateDrainStatus | undefined { return this.snapshot?.updateDrain; }
@@ -363,29 +366,29 @@ export class DurableRunManager extends EventEmitter {
     return await this.call('sessionSearch', [input]) as SessionSearchPage;
   }
 
-  /**
-   * `instance` names the one worker a request is meant for; otherwise it is the attached one, or the one that takes its
-   * place: what surely nobody took because the workers were changing over is sent again, for the seconds that takes.
-   */
+  /** `instance` names the one worker a request is meant for; otherwise it is the attached one, or the one that takes its place. */
   private async call(method: string, args: unknown[] = [], instance?: string): Promise<unknown> {
     if (!this.fullService() && !OLD_WORKER_OPERATIONS.has(method)) {
       throw Object.assign(new TowerError('unavailable', '실행 워커를 새 버전으로 바꾸는 중입니다. 진행 중인 작업이 끝나면 바뀝니다. 요청은 보내지 않았으니 그 뒤에 다시 시도하세요.', { disposition: 'not-admitted' }), { code: 'worker-update-pending' });
     }
+    // The regular look at the worker (`poll`) must learn at once that it is silent.
+    return method === 'snapshot' || instance ? this.send(method, args, instance) : this.resending(() => this.send(method, args, undefined));
+  }
+
+  /** Asks again what surely nobody took because the workers were changing over, for the seconds that takes. */
+  private async resending<T>(ask: () => Promise<T>): Promise<T> {
     for (const until = performance.now() + (this.options.resendMs ?? RESEND_MS); ; await new Promise(resolve => setTimeout(resolve, 100))) {
       const worker = this.snapshot?.instance;
-      try { return await this.send(method, args, instance); }
-      catch (error) {
-        // The regular look at the worker (`poll`) must learn at once that it is silent.
-        if (method === 'snapshot' || instance || this.host.closed || performance.now() >= until || !await this.changingOver(error, worker)) throw error;
-      }
+      try { return await ask(); }
+      catch (error) { if (this.host.closed || performance.now() >= until || !await this.changingOver(error, worker)) throw error; }
     }
   }
 
   /** In this process's log, as a worker's own output is kept nowhere. */
-  private tellReplaced({ ms, running }: { ms: number; running: string[] }, runs: readonly Run[]): void {
+  private tellReplaced({ ms, turns }: { ms: number; turns: string[] }, runs: readonly Run[]): void {
     this.replaced = undefined;
-    const wentOn = running.filter(id => { const run = runs.find(item => item.id === id); return run && run.status !== 'error'; }).length;
-    console.log(`Execution worker replaced: the next one answered ${ms} ms after the last one left. Running turns that went on: ${wentOn}, that did not: ${running.length - wentOn}.`);
+    const lost = turns.filter(id => { const run = runs.find(item => item.id === id); return !run || run.status === 'error'; }).length;
+    console.log(`Execution worker replaced: the next one answered ${ms} ms after the last one recorded that it leaves. Running turns left to it: ${turns.length}, of which it could not go on with ${lost}.`);
   }
 
   /** Whether nobody took the request because `worker` was handing over, and not because of what it asks. */
@@ -401,20 +404,19 @@ export class DurableRunManager extends EventEmitter {
   private async send(method: string, args: unknown[], instance: string | undefined): Promise<unknown> {
     const { stateDir } = await this.host.files();
     const token = await this.host.credential();
+    const asked = instance ?? this.snapshot?.instance;
     // Before the request left, or when the worker turned it away, nothing ran. Otherwise the worker may have acted.
-    const reply = await this.host.post<RunnerReply>(token, { protocol: RUNNER_PROTOCOL, method, args, instance: instance ?? this.snapshot?.instance, revision: this.snapshot?.revision })
+    const reply = await this.host.post<RunnerReply>(token, { protocol: RUNNER_PROTOCOL, method, args, instance: asked, revision: this.snapshot?.revision })
       .catch((error: HostFailure) => { throw Object.assign(error, { statusCode: 503, disposition: error.sent ? 'uncertain' : 'not-admitted' }); });
     const incompatible = () => Object.assign(new TowerError('unavailable', 'Runner identity changed or is incompatible. Restart Tower to reconnect; requests were not retried.'), { incompatible: true });
     if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== stateDir) throw incompatible();
-    let adopted = false;
     if (this.snapshot && reply.instance !== this.snapshot.instance) {
       // Only the successor that the attached worker recorded and started may replace it, or any once that worker is gone.
       const gone = this.gone === this.snapshot.instance, record = gone ? undefined : await this.handoffFrom(this.snapshot.instance);
       if (!reply.snapshot || reply.snapshot.instance !== reply.instance || !gone && (!record || reply.snapshot.handoff !== record.successor)) throw incompatible();
-      if (record) this.replaced = { ms: Date.now() - Date.parse(record.at), running: this.snapshot.runs.filter(run => run.status === 'running' && !run.steering).map(run => run.id) };
+      if (record) this.replaced = { ms: Date.now() - Date.parse(record.at), turns: record.turns ?? [] };
       this.snapshot = undefined;
       this.closedIds.clear(); this.archiveRequestedIds.clear();
-      adopted = true;
     }
     if (reply.snapshot && (!this.snapshot || reply.snapshot.revision >= this.snapshot.revision)) {
       this.snapshot = reply.snapshot;
@@ -423,8 +425,8 @@ export class DurableRunManager extends EventEmitter {
       if (this.replaced && !reply.snapshot.restoring) this.tellReplaced(this.replaced, reply.snapshot.runs);
       this.emit('change');
     }
-    // The successor refused a request addressed to its predecessor; it never ran.
-    if (adopted && reply.error?.statusCode === 409) {
+    // The successor, whoever noticed it first, refused a request addressed to its predecessor; it never ran.
+    if (asked && reply.instance !== asked && reply.error?.statusCode === 409) {
       throw new TowerError('unavailable', 'Tower just updated its execution worker. The request was not submitted; send it again.', { disposition: 'not-admitted' });
     }
     if (reply.error) {

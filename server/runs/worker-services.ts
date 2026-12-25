@@ -59,7 +59,8 @@ interface WorkerService {
  * the runner before the permissions they write to.
  *
  * Turns and Auto Prompt jobs are asked for by the handover itself (`WorkerHandover.quiet`), and closed last, by an idle
- * worker only: at a handover nothing of theirs runs, and closing would write files that belong to the next worker.
+ * worker only: at a handover the turns that run on, and the jobs that wait, belong to the next worker, and so do the
+ * files that closing would write.
  */
 const SERVICES = {
   runs: (runs: RunManager) => ({

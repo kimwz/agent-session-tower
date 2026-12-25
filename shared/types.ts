@@ -622,6 +622,8 @@ export interface Snapshot {
   updateDrain?: { startedAt: string; deadline: string; running: number };
   /** How many running turns that worker waits for before it hands over; absent of one that waits for all of them. */
   runnerTurns?: number;
+  /** Whether that worker's replacement waits for something, turns or anything else; absent of one that does not say. */
+  runnerHeldUp?: boolean;
   /** The attached worker can switch on request ("update now"). */
   runnerForceUpdate?: boolean;
   /** Names of the other Towers controlling this computer right now. */

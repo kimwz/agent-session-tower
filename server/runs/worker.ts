@@ -658,7 +658,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // Work a Slack or GitHub coordinator delegated: its coordinator hears how it ended and decides what follows.
       delegated: run => Boolean(run.origin?.workflowId) && !coordinators().has(run.sessionId),
       ...leaving({ services, sessions, runs, autoPrompts, stopTimers, show: () => storage.show() }),
-      // Nothing is running, so nothing is cancelled; the successor owns the state from here.
+      // What still runs goes on without this worker, so nothing is cancelled; the successor owns the state from here.
       onHandedOff: () => {
         stopTimers();
         void services.close().catch(error => console.error('A service did not close after the handoff:', error));

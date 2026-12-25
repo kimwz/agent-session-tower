@@ -26,7 +26,7 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
   const reports = t.mock.method(console, 'error', () => {});
   const calls: string[] = [];
   /** `fail`: the step that fails; `during`: what happens while a step runs; `settled`: whether the tool calls under way end in time. */
-  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, routing: false, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
+  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, settleMs: 0, routing: false, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
     dueSoon: false, storage: true, fail: undefined as string | undefined, during: {} as Record<string, () => unknown> };
   const step = async (name: string) => {
     calls.push(name);
@@ -56,8 +56,8 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
     startSuccessor: () => { successors++; }, onHandedOff: () => { calls.push('handed off'); }, ...options,
   } as unknown as RunnerHostOptions, {
     instance: 'this-worker', runtime, stateDir: directory, pending: () => state.requests, lastRequest: () => clock, changed: () => {},
-    toolPort: () => 4100, toolsSettled: async () => { await step('tools settled'); return state.settled; },
-    shut: async () => { calls.push('shut'); },
+    toolPort: () => 4100, toolsSettled: async ms => { state.settleMs = ms; await step('tools settled'); return state.settled; },
+    shut: () => step('shut'),
   });
   const command = { execPath: '/fixture/node', args: ['/fixture/tower.mjs', '--runner-worker', directory] };
   return { handover, state, calls, reports, runtime, command, successors: () => successors,
@@ -69,14 +69,15 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
 
 test('a worker whose turns go on without it leaves at once: starts, tools, turns, services, storage, successor', async t => {
   const f = await fixture(t);
-  f.state.runs = [{ id: 'hosted', status: 'running', approvals: [{ id: 'a' }] as never }];
+  f.state.runs = [{ id: 'hosted', status: 'running', approvals: [{ id: 'a' }] as never }, { id: 'over', status: 'completed' }];
   f.state.dueSoon = true;
   f.state.jobs = [{ status: 'queued' }];
   f.ask();
   await f.handover.attempt();
   assert.deepEqual(f.taken(), [...STEPS, 'close storage', 'shut', 'handed off'], 'waiting approvals, queued messages and jobs are the next worker’s');
   assert.equal(f.successors(), 1);
-  assert.equal((await readHandoff(f.runtime))?.previous, 'this-worker');
+  const record = await readHandoff(f.runtime);
+  assert.deepEqual([record?.previous, record?.turns], ['this-worker', ['hosted']], 'the next worker is left the running one');
 });
 
 test('it waits for what ends with it, and stops nothing meanwhile', async t => {
@@ -115,6 +116,28 @@ test('a restore waits for everything, as its worker starts from other settings',
   assert.equal(f.successors(), 1);
 });
 
+test('what a restore waits for is waited for too when an update is asked for before or after it; only "update now" leaves at once', async t => {
+  for (const order of [[{ patient: true }, undefined], [undefined, { patient: true }], [undefined, { patient: true }, undefined]]) {
+    const f = await fixture(t);
+    f.state.runs = [{ id: 'hosted', status: 'running' }];
+    for (const how of order) f.ask(how);
+    await f.handover.attempt();
+    assert.equal(f.successors(), 0, 'a turn that would go on still goes by the settings from before');
+    f.pass(10 * MINUTE);
+    await f.handover.attempt();
+    assert.deepEqual(f.taken(), [], 'it may need its commands to end');
+    f.state.runs = [];
+    await f.handover.attempt();
+    assert.equal(f.successors(), 1);
+  }
+  const f = await fixture(t);
+  f.state.runs = [{ id: 'hosted', status: 'running' }];
+  f.ask({ patient: true });
+  f.handover.force(f.command, { deadlineMs: MINUTE });
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1);
+});
+
 test('a worker with its storage held stops no starts: it starts nothing', async t => {
   const f = await fixture(t);
   f.state.storage = false;
@@ -138,6 +161,8 @@ const FAILURES: Record<string, string[]> = {
   'pause services': AGAIN,
   'the record': AGAIN,
   'close storage': AGAIN,
+  // Closing lets the services go on by itself as well, which an idle worker needs.
+  shut: ['services again', ...AGAIN],
 };
 for (const [failing, again] of Object.entries(FAILURES)) test(`a handover that fails at "${failing}" leaves the same worker in service, and is tried again`, async t => {
   const f = await fixture(t);
@@ -145,7 +170,9 @@ for (const [failing, again] of Object.entries(FAILURES)) test(`a handover that f
   if (failing === 'the record') f.state.during['pause services'] = () => rm(f.runtime, { recursive: true });
   else f.state.fail = failing;
   await f.handover.attempt();
-  assert.deepEqual(f.taken().slice(STEPS.includes(failing) ? STEPS.indexOf(failing) + 1 : 5), again);
+  const calls = f.taken();
+  assert.deepEqual(calls.slice(failing === 'the record' ? 5 : calls.lastIndexOf(failing) + 1), again);
+  assert.equal(await readHandoff(f.runtime), undefined, 'later refusals are not taken for a change of workers');
   assert.deepEqual([f.handover.draining, f.handover.closing, f.successors()], [false, false, 0], 'requests are taken again');
   assert.equal(f.reports.mock.callCount(), 1, 'said once');
   await f.handover.attempt();
@@ -171,6 +198,34 @@ test('a tool call that does not end in time keeps the worker, and the held calls
   f.pass(MINUTE / 2);
   await f.handover.attempt();
   assert.equal(f.successors(), 1);
+});
+
+test('a handover that gives up kept the turns without tools for ten seconds at most, whatever it waited for', { timeout: 20_000 }, async t => {
+  const f = await fixture(t);
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock);
+  f.ask();
+  f.state.during['hold tools'] = () => { clock += 3000; };
+  f.state.during['tools settled'] = () => { clock += 6000; f.state.requests = 1; };
+  const leaving = f.handover.attempt();
+  await settle(() => f.handover.draining);
+  assert.equal(f.state.settleMs, 7000, 'what is left of the ten seconds');
+  assert.equal(f.calls.includes('tools at 4100'), false);
+  clock += 1000;
+  await leaving;
+  assert.deepEqual(f.taken(), ['hold starts', 'hold tools', 'tools settled', 'tools at 4100', 'starts again']);
+});
+
+test('a review or cleanup that began while the last tool calls ended is not waited for with the turns paused', async t => {
+  const f = await fixture(t);
+  f.ask();
+  f.state.during['tools settled'] = () => { f.state.busy = ['handoff']; };
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold starts', 'hold tools', 'tools settled', 'tools at 4100', 'starts again']);
+  assert.equal(f.handover.draining, false);
+  f.state.during = {}; f.state.busy = [];
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1, 'at the next look');
 });
 
 test('requests are taken until the tool calls are over, since those ask back; then nothing new is, and the accepted ones are answered', async t => {
@@ -228,16 +283,54 @@ test('what follows on by itself waits while the worker does, and after ten minut
   f.pass(1);
   await f.handover.attempt();
   assert.deepEqual(f.taken(), ['hold overdue']);
-  // Holding would not hasten a turn, and would refuse it its own commands. One that only starts is over in seconds.
+  // Holding would not hasten a turn that ends with the worker, and would refuse it its own commands.
+  f.state.ownsWork = true; f.state.runs = [{ id: 'codex', status: 'running' }];
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['release waiting', 'release overdue'], 'from its first look on');
+  f.state.ownsWork = false; f.state.runs = [];
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold waiting', 'hold overdue']);
+  // One that is started to go on without the worker is over with that in seconds; anything longer is waited for as a turn is.
   f.state.ownsWork = true;
   await f.handover.attempt();
   assert.deepEqual(f.taken(), []);
   f.pass(MINUTE);
   await f.handover.attempt();
   assert.deepEqual(f.taken(), ['release waiting', 'release overdue']);
-  f.state.ownsWork = false;
+});
+
+test('a turn that starts before the worker tries again has its commands at once', async t => {
+  const f = await fixture(t);
+  f.ask();
+  f.state.busy = ['handoff'];
+  await f.handover.attempt();
+  f.pass(10 * MINUTE);
   await f.handover.attempt();
   assert.deepEqual(f.taken(), ['hold waiting', 'hold overdue']);
+  f.state.busy = []; f.state.settled = false;
+  await f.handover.attempt();
+  f.taken();
+  f.state.ownsWork = true; f.state.runs = [{ id: 'codex', status: 'running' }];
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['release waiting', 'release overdue']);
+});
+
+test('an update is told to be held up for a turn that ends with the worker, and for anything else after a minute', async t => {
+  const f = await fixture(t);
+  f.pass(MINUTE);
+  assert.equal(f.handover.heldUp(), false, 'nobody asked');
+  f.ask();
+  f.state.busy = ['handoff'];
+  await f.handover.attempt();
+  assert.equal(f.handover.heldUp(), false, 'a change of workers takes seconds');
+  f.pass(MINUTE - 1);
+  assert.equal(f.handover.heldUp(), false);
+  f.pass(1);
+  assert.deepEqual([f.handover.heldUp(), f.handover.endingTurns()], [true, 0], 'by a command, though no turn keeps it');
+  const turn = await fixture(t);
+  turn.ask();
+  turn.state.ownsWork = true; turn.state.runs = [{ id: 'codex', status: 'running' }];
+  assert.equal(turn.handover.heldUp(), true, 'which may take hours');
 });
 
 test('a restore holds nothing back, however long it waits', async t => {

@@ -1265,7 +1265,53 @@ test('a change of workers is told once, with how long nobody answered and how th
   await until(() => said.mock.callCount());
   await checks();
   assert.equal(said.mock.callCount(), 1);
-  assert.match(String(said.mock.calls[0]!.arguments[0]), /answered \d+ ms after the last one left\. Running turns that went on: 1, that did not: 0\./);
+  assert.match(String(said.mock.calls[0]!.arguments[0]), /answered \d+ ms after the last one recorded that it leaves\. Running turns left to it: 1, of which it could not go on with 0\./);
+});
+
+test('the turns told of a change of workers are those the last one left running, not those the web saw last', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  hosted(f);
+  await f.host.close();
+  const said = t.mock.method(console, 'log', () => {});
+  let next: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, startSuccessor: (_command, handoffNonce) => {
+    void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce }).then(value => { next = value; });
+  } });
+  t.after(() => host.close());
+  const client = await f.connect(60_000);
+  const look = () => (client as unknown as { call(method: string): Promise<unknown> }).call('snapshot');
+  const { id } = await client.enqueue(f.session.id, 'Over before the worker leaves');
+  await until(() => f.starts() === 1);
+  await look();
+  assert.equal(client.list()[0]?.status, 'running');
+  f.finish();
+  await until(() => f.runs.get(id)?.status === 'completed');
+  await rpc(f.paths.socket, await readFile(f.paths.token, 'utf8'), { protocol: RUNNER_PROTOCOL, method: 'requestHandoff', args: [{ execPath: process.execPath, args: ['/fixture/tower.mjs', '--runner-worker', f.paths.stateDir] }] });
+  await until(() => next);
+  await assert.rejects(look(), { disposition: 'not-admitted' });
+  assert.match(String(said.mock.calls[0]?.arguments[0]), /Running turns left to it: 0,/);
+});
+
+test('a request meant for the last worker is sent to the next one also when the web met that one before the refusal came', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  let next: unknown;
+  const worker = await changeover(t, f, nonce => { void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce: nonce }).then(value => { next = value; }); });
+  const client = await f.connect(60_000);
+  const internals = client as unknown as { call(method: string): Promise<unknown>; host: { post(token: string, body: { method: string }): Promise<{ instance: string; error?: unknown }> } };
+  await client.requestHandoff(true);
+  worker.release();
+  await until(() => next);
+  let refused = 0;
+  const post = internals.host.post.bind(internals.host);
+  t.mock.method(internals.host, 'post', async (token: string, body: { method: string }) => {
+    const reply = await post(token, body);
+    // The look of the web that finds the next worker is answered first.
+    if (body.method === 'enqueue' && reply.error && !refused++) await assert.rejects(internals.call('snapshot'), { disposition: 'not-admitted' });
+    return reply;
+  });
+  assert.equal((await client.enqueue(f.session.id, 'Sent to the worker that left')).status, 'queued');
+  assert.equal(refused, 1);
+  assert.equal(f.runs.list().length, 1);
 });
 
 test('a tool server’s call that meets a worker leaving is answered by the next one', async t => {
@@ -1318,6 +1364,29 @@ test('a request waits for a worker that has answered and is about to take reques
   assert.equal(f.runs.list().length, 0);
   status.admissionOpen = true;
   assert.equal((await run).status, 'queued');
+});
+
+test('what the owner says to a turn waits for a worker that does not know its runs yet; one it knows is reached at once', async t => {
+  const f = await fixture(false, false, undefined, undefined, async () => ({ restoring: true })); t.after(f.cleanup);
+  const runs = new Map([['known', { id: 'known' }]]);
+  let looks = 0;
+  t.mock.method(f.runs, 'get', (id: string) => { if (id === 'waits') looks++; return runs.get(id); });
+  const reached: unknown[][] = [];
+  for (const method of ['respondToApproval', 'cancel', 'stopTask', 'taskOutput'] as const) t.mock.method(f.runs, method, async (...args: unknown[]) => { reached.push([method, ...args]); return { id: args[0] }; });
+  const token = await readFile(f.paths.token, 'utf8');
+  for (const method of ['respondToApproval', 'cancel', 'stopTask', 'taskOutput']) {
+    const { error } = JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method, args: ['unknown', 'x', 'allow'] })).body);
+    assert.deepEqual([error.statusCode, error.disposition], [503, 'handoff'], `${method}: not that there is no such task`);
+    assert.equal(JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method, args: ['known', 'x'] })).body).error, undefined, method);
+  }
+  assert.equal(reached.splice(0).length, 4);
+  const client = await f.connect();
+  const answer = client.respondToApproval('waits', 'approval', 'allow');
+  await until(() => looks >= 2);
+  runs.set('waits', { id: 'waits' });
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs });
+  assert.deepEqual(await answer, { id: 'waits' });
+  assert.deepEqual(reached, [['respondToApproval', 'waits', 'approval', 'allow']], 'once');
 });
 
 test('a tool server started by an earlier worker waits while the next one restores its runs', async t => {

@@ -57,6 +57,8 @@ export interface RunnerSnapshot {
   coordinators?: string[];
   /** Running turns that end with this worker, which a handover waits for; the others go on under the next one. With `turnHost`. */
   endingTurns?: number;
+  /** Whether the handover waits for something, rather than being a matter of seconds. With `turnHost`. */
+  heldUp?: boolean;
   /** While the owner's forced update waits for running turns to wrap up. */
   updateDrain?: UpdateDrainStatus;
   /**

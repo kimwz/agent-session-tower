@@ -103,7 +103,7 @@ export function TowerUpdateBadge({ snapshot }: { snapshot: Pick<Snapshot, 'versi
  * wrap up, stops those still running after ten minutes, and resumes them on the new version; meanwhile the badge
  * counts down.
  */
-export function RunnerUpdateBadge({ snapshot, token }: { snapshot: Pick<Snapshot, 'version' | 'runnerVersion' | 'runnerUpdate' | 'runnerForceUpdate' | 'runnerTurns' | 'updateDrain' | 'runs'> | null | undefined; token: string }) {
+export function RunnerUpdateBadge({ snapshot, token }: { snapshot: Pick<Snapshot, 'version' | 'runnerVersion' | 'runnerUpdate' | 'runnerForceUpdate' | 'runnerTurns' | 'runnerHeldUp' | 'updateDrain' | 'runs'> | null | undefined; token: string }) {
   const { t } = useI18n();
   const [now, setNow] = useState(() => Date.now());
   const [sending, setSending] = useState(false);
@@ -121,9 +121,10 @@ export function RunnerUpdateBadge({ snapshot, token }: { snapshot: Pick<Snapshot
   }
   const outdated = outdatedRunner(snapshot);
   const turns = snapshot?.runnerTurns;
-  // One whose Claude turns go on without it is replaced within seconds, unless it runs turns that end with it.
-  if (!snapshot || !outdated || turns === 0) return null;
+  // One that waits for nothing is replaced within seconds: there is nothing to tell or to hurry.
+  if (!snapshot || !outdated || snapshot.runnerHeldUp === false) return null;
   const title = turns ? t('이전 버전({0}) 실행 워커가 Codex처럼 워커와 함께 끝나는 턴 {1}개가 끝나면 새 버전으로 자동 교체됩니다. 다른 Claude 턴은 교체되는 동안에도 계속됩니다.', { 0: outdated, 1: turns })
+    : turns === 0 ? t('이전 버전({0}) 실행 워커가 하던 일(앱에 보낸 Codex 메시지, 명령, 백그라운드 프로세스 등)이 끝나면 새 버전으로 자동 교체됩니다. Claude 턴은 교체되는 동안에도 계속됩니다.', { 0: outdated })
     : snapshot.runnerUpdate === 'automatic' ? t('요청은 이전 버전({0}) 실행 워커에서 처리되어 최근 기능이 적용되지 않습니다. 진행 중인 작업이 모두 끝나는 순간 새 버전으로 자동 교체됩니다.', { 0: outdated })
     : t('요청은 이전 버전({0}) 실행 워커에서 처리되어 최근 기능이 적용되지 않습니다. 진행 중인 작업과 터미널이 없고 Slack 감시를 끈 상태에서 Tower를 종료하고 30초 뒤 다시 시작하면 교체됩니다.', { 0: outdated === 'legacy' ? t('이전') : outdated });
   const updateNow = async () => {

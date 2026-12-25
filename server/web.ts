@@ -355,7 +355,7 @@ export async function runWeb({ command, port, host, open, stateDir, publicUrls }
       // Only an older worker is waiting to be replaced; a newer one left by an update that was undone stays as it is.
       ...(runs.runnerVersion() && (runs.runnerVersion() === 'legacy' || newerVersion(APP_VERSION, runs.runnerVersion()!)) ? { runnerUpdate: runs.runnerVersion() === 'legacy' ? 'manual' as const : 'automatic' as const } : {}),
       ...(runs.runnerVersion() && runs.runnerVersion() !== 'legacy' && newerVersion(APP_VERSION, runs.runnerVersion()!) ? { runnerForceUpdate: true } : {}),
-      ...(runs.endingTurns() !== undefined ? { runnerTurns: runs.endingTurns() } : {}),
+      ...(runs.endingTurns() !== undefined ? { runnerTurns: runs.endingTurns(), runnerHeldUp: runs.heldUp() } : {}),
       ...(runs.updateDrain() ? { updateDrain: runs.updateDrain() } : {}),
       ...(controllers.length ? { controlledBy: controllers } : {}),
       ...(joined ? { controllerJoined: joined } : {}),
