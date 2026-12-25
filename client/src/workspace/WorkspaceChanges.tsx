@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ChevronRight, CodeXml, FileDiff, LoaderCircle, RefreshCw } from 'lucide-react';
 import { EMPTY_BASE, MAX_CHANGE_DIFF_BYTES, type ChangeNote, type ConversationEdits, type WorkspaceChange, type WorkspaceChanges as Changes, type WorkspaceFileChange } from '../../../shared/workspace-changes';
-import { api, ApiError } from '../common/lib';
+import { ApiError } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { localPart, nodeOf, workspacePath } from '../remote/scope';
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { diffLines, shownPath, type DiffLine } from './unified-diff';
@@ -12,23 +13,6 @@ const LINES_AT_ONCE = 1500;
 const LINE_LENGTH = 2000;
 /** What an older Tower answers for a route it does not have (server/remote/router.ts). */
 const NO_ROUTE = '찾을 수 없습니다.';
-
-const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-/** One address's last answer, and which `version` of the question it answered. */
-interface Answer<T> { path?: string; version?: number; value?: T; error?: unknown; loading: boolean }
-/** Reads one address again whenever it or `version` changes, keeping the last answer until the next one. */
-function useAnswer<T>(path: string | undefined, version: number): Answer<T> {
-  const [answer, setAnswer] = useState<Answer<T>>({ loading: path !== undefined });
-  useEffect(() => {
-    if (path === undefined) return;
-    const abort = new AbortController();
-    setAnswer(previous => previous.path === path ? { ...previous, loading: true } : { path, loading: true });
-    void api<T>(path, { signal: abort.signal }).then(value => { if (!abort.signal.aborted) setAnswer({ path, version, value, loading: false }); },
-      error => { if (!abort.signal.aborted) setAnswer({ path, version, error, loading: false }); });
-    return () => abort.abort();
-  }, [path, version]);
-  return answer.path === path ? answer : { loading: path !== undefined };
-}
 
 function statusLabel(change: Pick<WorkspaceChange, 'status'>): string {
   return { added: t('추가됨'), modified: t('수정됨'), deleted: t('삭제됨'), renamed: t('이름 바뀜'), untracked: t('새 파일') }[change.status];
@@ -72,11 +56,11 @@ export function FileChange({ change }: { change: WorkspaceFileChange }) {
   </>;
 }
 
-/** `base` is the commit the list was compared with; `onBaseGone` hears that it is not there any more. */
-function OpenedChange({ cwd, base, change, version, onBaseGone, onOpenFile }: { cwd: string; base: string; change: WorkspaceChange; version: number; onBaseGone: () => void; onOpenFile: (path: string) => void }) {
+/** `base` is the commit the list was compared with; `onBaseGone` hears that it is not there any more. Another `list` has it read again. */
+function OpenedChange({ cwd, base, change, list, onBaseGone, onOpenFile }: { cwd: string; base: string; change: WorkspaceChange; list: Changes; onBaseGone: () => void; onOpenFile: (path: string) => void }) {
   // Neither can be asked for: a link is never read, and the name cannot be sent.
   const refused = change.note === 'symlink' || change.note === 'name';
-  const { value, error, loading } = useAnswer<WorkspaceFileChange>(refused ? undefined : workspacePath(cwd, '/api/workspace/changes/file', { path: change.path, ...(change.from ? { from: change.from } : {}), base }), version);
+  const { value, error, loading } = useRead<WorkspaceFileChange>(refused ? undefined : workspacePath(cwd, '/api/workspace/changes/file', { path: change.path, ...(change.from ? { from: change.from } : {}), base }), { when: list });
   // It stays gone while the same commit is asked for again, so a list that keeps naming it is read again only once.
   const gone = error instanceof ApiError && error.status === 410;
   useEffect(() => { if (gone) onBaseGone(); }, [gone, onBaseGone]);
@@ -85,8 +69,7 @@ function OpenedChange({ cwd, base, change, version, onBaseGone, onOpenFile }: { 
     {openable && <button type="button" className="workspace-change-open" onClick={() => onOpenFile(change.path)}><CodeXml size={14} />{t('파일 열기')}</button>}
     {refused && <p className="workspace-change-note">{noteText(change.note!)}</p>}
     {loading && !value && <p className="workspace-change-note" role="status"><LoaderCircle size={13} className="spin" />{t('불러오는 중…')}</p>}
-    {error !== undefined && <p className="workspace-change-note is-error" role="alert">{translateMessage(message(error))}</p>}
-    {value && <FileChange key={version} change={value} />}
+    {error ? <p className="workspace-change-note is-error" role="alert">{translateMessage(error.message)}</p> : value && <FileChange change={value} />}
   </div>;
 }
 
@@ -147,25 +130,25 @@ export function ChangesList({ changes, edits, opened, onToggle, detail }: { chan
 /** `session` is the conversation open next to the workspace; the files it edited are marked. */
 export function WorkspaceChanges({ cwd, session, request, onOpenFile }: { cwd: string; session?: string; request?: number; onOpenFile: (path: string) => void }) {
   useI18n();
-  const [refresh, setRefresh] = useState(0);
   // Asked for again from the conversation, the list is read again too.
-  const version = refresh + (request ?? 0);
-  const { value: changes, version: answered = 0, error, loading } = useAnswer<Changes>(workspacePath(cwd, '/api/workspace/changes'), version);
+  const { value, error, loading, renew } = useRead<Changes>(workspacePath(cwd, '/api/workspace/changes'), { when: request });
+  const changes = error ? undefined : value;
   const base = changes?.base?.commit ?? EMPTY_BASE;
-  const onBaseGone = useCallback(() => setRefresh(value => value + 1), []);
-  // A conversation of another computer edited nothing here, and marks that cannot be read are only missing.
-  const { value: edits } = useAnswer<ConversationEdits>(session && nodeOf(session) === nodeOf(cwd) ? workspacePath(cwd, '/api/workspace/changes/edited', { session: localPart(session) }) : undefined, version);
+  // A conversation of another computer edited nothing here. Marks that cannot be read are only missing: the ones before may not be true of this list.
+  const { value: read, error: unread, renew: renewEdits } = useRead<ConversationEdits>(session && nodeOf(session) === nodeOf(cwd) ? workspacePath(cwd, '/api/workspace/changes/edited', { session: localPart(session) }) : undefined, { when: request });
+  const edits = unread ? undefined : read;
+  const again = useCallback(() => { void renew(); void renewEdits(); }, [renew, renewEdits]);
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = (path: string) => setOpened(previous => { const next = new Set(previous); if (next.has(path)) next.delete(path); else next.add(path); return next; });
   const outdated = nodeOf(cwd) && error instanceof ApiError && error.status === 404 && error.message === NO_ROUTE;
   const added = changes?.files.reduce((sum, file) => sum + (file.added ?? 0), 0), removed = changes?.files.reduce((sum, file) => sum + (file.removed ?? 0), 0);
   return <section className="workspace-changes" aria-label={t('변경 내용')} aria-busy={loading}>
     <div className="workspace-document-toolbar"><strong>{t('변경 내용')}</strong><span className="workspace-changes-total">{Boolean(changes?.files.length) && <>{t('파일 {0}개', { 0: changes!.files.length })} <LineCounts added={added} removed={removed} /></>}</span>
-      <button type="button" disabled={loading} aria-label={t('새로고침')} title={t('새로고침')} onClick={() => setRefresh(value => value + 1)}>{loading ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}</button></div>
+      <button type="button" disabled={loading} aria-label={t('새로고침')} title={t('새로고침')} onClick={again}>{loading ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}</button></div>
     <div className="workspace-changes-scroll">
-      {error !== undefined && <div className="workspace-editor-empty" role="alert"><p>{outdated ? t('그 컴퓨터의 Tower를 업데이트하면 변경 내용을 볼 수 있습니다.') : translateMessage(message(error))}</p></div>}
-      {loading && !changes && error === undefined && <div className="workspace-editor-empty" role="status"><LoaderCircle size={20} className="spin" /><p>{t('변경 내용을 불러오는 중…')}</p></div>}
-      {changes && <ChangesList changes={changes} {...(edits ? { edits } : {})} opened={opened} onToggle={toggle} detail={change => <OpenedChange cwd={cwd} base={base} change={change} version={answered} onBaseGone={onBaseGone} onOpenFile={onOpenFile} />} />}
+      {error && <div className="workspace-editor-empty" role="alert"><p>{outdated ? t('그 컴퓨터의 Tower를 업데이트하면 변경 내용을 볼 수 있습니다.') : translateMessage(error.message)}</p></div>}
+      {loading && !changes && !error && <div className="workspace-editor-empty" role="status"><LoaderCircle size={20} className="spin" /><p>{t('변경 내용을 불러오는 중…')}</p></div>}
+      {changes && <ChangesList changes={changes} {...(edits ? { edits } : {})} opened={opened} onToggle={toggle} detail={change => <OpenedChange cwd={cwd} base={base} change={change} list={changes} onBaseGone={again} onOpenFile={onOpenFile} />} />}
     </div>
   </section>;
 }

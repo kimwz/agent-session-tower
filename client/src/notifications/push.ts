@@ -1,6 +1,6 @@
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import type { NotificationEvents, NotificationOverview } from '../../../shared/notifications';
 import { getLanguage } from '../i18n/i18n';
+import { sendChange } from '../common/change';
 import { api } from '../common/lib';
 
 export type PushSupport = 'supported' | 'insecure' | 'install' | 'unsupported';
@@ -46,10 +46,6 @@ const sameKey = (key: ArrayBuffer | null, publicKey: string) => {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 };
 
-export function notificationPost(path: string, token: string, body: unknown): Promise<NotificationOverview> {
-  return api<NotificationOverview>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: JSON.stringify(body) });
-}
-
 async function currentSubscription(): Promise<PushSubscription | null> {
   const registration = await navigator.serviceWorker.getRegistration('/');
   return registration ? registration.pushManager.getSubscription() : null;
@@ -71,7 +67,7 @@ export async function enablePush(token: string, publicKey: string, events?: Noti
   // A subscription made for another key (an earlier Tower installation) cannot receive this one's messages.
   if (subscription && !sameKey(subscription.options.applicationServerKey, publicKey)) { await subscription.unsubscribe(); subscription = null; }
   subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(publicKey) });
-  return notificationPost('/api/notifications/subscribe', token, { subscription: subscription.toJSON(), label: deviceLabel(), language: getLanguage(), ...(events ? { events } : {}) });
+  return sendChange('/api/notifications/subscribe', token, { subscription: subscription.toJSON(), label: deviceLabel(), language: getLanguage(), ...(events ? { events } : {}) });
 }
 
 export async function disablePush(token: string, publicKey: string): Promise<NotificationOverview | undefined> {
@@ -79,7 +75,7 @@ export async function disablePush(token: string, publicKey: string): Promise<Not
   if (!subscription) return undefined;
   const id = await deviceIdOf(subscription);
   await subscription.unsubscribe().catch(() => false);
-  return notificationPost('/api/notifications/remove', token, { id });
+  return sendChange('/api/notifications/remove', token, { id });
 }
 
 /** Keeps a registered browser's notifications in the language its page now uses. Asks nothing of the user. */
@@ -91,5 +87,5 @@ export async function refreshPush(token: string): Promise<void> {
   const id = await deviceIdOf(subscription);
   // A device removed from the list stays removed until its page turns notifications on again.
   const known = overview.devices.find(device => device.id === id);
-  if (known && known.language !== getLanguage()) await notificationPost('/api/notifications/update', token, { id, language: getLanguage() });
+  if (known && known.language !== getLanguage()) await sendChange('/api/notifications/update', token, { id, language: getLanguage() });
 }

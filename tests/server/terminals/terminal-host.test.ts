@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import '../../helpers/skip-fsync.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer, request } from 'node:http';
+import { createServer, globalAgent, request } from 'node:http';
+import { dirname } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { startTerminalHost, terminalHostPaths } from '../../../server/terminals/host.js';
 import { TerminalHostClient } from '../../../server/terminals/client.js';
@@ -12,6 +13,10 @@ import { WorkspaceTerminals, type WorkspacePty } from '../../../server/workspace
 import { until } from '../../helpers/until.ts';
 import { statusOf } from '../../../shared/errors.js';
 import { sseSink } from '../../../server/http/sinks.js';
+import { localRelay, serveTerminalSocket } from '../../../server/http/terminal-socket.js';
+import { openTerminalSocket, type TerminalConnection } from '../../../client/src/workspace/terminal-connection.js';
+import { TypedInput } from '../../../client/src/workspace/terminal-input.js';
+import { WebSocket, WebSocketServer } from 'ws';
 import type { StreamSink } from '../../../server/streams/sink.js';
 import { Writable } from 'node:stream';
 
@@ -107,6 +112,81 @@ const passUntil = async (pass: (ms: number) => Promise<void>, done: () => boolea
   for (const deadline = performance.now() + 10_000; !done() && performance.now() < deadline;) { await pass(step); await new Promise(resolve => setTimeout(resolve, 2)); }
   assert.ok(done(), `not reached: ${done}`);
 };
+
+test('while a host whose files were deleted has not opened them again, its shells are out of reach, not gone', async t => {
+  const pass = fakeIdleClock(t);
+  const f = await fixture(t);
+  const paths = await terminalHostPaths(f.stateDir);
+  const { id } = await f.client.create('/fixture', 80, 24);
+  const attach = () => stream(f.client, id, /event: output/);
+  f.ptys[0].output('before');
+  for (const lost of [paths.socket, paths.token, dirname(paths.socket)]) {
+    await rm(lost, { recursive: true });
+    // Connections kept open from before would still reach it.
+    globalAgent.destroy();
+    for (const ask of [() => f.client.input(id, 'x'), () => f.client.resize(id, 100, 30), () => f.client.close(id), () => f.client.list(), () => f.client.hostVersion()]) {
+      const error = await ask().then(() => undefined, (caught: unknown) => caught) as Error & { disposition?: string };
+      assert.deepEqual([statusOf(error), error?.disposition], [503, 'not-admitted'], `${lost}: ${ask}`);
+    }
+    await assert.rejects(f.client.attach(id, { body: new Writable(), opened: false, open: () => assert.fail('nothing to stream') } as unknown as StreamSink), { kind: 'unavailable', disposition: 'not-admitted' });
+    await pass(5000);
+    await until(() => existsSync(paths.socket) && existsSync(paths.token));
+    await f.client.input(id, 'after');
+    assert.deepEqual((await f.client.list())!.map(shell => shell.id), [id]);
+    assert.match(await attach(), /before/);
+  }
+  assert.deepEqual(f.ptys[0].written, ['after', 'after', 'after']);
+  assert.equal(f.ptys[0].killed, 0);
+  // The host itself says that a shell is gone, and so does the end of the host.
+  await assert.rejects(f.client.input('00000000-0000-4000-8000-000000000000', 'x'), { kind: 'not-found' });
+  await f.host.close();
+  await assert.rejects(f.client.input(id, 'x'), { kind: 'not-found' });
+  assert.deepEqual(await f.client.list(), []);
+});
+
+test('a command whose end was typed while the host was out of reach does not run without it', async t => {
+  const pass = fakeIdleClock(t);
+  const f = await fixture(t);
+  const paths = await terminalHostPaths(f.stateDir);
+  const { id } = await f.client.create('/fixture', 80, 24);
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  t.after(() => new Promise<void>(resolve => { for (const client of wss.clients) client.terminate(); wss.close(() => resolve()); }));
+  await new Promise(resolve => wss.once('listening', resolve));
+  wss.on('connection', ws => serveTerminalSocket(ws, id, localRelay(f.client), () => true));
+  const typed = new TypedInput();
+  let ready = 0, gone = 0;
+  const lost: boolean[] = [];
+  const connect = () => {
+    const connection: TerminalConnection = openTerminalSocket(`ws://127.0.0.1:${(wss.address() as { port: number }).port}/`, 'fixture', undefined, { ready: () => { ready++; typed.listening(connection); }, output: () => {}, exit: () => {}, refused: () => {},
+      gone: () => { gone++; }, lost: (_opened, undelivered) => { lost.push(undelivered); typed.lost(undelivered); } }, { create: url => new WebSocket(url) as unknown as globalThis.WebSocket });
+  };
+  connect();
+  await until(() => ready === 1);
+  typed.type('git push ');
+  await until(() => f.ptys[0].written.length === 1);
+  await rm(dirname(paths.socket), { recursive: true });
+  // A request connection kept open from before would still reach it; the shell's output goes on.
+  for (const socket of Object.values(globalAgent.freeSockets).flat()) socket!.destroy();
+  typed.type('-n');
+  await until(() => lost.length === 1);
+  await pass(5000);
+  await until(() => existsSync(paths.socket) && existsSync(paths.token));
+  typed.type('\r');
+  connect();
+  await until(() => ready === 2);
+  typed.type('\x03');
+  await until(() => f.ptys[0].written.length > 1);
+  assert.deepEqual(f.ptys[0].written, ['git push ', '\x03']);
+  assert.deepEqual([lost, gone, f.ptys[0].killed], [[true], 0, 0]);
+});
+
+test('a web that lets go of the host does not call its shells gone', async t => {
+  const f = await fixture(t);
+  const { id } = await f.client.create('/fixture', 80, 24);
+  f.client.dispose();
+  const sink = { body: new Writable(), opened: false, open: () => assert.fail('nothing to stream') } as unknown as StreamSink;
+  await assert.rejects(f.client.attach(id, sink), { kind: 'unavailable' });
+});
 
 test('the terminal host leaves once no shell is open and no page has called for a while', async t => {
   const pass = fakeIdleClock(t);
@@ -225,7 +305,7 @@ test('the terminal client reads host failures as before: absent host, old host, 
 
   // No host: list is empty, and every shell is gone with it.
   assert.deepEqual(await plain.list(), []);
-  for (const gone of [plain.input('a', 'x'), plain.resize('a', 80, 24), plain.close('a')].map(failed)) assert.deepEqual(await gone, { status: 404, message: '터미널을 찾을 수 없습니다. 새 터미널을 여세요.', hostAbsent: undefined });
+  for (const ask of [() => plain.input('a', 'x'), () => plain.resize('a', 80, 24), () => plain.close('a')]) assert.deepEqual(await failed(ask()), { status: 404, message: '터미널을 찾을 수 없습니다. 새 터미널을 여세요.', hostAbsent: undefined });
   const unanswered = fakeSink();
   assert.deepEqual(await failed(plain.attach('a', unanswered.sink)), { status: 404, message: '터미널을 찾을 수 없습니다. 새 터미널을 여세요.', hostAbsent: undefined });
   assert.deepEqual([unanswered.heads(), unanswered.written], [0, []], 'nothing is written to a sink the host could not serve');

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { TriggerOverview } from '../../../shared/triggers';
 import type { SkillSummary } from '../../../shared/skills';
 import type { PermissionOverview } from '../../../shared/permissions';
-import { api } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { permissionOperation } from '../permissions/PermissionsPanel';
 import type { TriggerComputer } from '../triggers/TriggerPanel';
 import { triggerAttention, triggerProblems } from '../triggers/trigger-helpers';
@@ -12,7 +12,7 @@ import { publishSkillSummary } from '../skills/skills-open';
 import type { SettingsAttention } from './settings-sections';
 
 const PERMISSION_POLL = 20_000;
-const SKILL_POLL = 60_000;
+const NO_SKILLS: SkillSummary = { proposals: 0, projects: [] };
 
 /**
  * Everything the settings mark for the owner, gathered once for the page. Permission requests hold an agent up, so
@@ -23,7 +23,9 @@ const SKILL_POLL = 60_000;
 export function useSettingsAttention(token: string, triggers: TriggerOverview | undefined, joined: { name: string; at: string } | undefined, computers: readonly TriggerComputer[] = []) {
   const [permissions, setPermissions] = useState(0);
   const [remote, setRemote] = useState<Readonly<Record<string, number>>>({});
-  const [skills, setSkills] = useState(0);
+  const { value, error, renew: refreshSkills } = useRead<SkillSummary>(token ? '/api/skills/summary' : undefined, { every: 60_000 });
+  const skills = (!error && value) || NO_SKILLS;
+  useEffect(() => { publishSkillSummary(skills); }, [skills]);
   const join = useControllerJoin(joined);
   const seenTriggers = useSeenTriggerProblems();
   const following = computers.filter(item => item.permissions).map(item => item.node).sort().join(',');
@@ -36,10 +38,6 @@ export function useSettingsAttention(token: string, triggers: TriggerOverview | 
     // best-effort: a computer that cannot answer now keeps its last count until it can, or stops following.
     for (const node of nodes) void permissionOperation<PermissionOverview>(token, 'overview', {}, node).then(overview => setRemote(counts => ({ ...counts, [node]: overview.pending }))).catch(() => {});
   }, [token, following]);
-  const refreshSkills = useCallback(() => {
-    if (!token) return;
-    void api<SkillSummary>('/api/skills/summary').then(summary => { setSkills(summary.proposals); publishSkillSummary(summary); }).catch(() => { setSkills(0); publishSkillSummary({ proposals: 0, projects: [] }); });
-  }, [token]);
   useEffect(() => {
     refreshPermissions();
     const timer = window.setInterval(refreshPermissions, PERMISSION_POLL);
@@ -48,9 +46,8 @@ export function useSettingsAttention(token: string, triggers: TriggerOverview | 
     window.addEventListener('focus', wake);
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', wake); window.removeEventListener('focus', wake); };
   }, [refreshPermissions]);
-  useEffect(() => { refreshSkills(); const timer = window.setInterval(refreshSkills, SKILL_POLL); return () => window.clearInterval(timer); }, [refreshSkills]);
-  const refresh = useCallback(() => { refreshPermissions(); refreshSkills(); }, [refreshPermissions, refreshSkills]);
-  const attention: SettingsAttention = { permissions: permissions + Object.values(remote).reduce((sum, count) => sum + count, 0), permissionsOn: remote, skills,
+  const refresh = useCallback(() => { refreshPermissions(); void refreshSkills(); }, [refreshPermissions, refreshSkills]);
+  const attention: SettingsAttention = { permissions: permissions + Object.values(remote).reduce((sum, count) => sum + count, 0), permissionsOn: remote, skills: skills.proposals,
     triggers: triggerAttention(triggers, seenTriggers.seen), remote: Boolean(join.notice) };
   // Only this page's own overview forgets problems that went away; another tab's write is taken as it is.
   const { forgetGone } = seenTriggers;

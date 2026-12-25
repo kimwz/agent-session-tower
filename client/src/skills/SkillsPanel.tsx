@@ -1,15 +1,15 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderChip } from '../settings/FolderChip';
 import { SettingsFrameContext, SettingsPane, useSettingsGuard } from '../settings/SettingsPane';
 import { Archive, ArrowLeft, Check, ChevronRight, Download, Eye, FolderInput, FolderOpen, Globe, Layers, Link2, LoaderCircle, Merge, MoreHorizontal, Pencil, Pin, PinOff, Plus, RefreshCw, ScrollText, Settings2, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import type { Skill, SkillBundle, SkillDetail, SkillImportChoice, SkillImportPlan, SkillOverview, SkillProposal, SkillScope, SkillTargets } from '../../../shared/skills';
 import { MAX_SKILL_DESCRIPTION, proposalReady, SKILL_NAME, targetsCover, targetsRevision } from '../../../shared/skills';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
+import { sendChange, useChange } from '../common/change';
 import { api } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { locale, translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { FollowedHostNote, useFollowedHost } from '../remote/followed-host';
 
-const post = <T = SkillOverview>(path: string, token: string, body: unknown) => api<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: JSON.stringify(body) });
 const query = (cwd?: string, extra: Record<string, string> = {}) => { const params = new URLSearchParams({ ...(cwd ? { cwd } : {}), ...extra }).toString(); return params ? `?${params}` : ''; };
 const date = (value: string) => { const time = new Date(value); return Number.isNaN(time.getTime()) ? '' : time.toLocaleDateString(locale(), { month: 'short', day: 'numeric' }); };
 const folderName = (path: string) => path.split('/').filter(Boolean).at(-1) || path;
@@ -36,39 +36,30 @@ const targetsBody = (targets: SkillTargets) => targets.all ? { all: true } : { a
 export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, onOpenSession }: { token: string; cwd?: string; projects: string[]; onClearFolder: () => void; onChanged: () => void; onOpenSession: (id: string) => void }) {
   const { t } = useI18n();
   const { active } = useContext(SettingsFrameContext);
-  const [overview, setOverview] = useState<SkillOverview | null>(null);
+  // Asked again when shown again: proposals arrive while the owner looks elsewhere. The 7-day analysis takes minutes; the panel follows it until it ends.
+  const { value: read, error: unread, refresh, during } = useRead<SkillOverview>(`/api/skills${query(cwd)}`, { on: active, every: value => value?.advisor.backfill?.running ? 4000 : undefined });
+  const { busy: changing, error, notice, run, say } = useChange(), busy = Boolean(changing);
   const [view, setView] = useState<View>('mine');
+  // Guidance and what a backup can hold are the same in every folder: what is typed or chosen there stays while another folder is read.
+  const last = useRef<SkillOverview>(undefined);
+  if (read) last.current = read;
+  const overview = read ?? (view === 'guidance' || view === 'backup' ? last.current : undefined);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
-  const load = useCallback(async () => setOverview(await api<SkillOverview>(`/api/skills${query(cwd)}`)), [cwd]);
-  // Asked again when shown again: proposals arrive while the owner looks elsewhere.
-  useEffect(() => { if (active) void load().catch(error => setError(error instanceof Error ? error.message : String(error))); }, [load, active]);
-  // The 7-day analysis takes minutes; the panel follows it until it ends.
-  const analysing = overview?.advisor.backfill?.running;
-  useEffect(() => {
-    if (!analysing || !active) return;
-    const timer = setInterval(() => void load().catch(() => {}), 4_000);
-    return () => clearInterval(timer);
-  }, [analysing, active, load]);
   async function act(action: () => Promise<SkillOverview>, done = '') {
-    if (busy) return false;
-    setBusy(true); setError(''); setNotice('');
-    try { setOverview(await action()); if (done) setNotice(done); onChanged(); return true; }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); return false; }
-    finally { setBusy(false); }
+    const made = await run(() => during(action, value => value), done);
+    if (made) onChanged();
+    return Boolean(made);
   }
-  const mutate = (action: string, body: Record<string, unknown>, done = '') => act(() => post(`/api/skills/${action}`, token, { ...body, ...(cwd ? { cwd } : {}) }), done);
+  const mutate = (action: string, body: Record<string, unknown>, done = '') => act(() => sendChange(`/api/skills/${action}`, token, { ...body, ...(cwd ? { cwd } : {}) }), done);
   async function edit(skill: Skill) {
-    setError('');
+    say({ notice });
     try {
       const detail = await api<SkillDetail>(`/api/skills/detail${query(cwd, { dir: skill.dir })}`);
       const kept = detail.copies?.find(copy => copy.dir === detail.dir)?.providers;
       setDraft({ dir: detail.dir, revision: detail.revision, name: detail.name, description: detail.description, body: detail.body, scope: detail.scope, projectCwd: detail.cwd, pinned: detail.pinned, external: detail.external,
         ...(detail.managed && detail.targets ? { targets: detail.targets, targetsRevision: targetsRevision(detail.targets) } : {}),
         ...(detail.copies && kept ? { separate: kept.map(provider => provider === 'claude' ? 'Claude Code' : 'Codex').join('·') } : {}) });
-    } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { say({ notice, error: error instanceof Error ? error.message : String(error) }); }
   }
   const create = () => setDraft({ name: '', description: '', body: '', scope: 'global', pinned: true, targets: startTargets(cwd) });
   const review = (proposal: SkillProposal) => setDraft({ name: proposal.name, description: proposal.description, body: proposal.body, scope: proposal.scope, projectCwd: proposal.cwd, pinned: true, proposalId: proposal.id, targets: proposalTargets(proposal) });
@@ -90,7 +81,7 @@ export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, on
   return <SettingsPane title={t('스킬')} scope="auth-panel skills-scope" chip={cwd ? <FolderChip cwd={cwd} onClear={onClearFolder} /> : undefined}
     description={t('자주 하는 작업 방식을 에이전트가 같은 순서로 따르게 합니다')} actions={!draft && overview && <MoreMenu view={view} onChoose={setView} />} tabs={tabs} tab={view} onTab={setView}>
     <FollowedHostNote host={followed} skills />
-    {error && <p className="auth-error" role="alert">{translateMessage(error)}</p>}
+    {(error || unread) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
     {notice && <p className="notification-notice" role="status">{notice}</p>}
     {draft ? <SkillEditor draft={draft} cwd={cwd} projects={projects} busy={busy} onCancel={() => setDraft(null)}
       onDelete={draft.dir ? () => void remove({ dir: draft.dir!, name: draft.name }).then(done => { if (done) setDraft(null); }) : undefined}
@@ -99,7 +90,7 @@ export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, on
         const body = targets ? { ...rest, targets: targetsBody(targets), ...(next.dir ? { targetsRevision: opened } : {}) } : rest;
         if (await mutate('save', body, t('{0} 스킬을 저장했습니다.', { 0: next.name }))) { setDraft(null); if (next.proposalId) setView('mine'); }
       }} />
-      : !overview ? !error && <LoaderCircle className="spin" aria-label={t('불러오는 중')} /> : <>
+      : !overview ? !unread && <LoaderCircle className="spin" aria-label={t('불러오는 중')} /> : <>
       {secondary[view] && <div className="skills-subhead"><button type="button" className="skills-back" onClick={() => setView('mine')}><ArrowLeft size={14} />{t('내 스킬')}</button><h3>{secondary[view]}</h3></div>}
       {view === 'mine' && <TowerSkills overview={overview} cwd={cwd} busy={busy} proposals={ready.length} onNew={create} onEdit={skill => void edit(skill)} onProposals={() => setView('proposals')} onAll={() => setView('all')}
         onToggle={(skill, on) => { const targets = skill.targets!;
@@ -124,12 +115,10 @@ export function SkillsPanel({ token, cwd, projects, onClearFolder, onChanged, on
           {overview.notes.map(note => <li key={`${note.at}-${note.sessionId}`}><button type="button" className="link-button" onClick={() => onOpenSession(note.sessionId)}>{note.title}</button><small>{date(note.at)} · {folderName(note.cwd)}</small><p>{note.note}</p></li>)}
         </ul></details>}
       </section>}
-      {view === 'guidance' && <GuidanceEditor overview={overview} busy={busy} onSave={(owner, revision) => void mutate('guidance', { owner, revision }, t('지침을 저장했습니다. 새로 시작하는 대화부터 적용됩니다.'))
-        // After a save refused because the guidance changed elsewhere, the latest version is fetched; the draft stays in the editor.
-        .then(saved => { if (!saved) void load().catch(() => {}); })} />}
-      {view === 'backup' && <Backup overview={overview} token={token} projects={projects} busy={busy} onImport={body => mutate('import', body, t('백업을 가져왔습니다.'))} onError={setError} />}
+      {view === 'guidance' && <GuidanceEditor overview={overview} busy={busy} onSave={(owner, revision) => void mutate('guidance', { owner, revision }, t('지침을 저장했습니다. 새로 시작하는 대화부터 적용됩니다.'))} />}
+      {view === 'backup' && <Backup overview={overview} token={token} projects={projects} busy={busy} onImport={body => mutate('import', body, t('백업을 가져왔습니다.'))} onError={error => say({ error })} />}
       {view === 'settings' && <AdvisorSettings overview={overview} busy={busy} onChange={body => void mutate('settings', body)}
-        onBackfill={() => void mutate('backfill', { days: 7 }, t('최근 7일 요청을 분석하기 시작했습니다. 몇 분 걸립니다.'))} onRefresh={() => void act(async () => api<SkillOverview>(`/api/skills${query(cwd)}`))} />}
+        onBackfill={() => void mutate('backfill', { days: 7 }, t('최근 7일 요청을 분석하기 시작했습니다. 몇 분 걸립니다.'))} onRefresh={() => void refresh()} />}
     </>}
   </SettingsPane>;
 }
@@ -347,7 +336,7 @@ function Backup({ overview, token, projects, busy, onImport, onError }: { overvi
   async function download() {
     setWorking(true); onError('');
     try {
-      const data = await post<SkillBundle>('/api/skills/export', token, { dirs: [...chosen], guidance: withGuidance });
+      const data = await sendChange<SkillBundle>('/api/skills/export', token, { dirs: [...chosen], guidance: withGuidance });
       const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url; link.download = `tower-skills-${new Date().toISOString().slice(0, 10)}.json`; link.click();
@@ -357,7 +346,7 @@ function Backup({ overview, token, projects, busy, onImport, onError }: { overvi
   }
   /** Asks what importing the backup would do here now; after an import that partly failed, the answer shows what came in. */
   async function planFor(data: SkillBundle) {
-    const next = await post<SkillImportPlan>('/api/skills/import-plan', token, data);
+    const next = await sendChange<SkillImportPlan>('/api/skills/import-plan', token, data);
     setBundle(data); setPlan(next);
     setChoices(Object.fromEntries(next.items.map(item => [item.index, { index: item.index, action: item.conflict === 'new' && (item.scope === 'global' || item.cwd) ? 'add' : 'skip', ...(item.cwd ? { cwd: item.cwd } : {}) }])));
     // Someone else's guidance would reach every conversation: it is shown, and taken only when chosen.
@@ -397,9 +386,9 @@ function Backup({ overview, token, projects, busy, onImport, onError }: { overvi
           <option value="">{t('프로젝트 고르기')}</option>{[...new Set([...(item.cwd ? [item.cwd] : []), ...projects])].map(path => <option key={path} value={path}>{folderName(path)} · {path}</option>)}</select>}
       </li>; })}</ul>
       {plan.guidance && <details className="skills-guidance-preview"><summary>{t('백업에 든 지침 보기')}</summary><pre className="skill-preview">{bundle.guidance}</pre></details>}
-      {plan.guidance && <fieldset className="skill-scope"><legend>{t('백업에 든 지침')}</legend>
+      {plan.guidance && <fieldset className="skill-scope" disabled={busy || working}><legend>{t('백업에 든 지침')}</legend>
         {(['skip', 'append', 'replace'] as const).map(mode => <label key={mode}><input type="radio" name="guidance-mode" checked={guidanceMode === mode} onChange={() => setGuidanceMode(mode)} />{mode === 'skip' ? t('가져오지 않기') : mode === 'append' ? t('내 지침 뒤에 붙이기') : t('내 지침을 바꾸기')}</label>)}</fieldset>}
-      <label className="skill-pinned"><input type="checkbox" checked={pins} onChange={event => setPins(event.target.checked)} />{t('“항상 확인”도 그대로')}</label>
+      <label className="skill-pinned"><input type="checkbox" checked={pins} disabled={busy || working} onChange={event => setPins(event.target.checked)} />{t('“항상 확인”도 그대로')}</label>
       <div className="skills-toolbar"><span /><button className="primary-button" disabled={busy || working || !taking} onClick={async () => {
         const selected = Object.values(choices).filter(choice => choice.action !== 'skip');
         if (await onImport({ bundle, choices: selected, guidance: guidanceMode, pins })) { setPlan(null); setBundle(null); }
