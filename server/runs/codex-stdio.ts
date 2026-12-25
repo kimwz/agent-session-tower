@@ -165,9 +165,23 @@ type CodexNote =
   | { kind: 'inserted' | 'answered' | 'retried'; id: string }
   | { kind: 'stopped' | 'closed' };
 
-type PendingApproval = { rpcId: RequestId; method: string; threadId: string; turnId: string; request: RunApproval; permissions?: RecordValue; denial: 'decline' | 'cancel' };
+type PendingApproval = { rpcId: RequestId; threadId: string; turnId: string; request: RunApproval; permissions?: RecordValue; refusal: RecordValue };
 type LiveTurn = { id: string; startedAt?: number; observed: boolean };
 type IncomingRequest = { rpcId: RequestId; method: string; params: RecordValue; resolved: boolean };
+/** How Codex wants to hear a no to a request, if it has a way to say that. */
+function refusalOf(method: string, params: RecordValue): RecordValue | undefined {
+  switch (method) {
+    case 'item/commandExecution/requestApproval': {
+      const offered = params.availableDecisions ?? ['decline'], decision = Array.isArray(offered) && ['decline', 'cancel'].find(decision => offered.includes(decision));
+      return decision ? { decision } : undefined;
+    }
+    case 'item/fileChange/requestApproval': return { decision: 'decline' };
+    case 'item/permissions/requestApproval': return { permissions: {}, scope: 'turn' };
+    case 'item/tool/requestUserInput': return { answers: {} };
+    case 'mcpServer/elicitation/request': return { action: 'decline', content: null, _meta: null };
+    default: return undefined;
+  }
+}
 const scoped = (...parts: (string | number)[]) => JSON.stringify(parts);
 
 /**
@@ -675,6 +689,11 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     this.approval(rpcId, method, params, turnId);
   }
 
+  private refuse(incoming: IncomingRequest): void {
+    const { rpcId, method, params } = incoming, result = refusalOf(method, params);
+    incoming.resolved = true;
+    if (result) this.codex.respond(rpcId, { result }); else this.rejectRequest(rpcId, method, 'The turn was stopped.');
+  }
   private rejectRequest(id: RequestId, method: string, detail: string): void {
     this.codex.respond(id, { error: { code: -32602, message: `Agent Session Tower cannot handle ${method}. ${detail}` } });
   }
@@ -784,14 +803,10 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     let input: RecordValue;
     let permissions: RecordValue | undefined;
     let interaction: RunApproval['interaction'];
-    let denial: 'decline' | 'cancel' = 'decline';
+    const refusal = refusalOf(method, params);
     if (method === 'item/commandExecution/requestApproval') {
-      if (params.availableDecisions !== undefined && params.availableDecisions !== null) {
-        const decisions = params.availableDecisions;
-        if (!Array.isArray(decisions) || !decisions.includes('accept') || (!decisions.includes('decline') && !decisions.includes('cancel'))) {
-          this.unsupported(rpcId, method, 'This request does not offer both a one-time approval and a supported denial. Use the native app to review it.'); return;
-        }
-        denial = decisions.includes('decline') ? 'decline' : 'cancel';
+      if (!refusal || !(params.availableDecisions ?? ['accept']).includes('accept')) {
+        this.unsupported(rpcId, method, 'This request does not offer both a one-time approval and a supported denial. Use the native app to review it.'); return;
       }
       toolName = params.kind === 'writeStdin' ? 'Codex terminal input' : 'Codex command';
       // Subcommand and stdin callbacks may share a parent item. Its command is
@@ -844,7 +859,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     const description = method === 'mcpServer/elicitation/request' ? params.message : params.reason;
     const agentName = this.threads.get(params.threadId)?.agentNickname;
     const request: RunApproval = structuredClone({ id, toolName, input, ...(params.threadId !== this.threadId ? { origin: { threadId: params.threadId, turnId, ...(typeof agentName === 'string' && agentName ? { agentName } : {}) } } : {}), ...(interaction ? { interaction } : {}), ...(permissions ? { scope: 'turn' as const } : {}), ...(typeof description === 'string' && description ? { description } : {}) });
-    this.approvals.set(id, { rpcId, method, threadId: params.threadId, turnId, request, permissions, denial });
+    this.approvals.set(id, { rpcId, threadId: params.threadId, turnId, request, permissions, refusal: refusal! });
     this.options.onApproval(structuredClone(request));
   }
 
@@ -860,11 +875,10 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     if (!approval || this.gone) throw approvalError();
     const { interaction } = approval.request, { line } = this;
     let result: RecordValue;
-    if (interaction?.type === 'questions') result = decision === 'deny' ? { answers: {} } : decision as RecordValue;
-    else if (interaction) result = { ...(decision === 'deny' ? { action: 'decline', content: null } : decision as RecordValue), _meta: null };
-    else result = approval.method === 'item/permissions/requestApproval'
-      ? { permissions: decision === 'allow' ? approval.permissions : {}, scope: 'turn' }
-      : { decision: decision === 'allow' ? 'accept' : approval.denial };
+    if (decision === 'deny') result = approval.refusal;
+    else if (interaction?.type === 'questions') result = decision as RecordValue;
+    else if (interaction) result = { ...decision as RecordValue, _meta: null };
+    else result = approval.permissions ? { permissions: approval.permissions, scope: 'turn' } : { decision: 'accept' };
     const respond = () => this.codex.respond(approval.rpcId, { result });
     if (interaction) this.secretly(respond); else respond();
     this.clearApproval(id);
@@ -911,7 +925,11 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     // Codex refuses to interrupt a turn that is over; its end is on its way.
     if (this.ended) return;
     // Pending approval callbacks must not hold interruption open.
-    if (!this.gone) for (const id of [...this.approvals.keys()]) this.answer(id);
+    if (!this.gone) {
+      for (const id of [...this.approvals.keys()]) this.answer(id);
+      // Nor what is still being looked up for the owner, who is not asked any more.
+      for (const incoming of this.incoming.values()) if (!incoming.resolved) this.refuse(incoming);
+    }
     this.codex.ask('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { resolve: () => {}, reject: error => this.finish({ status: 'error', error: message(error) }) });
   }
 

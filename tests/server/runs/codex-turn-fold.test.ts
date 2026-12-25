@@ -230,6 +230,32 @@ test('a stop interrupts the turn once Codex confirmed it, answers what is open, 
   await opening.check(); assert.equal(opening.run.status, 'cancelled');
 });
 
+test('a stop refuses what is still being looked up too: once, in the words of what was asked, and before it interrupts', async t => {
+  const played = await playCodex(t), { codex, run, turn } = played, unknown = '10000000-0000-4000-8000-000000000003', command = 'item/commandExecution/requestApproval';
+  const child = { thread: { id: CHILD, parentThreadId: ROOT } }, found = { data: [{ id: 'child-turn', status: 'inProgress', startedAt: START + 1 }] };
+  await codex.begins();
+  codex.asks('patch', 'item/fileChange/requestApproval', { threadId: CHILD, turnId: 'child-turn', itemId: 'patch' });
+  codex.answer('thread/read', { result: child }); codex.answer('thread/turns/list', { result: found });
+  assert.ok(codex.waiting('thread/items/list'));
+  const asked: [method: string, params: object, refusal: object | string][] = [
+    [command, { command: 'make' }, { decision: 'decline' }], [command, { command: 'make', availableDecisions: ['accept', 'cancel', 'decline'] }, { decision: 'decline' }],
+    [command, { command: 'make', availableDecisions: ['accept', 'cancel'] }, { decision: 'cancel' }],
+    ['item/permissions/requestApproval', { permissions: { network: { enabled: true } } }, { permissions: {}, scope: 'turn' }],
+    ['item/tool/requestUserInput', { questions: [] }, { answers: {} }], ['mcpServer/elicitation/request', { mode: 'url' }, { action: 'decline', content: null, _meta: null }],
+    [command, { command: 'make', availableDecisions: ['accept'] }, 'refused'], ['item/other', {}, 'refused']];
+  for (const [index, [method, params]] of asked.entries()) codex.asks(index, method, { threadId: unknown, turnId: 'their-turn', itemId: 'item', ...params });
+  assert.equal(run.approvals, undefined);
+  const before = codex.sent.length, stopped = turn.stop(), sent = codex.sent.slice(before);
+  assert.deepEqual(sent.map(({ frame }) => [frame.id, frame.method ?? frame.result ?? (frame.error && 'refused')]).slice(0, -1), [['patch', { decision: 'decline' }], ...asked.map(([, , refusal], index) => [index, refusal])]);
+  assert.equal(sent.at(-1)!.frame.method, 'turn/interrupt'); assert.equal(new Set(sent.map(({ key }) => key)).size, 1, 'all in one step');
+  codex.answer('thread/items/list', { result: { data: [{ turnId: 'child-turn', item: { id: 'patch', type: 'fileChange', changes: [{ path: '/child', diff: '+' }] } }] } });
+  while (codex.waiting('thread/read')) codex.answer('thread/read', { error: { message: 'No such thread.' } });
+  assert.equal(codex.sent.length, before + sent.length, 'what is found late changes nothing'); assert.equal(run.approvals, undefined);
+  codex.answer('turn/interrupt', { result: {} }); codex.completes({ status: 'interrupted' }); codex.exits(null, 'SIGTERM');
+  await stopped; assert.equal(run.status, 'cancelled');
+  await played.check();
+});
+
 test('an answer that did not reach Codex is not called given, and the turn ends as it lost its connection', async t => {
   const played = await playCodex(t), { codex, run, turn } = played;
   await codex.begins(); codex.asks('open');
