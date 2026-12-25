@@ -85,8 +85,12 @@
   --activity-cyan:#56edff;
   --activity-accent:#ff87bc
 }
-.agent-card.working:not(.selected):not(:focus-visible) {
+/* A card at work glows; one that waits on its owner stands still, outlined in the colour of what waits. */
+.agent-card.working:not(.waiting):not(.selected):not(:focus-visible) {
   box-shadow:0 0 9px #60edff24,0 0 18px #b17bff18
+}
+.agent-card.waiting:not(.selected):not(:focus-visible) {
+  border-color:var(--amber)
 }
 .agent-activity-border {
   position:absolute;
@@ -218,6 +222,9 @@
 .agent-state.completed {
   color:#7d9897
 }
+.agent-state.waiting {
+  color:var(--amber)
+}
 .agent-state.error {
   color:#c7a083
 }
@@ -280,6 +287,9 @@
 }
 .legend-dot.completed,.status-pip.completed {
   background:#637b7d
+}
+.status-pip.waiting {
+  background:var(--amber)
 }
 .status-pip.error {
   background:#b38c74

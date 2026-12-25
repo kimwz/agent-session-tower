@@ -132,7 +132,7 @@ test('another computer’s conversation shows its local links as text and keeps 
   assert.match(render(undefined), /<a href="http:\/\/localhost:3000"/, 'this computer’s own links open as before');
 });
 
-test('a request to another computer keeps its ID until it is settled, and changed content is a new request', () => {
+test('a request keeps its ID until it is settled, and changed content is a new request', () => {
   const id = (headers: Record<string, string>) => headers['X-Tower-Request-Id'];
   const first = id(nodeHeaders(B, {}, 'message:x', '{"prompt":"a"}'));
   assert.equal(id(nodeHeaders(B, {}, 'message:x', '{"prompt":"a"}')), first, 'sending it again after an unknown outcome is the same request');
@@ -152,7 +152,11 @@ test('a request to another computer keeps its ID until it is settled, and change
   const refused = id(nodeHeaders(B, {}, 'message:z', 'same'));
   settleRequest(B, 'message:z', { status: 400 });
   assert.notEqual(id(nodeHeaders(B, {}, 'message:z', 'same')), refused, 'a plain refusal never ran');
-  assert.deepEqual(nodeHeaders(undefined, { a: '1' }, 'message:x', 'x'), { a: '1' }, 'this computer needs no request ID');
+  const here = id(nodeHeaders(undefined, { a: '1' }, 'message:x', 'x'));
+  assert.equal(id(nodeHeaders(undefined, {}, 'message:x', 'x')), here, 'this computer’s own too');
+  settleRequest(undefined, 'message:x', { status: 409, disposition: 'uncertain' });
+  assert.notEqual(id(nodeHeaders(undefined, {}, 'message:x', 'x')), here, 'which can be sent anew as soon as the owner is told to look');
+  assert.deepEqual(nodeHeaders(undefined, { a: '1' }), { a: '1' }, 'what is asked here without a name needs no ID');
   assert.equal(refusedBeforeRunning({ status: 503, disposition: 'not-admitted' }), true);
   assert.equal(refusedBeforeRunning({ status: 409 }), true);
   assert.equal(refusedBeforeRunning({ status: 409, disposition: 'uncertain' }), false, 'the ledger says it may have run');

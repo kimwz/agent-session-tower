@@ -81,7 +81,7 @@ test('known runtime error templates translate in either direction without changi
   assert.equal(translateMessage('Codex could not apply the selected model. No message was submitted.'), 'Codex가 선택한 모델을 적용하지 못했습니다. 메시지를 보내지 않았습니다.');
 });
 
-test('approval denial, initialization and cancellation errors explain the same outcome in both languages', () => {
+test('approval denial, initialization, cancellation and repeated-request errors explain the same outcome in both languages', () => {
   const cases = [
     ['This permission request is no longer pending. Refresh the conversation.', '이 권한 요청은 더 이상 대기 중이 아닙니다. 대화를 새로고침하세요.'],
     ['This approval is no longer pending. Refresh the conversation.', '이 승인 요청은 더 이상 대기 중이 아닙니다. 대화를 새로고침하세요.'],
@@ -89,6 +89,8 @@ test('approval denial, initialization and cancellation errors explain the same o
     ['Could not confirm Codex cancellation. The owned process was stopped; check the native conversation before retrying.', 'Codex 취소를 확인하지 못했습니다. 이 앱에서 시작한 프로세스는 중지했습니다. 다시 시도하기 전에 원래 대화를 확인하세요.'],
     ['Permission was denied for: Bash, mcp__github__pull_request. The instruction could not complete with the current permissions.', 'Bash, mcp__github__pull_request 권한이 거절되었습니다. 현재 권한으로 요청을 완료할 수 없습니다.'],
     ['Codex did not acknowledge turn/start within 15 seconds.', 'Codex가 15초 안에 turn/start 요청을 확인하지 않았습니다.'],
+    ['The outcome of the earlier request is not certain. Check the conversation, then send it anew if needed.', '이전 요청의 처리 여부가 확실하지 않습니다. 대화 상태를 확인한 뒤 필요하면 새로 보내세요.'],
+    ['The same request ID cannot be used for different content.', '같은 요청 ID에 다른 내용을 보낼 수 없습니다.'],
     ['EPIPE /사용자/경로\n{"method":"turn/start"} Codex may have received the request. It was not resent automatically; check the native conversation before retrying.', 'EPIPE /사용자/경로\n{"method":"turn/start"} Codex가 요청을 받았을 수 있습니다. 자동으로 다시 보내지 않았습니다. 다시 시도하기 전에 원래 대화를 확인하세요.'],
   ];
   for (const [en, ko] of cases) {

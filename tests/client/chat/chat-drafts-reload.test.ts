@@ -36,7 +36,7 @@ test('the words, model and effort of a conversation are there again after a relo
   page.setComposerDraft('claude:2', { prompt: 'another', attachments: [] });
   const after = tab.load(), state = show(after, HERE);
   assert.deepEqual(state.draft, { prompt: 'half a thought', attachments: [], model: 'opus', effort: 'high' });
-  assert.equal(after.restoredNotice(state), undefined, 'nothing is missing, so nothing is said');
+  assert.equal(after.restoredNotice(HERE, state), undefined, 'nothing is missing, so nothing is said');
   after.setComposerDraft(HERE, { prompt: '', attachments: [] });
   show(after, 'claude:2');
   send(after, 'claude:2', [], 'accepted');
@@ -48,19 +48,19 @@ test('attached files are not kept, and the composer names them until the owner c
   const tab = open().tab(), page = tab.load();
   page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
   let after = tab.load(), state = show(after, HERE);
-  assert.deepEqual([state.draft.attachments, after.restoredNotice(state)], [[], { files: ['plan.pdf'] }]);
+  assert.deepEqual([state.draft.attachments, after.restoredNotice(HERE, state)], [[], { files: ['plan.pdf'] }]);
   after.setComposerDraft(HERE, { ...state.draft, prompt: 'read this now' });
   after = tab.load(); state = show(after, HERE);
-  assert.deepEqual(after.restoredNotice(state)?.files, ['plan.pdf'], 'a second reload still says so');
+  assert.deepEqual(after.restoredNotice(HERE, state)?.files, ['plan.pdf'], 'a second reload still says so');
   after.dismissRestoredNotice(HERE);
-  assert.equal(after.restoredNotice(after.getComposerState(HERE)), undefined);
+  assert.equal(after.restoredNotice(HERE, after.getComposerState(HERE)), undefined);
   after = tab.load();
-  assert.equal(after.restoredNotice(show(after, HERE)), undefined);
+  assert.equal(after.restoredNotice(HERE, show(after, HERE)), undefined);
   page.setComposerDraft(HERE, { prompt: '', attachments: [file] });
   after = tab.load(); show(after, HERE);
   after.setComposerDraft(HERE, { prompt: 'x', attachments: [] });
   after.setComposerDraft(HERE, { prompt: '', attachments: [] });
-  assert.equal(after.restoredNotice(after.getComposerState(HERE)), undefined);
+  assert.equal(after.restoredNotice(HERE, after.getComposerState(HERE)), undefined);
 });
 
 test('a request to a joined computer cut off by a reload is the same request when sent again unchanged', () => {
@@ -69,11 +69,11 @@ test('a request to a joined computer cut off by a reload is the same request whe
   const first = send(page, THERE);
   const after = tab.load(), state = show(after, THERE);
   assert.equal(state.stage, undefined, 'it can be sent again');
-  assert.deepEqual(after.restoredNotice(state), { files: [], sent: 'once' });
+  assert.deepEqual(after.restoredNotice(THERE, state), { files: [], sent: 'once' });
   assert.equal(send(after, THERE), first);
   const changed = tab.load(); show(changed, THERE);
   changed.setComposerDraft(THERE, { prompt: 'deploy it tomorrow', attachments: [], model: 'opus' });
-  assert.equal(changed.restoredNotice(changed.getComposerState(THERE)), undefined);
+  assert.equal(changed.restoredNotice(THERE, changed.getComposerState(THERE)), undefined);
   assert.notEqual(send(changed, THERE), first, 'other words are another request');
 });
 
@@ -88,7 +88,7 @@ test('an answered request leaves nothing to repeat', () => {
   assert.notEqual(second, first, 'the same words later are a new request');
   const refused = tab.load(), state = show(refused, THERE);
   assert.equal(state.draft.prompt, 'deploy it');
-  assert.equal(refused.restoredNotice(state), undefined, 'refused before anything ran');
+  assert.equal(refused.restoredNotice(THERE, state), undefined, 'refused before anything ran');
   assert.notEqual(send(refused, THERE), second);
 });
 
@@ -99,7 +99,7 @@ test('a lost answer keeps the request over a reload, but not once that computer 
   const after = tab.load(); show(after, THERE);
   assert.equal(send(after, THERE, [], { status: 409, disposition: 'uncertain' }), first);
   const told = tab.load();
-  assert.deepEqual(told.restoredNotice(show(told, THERE)), { files: [], sent: 'unknown' }, 'the owner is told to look first');
+  assert.deepEqual(told.restoredNotice(THERE, show(told, THERE)), { files: [], sent: 'unknown' }, 'the owner is told to look first');
   assert.notEqual(send(told, THERE), first, 'that ID would only be refused again');
 });
 
@@ -108,9 +108,9 @@ test('the same words for another model are not promised to run once', () => {
   page.setComposerDraft(THERE, { prompt: 'go on', attachments: [], model: 'opus' });
   send(page, THERE, [], { status: 0 });
   const after = tab.load(), state = show(after, THERE);
-  assert.equal(after.restoredNotice(state)?.sent, 'once');
+  assert.equal(after.restoredNotice(THERE, state)?.sent, 'once');
   after.setComposerDraft(THERE, { ...state.draft, model: 'sonnet' });
-  assert.equal(after.restoredNotice(after.getComposerState(THERE))?.sent, 'unknown');
+  assert.equal(after.restoredNotice(THERE, after.getComposerState(THERE))?.sent, 'unknown');
 });
 
 test('a request with files is not promised to run once: the files are attached anew, so it is another request', () => {
@@ -118,16 +118,16 @@ test('a request with files is not promised to run once: the files are attached a
   page.setComposerDraft(THERE, { prompt: 'read this', attachments: [file] });
   send(page, THERE);
   const after = tab.load();
-  assert.deepEqual(after.restoredNotice(show(after, THERE)), { files: ['plan.pdf'], sent: 'unknown' });
+  assert.deepEqual(after.restoredNotice(THERE, show(after, THERE)), { files: ['plan.pdf'], sent: 'unknown' });
 });
 
 test('on this computer a request cut off by a reload is cleared once the conversation shows it', t => {
   clock(t);
   const tab = open().tab(), page = tab.load(), before = [run(HERE, 'go on', time(-60)), run('claude:2', 'go on', time(-5))];
   page.setComposerDraft(HERE, { prompt: ' go on ', attachments: [], model: 'opus' });
-  assert.equal(send(page, HERE, before), undefined, 'this computer takes no request ID');
+  send(page, HERE, before);
   const after = tab.load(), state = show(after, HERE);
-  assert.deepEqual(after.restoredNotice(state), { files: [], sent: 'unknown' });
+  assert.deepEqual(after.restoredNotice(HERE, state), { files: [], sent: 'unknown' });
   after.confirmSend(HERE, before);
   after.confirmSend(HERE, [...before, run(HERE, 'something else', time(1)), run('claude:2', 'go on', time(1)), run(HERE, 'go on', time(1), { attachments: [{ id: 'f', name: 'f', mimeType: 'text/plain', size: 1 }] })]);
   assert.equal(after.getComposerState(HERE).draft.prompt, ' go on ', 'the same words before it, elsewhere or with a file are not this request');
@@ -138,6 +138,50 @@ test('on this computer a request cut off by a reload is cleared once the convers
   assert.equal(show(tab.load(), HERE).draft.prompt, '');
 });
 
+test('on this computer the same words sent again after a lost answer are the same request, of which nothing is promised', () => {
+  const tab = open().tab(), page = tab.load();
+  page.setComposerDraft(HERE, { prompt: 'go on', attachments: [] });
+  const first = send(page, HERE, [], { status: 0 });
+  assert.match(first, /^[0-9a-f-]{36}$/);
+  const after = tab.load();
+  assert.deepEqual(after.restoredNotice(HERE, show(after, HERE)), { files: [], sent: 'unknown' });
+  assert.equal(send(after, HERE, [], { status: 503, disposition: 'not-admitted' }), first, 'a refusal says nothing about the first send');
+  assert.equal(send(after, HERE, [], { status: 409, disposition: 'uncertain' }), first);
+  const told = send(after, HERE, [], { status: 0 });
+  assert.notEqual(told, first, 'told to look first, the owner sends it anew without a reload');
+  after.setComposerDraft(HERE, { prompt: 'go on, then stop', attachments: [] });
+  assert.notEqual(send(after, HERE, [], 'accepted'), told);
+  after.setComposerDraft(HERE, { prompt: 'go on, then stop', attachments: [] });
+  const again = send(after, HERE, [], 'accepted');
+  after.setComposerDraft(HERE, { prompt: 'go on, then stop', attachments: [] });
+  assert.notEqual(send(after, HERE), again, 'the same words after an answer are a new request');
+});
+
+test('a composer emptied by hand forgets the message whose answer is missing: the same words later are a new request', () => {
+  for (const id of [HERE, THERE]) {
+    const page = open().tab().load();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    const first = send(page, id, [], { status: 0 });
+    page.setComposerDraft(id, { prompt: '', attachments: [] });
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    assert.notEqual(send(page, id), first, id);
+  }
+});
+
+test('writing a failed request again is a new request, on the same page and after a reload', () => {
+  for (const id of [HERE, THERE]) {
+    const tab = open().tab(), page = tab.load(), failed = run(id, 'read this', time(1), { status: 'error', attachments: [{ id: 'f', name: file.name, mimeType: 'application/pdf', size: 10 }] });
+    page.setComposerDraft(id, { prompt: 'read this', attachments: [file] });
+    const first = send(page, id, [], { status: 0 });
+    page.writeAgain(id, failed);
+    assert.deepEqual([page.getComposerState(id).draft.prompt, page.getComposerState(id).draft.attachments.map(item => item.name)], ['read this', [file.name]]);
+    const after = tab.load();
+    assert.deepEqual(after.restoredNotice(id, show(after, id)), { files: [file.name] }, 'nothing is said to be under way');
+    assert.notEqual(send(after, id), first, id);
+    assert.notEqual(send(page, id), first, id);
+  }
+});
+
 test('words sent without the files a reload lost are cleared like any other once the conversation shows them', t => {
   clock(t);
   const tab = open().tab(), page = tab.load();
@@ -145,7 +189,7 @@ test('words sent without the files a reload lost are cleared like any other once
   const second = tab.load(); show(second, HERE);
   send(second, HERE);
   const after = tab.load();
-  assert.deepEqual(after.restoredNotice(show(after, HERE)), { files: [], sent: 'unknown' });
+  assert.deepEqual(after.restoredNotice(HERE, show(after, HERE)), { files: [], sent: 'unknown' });
   after.confirmSend(HERE, [run(HERE, 'read this', time(1))]);
   assert.equal(after.getComposerState(HERE).draft.prompt, '');
 });
@@ -173,7 +217,7 @@ test('a request older than the joined computer remembers is not offered as the s
   tick(2000);
   const later = tab.load(), state = show(later, THERE);
   assert.equal(state.draft.prompt, 'deploy it', 'the words themselves were touched since');
-  assert.equal(later.restoredNotice(state), undefined);
+  assert.equal(later.restoredNotice(THERE, state), undefined);
   assert.notEqual(send(later, THERE), first);
 });
 
@@ -209,7 +253,7 @@ test('a draft with files stays when the same words appear: they may have come fr
   assert.deepEqual([page.getComposerState(HERE).draft.prompt, page.getComposerState(HERE).draft.attachments.length], ['read this', 1]);
   const after = tab.load(); show(after, HERE);
   after.confirmSend(HERE, appeared);
-  assert.deepEqual([after.getComposerState(HERE).draft.prompt, after.restoredNotice(after.getComposerState(HERE))], ['read this', { files: [file.name], sent: 'unknown' }]);
+  assert.deepEqual([after.getComposerState(HERE).draft.prompt, after.restoredNotice(HERE, after.getComposerState(HERE))], ['read this', { files: [file.name], sent: 'unknown' }]);
 });
 
 test('signing out leaves no words behind, and the page does not write them back', () => {
@@ -230,6 +274,17 @@ test('signing out leaves no words behind, and the page does not write them back'
   assert.equal(page.getComposerState(HERE).draft.prompt, '');
 });
 
+test('after signing out and in again on the same page, the same words are a new request, here and on a joined computer', () => {
+  for (const id of [HERE, THERE]) {
+    const page = open().tab().load();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    const lost = send(page, id, [], { status: 0 });
+    page.forgetDrafts();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    assert.notEqual(send(page, id), lost, id);
+  }
+});
+
 test('the note above a restored composer says what the owner has to know', t => {
   t.after(() => setLanguage('ko'));
   const note = (notice: NonNullable<ReturnType<typeof restoredNotice>>) => {
@@ -237,7 +292,7 @@ test('the note above a restored composer says what the owner has to know', t => 
     page.setComposerDraft(notice.sent === 'once' ? THERE : HERE, { prompt: 'x', attachments: notice.files.map(name => ({ ...file, name })) });
     if (notice.sent) send(page, notice.sent === 'once' ? THERE : HERE);
     const after = tab.load(), id = notice.sent === 'once' ? THERE : HERE, state = show(after, id);
-    assert.deepEqual(after.restoredNotice(state), notice);
+    assert.deepEqual(after.restoredNotice(id, state), notice);
     return renderToStaticMarkup(createElement(RestoredDraft, { sessionId: id, state }));
   };
   setLanguage('ko');

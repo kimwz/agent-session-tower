@@ -1,11 +1,11 @@
 import type { AttachmentUploads } from '../stores/attachment-uploads.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Http2ServerRequest } from 'node:http2';
-import type { AutoPromptInput, NewSessionInput, MessageAttachments, RunApprovalResponse } from '../../shared/types.js';
+import type { AutoPromptInput, NewSessionInput, MessageAttachments } from '../../shared/types.js';
 import { MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES } from '../../shared/attachments.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { requestedApprovalsReviewer } from '../providers/approvals.js';
-import { normalizeSessionTitle } from '../stores/session-titles.js';
+import { normalizeSessionTitle } from '../../shared/session-title.js';
 import { AUTO_PROMPT_SUGGESTION_MIN_CHARS, type AutoPromptSuggestionRequest } from '../../shared/decisions.js';
 import { fromStatus, isUpdatePending, statusOf, TowerError } from '../../shared/errors.js';
 
@@ -32,25 +32,6 @@ export async function readJson(req: IncomingMessage | Http2ServerRequest, maximu
   } catch {
     throw httpError(400, '올바른 JSON 형식이 아닙니다.');
   }
-}
-
-export const DENIED_RETRY_OWNER_ONLY = '거부된 동작의 재시도는 소유자의 화면에서만 승인할 수 있습니다.';
-
-/** Accept one unambiguous response envelope; provider code validates its pending schema. */
-export function approvalResponse(body: Record<string, unknown>): RunApprovalResponse | undefined {
-  const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
-  const keys = Object.keys(body);
-  if (keys.length === 1 && (body.decision === 'allow' || body.decision === 'deny')) return body.decision;
-  if (keys.length === 1 && record(body.answers) && Object.values(body.answers).every(answer => record(answer)
-    && Object.keys(answer).length === 1 && Array.isArray(answer.answers) && answer.answers.every(value => typeof value === 'string'))) {
-    return body as Extract<RunApprovalResponse, { answers: unknown }>;
-  }
-  if (keys.length === 2 && keys.includes('action') && keys.includes('content')
-    && (body.action === 'accept' || body.action === 'decline' || body.action === 'cancel')
-    && (body.content === null || record(body.content)) && (body.action === 'accept' || body.content === null)) {
-    return body as Extract<RunApprovalResponse, { action: unknown }>;
-  }
-  return undefined;
 }
 
 /** A new session request, validated before admission. Throws an HTTP error for anything else. */

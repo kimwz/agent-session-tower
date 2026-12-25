@@ -619,10 +619,12 @@ function parseReport(value: unknown): NodeReport | undefined {
   const autoUpdate = parseAutoUpdate(report.autoUpdate);
   const login = (value: unknown): LoginState => value === 'ok' || value === 'missing' ? value : 'unknown';
   const logins = report.logins && typeof report.logins === 'object' ? { claude: login(report.logins.claude), codex: login(report.logins.codex), gh: login(report.logins.gh) } : undefined;
+  const readAt = typeof report.codexLogin?.readAt === 'string' ? Date.parse(report.codexLogin.readAt) : NaN;
   const managed = parseApplied(report.managed);
   return { versions: { web, ...(worker ? { worker } : {}), ...(terminalHost ? { terminalHost } : {}) }, service: report.service, ...(update ? { update } : {}),
     ...(typeof report.diskFree === 'number' && Number.isFinite(report.diskFree) && report.diskFree >= 0 ? { diskFree: report.diskFree } : {}),
-    ...(autoUpdate ? { autoUpdate } : {}), ...(logins ? { logins } : {}), ...(managed ? { managed } : {}) };
+    ...(autoUpdate ? { autoUpdate } : {}), ...(logins ? { logins } : {}),
+    ...(Number.isFinite(readAt) ? { codexLogin: { state: login(report.codexLogin!.state), readAt: new Date(readAt).toISOString() } } : {}), ...(managed ? { managed } : {}) };
 }
 
 function parseHello(value: unknown): Hello | undefined {

@@ -44,7 +44,6 @@ async function node(t: TestContext, name: string, shared?: string) {
     coordinators: () => new Set(),
     enqueue: async (id, prompt, _attachments, context?: RequestContext) => { calls.push({ method: 'enqueue', args: [id, prompt, context] }); return { id: 'run-new', sessionId: id, prompt, status: 'queued', createdAt: now, output: '' }; },
     setGroup: async patch => { calls.push({ method: 'setGroup', args: [patch] }); return { cwd: patch.cwd, title: patch.title ?? '', pinned: false }; },
-    cancel: async () => {},
   };
   const router = createRemoteRouter({ backend, exclusions });
   const identity = await loadLinkIdentity(join(root, 'state'));
@@ -85,7 +84,7 @@ async function tower(t: TestContext) {
   nodes.on('summary', () => { for (const listener of listeners) listener(); });
   const sentToNodes: Array<{ node: string; run: Run }> = [];
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: stateDir, nodes, onNodeMessage: (node, run) => { sentToNodes.push({ node, run }); }, backend: {
-    snapshot: read, detail: async () => undefined, cancel: async () => {}, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    snapshot: read, detail: async () => undefined, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     enqueue: async () => { throw new Error('unused'); } } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;

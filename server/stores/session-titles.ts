@@ -5,13 +5,7 @@ import { join } from 'node:path';
 import type { Session } from '../../shared/types.js';
 import { defaultStateDir } from '../state-dir.js';
 import { TowerError } from '../../shared/errors.js';
-
-export function normalizeSessionTitle(value: unknown): string {
-  if (typeof value !== 'string' || value.trim().length > 120) {
-    throw new TowerError('invalid', '제목은 120자 이하의 문자열이어야 합니다.');
-  }
-  return value.trim();
-}
+import { normalizeSessionTitle } from '../../shared/session-title.js';
 
 /** Monitor-owned labels. The state-directory lock keeps other monitor processes out. */
 export class SessionTitleStore {

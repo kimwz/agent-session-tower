@@ -2,9 +2,9 @@ import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Check, LoaderCircle, Pencil, X } from 'lucide-react';
 import type { Session } from '../../../shared/types';
-import { api, sessionTitle } from '../common/lib';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { pathFor, scopeSession } from '../remote/scope';
+import { sendAction } from '../common/change';
+import { sessionTitle } from '../common/lib';
+import { scopeSession } from '../remote/scope';
 
 export function SessionTitleEditor({ session, token, connected, onSaved }: {
   session: Session;
@@ -35,10 +35,7 @@ export function SessionTitleEditor({ session, token, connected, onSaved }: {
     if (unavailable || inFlight.current) return;
     inFlight.current = true; setSaving(true); setError('');
     try {
-      const result = await api<{ session: Session }>(pathFor(session.id, id => `/api/sessions/${encodeURIComponent(id)}/title`), {
-        method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token },
-        body: JSON.stringify({ title: title.trim() }),
-      });
+      const result = await sendAction('sessions.setTitle', session.id, token, { title: title.trim() });
       onSaved(session.node ? scopeSession(session.node, result.session) : result.session);
       finish();
     } catch (cause) {

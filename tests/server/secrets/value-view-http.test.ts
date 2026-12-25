@@ -48,7 +48,7 @@ async function fixture(t: TestContext, account: 'configured' | 'unconfigured' | 
     if (operation === 'peers') return runtime.peers(); if (operation === 'device') return runtime.device();
     actions.push(String(args[0])); return runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]);
   } };
-  const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, cancel: async () => {}, subscribe: () => () => {},
+  const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, subscribe: () => () => {},
     secrets: (action, input) => ownerSecretControl(undefined, worker, action, input) };
   const origins = new Set<string>();
   const monitor = createMonitorServer({ port: 0, clientDir: stateDir, ...(auth ? { auth } : {}), remote: { origins }, backend, master: { callerSecret: masterSecret, handle: async () => false } });

@@ -6,7 +6,8 @@ import { fastScrypt } from '../../helpers/fast-scrypt.js';
 import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SessionTitleStore, normalizeSessionTitle } from '../../../server/stores/session-titles.js';
+import { SessionTitleStore } from '../../../server/stores/session-titles.js';
+import { normalizeSessionTitle } from '../../../shared/session-title.js';
 import { blockRename, temporaryFiles } from '../../helpers/private-writes.js';
 import { createMonitorServer } from '../../../server/http/server.js';
 import type { Session } from '../../../shared/types.js';
@@ -100,14 +101,14 @@ test('title HTTP endpoint validates, authenticates, persists, and broadcasts san
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: join(dir, 'client'), auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [store.apply(native)], providers: [], runs: [], scanning: false, updatedAt: native.updatedAt, hostname: 'test', version: '0.1.0' }),
     detail: async id => id === native.id ? { session: store.apply(native), messages: [], hasMore: false } : undefined,
-    setTitle: async (id, title) => {
+    actions: { 'sessions.setTitle': async ([id], title) => {
       if (id !== native.id) return undefined;
       const session = await store.set(native, title);
       saves++;
       notify();
       return session;
-    },
-    enqueue: async () => { throw new Error('unused'); }, cancel: async () => {},
+    } },
+    enqueue: async () => { throw new Error('unused'); },
     subscribe: listener => { notify = listener; return () => {}; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

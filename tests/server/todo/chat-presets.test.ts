@@ -56,7 +56,7 @@ test('anyone may read the presets; only the owner\'s page with its request token
   const unused = () => { throw new Error('unused'); };
   const masterSecret = 'm'.repeat(64);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, master: { callerSecret: masterSecret, handle: async () => false }, backend: {
-    snapshot, detail: async () => undefined, enqueue: async () => unused(), cancel: async () => {}, subscribe: () => () => {},
+    snapshot, detail: async () => undefined, enqueue: async () => unused(), subscribe: () => () => {},
     todos: {
       overview: unused, detail: unused, completed: unused, search: unused, apply: unused,
       chatPresets: () => presets,

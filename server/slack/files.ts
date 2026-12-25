@@ -2,22 +2,12 @@ import type { AttachmentInput } from '../../shared/types.js';
 import type { SlackFile } from '../../shared/slack.js';
 import { isImageAttachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES } from '../../shared/attachments.js';
 import { rasterMime, validAttachmentName, validatedAttachmentMime } from '../stores/attachments.js';
+import { describeFile, type SlackFileRef } from '../coordinator/messages.js';
 import { SlackApiError, type SlackClient } from './client.js';
 
-/** A file and the Slack message it came with. */
-export interface SlackFileRef { file: SlackFile; user: string; ts: string }
-
 const MB = 1024 * 1024;
-const size = (bytes: number) => bytes >= MB ? `${(bytes / MB).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} bytes`;
-const describe = (file: Pick<SlackFile, 'name' | 'mimetype' | 'size'>) =>
-  `${JSON.stringify(file.name.length > 120 ? `${file.name.slice(0, 119)}…` : file.name)} (${file.mimetype || 'unknown type'}, ${size(file.size)})`;
 /** The note's length when the turn has less room left: it keeps room for the messages it brings. */
 export const MAX_FILE_NOTE = 8_000;
-
-/** Lines naming a message's files, so whoever reads the message knows they exist even when they could not be attached. */
-export function fileLines(files?: readonly SlackFile[]): string {
-  return files?.length ? `\n${files.map(file => `[file ${describe(file)}]`).join('\n')}` : '';
-}
 
 const REASONS: Record<string, string> = {
   missing_scope: 'the Slack token lacks the files:read scope; add it to the app’s User Token Scopes, reinstall and reconnect',
@@ -65,7 +55,7 @@ export async function collectSlackFiles(client: Pick<SlackClient, 'fileInfo' | '
     const from = `from <@${user}> (${ts})`;
     // Named as Slack describes it now once known, as the thread showed it before.
     let shown: Pick<SlackFile, 'name' | 'mimetype' | 'size'> = file;
-    const skip = (reason: string) => { unreadable.set(reason, [...unreadable.get(reason) ?? [], `${describe(shown)} ${from}`]); };
+    const skip = (reason: string) => { unreadable.set(reason, [...unreadable.get(reason) ?? [], `${describeFile(shown)} ${from}`]); };
     if (attachments.length >= MAX_ATTACHMENTS) { skip(`Tower attaches at most ${MAX_ATTACHMENTS} files to one message`); continue; }
     if (scopeMissing) { skip(REASONS.missing_scope); continue; }
     // Slack is asked about a bounded number of files per turn; the rest are named from the thread.
@@ -89,7 +79,7 @@ export async function collectSlackFiles(client: Pick<SlackClient, 'fileInfo' | '
       if (isImageAttachment(mimeType) && content.length > MAX_IMAGE_ATTACHMENT_BYTES) { skip(`images over ${MAX_IMAGE_ATTACHMENT_BYTES / 1_000_000} MB are not attached`); continue; }
       total += content.length;
       attachments.push({ name, mimeType, data: content.toString('base64') });
-      attached.push(`${describe({ name, mimetype: mimeType, size: content.length })} ${from}`);
+      attached.push(`${describeFile({ name, mimetype: mimeType, size: content.length })} ${from}`);
     } catch (error) {
       scopeMissing = error instanceof SlackApiError && error.code === 'missing_scope';
       skip(reasonOf(error));

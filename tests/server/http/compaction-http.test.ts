@@ -6,18 +6,19 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRemoteAuthFixture } from '../../helpers/auth.js';
-import { createMonitorServer, type Backend } from '../../../server/http/server.js';
-import type { Snapshot } from '../../../shared/types.js';
+import { createMonitorServer } from '../../../server/http/server.js';
+import type { SessionCompaction, Snapshot } from '../../../shared/types.js';
 import { TowerError } from '../../../shared/errors.js';
 
 fastScrypt();
 
-async function fixture(t: test.TestContext, compaction?: Backend['compaction']) {
+async function fixture(t: test.TestContext, compaction?: (action: 'start' | 'get' | 'cancel', id: string) => Promise<SessionCompaction | null>) {
   const directory = await mkdtemp(join(tmpdir(), 'tower-compaction-http-'));
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(directory);
   const snapshot: Snapshot = { sessions: [], groups: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: directory, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, compaction, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+    backend: { snapshot: () => snapshot, detail: async () => undefined, ...(compaction ? { compaction: id => compaction('get', id),
+      actions: { 'sessions.compact': ([id]) => compaction('start', id), 'sessions.cancelCompaction': ([id]) => compaction('cancel', id) } } : {}), enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(directory, { recursive: true, force: true }); });

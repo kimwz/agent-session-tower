@@ -141,7 +141,7 @@ test('a change the server says it did not admit is sent once more; one cut off m
 test('Tower\'s server gives the master routes only after sign-in, and the master\'s own calls their own budget', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tower-master-http-'));
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'here', version: 't', updatedAt: '' };
-  const backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw Object.assign(new Error('no session'), { statusCode: 404 }); }, cancel: async () => {}, subscribe: () => () => {} };
+  const backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw Object.assign(new Error('no session'), { statusCode: 404 }); }, subscribe: () => () => {} };
   const identities: boolean[] = [];
   const callerSecret = 'e'.repeat(64);
   const { server, dispose, token } = createMonitorServer({ port: 0, clientDir: dir, backend, master: { callerSecret, handle: async (_req, res, path, _url, identity) => {
@@ -177,7 +177,7 @@ test('Tower\'s server gives the master routes only after sign-in, and the master
 test('without a master, Tower\'s server answers as before', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tower-master-http-'));
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'here', version: 't', updatedAt: '' };
-  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
   // One cleanup, in order: hooks run as registered, and a directory removed under a running server fails and leaves it open.
   t.after(async () => { dispose(); await stop(server); await rm(dir, { recursive: true, force: true }); });
   const port = await listen(server);
@@ -189,7 +189,7 @@ test('signing a page out ends its live master stream, like every other stream', 
   const dir = await mkdtemp(join(tmpdir(), 'tower-master-http-'));
   const { auth, origins, cookie, fetch: remoteFetch } = await createRemoteAuthFixture(dir);
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'here', version: 't', updatedAt: '' };
-  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
     master: { callerSecret: 'e'.repeat(64), handle: async (_req, res) => { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(': connected\n\n'); return true; } } });
   // One cleanup, in order: the sign-out's session write must end before its directory is removed.
   t.after(async () => { dispose(); await stop(server); await auth.flush(); await rm(dir, { recursive: true, force: true }); });
