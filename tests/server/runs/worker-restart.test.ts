@@ -266,8 +266,8 @@ test('a web that is closing starts no worker', async t => {
   await crashed.close();
   await web.silent();
   // Closed in the middle of the poll that finds the worker ended.
-  const internals = web.client as unknown as { credential(): Promise<string> };
-  const credential = internals.credential.bind(web.client);
+  const internals = (web.client as unknown as { host: { credential(): Promise<string> } }).host;
+  const credential = internals.credential.bind(internals);
   let closed = false;
   await web.settled();
   internals.credential = async () => { await web.client.close(); closed = true; return credential(); };

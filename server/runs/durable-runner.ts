@@ -1,12 +1,8 @@
 import type { WorkerSqlSettings } from '../backup/payload.js';
 import type { WorkerStorageStatus } from '../../shared/storage.js';
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { request } from 'node:http';
-import { isSea } from 'node:sea';
-import { fileURLToPath } from 'node:url';
+import { HostConnection, type HostFailure } from '../ipc/client.js';
+import { hostCommand, launchHost, type HostCommand } from '../ipc/launch.js';
 import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../shared/slack.js';
 import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
@@ -33,7 +29,7 @@ interface Options { stateDir: string; workerEntry?: string; startupTimeoutMs?: n
   handoffHeld?: () => Promise<boolean>;
   /** Meanwhile a worker that has to be started is the previous version's, from this entry point. */
   heldWorkerEntry?: () => Promise<string | undefined>;
-  spawn?: (command: { execPath: string; args: string[] }) => void }
+  spawn?: (command: HostCommand) => void }
 
 const SEARCH_NEEDS_WORKER = '실행 워커가 아직 새 버전으로 바뀌지 않아 대화 본문을 검색할 수 없습니다. 진행 중인 작업이 끝나면 바뀝니다.';
 
@@ -46,7 +42,6 @@ const forwarded = ({ heartbeat, autoPromptId, origin, requestId, sender, senderM
 
 /** A disposable UI connection. Only the independent worker owns provider lifetimes. */
 export class DurableRunManager extends EventEmitter {
-  private paths?: Awaited<ReturnType<typeof runnerPaths>>;
   private snapshot?: RunnerSnapshot;
   private closedIds = new Set<string>();
   private archiveRequestedIds = new Set<string>();
@@ -59,13 +54,16 @@ export class DurableRunManager extends EventEmitter {
   private restarted?: { at: number; delay: number };
   private timer?: ReturnType<typeof setInterval>;
   private polling = false;
-  private closed = false;
   /** A handoff this build asks for once the update that started it is kept. */
   private handoffDue = false;
-  constructor(private readonly options: Options) { super(); }
+  private readonly host: HostConnection<Awaited<ReturnType<typeof runnerPaths>>>;
+  constructor(private readonly options: Options) {
+    super();
+    this.host = new HostConnection({ label: 'Runner', host: 'runner', absent: 'The execution worker is not running.', away: 'The execution worker cannot be reached at the moment. The request was not sent; try again in a few seconds.', timedOut: 'Runner response timed out. The request was not retried; check its state before resending.' },
+      () => runnerPaths(options.stateDir), MAX_RPC_BYTES);
+  }
 
   async start(): Promise<void> {
-    this.paths = await runnerPaths(this.options.stateDir);
     try { await this.call('snapshot'); }
     catch (error) {
       // A responding but incompatible worker must never be replaced underneath tasks.
@@ -73,7 +71,7 @@ export class DurableRunManager extends EventEmitter {
       await this.spawnWorker();
     }
     this.timer = setInterval(() => {
-      if (this.polling || this.closed) return;
+      if (this.polling || this.host.closed) return;
       this.polling = true;
       void this.poll().finally(() => { this.polling = false; });
     }, this.options.pollMs ?? 1000);
@@ -83,34 +81,16 @@ export class DurableRunManager extends EventEmitter {
   }
 
   /** The command for this build's worker; an outdated worker starts it itself when it hands off. */
-  private workerCommand() {
-    const entry = this.options.workerEntry ?? fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url));
-    const args = isSea() ? ['--runner-worker', this.paths!.stateDir] : [...process.execArgv.filter(arg => !/^--inspect(?:-brk|-port|-publish-uid)?(?:=|$)/.test(arg)), entry, '--runner-worker', this.paths!.stateDir];
-    return { execPath: process.execPath, args };
-  }
+  private async workerCommand(): Promise<HostCommand> { return hostCommand('--runner-worker', (await this.host.files()).stateDir, this.options.workerEntry); }
 
   private async spawnWorker(): Promise<void> {
     let held: string | undefined;
     try { held = await this.options.heldWorkerEntry?.(); }
     catch (error) { console.error('Previous worker could not be verified; current worker must start behind its storage gate:', error); }
-    if (this.closed) throw new TowerError('unavailable', 'This web is closing.');
-    const command = held ? { execPath: process.execPath, args: [held, '--runner-worker', this.paths!.stateDir] } : this.workerCommand();
-    let spawnError: Error | undefined;
-    if (this.options.spawn) this.options.spawn(command);
-    else {
-      const child = spawn(command.execPath, command.args, { detached: true, stdio: 'ignore', env: process.env });
-      child.on('error', error => { spawnError = error; });
-      child.unref();
-    }
-    const deadline = Date.now() + (this.options.startupTimeoutMs ?? 60_000);
-    for (;;) {
-      if (spawnError) throw spawnError;
-      try { await this.call('snapshot'); break; }
-      catch (retryError) {
-        if (this.closed || (retryError as { incompatible?: boolean }).incompatible || Date.now() >= deadline) throw retryError;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    if (this.host.closed) throw new TowerError('unavailable', 'This web is closing.');
+    const command = held ? { execPath: process.execPath, args: [held, '--runner-worker', (await this.host.files()).stateDir] } : await this.workerCommand();
+    await launchHost(command, { ask: () => this.call('snapshot'), wait: error => !this.host.closed && !(error as { incompatible?: boolean }).incompatible,
+      timeoutMs: this.options.startupTimeoutMs ?? 60_000, spawn: this.options.spawn });
   }
 
   /**
@@ -123,7 +103,7 @@ export class DurableRunManager extends EventEmitter {
     // One that says no version predates handing over.
     const worker = this.snapshot?.version;
     if (!worker || (!force && (worker === own || newerVersion(worker, own)))) return false;
-    await this.call('requestHandoff', [this.workerCommand(), ...(options.patient ? [{ patient: true }] : [])]);
+    await this.call('requestHandoff', [await this.workerCommand(), ...(options.patient ? [{ patient: true }] : [])]);
     return true;
   }
 
@@ -151,7 +131,7 @@ export class DurableRunManager extends EventEmitter {
     // While a service update is still being verified, the web may yet go back to the version the worker runs.
     await this.refuseWhileHeld('Tower is still verifying this update. Try again in a few minutes.');
     // Meant for that worker only: one that took its place meanwhile refuses it, and its turns go on.
-    return await this.call('forceHandoff', [this.workerCommand(), { deadlineMs }], instance) as { deadline: string };
+    return await this.call('forceHandoff', [await this.workerCommand(), { deadlineMs }], instance) as { deadline: string };
   }
 
   /** While a forced update waits for running turns to wrap up. */
@@ -178,7 +158,7 @@ export class DurableRunManager extends EventEmitter {
       this.letGo();
     }
     const recovery = this.recovery;
-    if (this.closed || Date.now() < recovery.nextAt) return;
+    if (this.host.closed || Date.now() < recovery.nextAt) return;
     const longer = Math.min(recovery.delay * 2, MAX_RESTART_DELAY_MS);
     try { await this.spawnWorker(); this.recovery = undefined; this.unreachableSince = undefined; this.restarted = { at: Date.now(), delay: longer }; }
     catch { recovery.nextAt = Date.now() + recovery.delay; recovery.delay = longer; }
@@ -216,11 +196,11 @@ export class DurableRunManager extends EventEmitter {
   }
 
   private async handoffFrom(instance: string) {
-    const record = await readHandoff(this.paths!.runtime);
+    const record = await readHandoff((await this.host.files()).runtime);
     return record?.previous === instance ? record : undefined;
   }
 
-  async close(): Promise<void> { this.closed = true; if (this.timer) clearInterval(this.timer); }
+  async close(): Promise<void> { this.host.dispose(); clearInterval(this.timer); }
   storageStatus(): WorkerStorageStatus | undefined { return this.snapshot?.storage && structuredClone(this.snapshot.storage); }
   async storageRetry(): Promise<WorkerStorageStatus> { return this.call('storageRetry') as Promise<WorkerStorageStatus>; }
   async storageRecovery(action: string, input: Record<string, unknown>): Promise<unknown> { return this.call('storageRecovery', [action, input]); }
@@ -357,48 +337,18 @@ export class DurableRunManager extends EventEmitter {
     return await this.call('sessionSearch', [input]) as SessionSearchPage;
   }
 
-  private async credential(): Promise<string> {
-    if (this.closed || !this.paths) throw new TowerError('unavailable', 'Runner connection is closed.');
-    let file;
-    try { file = await open(this.paths.token, constants.O_RDONLY | constants.O_NOFOLLOW); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new TowerError('unavailable', 'The execution worker is not running.', { disposition: 'not-admitted', cause: error });
-      throw error;
-    }
-    let token: string;
-    try {
-      const info = await file.stat();
-      if (!info.isFile() || (info.mode & 0o077) || (process.getuid && info.uid !== process.getuid()) || info.size !== 64) throw new Error('Invalid runner credentials.');
-      token = await file.readFile('utf8');
-    } finally { await file.close(); }
-    return token;
-  }
-
   /** `instance` names the one worker a request is meant for; otherwise it is the attached one. */
   private async call(method: string, args: unknown[] = [], instance?: string): Promise<unknown> {
     if (!this.fullService() && !OLD_WORKER_OPERATIONS.has(method)) {
       throw Object.assign(new TowerError('unavailable', '실행 워커를 새 버전으로 바꾸는 중입니다. 진행 중인 작업이 끝나면 바뀝니다. 요청은 보내지 않았으니 그 뒤에 다시 시도하세요.', { disposition: 'not-admitted' }), { code: 'worker-update-pending' });
     }
-    const token = await this.credential();
-    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance: instance ?? this.snapshot?.instance, revision: this.snapshot?.revision });
-    const reply = await new Promise<RunnerReply>((resolve, reject) => {
-      const req = request({ socketPath: this.paths!.socket, method: 'POST', path: '/rpc', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => {
-        const chunks: Buffer[] = []; let size = 0;
-        // The worker received the request, so a reply lost from here on leaves its outcome unknown.
-        const lost = (error: Error) => reject(Object.assign(error, { statusCode: 503, disposition: 'uncertain' }));
-        res.on('data', (chunk: Buffer) => { size += chunk.length; if (size > MAX_RPC_BYTES) res.destroy(new Error('Runner reply is too large.')); else chunks.push(chunk); });
-        res.on('error', lost);
-        res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as RunnerReply); } catch { lost(new Error('Invalid runner response.')); } });
-      });
-      let sent = false;
-      req.setTimeout(60_000, () => req.destroy(Object.assign(new Error('Runner response timed out. The request was not retried; check its state before resending.'), { disposition: 'uncertain' })));
-      req.on('finish', () => { sent = true; });
-      // Before the request left, nothing ran. After it, the worker may have acted.
-      req.on('error', error => reject(Object.assign(error, { statusCode: 503, disposition: (error as { disposition?: string }).disposition ?? (sent ? 'uncertain' : 'not-admitted') })));
-      req.end(body);
-    });
+    const { stateDir } = await this.host.files();
+    const token = await this.host.credential();
+    // Before the request left, or when the worker turned it away, nothing ran. Otherwise the worker may have acted.
+    const reply = await this.host.post<RunnerReply>(token, { protocol: RUNNER_PROTOCOL, method, args, instance: instance ?? this.snapshot?.instance, revision: this.snapshot?.revision })
+      .catch((error: HostFailure) => { throw Object.assign(error, { statusCode: 503, disposition: error.sent ? 'uncertain' : 'not-admitted' }); });
     const incompatible = () => Object.assign(new TowerError('unavailable', 'Runner identity changed or is incompatible. Restart Tower to reconnect; requests were not retried.'), { incompatible: true });
-    if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== this.paths!.stateDir) throw incompatible();
+    if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== stateDir) throw incompatible();
     let adopted = false;
     if (this.snapshot && reply.instance !== this.snapshot.instance) {
       // Only the successor that the attached worker recorded and started may replace it, or any once that worker is gone.
