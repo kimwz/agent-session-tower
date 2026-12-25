@@ -16,7 +16,7 @@ import { credentialOf, NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { RunManager } from '../../../server/runs/manager.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { faultBuild } from '../../helpers/fault-storage.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 const AGENT: TriggerActor = { kind: 'agent', via: 'mcp', sessionId: 'codex:agent', runId: randomUUID() };
 import type { AutoPromptJob, AutoPromptRequest, CreateSessionRequest, Run, Session } from '../../../shared/types.js';
 import { GitHubSourceSchema, type TriggerActor, type TriggerInput } from '../../../shared/triggers.js';

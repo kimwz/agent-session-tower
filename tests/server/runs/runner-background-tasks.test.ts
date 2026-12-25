@@ -4,9 +4,10 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { mock, test, type TestContext } from 'node:test';
 import { isSavedRun } from '../../../server/runs/saved-state.js';
 import { BackgroundTaskTracker, longLivedService } from '../../../server/runs/background-tasks.js';
+import { ClaudeControl } from '../../../server/runs/claude-control.js';
 import { CLAUDE_FINISH_RECHECK_MS } from '../../../server/runs/claude-turn.js';
 import { RunManager } from './sql-fixture.js';
 import { projectSessionStates } from '../../../server/sessions/snapshot.js';
@@ -107,7 +108,7 @@ async function fixture(script: Record<string, unknown>, options: { followUpMs?: 
     findExecutable: async provider => `/fixture/${provider}`, env: { LOG: log, SCRIPT: JSON.stringify(script) }, resolveRunTools: options.resolveRunTools,
     backgroundRecoveryMs: options.recoveryMs ?? 100, ...('finishRecheckMs' in options ? { claudeFinishRecheckMs: options.finishRecheckMs } : {}),
     backgroundFollowUpMs: options.followUpMs ?? 5000, backgroundWaitMaxMs: options.waitMaxMs ?? 30_000,
-    spawnProcess: (_file, args, spawnOptions) => spawn(process.execPath, [provider, ...args], spawnOptions) });
+    spawnProcess: (_file, args, spawnOptions) => { const child = spawn(process.execPath, [provider, ...args], spawnOptions); children.push(child); return child; } });
   await manager.start();
   const entries = async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { user?: string; end?: true; answered?: string; behavior?: string });
   /** Lets the provider send the `later` step whose `when` is `name`. */
@@ -117,8 +118,12 @@ async function fixture(script: Record<string, unknown>, options: { followUpMs?: 
 
 const find = (manager: RunManager, id: string) => manager.list().find(run => run.id === id)!;
 const settled = (manager: RunManager, id: string) => until(() => { const run = find(manager, id); return run && !['queued', 'running'].includes(run.status) ? run : undefined; }, 10_000);
-/** The turn's process and Claude control while it runs, as the manager owns them. */
-const ownedTurn = (manager: RunManager, id: string) => (manager as unknown as { owned: Map<string, { child: { stdin: { writableEnded: boolean } }; claude?: { turnIdle: boolean } }> }).owned.get(id);
+/** The processes started so far and the Claude controls that drive them: the newest are the turn's under test. */
+const children: ReturnType<typeof spawn>[] = [], controls: ClaudeControl[] = [];
+const { start: startControl } = ClaudeControl.prototype;
+mock.method(ClaudeControl.prototype, 'start', function (this: ClaudeControl, input: Record<string, unknown>) { controls.push(this); startControl.call(this, input); });
+/** The turn's process and Claude control while it lives. */
+const ownedTurn = (manager: RunManager, id: string) => manager.live.get(id) && { child: { stdin: children.at(-1)!.stdin! }, claude: controls.at(-1)! };
 /**
  * Puts the turn's waits (the finish grace, Tower's follow-up notice, the background limit) on a fake clock from before
  * the turn starts: none can pass while the provider's frames are on their way, however slow the machine. The provider
@@ -131,7 +136,7 @@ const fakeClock = (t: TestContext) => { t.mock.timers.enable({ apis: ['setTimeou
  */
 async function endsAtGrace(t: TestContext, manager: RunManager, id: string, text: string, prompt: string, entries: () => Promise<{ user?: string }[]>) {
   const owned = await until(() => ownedTurn(manager, id));
-  await until(() => owned.claude?.turnIdle && find(manager, id).output.includes(text));
+  await until(() => owned.claude['turnIdle'] && find(manager, id).output.includes(text));
   assert.deepEqual((await entries()).flatMap(entry => entry.user ?? []), [prompt], 'Tower sent Claude nothing more');
   assert.equal(owned.child.stdin.writableEnded, false, 'input stays open within the grace');
   t.mock.timers.tick(CLAUDE_FINISH_RECHECK_MS);
@@ -145,9 +150,9 @@ test('an unacknowledged private notice releases completed input after delivery s
   });
   t.after(f.cleanup);
   const run = await f.manager.enqueue(SESSION, 'Use a fixture key', {}, { origin: { kind: 'owner' } });
-  const owned = await until(() => (f.manager as unknown as { owned: Map<string, { claude?: { canSteer(): boolean; options: { steerTimeoutMs?: number } } }> }).owned.get(run.id)?.claude);
-  await until(() => owned.canSteer());
-  owned.options.steerTimeoutMs = 30;
+  const { claude } = await until(() => ownedTurn(f.manager, run.id));
+  await until(() => claude.canSteer());
+  claude['options'].steerTimeoutMs = 30;
   f.manager.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, SESSION);
   const done = await settled(f.manager, run.id);
   assert.equal(done.status, 'completed');
@@ -266,7 +271,7 @@ test("a background agent that stops while its own background work runs keeps the
   const run = await manager.enqueue(SESSION, 'Fix it and review it', {}, { origin: { kind: 'owner' } });
   assert.equal((await until(() => find(manager, run.id).backgroundWait)).tasks, 2, 'the reviews hold the run');
   const owned = await until(() => ownedTurn(manager, run.id));
-  await until(() => owned.claude?.turnIdle && find(manager, run.id).output.includes('waiting for its reviews'));
+  await until(() => owned.claude['turnIdle'] && find(manager, run.id).output.includes('waiting for its reviews'));
   t.mock.timers.tick(CLAUDE_FINISH_RECHECK_MS);
   assert.equal(owned.child.stdin.writableEnded, false, 'input stays open while the reviews run');
   assert.equal(find(manager, run.id).status, 'running');
@@ -462,7 +467,7 @@ test('requests asked for a run whose message Claude never took are refused with 
   const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
   await settled(manager, first.id);
   // A save under way would keep its real timer: the fake clock cannot clear it, and the process lives on for two minutes.
-  await (manager as unknown as { flush(): Promise<void> }).flush();
+  await manager.table.flush();
   fakeClock(t);
   const next = await manager.enqueue(SESSION, 'Try again', {}, { origin: { kind: 'owner' } });
   await until(() => find(manager, next.id).approvals?.length === 8);
@@ -767,7 +772,7 @@ test('without a test grace a turn waits the production 250 ms for bookends in a 
   t.after(() => t.mock.timers.reset());
   const run = await manager.enqueue(SESSION, 'Quick', {}, { origin: { kind: 'owner' } });
   // The result has been read (the grace starts in the same step).
-  const owned = await until(() => ownedTurn(manager, run.id)?.claude?.turnIdle && ownedTurn(manager, run.id));
+  const owned = await until(() => ownedTurn(manager, run.id)?.claude['turnIdle'] && ownedTurn(manager, run.id));
   t.mock.timers.tick(249);
   assert.equal(owned.child.stdin.writableEnded, false, 'input stays open within the grace');
   t.mock.timers.tick(1);
@@ -789,7 +794,7 @@ test('a task start arriving after the result keeps input open', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   t.after(() => t.mock.timers.reset());
   const run = await manager.enqueue(SESSION, 'Review');
-  const owned = await until(() => ownedTurn(manager, run.id)?.claude?.turnIdle && ownedTurn(manager, run.id));
+  const owned = await until(() => ownedTurn(manager, run.id)?.claude['turnIdle'] && ownedTurn(manager, run.id));
   await release('start');
   assert.equal((await until(() => find(manager, run.id).backgroundWait)).tasks, 1);
   // Well past the grace: the started task keeps input open.
@@ -798,7 +803,7 @@ test('a task start arriving after the result keeps input open', async t => {
   await release('review');
   // The follow-up's result has been read (its reply is shown and the turn is idle again): only then does the clock move,
   // so no other wait (the follow-up's or the background limit) can pass meanwhile.
-  await until(() => owned.claude?.turnIdle && find(manager, run.id).output.includes('Review complete'));
+  await until(() => owned.claude['turnIdle'] && find(manager, run.id).output.includes('Review complete'));
   t.mock.timers.tick(CLAUDE_FINISH_RECHECK_MS);
   assert.equal(owned.child.stdin.writableEnded, true, 'the turn ends after its grace');
   t.mock.timers.reset();

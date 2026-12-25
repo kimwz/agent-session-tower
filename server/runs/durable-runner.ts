@@ -8,7 +8,7 @@ import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
 import type { SessionSearchPage, SessionSearchRequest } from '../../shared/session-search.js';
 import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Provider, Run, RunApprovalResponse, Session, SessionCompaction, TaskOutput } from '../../shared/types.js';
-import type { RunAdmission } from './manager.js';
+import type { RunAdmission } from './admission.js';
 import { retryClosed } from './denials.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
 import { readHandoff } from './handoff.js';

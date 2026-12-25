@@ -1,5 +1,15 @@
 import { mkdir } from 'node:fs/promises';
 import { RunManager as ProductionRunManager } from '../../../server/runs/manager.js';
+import type { Inserts } from '../../../server/runs/inserts.js';
+import type { LiveTurns } from '../../../server/runs/live-turns.js';
+import type { Queue } from '../../../server/runs/queue.js';
+import type { ToolNotices } from '../../../server/runs/tool-notices.js';
+import type { Outcomes } from '../../../server/runs/outcomes.js';
+import type { UpdateDrain } from '../../../server/runs/update-drain.js';
+import type { RunTable } from '../../../server/runs/run-table.js';
+import type { RunView } from '../../../server/runs/run-view.js';
+import type { RetentionGate } from '../../../server/runs/retention-gate.js';
+import type { AttachmentSweep } from '../../../server/stores/attachment-sweep.js';
 import type { StorageClient, StorageClientOptions } from '../../../server/storage/client.js';
 import { StorageCommandError } from '../../../server/storage/contract.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
@@ -74,8 +84,22 @@ export async function importFixtureTriggers(client: StorageClient): Promise<void
   }
 }
 
+/** The production manager as it is, with its parts open to tests that set a state up, or look at one, that no request shows. */
+export class OpenRunManager extends ProductionRunManager {
+  declare readonly table: RunTable;
+  declare readonly live: LiveTurns;
+  declare readonly outcomes: Outcomes;
+  declare readonly drain: UpdateDrain;
+  declare readonly inserts: Inserts;
+  declare readonly notices: ToolNotices;
+  declare readonly queue: Queue;
+  declare readonly view: RunView;
+  declare readonly retention: RetentionGate;
+  declare readonly attachmentSweep: AttachmentSweep;
+}
+
 /** Consumer fixtures run the production manager against an actual imported SQL authority, with a short Claude finish recheck. */
-export class RunManager extends ProductionRunManager {
+export class RunManager extends OpenRunManager {
   private fixtureClient?: StorageClient;
   private bound: boolean;
   private fixtureClosed = false;
@@ -138,19 +162,13 @@ export async function fixtureTriggerText(manager: RunManager): Promise<string> {
  */
 const stoppedFixtureWriters = new WeakSet<ProductionRunManager>();
 export async function stopFixtureWriter(manager: ProductionRunManager): Promise<void> {
-  const stopped = manager as unknown as {
-    owned: Map<string, unknown>; bridged: Map<string, unknown>; stdio: Map<string, unknown>;
-    stopping: boolean; pollTimer?: ReturnType<typeof setInterval>; notifyTimer?: ReturnType<typeof setTimeout>;
-    cancelOutputPersist(): void;
-  };
+  const stopped = manager as OpenRunManager;
   if (stoppedFixtureWriters.has(manager)) return;
   manager.holdStorage();
   await manager.pauseAttachmentCleanup();
   await manager.flushState();
-  if (stopped.owned.size || stopped.bridged.size || stopped.stdio.size) throw new Error('Only an exact quiet fixture writer can release its lease.');
-  stopped.stopping = true;
-  if (stopped.pollTimer) { clearInterval(stopped.pollTimer); stopped.pollTimer = undefined; }
-  if (stopped.notifyTimer) { clearTimeout(stopped.notifyTimer); stopped.notifyTimer = undefined; }
-  stopped.cancelOutputPersist();
+  if (stopped.live.size) throw new Error('Only an exact quiet fixture writer can release its lease.');
+  stopped.table.stop();
+  stopped.queue.stop();
   stoppedFixtureWriters.add(manager);
 }

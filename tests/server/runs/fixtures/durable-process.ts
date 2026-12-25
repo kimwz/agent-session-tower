@@ -11,8 +11,8 @@ import { acquireStateLock } from '../../../../server/instance/state-lock.js';
 import { todoToolsKey } from '../../../../server/todo/agent-mcp.js';
 import { TODO_TOOLS_PATH } from '../../../../server/todo/agent-tools.js';
 import { DurableRunManager } from '../../../../server/runs/durable-runner.js';
-import { RunManager } from '../sql-fixture.js';
-import { startRunnerHost } from '../../../../server/runs/worker.js';
+import { RunManager, stopFixtureWriter } from '../sql-fixture.js';
+import { startRunnerHost } from '../../../../server/runs/worker-host.js';
 import { SessionService } from '../../../../server/sessions/service.js';
 import { SessionTasks } from '../../../../server/sessions/tasks.js';
 import { SkillService } from '../../../../server/skills/service.js';
@@ -103,6 +103,8 @@ async function lockedStateWorker() {
       appendFileSync(join(root, 'quiesced.jsonl'), JSON.stringify({ pid: process.pid }) + '\n');
     },
     resume: () => { triggers.resume(); skills.resume(); tasks.resume(); },
+    // As the real worker does: the successor opens the same database at once, and would find it changing under it.
+    closeStorage: async () => { await stopFixtureWriter(runs); await runs.sqlFixture().close(); },
     // As spawnSuccessor does, with this fixture's loader instead of the test runner's own arguments.
     startSuccessor: (command, nonce) => {
       const child = spawn(process.execPath, ['--import', 'tsx', ...command.args.slice(-3)], { detached: true, stdio: 'ignore', env: { ...process.env, TOWER_HANDOFF: nonce } });
@@ -110,7 +112,7 @@ async function lockedStateWorker() {
     },
     // Nothing is running: the successor owns the state from here, so this engine stops before the process ends.
     onHandedOff: () => { triggers.close(); skills.close(); void tasks.close(); sessions.stop(); appendFileSync(join(root, 'handed-off.jsonl'), JSON.stringify({ pid: process.pid }) + '\n'); setTimeout(() => process.exit(0), 200); } });
-  process.once('SIGTERM', () => { triggers.close(); void host.close().then(() => runs.close()).then(() => process.exit(0)); });
+  process.once('SIGTERM', () => { triggers.close(); void host.close().then(() => process.exit(0)); });
   appendFileSync(join(root, 'workers.jsonl'), JSON.stringify({ pid: process.pid, instance: host.instance, successor: Boolean(handoffNonce) }) + '\n');
 }
 

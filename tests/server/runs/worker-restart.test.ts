@@ -241,6 +241,8 @@ test('a worker that keeps ending soon after it answers is started again less and
   await attached();
   f.pass(60 * 60_000);
   assert.equal(await pauseAfterEnd(4), 0, 'one that served for long is replaced at once again');
+  // The one started last is there before the test ends, which closes only the workers it knows.
+  await attached();
 });
 
 test('a second web takes the worker another web started in place of the one that ended', async t => {

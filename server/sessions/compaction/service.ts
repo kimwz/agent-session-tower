@@ -20,7 +20,7 @@ import type { ResolvedModel } from '../../../shared/models.js';
 import type { AutoPromptModelRequest } from '../../auto-prompt/native.js';
 import { resolveModel } from '../../models/settings.js';
 import { CLAUDE_EFFORT_LEVELS, validEffort, validModelId } from '../../providers/models.js';
-import type { RunAdmission } from '../../runs/manager.js';
+import type { RunAdmission } from '../../runs/admission.js';
 import { readPrivateJson, writePrivateJson } from '../../stores/private-json.js';
 import { outcomeMark } from '../outcomes.js';
 import { MERGE_SYSTEM, NOTES_SYSTEM, SUMMARY_SCHEMA, SUMMARY_SYSTEM, parseSummary, renderSummary, startInstructions, visiblePrompt, type CompactionSummary } from './summary.js';

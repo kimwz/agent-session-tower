@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RunManager } from './sql-fixture.js';
-import type { Session } from '../../../shared/types.js';
+import type { Run, Session } from '../../../shared/types.js';
 function session(id: string): Session {
   return { id, nativeId: id.slice(6), provider: 'codex', title: 'fixture', cwd: tmpdir(), project: 'fixture', status: 'completed', statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
 }
@@ -31,6 +31,25 @@ test('retention admission waits for exact maintenance targets and rechecks after
   unlock(); const admitted = await pending; assert.equal(admitted.status, 'queued');
   assert.equal(restores, 1, 'maintenance may make the session cold while the message waits');
   assert.equal(manager.list().filter(run => run.sessionId === id).length, 1);
+});
+test('a move that begins right after a request saw its conversation free never holds it while the request is added', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tower-retention-admission-'));
+  const id = 'codex:10000000-0000-4000-8000-000000000001', native = session(id);
+  const manager = new RunManager({ stateDir: join(root, 'state'), getSession: requested => requested === id ? native : undefined, refreshSessions: async () => {}, holdUntilReady: true, findExecutable: async () => '/fixture/codex' });
+  await manager.start(); t.after(async () => { await manager.close(); await rm(root, { recursive: true, force: true }); });
+  // Maintenance asks for the conversation in the very next step once the request's own look finds it free (`enter` looks
+  // for itself), and gives it back soon.
+  const { retention, table } = manager, shut = retention.shut.bind(retention), enter = retention.enter.bind(retention), add = table.add.bind(table);
+  let entering = false, asked = 0; const heldWhenAdded: boolean[] = [];
+  t.mock.method(retention, 'enter', async (sessionId: string) => { entering = true; try { await enter(sessionId); } finally { entering = false; } });
+  t.mock.method(retention, 'shut', (sessionId: string) => {
+    const answer = shut(sessionId);
+    if (!answer && !entering) queueMicrotask(() => { asked++; const release = retention.reserve([sessionId]); if (release) setImmediate(release); });
+    return answer;
+  });
+  t.mock.method(table, 'add', (run: Run) => { heldWhenAdded.push(retention.held(run.sessionId)); add(run); });
+  assert.equal((await manager.enqueue(id, 'fixture instruction')).status, 'queued');
+  assert.deepEqual([asked > 0, heldWhenAdded], [true, [false]]);
 });
 test('managed cold native records and created-session placeholders stay out of normal session lists', () => {
   const id = 'codex:10000000-0000-4000-8000-000000000001'; const native = session(id);

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
-import { type RunAdmission } from '../../../server/runs/manager.js';
+import { type RunAdmission } from '../../../server/runs/admission.js';
 import { RunManager, fixtureDocuments, fixtureReplaceRuns } from './sql-fixture.js';
 import { savedRun } from '../../../server/runs/run-history.js';
 import { parseRunDocuments } from '../../../server/runs/storage-codec.js';
@@ -162,17 +162,17 @@ test('unscoped notices cannot broadcast to unrelated owner turns', async t => {
 test('private changes wait during approvals, coalesce and disappear when their original turn ends', async t => {
   const f = await fixture(t, { resolveRunTools: secretTools });
   const first = await f.running({ kind: 'owner' });
-  const internal = f.manager as unknown as { runs: Map<string, Run>; flushToolNotices(): void };
-  internal.runs.get(first.id)!.approvals = [{ id: 'approval', kind: 'command', title: 'Approve' } as never];
+  const { runs } = f.manager.table, { notices } = f.manager;
+  runs.get(first.id)!.approvals = [{ id: 'approval', kind: 'command', title: 'Approve' } as never];
   f.manager.notifyToolChange('Older private hint', f.session.id);
   f.manager.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, f.session.id);
   await delay(5); assert.equal(f.inputs.length, 0);
-  delete internal.runs.get(first.id)!.approvals;
-  internal.flushToolNotices(); await until(() => f.inputs.length === 1);
+  delete runs.get(first.id)!.approvals;
+  notices.flush(); await until(() => f.inputs.length === 1);
   assert.equal(f.inputs[0].prompt, towerInstructionsBlock(SECRET_CONNECTION_INSTRUCTIONS));
-  internal.runs.get(first.id)!.approvals = [{ id: 'approval' } as never];
+  runs.get(first.id)!.approvals = [{ id: 'approval' } as never];
   f.manager.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, f.session.id);
-  await delay(5); f.controls[0].finish(); internal.flushToolNotices();
+  await delay(5); f.controls[0].finish(); notices.flush();
   assert.equal(f.inputs.length, 1);
   assert.equal(f.controls.length, 1, 'nothing resumes merely to deliver an expired notice');
 });
@@ -185,7 +185,7 @@ test('unconfirmed hidden delivery is not resent and holds worker lifetime until 
   await until(() => f.inputs.length === 1);
   f.controls[0].finish(); assert.equal(f.manager.busy(), true);
   gate.resolve(); await until(() => !f.manager.busy());
-  (f.manager as unknown as { flushToolNotices(): void }).flushToolNotices();
+  f.manager.notices.flush();
   assert.equal(f.inputs.length, 1);
 });
 

@@ -10,7 +10,7 @@ import { parse, sourceFiles } from '../helpers/source-scan.js';
  * way round. Slack and GitHub conversations share server/coordinator, which knows neither of them, and GitHub does not
  * go through Slack. Exceptions are listed one by one, so the lists can only shrink: a new offender and a stale entry both fail.
  */
-const BACKUP_COORDINATORS = new Set(['server/index.ts', 'server/runs/worker.ts', 'server/runs/durable-runner.ts']);
+const BACKUP_COORDINATORS = new Set(['server/index.ts', 'server/runs/worker.ts', 'server/runs/worker-host.ts', 'server/runs/durable-runner.ts']);
 
 /** The rule an import from `from` to `to` (repo paths without extension) breaks, if any. */
 export function boundaryViolation(from: string, to: string): string | undefined {

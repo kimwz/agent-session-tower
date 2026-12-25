@@ -47,6 +47,8 @@ export class PermissionsRepository {
     await unlink(this.pendingPath()).catch((error:NodeJS.ErrnoException)=>{ if(error.code!=='ENOENT') throw error; });
   }
   pending(): Readonly<PermissionPendingWrite> | undefined { return this.uncertain; }
+  /** A write's outcome is unknown, or its effects are not reconciled. The file on disk says so only to the next process: here it is also there while a write is under way. */
+  held(): boolean { return Boolean(this.uncertain) || this.reconciliationRequired; }
   effectsAvailable(): boolean {
     const s=this.storage.status(), recovery=s.recovery;
     return !this.uncertain && !this.reconciliationRequired && this.loaded?.authority?.authority==='database' && s.state==='ready' && s.ownerEpoch!==undefined && this.loadedEpoch===s.ownerEpoch

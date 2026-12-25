@@ -16,7 +16,7 @@ import { SlackApiError } from '../../../server/slack/client.js';
 import { GitHubCoordinator, GITHUB_SESSION_TOOLS, issueMention } from '../../../server/triggers/github-coordinator.js';
 import { issueOf } from '../../../server/triggers/github.js';
 import { until } from '../../helpers/until.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import type { SlackMention, SlackMessage, SlackRule } from '../../../shared/slack.js';
 import type { TriggerEvent } from '../../../shared/triggers.js';
 import type { AutoPromptJob, AutoPromptRequest, CreateSessionRequest, Run } from '../../../shared/types.js';

@@ -8,7 +8,7 @@ import { RunManager } from './sql-fixture.js';
 import type { Session } from '../../../shared/types.js';
 import { MASTER_FOLDER, MASTER_SENDER_HEADER, TODO_MASTERS_FOLDER } from '../../../shared/master.js';
 import { SessionService } from '../../../server/sessions/service.js';
-import { startRunnerHost } from '../../../server/runs/worker.js';
+import { startRunnerHost } from '../../../server/runs/worker-host.js';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { CALLER_CAPABILITY_HEADER } from '../../../server/runs/session-mcp.js';

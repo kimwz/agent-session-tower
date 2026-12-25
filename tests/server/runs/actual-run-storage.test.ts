@@ -11,8 +11,8 @@ import { captureStorageBundle } from '../../../server/storage/bundle.js';
 import { currentStorage } from '../../helpers/current-storage.js';
 import { faultBuild, type FaultBuild } from '../../helpers/fault-storage.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
+import { OpenRunManager as RunManager } from './sql-fixture.js';
 import { RunHistory } from '../../../server/runs/run-history.js';
-import { RunManager } from '../../../server/runs/manager.js';
 import { canonical, parseRunDocuments, RUN_SOURCE_BYTES, type RunDocuments } from '../../../server/runs/storage-codec.js';
 import { RemoteRepository } from '../../../server/remote/storage-repository.js';
 import { RemoteRequestLedger } from '../../../server/remote/request-ledger.js';
@@ -200,7 +200,7 @@ for (const wrapUp of [false,true]) test(`actual ${wrapUp ? 'update wrap-up globa
   manager.releaseStorage(); manager.endUpdateDrain();
   await until(() => !manager.busy());
   // Await the normal pump explicitly so zero launches is checked after drain release.
-  await (manager as unknown as { pump(): Promise<void> }).pump();
+  await manager.queue.pump();
   await manager.flushState();
   assert.equal(starts,1,'only the original target provider exists'); assert.equal(inserts,0,'no insertion or reinsertion');
   await manager.close();
@@ -289,7 +289,7 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
   await assert.rejects(manager.permissionDecision(request,'native-hold-response-lost'),(error: { disposition?: string }) => error.disposition === 'uncertain');
   const qReceipt = manager.pendingAdmission()!;
   const identified = identify().then(() => undefined,error => error);
-  await until(() => manager['saveWaiters'].get(rId)?.commandId === qReceipt.commandId);
+  await until(() => manager.table['saveWaiters'].get(rId)?.commandId === qReceipt.commandId);
   await client.reopen(); await client.prepare({ allowMigration: false }); manager.holdStorage();
   let entered!: () => void, release!: () => void;
   const retaining = new Promise<void>(resolve => { entered = resolve; }), attachmentGate = new Promise<void>(resolve => { release = resolve; });
@@ -338,14 +338,14 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
     assert.equal((failure as { disposition?: string }).disposition,'uncertain');
     const rReceipt = manager.pendingAdmission()!;
     assert.notEqual(rReceipt.commandId,qReceipt.commandId);
-    await until(() => manager['saveWaiters'].get(rId)?.commandId === rReceipt.commandId);
+    await until(() => manager.table['saveWaiters'].get(rId)?.commandId === rReceipt.commandId);
     assert.equal(submissions,0);
     await assert.rejects(manager.close()); await identified;
-    assert.equal(manager['saveWaiters'].size,0); assert.equal(submissions,0);
+    assert.equal(manager.table['saveWaiters'].size,0); assert.equal(submissions,0);
   } else {
     assert.ok(failure); assert.ok(await identified); assert.equal(conflicted,true);
     assert.equal(manager.pendingAdmission(),undefined); assert.equal(submissions,0);
-    assert.equal(manager['saveWaiters'].size,0);
+    assert.equal(manager.table['saveWaiters'].size,0);
     await assert.rejects(manager.close());
   }
 });
@@ -476,7 +476,7 @@ test('actual target termination before handover and compensation loss never laun
   assert.equal(unsent.status,'error'); assert.equal(unsent.steering?.targetRunId,target.id); assert.equal(unsent.id,queued.id);
   assert.match(unsent.error!,/not sent/);
   manager.releaseStorage(); manager.endUpdateDrain();
-  await (manager as unknown as { pump(): Promise<void> }).pump(); await manager.flushState();
+  await manager.queue.pump(); await manager.flushState();
   assert.equal(starts,1); assert.equal(inserts,0);
   await manager.close();
 });
@@ -543,7 +543,7 @@ test('R6 manager uses explicit mutation IDs without reading output from unrelate
   const manager = new RunManager({ stateDir: f.stateDir, storage: client, holdUntilReady: true, getSession: () => undefined, refreshSessions: async () => {},
     spawnProcess: () => { throw new Error('No native launch'); } });
   await manager.start();
-  const owner = manager as unknown as { runs: Map<string, Run>; changed(...runs: Run[]): void };
+  const owner = manager.table;
   const live = owner.runs.get(first.id)!, old = owner.runs.get(other.id)!;
   Object.defineProperty(old, 'output', { configurable: true, get() { throw new Error('Whole-history observation is forbidden'); } });
   live.output = 'Owner update'; owner.changed(live); await manager.flushState();

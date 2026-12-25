@@ -1,4 +1,4 @@
-import type { WorkerChecks } from '../../../../server/runs/worker.js';
+import type { WorkerChecks } from '../../../../server/runs/worker-host.js';
 import { until } from '../../../helpers/until.ts';
 
 /** The drivers whose worker is running its checks now. */

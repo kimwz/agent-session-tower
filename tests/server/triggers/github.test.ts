@@ -8,7 +8,7 @@ import { until } from '../../helpers/until.js';
 import test, { type TestContext } from 'node:test';
 import { checkGitHub, GitHubError, keyOf, passed, type GitHubCursor, type GitHubFetch, type GitHubIssue, type GitHubResponse } from '../../../server/triggers/github.js';
 import { TriggerService, type TriggerExecutor } from '../../../server/triggers/service.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import type { CreateSessionRequest, Run } from '../../../shared/types.js';
 import { GitHubSourceSchema, type IssueWatch, type TriggerActor, type TriggerInput } from '../../../shared/triggers.js';
 

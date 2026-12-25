@@ -4,14 +4,13 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { RunManager } from '../../../server/runs/manager.js';
 import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns, RETIRED_STAGE_NOT_STARTED, savedRun, SCHEDULED_OUTPUT, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import { checkedInstructions } from '../../../server/runs/turn-notes.js';
-import { isSavedRun, UUID, type CreatedSession } from '../../../server/runs/saved-state.js';
+import { isSavedRun, UUID } from '../../../server/runs/saved-state.js';
 import { inheritedRunFields, noticeAdmission } from '../../../server/runs/continuations.js';
 import type { Run, Session } from '../../../shared/types.js';
-import { actualStorage, fixtureCommandError, stopFixtureWriter } from './sql-fixture.js';
+import { OpenRunManager as RunManager, actualStorage, fixtureCommandError, stopFixtureWriter } from './sql-fixture.js';
 import { retainedReceipts } from '../../../server/runs/permission-continuation.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { parseRunDocuments } from '../../../server/runs/storage-codec.js';
@@ -25,7 +24,6 @@ const runsText = (listed: readonly Run[], marks: { required(id: string): boolean
   JSON.stringify(listed.map(run => savedRun(run, { required: marks.required(run.id), carried: marks.carried.has(run.id), retained: marks.retained.has(run.id) })));
 
 /** The private save path, reached directly to order writes deterministically. */
-interface Internals { touch(...ids: string[]): void; changed(...runs: Run[]): void; registry: { load(saved: CreatedSession[]): string }; persist(): void; flush(): Promise<void>; runs: Map<string, Run> }
 
 async function fixture(t: TestContext, outputPersistMs = 60_000) {
   const directory = await mkdtemp(join(tmpdir(), 'tower-run-persistence-'));
@@ -47,7 +45,7 @@ async function fixture(t: TestContext, outputPersistMs = 60_000) {
     },
   });
   await manager.start();
-  const internals = manager as unknown as Internals;
+  const internals = manager.table;
   t.after(async () => { await manager.close(); await db.close(); await rm(directory, { recursive: true, force: true }); });
   const saved = async (): Promise<Run[]> => (await new RunsRepository(db).exportCurrent()).documents.runs;
   const running = async () => {
@@ -243,7 +241,7 @@ async function quiet(t: TestContext) {
     await successorOwner.manager?.close(); await successorOwner.storage?.close();
     await manager.close(); await db.close(); await rm(directory, { recursive: true, force: true });
   });
-  const internals = manager as unknown as Internals & { scheduleContinuation(run: Run, wakeup: { prompt: string; at: number }): void; drain: { settle(run: Run, target: { delegated: boolean; retryAt: number; stopping?: boolean }): void } };
+  const internals = manager.table;
   const saved = async (): Promise<Run[]> => (await new RunsRepository(db).exportCurrent()).documents.runs;
   return { directory, stateDir, session, manager, internals, db, saved, successorOwner };
 }
@@ -277,12 +275,12 @@ test('a wakeup continuation, an update resume and a permission continuation inhe
   // A wakeup the agent planned. Automated work does not schedule its own, so this one is the owner's.
   const owned = { ...parent, id: '50000000-0000-4000-8000-000000000023', origin: { kind: 'owner' as const } };
   f.internals.runs.set(owned.id, owned);
-  f.internals.scheduleContinuation(owned, { prompt: 'Later', at: Date.now() + 60_000 });
+  f.manager.outcomes.schedule(owned, { prompt: 'Later', at: Date.now() + 60_000 });
   const wakeup = [...f.internals.runs.values()].find(run => run.scheduled?.afterRunId === owned.id);
   assert.deepEqual(inherited(wakeup), { ...expected, origin: { kind: 'owner' } });
   assert.equal(wakeup?.codexApprovalsReviewer, undefined);
   owned.status = 'cancelled'; f.internals.runs.delete(wakeup!.id);
-  f.internals.drain.settle(owned, { delegated: false, retryAt: 0, stopping: true });
+  f.manager.drain.settle(owned, { delegated: false, retryAt: 0, stopping: true });
   const resume = [...f.internals.runs.values()].find(run => run.scheduled?.afterRunId === owned.id && run.scheduled.resume === 'update');
   assert.deepEqual(inherited(resume), { ...expected, origin: { kind: 'owner' } });
   assert.equal(resume?.codexApprovalsReviewer, undefined);
@@ -409,7 +407,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const restored = successor.list().find(r => r.id === accepted.id)!;
   assert.equal(restored.status, 'queued');
   assert.deepEqual(restored.origin, origin);
-  assert.deepEqual((successor as unknown as Internals).runs.get(accepted.id)?.instructions, instructions);
+  assert.deepEqual(successor.table.runs.get(accepted.id)?.instructions, instructions);
   await assert.rejects(readFile(submissions), { code: 'ENOENT' });
   assert.equal((await nextDb.gate('core')).open, true);
   successor.markReady();

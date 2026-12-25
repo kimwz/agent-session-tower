@@ -15,7 +15,8 @@ function claudeMcpServers(servers: SessionMcpServers, master: boolean): Record<s
 export async function privateMcpConfig(servers: SessionMcpServers, master: boolean): Promise<{ path: string; bindConsumer(pid: number): Promise<void>; remove: () => Promise<void> }> {
   const temporary = await createPrivateTemporary('mcp');
   const { directory } = temporary;
-  const remove = () => temporary.release();
+  // best-effort: `release` told what failed, and cleaning up must not hide why the turn did not start or how it ended.
+  const remove = () => temporary.release().catch(() => {});
   try {
     await chmod(directory, 0o700);
     const path = join(directory, 'config.json');

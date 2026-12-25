@@ -6,7 +6,7 @@ import { OPERATIONS, isOperationName, joinedReach, type OperationName } from '..
 import type { TriggerActor, TriggerEvent, TriggerInput } from '../../shared/triggers.js';
 import type { AutoPromptJob, AutoPromptInput, ChatMessage, Run, RunOrigin, Session, SessionDetail } from '../../shared/types.js';
 import type { SlackWorkflow } from '../../shared/slack.js';
-import type { RunAdmission } from '../runs/manager.js';
+import type { RunAdmission } from '../runs/admission.js';
 import { NOT_FOLLOWED, type PermissionService } from '../permissions/service.js';
 import { followedHostOrigin } from '../runs/origin.js';
 import { excerpt, ordered, searchable, searchConversations, type SearchConversation } from '../sessions/search.js';

@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { TOWER_NOTICE } from '../../shared/task-notification.js';
 import type { Run } from '../../shared/types.js';
-import { carriesOn, inheritedRunFields } from './continuations.js';
+import { carriesOn, continuation } from './continuations.js';
 import { MAX_LIMITS, ownerMessage } from './run-records.js';
+import type { RunTable } from './run-table.js';
 
 /** A turn the provider's usage limit ended, as its adapter read it from the provider's own structured events. */
 export interface LimitStop {
@@ -139,19 +140,11 @@ export function limitedBefore(runs: readonly Run[], run: Run | undefined): Run[]
   return before;
 }
 
-export interface LimitHost {
-  /** The manager's runs: read, and added to. */
-  readonly runs: Map<string, Run>;
-  touch(...ids: string[]): void;
-  changed(...runs: Run[]): void;
-  pump(): void;
-  /** A permission continuation waiting for the run becomes the limit's: the work is carried on once. */
-  mergePermission(run: Run, scheduled: NonNullable<Run['scheduled']>, notice: string, wait: string): boolean;
-}
-
 /** Continues the work a usage limit ended, once, after the limit resets. */
 export class LimitContinuations {
-  constructor(private readonly host: LimitHost) {}
+  constructor(private readonly table: Pick<RunTable, 'all' | 'runs' | 'touch' | 'changed' | 'wake'>,
+    /** A permission continuation waiting for the run becomes the limit's: the work is carried on once. */
+    private readonly mergePermission: (run: Run, scheduled: NonNullable<Run['scheduled']>, notice: string, wait: string) => boolean) {}
 
   /**
    * Called in the step that ends `run`, before anyone is told: whoever sees that it ended also sees what carries it on.
@@ -165,14 +158,13 @@ export class LimitContinuations {
     // By conversation, not by run: two requests of one conversation keep their order.
     const spread = createHash('sha256').update(run.sessionId).digest().readUInt32BE(0) % SPREAD_MS;
     const scheduled: NonNullable<Run['scheduled']> = { at: new Date(Math.max(limit.resetsAt, now) + RESET_MARGIN_MS + spread).toISOString(), afterRunId: run.id, resume: 'limit', ...(limits ? { limits } : {}) };
-    if (this.host.mergePermission(run, scheduled, LIMIT_NOTICE, LIMIT_WAIT)) return undefined;
+    if (this.mergePermission(run, scheduled, LIMIT_NOTICE, LIMIT_WAIT)) return undefined;
     // A request the provider never got to is sent again as it was. An instruction inserted into the turn is only in the
     // conversation, so the agent is told to go on from there instead.
-    const repeat = !limit.progressed && ![...this.host.runs.values()].some(other => other.steering?.targetRunId === run.id);
-    const id = randomUUID();
-    this.host.runs.set(id, { id, sessionId: run.sessionId, ...inheritedRunFields(run, { reviewer: true }), prompt: repeat ? run.prompt : LIMIT_NOTICE, status: 'queued',
-      createdAt: new Date(now).toISOString(), output: LIMIT_WAIT, scheduled, ...(repeat && run.attachments?.length ? { attachments: run.attachments.map(item => ({ ...item })) } : {}) });
-    this.host.touch(id);
+    const repeat = !limit.progressed && !this.table.all().some(other => other.steering?.targetRunId === run.id);
+    const next = continuation(run, { prompt: repeat ? run.prompt : LIMIT_NOTICE, output: LIMIT_WAIT, scheduled, createdAt: new Date(now).toISOString(),
+      ...(repeat && run.attachments?.length ? { attachments: run.attachments.map(item => ({ ...item })) } : {}) }, { reviewer: true });
+    this.table.runs.set(next.id, next); this.table.touch(next.id);
     return undefined;
   }
 
@@ -182,15 +174,15 @@ export class LimitContinuations {
    * app already has is under way: the app may start it whatever Tower says here.
    */
   replacedBy(message: Run): Run[] {
-    return ownerMessage(message) ? [...this.host.runs.values()].filter(run => run.sessionId === message.sessionId && run.status === 'queued' && !run.handedToApp && run.scheduled?.resume === 'limit') : [];
+    return ownerMessage(message) ? this.table.all().filter(run => run.sessionId === message.sessionId && run.status === 'queued' && !run.handedToApp && run.scheduled?.resume === 'limit') : [];
   }
 
   /** Starts waiting continuations now, counted from the start again; returns how many. */
   bringForward(which: (run: Run) => boolean): number {
     const now = Date.now();
-    const runs = [...this.host.runs.values()].filter(run => waitsForLimit(run, now) && which(run));
+    const runs = this.table.all().filter(run => waitsForLimit(run, now) && which(run));
     for (const run of runs) run.scheduled = { at: new Date(now).toISOString(), afterRunId: run.scheduled!.afterRunId, resume: 'limit' };
-    if (runs.length) { this.host.changed(...runs); this.host.pump(); }
+    if (runs.length) { this.table.changed(...runs); this.table.wake(); }
     return runs.length;
   }
 }

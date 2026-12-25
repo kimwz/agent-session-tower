@@ -26,17 +26,22 @@ test('permission commit response loss keeps the same ID/hash and holds restart/e
   const write=first.write.bind(first);let sent=0;
   const mock=t.mock.method(first,'write',async(...args:Parameters<typeof first.write>)=>{
     sent++;await write(...args);
+    // A start passes its gates, and other work has its effects, while a permission is being written.
+    assert.equal(JSON.parse(await readFile(join(stateDir,'storage-permissions-pending.json'),'utf8')).phase,'pending');
+    assert.equal(repository.held(),false,'a write under way is no unknown outcome');
     throw new StorageCommandError({phase:'command',code:'thread-exited',message:'fixture response lost after real SQL receipt',disposition:'unknown',retryable:false,commandId:args[3]});
   });
   const commandId='permissions-fixed-import';
   await assert.rejects(repository.importPrepared({version:1,rules:[],requests:[],codex:[]},'a'.repeat(64),commandId,async()=>{}),/response lost/);
   assert.equal(sent,1);mock.mock.restore();
+  assert.equal(repository.held(),true);
   const before=JSON.parse(await readFile(join(stateDir,'storage-permissions-pending.json'),'utf8'));
   assert.equal(before.commandId,commandId);assert.equal(before.phase,'pending');
   await first.close();
   const second=await reopened(stateDir);t.after(()=>second.close());
   const restarted=new PermissionsRepository(second,stateDir);
   await assert.rejects(restarted.load(),/unresolved/);
+  assert.equal(restarted.held(),true);
   assert.equal(restarted.pending()!.commandId,commandId);
   assert.equal(restarted.pending()!.payloadSha256,before.payloadSha256);
   assert.equal(await restarted.resolvePending(),'committed');

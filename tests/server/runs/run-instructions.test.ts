@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { actualStorage } from './sql-fixture.js';
+import { OpenRunManager as RunManager, actualStorage } from './sql-fixture.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { parseRunDocuments } from '../../../server/runs/storage-codec.js';
-import { RunManager } from '../../../server/runs/manager.js';
 import { parseMessages, towerInstructionsBlock } from '../../../server/sessions/parser.js';
 import type { CodexStdioOptions } from '../../../server/runs/codex-stdio.js';
 import type { Run, Session } from '../../../shared/types.js';
@@ -61,6 +60,16 @@ test('instructions reach the provider beside the request, and never leave the wo
   await f.settled(claude.run.id);
   assert.ok(!f.claude[0]!.includes('--append-system-prompt'), 'Claude keeps a conversation’s first system prompt, so instructions go in the message');
   await assert.rejects(f.manager.create({ provider: 'codex', cwd: f.directory, prompt: 'x' }, { instructions: { text: 'x'.repeat(48_001) } }), { kind: 'too-large' });
+});
+
+test('a request whose instructions are refused leaves none of its files', async t => {
+  const f = await fixture(t), attachments = [{ name: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('notes').toString('base64') }];
+  const files = async () => (await readdir(join(f.stateDir, 'attachments'), { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).length;
+  await f.manager.enqueue(f.native.id, 'x', { attachments }, { instructions: { text: 'Policy' } });
+  const kept = await files();
+  assert.ok(kept > 0);
+  await assert.rejects(f.manager.enqueue(f.native.id, 'x', { attachments }, { instructions: { text: 'x'.repeat(48_001) } }), { kind: 'too-large' });
+  assert.equal(await files(), kept);
 });
 
 test('a new conversation’s first turn gets its notes; a later turn does not', async t => {
@@ -122,14 +131,14 @@ test('a continuation keeps the instructions its turn could not go without, and i
   const after: Run = { id: '50000000-0000-4000-8000-000000000001', sessionId: `codex:${NATIVE}`, origin: { kind: 'owner' }, prompt: 'Approve 1', status: 'completed', createdAt: now, output: '',
     instructions: { text: 'Receipt: owner approved reply 1', required: true } };
   const f = await fixture(t);
-  const internals = f.manager as unknown as { runs: Map<string, Run>; scheduleContinuation(run: Run, wakeup: { prompt: string; at: number }): void };
-  internals.runs.set(after.id, after);
-  internals.scheduleContinuation(after, { prompt: 'Check the task', at: Date.now() + 3_600_000 });
-  const scheduled = [...internals.runs.values()].find(run => run.scheduled)!;
+  const { runs } = f.manager.table, { outcomes } = f.manager;
+  runs.set(after.id, after);
+  outcomes.schedule(after, { prompt: 'Check the task', at: Date.now() + 3_600_000 });
+  const scheduled = [...runs.values()].find(run => run.scheduled)!;
   assert.deepEqual(scheduled.instructions, after.instructions);
-  internals.runs.set('50000000-0000-4000-8000-000000000002', { ...after, id: '50000000-0000-4000-8000-000000000002', sessionId: 'codex:another', instructions: { text: 'Possibly related' } });
-  internals.scheduleContinuation(internals.runs.get('50000000-0000-4000-8000-000000000002')!, { prompt: 'Later', at: Date.now() + 3_600_000 });
-  const plain = [...internals.runs.values()].find(run => run.scheduled && run.id !== scheduled.id)!;
+  runs.set('50000000-0000-4000-8000-000000000002', { ...after, id: '50000000-0000-4000-8000-000000000002', sessionId: 'codex:another', instructions: { text: 'Possibly related' } });
+  outcomes.schedule(runs.get('50000000-0000-4000-8000-000000000002')!, { prompt: 'Later', at: Date.now() + 3_600_000 });
+  const plain = [...runs.values()].find(run => run.scheduled && run.id !== scheduled.id)!;
   assert.equal(plain.instructions, undefined, 'a first turn’s notes do not go on');
   await f.manager.flushState();
   const saved = JSON.stringify((await new RunsRepository(f.db).exportCurrent()).documents.runs);
