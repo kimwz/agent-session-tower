@@ -24,7 +24,7 @@ import type { AutoPromptJob, Run, RunOrigin, Session } from '../../shared/types.
 import type { RemoteExclusionStore } from './exclusions.js';
 import { remoteJob, remoteJobVisible, remotePage, remoteRepository, remoteRun, remoteSession, remoteSessionIds, remoteSnapshot, type RemoteScope } from './visibility.js';
 import type { RepositoryAction } from '../../shared/repositories.js';
-import { FOLLOWED_OPERATIONS, isOperationName, OPERATIONS, REMOTE_PAGE_OPERATIONS } from '../../shared/api/operations.js';
+import { isOperationName, joinedReach, OPERATIONS } from '../../shared/api/operations.js';
 import { ACTIONS, actionAt } from '../../shared/api/actions.js';
 import { OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
@@ -434,8 +434,8 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     // permission operations exist only for the controlling Tower this computer follows (the worker checks it again).
     const operation = path.match(/^\/api\/v1\/([a-z][a-zA-Z]*\.[a-zA-Z]+)$/)?.[1];
     if (operation) {
-      const followed = FOLLOWED_OPERATIONS.has(operation) && followedHostOrigin(principal, await followedHost?.());
-      if (!(REMOTE_PAGE_OPERATIONS.has(operation) || followed) || !backend.api) throw notFound();
+      const joined = isOperationName(operation) && joinedReach(operation);
+      if (!(joined === 'page' || joined === 'host' && followedHostOrigin(principal, await followedHost?.())) || !backend.api) throw notFound();
       const write = isOperationName(operation) && OPERATIONS[operation].write;
       if (write) limit(principal);
       const body = await readJson(req, 1_000_000);
