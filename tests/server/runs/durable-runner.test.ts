@@ -2238,6 +2238,28 @@ test('the owner’s approval of one retry reaches the worker as asked', async t 
   assert.deepEqual(asked, [['run', 'review']]);
 });
 
+test('one background task is stopped and read through the worker', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const asked: string[][] = [];
+  f.runs.stopTask = async (id, taskId) => { asked.push(['stop', id, taskId]); throw new TowerError('not-found', 'It ended.'); };
+  f.runs.taskOutput = async (id, taskId) => { asked.push(['read', id, taskId]); return { output: 'ready\n', truncated: false }; };
+  const client = await f.connect();
+  assert.equal(client.supports('backgroundTasks'), true);
+  await assert.rejects(client.stopTask('run', 'build'), { kind: 'not-found', message: 'It ended.' });
+  assert.deepEqual(await client.taskOutput('run', 'build'), { output: 'ready\n', truncated: false });
+  assert.deepEqual(asked, [['stop', 'run', 'build'], ['read', 'run', 'build']]);
+});
+
+test('behind a worker that lists no background tasks, it is asked neither to stop one nor for its log', async t => {
+  const directory = await temporaryFixture('tower-legacy-tasks-');
+  const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir: join(directory, 'state'), pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  for (const ask of [client.stopTask('run', 'build'), client.taskOutput('run', 'build')]) await assert.rejects(ask, { kind: 'unavailable', disposition: 'not-admitted' });
+  assert.deepEqual(legacy.methods.filter(method => /task/i.test(method)), []);
+});
+
 test('a waiting limit continuation starts now through the worker, by run or by provider', async t => {
   const calls: string[] = [];
   const f = await fixture(false, false, undefined, undefined, async ({ runs }) => {

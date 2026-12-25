@@ -13,7 +13,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWebAsset } from './web-assets.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
 import { CLAUDE_ACCOUNTS_CHECKED, HOST_TODO_HEADER, OWNER_PAGE_CHECKED } from '../../shared/link.js';
-import { ACTIONS, actionAt } from '../../shared/api/actions.js';
+import { ACTIONS, actionAt, readsOnly } from '../../shared/api/actions.js';
 import { runAction, type ActionHandlers } from './actions.js';
 import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
@@ -459,6 +459,9 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const id = req.headers[REQUEST_ID_HEADER];
         return typeof id === 'string' && UUID.test(id) ? { ...callerContext(), requestId: id.toLowerCase() } : callerContext();
       };
+      // What a page does to one conversation or run, here or on a joined computer.
+      const nodeRoute = url.pathname.match(/^\/api\/nodes\/([a-f0-9]{32})\/(.+)$/);
+      const asked = req.method === 'POST' ? actionAt(nodeRoute ? `/api/${nodeRoute[2]}` : url.pathname) : undefined;
       if (req.method === 'POST') {
         const header = req.headers[REQUEST_TOKEN_HEADER.toLowerCase()];
         if (typeof header !== 'string' || !/^[a-f0-9]{64}$/.test(header) || !timingSafeEqual(Buffer.from(header), Buffer.from(token))) {
@@ -469,7 +472,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         // Reading Tower state is not a mutation; only changes count against the request budget.
         const read = path.match(/^\/api\/(?:nodes\/[a-f0-9]{32}\/)?v1\/([a-z][a-zA-Z]*\.[a-zA-Z]+)$/)?.[1];
         // Reading one saved value needs a value-view grant and changes nothing; it does not use up the page's changes.
-        const readOnly = (read !== undefined && isOperationName(read) && !OPERATIONS[read].write) || path === '/api/secrets/value';
+        const readOnly = (read !== undefined && isOperationName(read) && !OPERATIONS[read].write) || (asked !== undefined && readsOnly(asked.name)) || path === '/api/secrets/value';
         if (!uploadProgressPath(path) && !login && !readOnly && path !== SUGGESTION_PATH && path !== SCOPE_PATH && !/^\/api\/(nodes\/[a-f0-9]{32}\/)?workspace\/terminals\/[0-9a-f-]{36}\/(input|resize)$/.test(path)) {
           // The master agent's own calls count apart, so they never use up the owner's budget (or the other way round).
           // The page where voice is on reports every few seconds, and turns voice off; each has a budget of its own,
@@ -750,10 +753,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       // turn or the todo tools' key, whether or not it proves it.
       const ownerPage = Boolean(origin) && (identity.local || Boolean(auth?.session(sessionId, identity.ip))) && req.headers['x-tower-master'] === undefined
         && req.headers['x-tower-agent'] === undefined && req.headers[CALLER_CAPABILITY_HEADER.toLowerCase()] === undefined && !/^\s*TodoKey\b/i.test(req.headers.authorization ?? '');
-      // What a page does to one conversation or run, here or on a joined computer. Who may is decided before a joined
-      // computer's request is passed on, which would carry no caller.
-      const nodeRoute = url.pathname.match(/^\/api\/nodes\/([a-f0-9]{32})\/(.+)$/);
-      const asked = req.method === 'POST' ? actionAt(nodeRoute ? `/api/${nodeRoute[2]}` : url.pathname) : undefined;
+      // Who may is decided before a joined computer's request is passed on, which would carry no caller.
       const { who, refused } = asked ? ACTIONS[asked.name] : {};
       if (who === 'owner' ? agentAsking : who === 'owner-page' && !ownerPage) return json(res, 403, { error: refused });
       if ((path === '/api/retention' || path.startsWith('/api/retention/')) && agentAsking) return json(res, 403, { error: '세션 보관 관리는 소유자만 할 수 있습니다.' });

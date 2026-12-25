@@ -102,7 +102,7 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'hostTodoCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'hostTodoCall', 'compactionGet', 'taskOutput']);
 /** Whether a request is a Tower operation that only reads. */
 const typedRead = (method: string, args: readonly unknown[]): boolean =>
   method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
@@ -223,7 +223,7 @@ export interface WorkerManagedSection {
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /** Only these read state; every other request is refused while the worker hands off, never half-accepted. */
-const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'sessionSearch', 'cancel', 'respondToApproval', 'compactionGet']);
+const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'sessionSearch', 'cancel', 'respondToApproval', 'compactionGet', 'stopTask', 'taskOutput']);
 const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
 
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
@@ -472,6 +472,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       }
       case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
       case 'approveDenied': return options.runs.approveDenied(args[0] as string, args[1] as string);
+      case 'stopTask': return options.runs.stopTask(args[0] as string, args[1] as string);
+      case 'taskOutput': return options.runs.taskOutput(args[0] as string, args[1] as string);
       case 'sessionHistory': return sessionHistory(options.sessions, args);
       case 'sessionSearch':
         if (!options.pageSearch) break;

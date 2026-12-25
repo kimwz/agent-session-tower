@@ -20,6 +20,7 @@ import { findExecutable } from '../server/providers/discovery.js';
 import { RunManager } from '../server/runs/manager.js';
 import { FINISHED } from '../server/runs/run-records.js';
 import { writePrivateJson } from '../server/stores/private-json.js';
+import { kindOf } from '../shared/errors.js';
 import type { Provider, Run } from '../shared/types.js';
 import { currentStorage } from '../tests/helpers/current-storage.js';
 import { until } from '../tests/helpers/until.js';
@@ -222,6 +223,20 @@ async function turns(bench: Bench, provider: Provider): Promise<void> {
       await writeFile(go, '');
       // Claude takes the notice by itself: Tower's fallback would come only after the time limit here.
       assert.match((await ended(run.id)).output ?? '', /It is running\.[\s\S]*It has finished\./);
+    });
+    if (provider === 'claude') await step('one background command is read and stopped by itself, which ends the turn that waited for it', async () => {
+      const command = 'touch running; echo in-the-background; sleep 300', start = play({ tool: 'Bash', input: { command, description: 'Run for long', run_in_background: true } }, { text: 'It is running.' });
+      bench.model.script = request => request.prompt.includes('<task-notification>') ? { text: 'It was stopped.' } : start(request);
+      const run = await manager.enqueue(sessionId, 'Run it for long.');
+      await approve(run.id, command);
+      await until(() => now(run.id).backgroundWait, LIMIT_MS);
+      const [task] = now(run.id).backgroundTasks ?? [];
+      assert.deepEqual([task?.label, task?.kind], ['Run for long', 'command']);
+      // Its log may not be there yet, or Claude too busy to answer in time: asked again.
+      await until(async () => (await manager.taskOutput(run.id, task!.id).catch(error => { if (kindOf(error) !== 'unavailable') throw error; }))?.output === 'in-the-background\n', LIMIT_MS);
+      await manager.stopTask(run.id, task!.id);
+      // Tower would ask Claude to go on only after the time limit here, and Claude does not by itself.
+      assert.doesNotMatch((await ended(run.id)).output ?? '', /It was stopped\./);
     });
   } finally {
     await manager.close();

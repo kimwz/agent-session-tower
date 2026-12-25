@@ -294,4 +294,7 @@ test('above the composer what asks the owner comes first, then the turn at work,
   assert.deepEqual(controlledRuns(runs).map(item => item.id), ['works', 'waits-2', 'waits-1', 'inserted', 'failed']);
   const approvals = [{ id: 'a' }] as unknown as Run['approvals'];
   assert.deepEqual(controlledRuns([...runs, run('asks', { status: 'running', approvals })]).map(item => item.id).slice(0, 2), ['asks', 'works']);
+  // A finished run is there while its process works on: a joined computer says so only by the tasks.
+  const backgroundTasks: Run['backgroundTasks'] = [{ id: 'server', kind: 'command', label: 'npm run dev', startedAt: at(11_000) }];
+  assert.deepEqual(controlledRuns([run('done'), run('waited', { backgroundWait: { since: at(20_000), tasks: 1 } }), run('kept', { backgroundTasks })]).map(item => item.id), ['waited', 'kept']);
 });

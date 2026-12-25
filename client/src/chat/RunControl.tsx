@@ -4,14 +4,18 @@ import { Check, ChevronDown, Clock, LoaderCircle, Pencil, Play, RefreshCw, Send,
 import type { Run } from '../../../shared/types';
 import { isTaskNotification } from '../../../shared/task-notification';
 import { cleanPreview, scheduledLabel } from '../common/lib';
+import { BackgroundTasks, type OpenAgent } from './BackgroundTasks';
 import { RunApprovalCard } from './RunApprovalCard';
 
-export const RunControl = memo(function RunControl({ run, onCancel, onRetry, cancelling, onDismiss, dismissing = false, onSteer, steering = false, onTakeBack, onResume, resuming = false, disabled = false, workDisabled = false, retryDisabled = false, showPrompt = true, token = '', onSnapshotRefresh }: { run: Run; onCancel: (id: string) => void; onRetry: (run: Run) => void; cancelling: boolean; onDismiss?: (id: string) => void; dismissing?: boolean; onSteer?: (id: string) => void; steering?: boolean; onTakeBack?: (run: Run) => void; onResume?: (id: string) => void; resuming?: boolean; disabled?: boolean;
+/** Work goes on in the background of its Claude process; a joined computer says so only by the tasks. */
+export const worksInBackground = (run: Run): boolean => !!run.backgroundWait || !!run.backgroundTasks?.length;
+
+export const RunControl = memo(function RunControl({ run, onCancel, onRetry, cancelling, onDismiss, dismissing = false, onSteer, steering = false, onTakeBack, onResume, resuming = false, disabled = false, workDisabled = false, retryDisabled = false, showPrompt = true, token = '', openAgent, onSnapshotRefresh }: { run: Run; onCancel: (id: string) => void; onRetry: (run: Run) => void; cancelling: boolean; onDismiss?: (id: string) => void; dismissing?: boolean; onSteer?: (id: string) => void; steering?: boolean; onTakeBack?: (run: Run) => void; onResume?: (id: string) => void; resuming?: boolean; disabled?: boolean;
   /** The computer takes no new work now: only stopping and answering stay. */
-  workDisabled?: boolean; retryDisabled?: boolean; showPrompt?: boolean; token?: string; onSnapshotRefresh?: () => void }) {
+  workDisabled?: boolean; retryDisabled?: boolean; showPrompt?: boolean; token?: string; openAgent?: OpenAgent; onSnapshotRefresh?: () => void }) {
   useI18n();
   // A run that ended at its answer while its Claude process keeps background work running (a dev server).
-  const kept = (run.status === 'completed' || run.status === 'error') && !!run.backgroundWait;
+  const kept = (run.status === 'completed' || run.status === 'error') && worksInBackground(run);
   if ((run.status === 'completed' && !kept) || run.status === 'cancelled') return null;
   const active = run.status === 'running' || run.status === 'queued';
   const approvals = active ? run.approvals || [] : [];
@@ -32,6 +36,7 @@ export const RunControl = memo(function RunControl({ run, onCancel, onRetry, can
         {run.status === 'error' && <>{!run.steering && <button type="button" aria-label={t("요청 다시 작성")} disabled={disabled || retryDisabled} onClick={() => onRetry(run)}><RefreshCw size={11} aria-hidden="true" />{t("다시 작성")}</button>}{onDismiss && <button type="button" aria-label={t("실패 내역 지우기")} disabled={disabled || workDisabled || dismissing} onClick={() => onDismiss(run.id)}>{dismissing ? <LoaderCircle className="spin" size={11} aria-hidden="true" /> : <Trash2 size={11} aria-hidden="true" />}{t("지우기")}</button>}</>}
       </div>
     </div>
+    {!!run.backgroundTasks?.length && <BackgroundTasks tasks={run.backgroundTasks} more={run.moreBackgroundTasks} runId={run.id} token={token} disabled={disabled || cancelling || !onSnapshotRefresh} openAgent={openAgent} onSnapshotRefresh={onSnapshotRefresh || (() => {})} />}
     {waits && <p className="run-control-note">{t('사용 한도에 도달해 멈췄습니다. 한도가 풀리면 Tower가 이 작업을 이어갑니다. 새 메시지를 보내면 예약 대신 그 메시지로 진행합니다.')}</p>}
     {run.status === 'queued' && !run.canSteer && !run.steering && run.steerBlocked && <p className="run-control-note">{steerBlockedNote(run.steerBlocked)}</p>}
     {active && run.origin?.kind === 'owner' && run.towerTools && run.towerTools !== 'attached' && towerToolsNote(run.towerTools) && <p className="run-control-note">{towerToolsNote(run.towerTools)}</p>}
@@ -51,7 +56,7 @@ export function withoutResumed(runs: readonly Run[]): Run[] {
   const resumed = new Set(runs.flatMap(run => run.scheduled?.resume === 'limit' && run.status !== 'cancelled' ? [run.scheduled.afterRunId] : []));
   return runs.flatMap(run => {
     if (run.status !== 'error' || !(resumed.has(run.id) || (run.steering?.state === 'delivered' && resumed.has(run.steering.targetRunId)))) return [run];
-    return run.backgroundWait ? [{ ...run, status: 'completed' as const, error: undefined }] : [];
+    return worksInBackground(run) ? [{ ...run, status: 'completed' as const, error: undefined }] : [];
   });
 }
 
@@ -61,7 +66,7 @@ export function withoutResumed(runs: readonly Run[]): Run[] {
  */
 export function controlledRuns(runs: readonly Run[]): Run[] {
   const rank = (run: Run) => run.approvals?.length ? 0 : run.status === 'running' && !run.steering ? 1 : 2;
-  return withoutResumed(runs).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait))
+  return withoutResumed(runs).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && worksInBackground(run)))
     .sort((a, b) => rank(a) - rank(b));
 }
 
