@@ -9,7 +9,7 @@ import { TowerError } from '../../../shared/errors.js';
 import { RetentionArchive } from '../../../server/sessions/retention/archive.js';
 import { RetentionStore } from '../../../server/sessions/retention/store.js';
 import { RetentionService } from '../../../server/sessions/retention/service.js';
-import type { RetentionRecord } from '../../../server/sessions/retention/policy.js';
+import type { RetentionObservation, RetentionRecord } from '../../../server/sessions/retention/policy.js';
 import type { RetentionMember } from '../../../server/sessions/retention/types.js';
 import { createNativeRetentionAdapter } from '../../../server/sessions/retention/provider.js';
 import { actualStorage, closeActualStorage, prepareActualStorage } from './retention-actual-storage.js';
@@ -38,9 +38,13 @@ async function movableHome(t: TestContext, interrupted = false) {
   const threads = <T,>(home: string, use: (db: DatabaseSync) => T): T => { const db = new DatabaseSync(join(home, '.codex/state_5.sqlite')); try { return use(db); } finally { db.close(); } };
   threads(old, db => { db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER); CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT)');
     db.prepare('INSERT INTO threads VALUES (?,?,0)').run('thread', join(old, codex)); });
+  /** Codex took a conversation out of its archive itself. */
+  const unarchived = (home: string, path: string) => threads(home, db => { db.prepare('UPDATE threads SET rollout_path = ?, archived = 0').run(path); });
   const store = new RetentionStore(join(root, 'store'), { storage: actualStorage(root) });
   /** Whether the running processes cannot be read: once an interrupted move has begun. */
   const processes = { unread: () => interrupted && members().length > 0 };
+  /** What else the sessions show. */
+  const seen: Partial<RetentionObservation> = {};
   /** The Tower of `home`, over the one journal. Codex moves its files and names their new places, as its app-server does. */
   const tower = async (home: string, records: RetentionRecord[]) => {
     const codexHome = join(home, '.codex'), archived = join(codexHome, 'archived_sessions'), native = [join(home, '.claude/projects')], coldRoot = join(home, 'retention-originals');
@@ -52,8 +56,9 @@ async function movableHome(t: TestContext, interrupted = false) {
     const adapter = createNativeRetentionAdapter({ claude: native, codex: [join(codexHome, 'sessions'), archived] }, { coldRoot, codexHome, claudeHome: join(home, '.claude'),
       inspect: async () => ({ complete: !processes.unread(), activeIds: new Set(), issues: [] }),
       codexClient: () => ({ metadata: async id => ({ id, path: null }), archive: relocate(archived, 1), unarchive: relocate(join(codexHome, 'sessions/2026/12/01'), 0), close: async () => {} }) });
-    const service = new RetentionService({ store, archive: new RetentionArchive(join(home, 'bundles'), [...native, join(codexHome, 'sessions'), archived], [coldRoot]), adapter, now: () => now,
-      observe: async () => ({ now, migratedAt: now - 60 * day, complete: true, records: (await Promise.all(records.map(async item => await lstat(item.session.filePath!).then(() => [item], () => [])))).flat(), protectedIds: new Set() }) });
+    const service: RetentionService = new RetentionService({ store, archive: new RetentionArchive(join(home, 'bundles'), [...native, join(codexHome, 'sessions'), archived], [coldRoot]), adapter, now: () => now,
+      // Incomplete while an archived original cannot be accounted for, as the worker's session list is.
+      observe: async () => ({ now, migratedAt: now - 60 * day, complete: !service.coldInspectionIssues().length, issues: service.coldInspectionIssues(), records: (await Promise.all(records.map(async item => await lstat(item.session.filePath!).then(() => [item], () => [])))).flat(), protectedIds: new Set(), ...seen }) });
     t.after(() => service.quiesce());
     await service.start();
     return { service, adapter };
@@ -70,7 +75,7 @@ async function movableHome(t: TestContext, interrupted = false) {
   };
   const members = () => store.list().flatMap(entry => entry.members || []).sort((a, b) => a.provider.localeCompare(b.provider));
   /** What a build that knew files by their numbers alone made of the moved ones. */
-  const markConflict = async () => { for (const entry of store.list()) await store.put({ ...entry, members: entry.members?.map(member => ({ ...member, state: 'conflict' as const, error: 'New hot source or changed cold original preserved.' })) }); };
+  const markConflict = async () => { for (const entry of store.list()) await store.put({ ...entry, phase: 'conflict', error: 'Some members could not be moved to cold storage.', members: entry.members?.map(member => ({ ...member, state: 'conflict' as const, error: 'New hot source or changed cold original preserved.' })) }); };
   for (const id of ['claude:master', 'codex:thread']) { await store.start(); await store.setPolicy({ id, archiveRevision: 0, archiveWhenIdle: true, archiveRequestedAt: new Date(now - 30 * day).toISOString() }); }
   const before = await tower(old, records(old));
   await before.service.cycle();
@@ -78,7 +83,7 @@ async function movableHome(t: TestContext, interrupted = false) {
   processes.unread = () => false;
   if (interrupted) { await before.service.reconcileCold(true); assert.deepEqual(members().map(member => member.state), ['restored']); }
   before.service.stop();
-  return { root, old, moved, claude, codex, store, tower, records, move, members, markConflict, processes };
+  return { root, old, moved, claude, codex, store, tower, records, move, members, markConflict, processes, seen, unarchived };
 }
 
 for (const marked of [false, true]) test(`archived conversations stay in storage after their home moved to another disk${marked ? ', also when an earlier build marked them in conflict' : ''}`, async t => {
@@ -94,6 +99,7 @@ for (const marked of [false, true]) test(`archived conversations stay in storage
     const info = await lstat(member.coldPath!); assert.deepEqual([member.identity.ino, member.identity.mtimeMs], [info.ino, info.mtimeMs]);
   }
   assert.deepEqual((await adapter.inspectCold(f.members())).members, f.members(), 'nothing is written again');
+  assert.deepEqual(f.store.list().map(entry => [entry.phase, entry.error]), [['archived', undefined], ['archived', undefined]], 'the settings list no failure');
 });
 
 for (const marked of [false, true]) test(`an archived conversation opens again after its home moved${marked ? ', before the move was noticed in the journal' : ''}`, async t => {
@@ -146,8 +152,51 @@ test('opening an archived conversation reads the running processes again when on
   assert.equal(await readFile(join(f.old, f.claude), 'utf8'), 'claude words');
   // It never opens one while they stay unknown.
   f.processes.unread = () => true;
-  await assert.rejects(service.restoreSession('codex:thread'), /could not be brought back/);
+  await assert.rejects(service.restoreSession('codex:thread'), { kind: 'conflict', message: /not fully read yet/ });
   assert.equal(f.members().find(member => member.provider === 'codex')!.state, 'conflict');
+});
+
+test('the inspection every session list waits for reads the running processes once', async t => {
+  const f = await movableHome(t);
+  const { adapter } = await f.tower(f.old, []);
+  let reads = 0; f.processes.unread = () => { reads++; return true; };
+  assert.equal((await adapter.inspectCold(f.members())).complete, false); assert.equal(reads, 1);
+});
+
+test('the reason a conversation stayed away goes once it is back in any way', async t => {
+  const f = await movableHome(t);
+  const { service } = await f.tower(f.old, []);
+  const [claude] = f.members() as [RetentionMember];
+  const refuse = async (id: string) => { f.processes.unread = () => true; await assert.rejects(service.restoreSession(id), /not fully read yet/); f.processes.unread = () => false; assert.deepEqual(Object.keys(service.restoreProblems()), [id]); };
+  await refuse('claude:master'); await service.restore(claude.operationId);
+  assert.deepEqual(service.restoreProblems(), {}, 'brought back from the settings');
+  await refuse('codex:thread');
+  const codex = f.members().find(member => member.provider === 'codex')!;
+  await rename(codex.coldPath!, codex.originalPath); f.unarchived(f.old, codex.originalPath);
+  await service.reconcileCold(true);
+  assert.deepEqual(service.restoreProblems(), {}, 'brought back by Codex itself');
+});
+
+test('two requests at once for one conversation bring it back once, and both succeed', async t => {
+  const f = await movableHome(t);
+  const { service } = await f.tower(f.old, []);
+  await Promise.all([service.restoreSession('claude:master'), service.restoreSession('claude:master')]);
+  assert.equal(await readFile(join(f.old, f.claude), 'utf8'), 'claude words'); assert.deepEqual(service.restoreProblems(), {});
+});
+
+test('a conversation whose records disagree on its place is not said to be at work', async t => {
+  const f = await movableHome(t);
+  const { service } = await f.tower(f.old, []);
+  f.seen.blockedIds = new Set(['claude:master']);
+  await assert.rejects(service.restoreSession('claude:master'), { kind: 'conflict', message: /The records disagree on which conversation it belongs to\.$/ });
+  delete f.seen.blockedIds;
+  const up = { id: 'claude:up', provider: 'claude' as const, nativeId: 'up', isSubagent: true, parentId: 'claude:up' };
+  f.seen.ancestry = [up];
+  const entry = f.store.list().find(item => item.members?.some(member => member.provider === 'claude'))!;
+  await f.store.put({ ...entry, members: entry.members!.map(member => ({ ...member, parentId: up.id })) });
+  await assert.rejects(service.restoreSession('claude:master'), /The records disagree/, 'above it a conversation is its own parent');
+  delete f.seen.ancestry; f.seen.protectedIds = new Set([up.id]);
+  await assert.rejects(service.restoreSession('claude:master'), { kind: 'conflict', message: /still at work/ });
 });
 
 test('archiving that was interrupted before the move is finished after it', async t => {
@@ -162,12 +211,12 @@ test('a record with other content is never taken for the archived one, nor repla
   const f = await movableHome(t); await f.move();
   const { service, adapter } = await f.tower(f.moved, []);
   const [claude] = f.members() as [RetentionMember], cold = join(f.moved, claude.coldPath!.slice(f.old.length));
-  // As long as the original, written since.
-  await writeFile(cold, 'other  words'); assert.equal((await lstat(cold)).size, claude.identity.size);
+  // As long as the original, and written within the same second.
+  await writeFile(cold, 'other  words'); await utimes(cold, WRITTEN + 0.2, WRITTEN + 0.2); assert.equal((await lstat(cold)).size, claude.identity.size);
   assert.equal((await adapter.inspectCold([claude])).members[0]!.state, 'conflict');
   await writeFile(join(f.moved, f.claude), 'newer words');
   await assert.rejects(service.restoreSession('claude:master'), (error: unknown) => {
-    assert.ok(error instanceof TowerError); assert.equal(error.kind, 'conflict');
+    assert.ok(error instanceof TowerError); assert.equal(error.kind, 'gone', 'no waiting changes it');
     assert.equal(error.message, 'The archived conversation could not be brought back. Another record with other content is in its place; both were kept.');
     assert.deepEqual(service.restoreProblems(), { 'claude:master': error.message }); return true;
   });
@@ -186,7 +235,11 @@ test('a missing original is said, and one archived path that leads outside the h
   const forged = await adapter.inspectCold([{ ...claude, coldPath: join(f.root, 'link/master.jsonl') }]);
   assert.equal(forged.complete, false); assert.match(forged.issues.join(), /Invalid managed cold path/);
   await rm(join(f.moved, claude.coldPath!.slice(f.old.length)));
-  await assert.rejects(service.restoreSession('claude:master'), /Its stored original is missing\./);
   await service.restoreSession('claude:unknown');
+  const missing = { kind: 'gone', message: 'The archived conversation could not be brought back. Its stored original is missing.' };
+  await rm(join(f.moved, '.codex/archived_sessions', basename(f.codex)));
+  await service.reconcileCold(true);
+  assert.equal(service.coldInspectionIssues().length, 2, 'they keep the records from being read in full');
+  await assert.rejects(service.restoreSession('claude:master'), missing); await assert.rejects(service.restoreSession('codex:thread'), missing);
   await appendFile(join(outside, 'master.jsonl'), '.'); assert.equal(await readFile(join(outside, 'master.jsonl'), 'utf8'), 'outside.');
 });

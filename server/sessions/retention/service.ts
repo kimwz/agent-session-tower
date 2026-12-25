@@ -6,7 +6,7 @@ import { retentionNodeMap } from './ancestry.js';
 import { RetentionStore } from './store.js';
 import type { RetentionCycleLog } from './cycle-log.js';
 import type { RetentionCycleReason } from '../../../shared/retention.js';
-import { RESTORE_REFUSED, type RetentionAdapter, type RetentionJournalEntry, type RetentionOverview, type RetentionMember, type RetentionOperationContext } from './types.js';
+import { RESTORE_NEVER, RESTORE_REFUSED, type RetentionAdapter, type RetentionJournalEntry, type RetentionOverview, type RetentionMember, type RetentionOperationContext } from './types.js';
 
 export interface RetentionServiceOptions {
   store: RetentionStore;
@@ -28,10 +28,14 @@ const WAITING_MS = 2 * 60_000;
 const REQUEST_MS = 5_000;
 const HOUR_MS = 3_600_000;
 /** An archived original that can still be brought back: a conflict keeps every file, so it is no reason not to try. */
-const RESTORABLE: ReadonlySet<RetentionMember['state']> = new Set(['cold', 'intent', 'conflict']);
-const restorable = (member: RetentionMember): boolean => Boolean(member.coldPath) && RESTORABLE.has(member.state);
+const restorable = (member: RetentionMember): boolean => Boolean(member.coldPath) && member.state !== 'restored';
+/** A bundle whose members are all in storage is no failure any more, whatever went wrong with it before; the worker's start leaves this to the first inspection. */
+function archivedAgain(entry: RetentionJournalEntry): RetentionJournalEntry {
+  if (entry.phase !== 'conflict' || !entry.members?.length || entry.members.some(member => member.state !== 'cold')) return entry;
+  const { error: _, ...rest } = entry; return { ...rest, phase: 'archived' };
+}
 /** Said to the owner as it is (translated in client/src/i18n/messages.ts). */
-const notRestored = (reason: string): TowerError => new TowerError('conflict', `The archived conversation could not be brought back. ${reason}`, { disposition: 'not-admitted' });
+const notRestored = (reason: string): TowerError => new TowerError(RESTORE_NEVER.has(reason) ? 'gone' : 'conflict', `The archived conversation could not be brought back. ${reason}`, { disposition: 'not-admitted' });
 
 export class RetentionService {
   private timer?: ReturnType<typeof setTimeout>;
@@ -94,14 +98,16 @@ export class RetentionService {
     if (!members.length) { this.coldIssues = []; this.publishCold(); return; }
     const checked = await this.options.adapter.inspectCold(members);
     this.coldIssues = checked.complete ? [] : checked.issues;
+    for (const member of checked.members) if (member.state === 'restored') this.problems.delete(member.sessionId);
     const updates = new Map(checked.members.map(member => [`${member.operationId}:${member.sessionId}`, member]));
     const changed: { previous: RetentionJournalEntry; next: RetentionJournalEntry }[] = [];
     for (const entry of entries) {
       const next = entry.members!.map(member => updates.get(`${member.operationId}:${member.sessionId}`) || member);
-      if (JSON.stringify(next) === JSON.stringify(entry.members)) continue;
+      const found = archivedAgain({ ...entry, members: next });
+      if (JSON.stringify(found) === JSON.stringify(entry)) continue;
       // A failed intent left hot is not a restoration. Previously confirmed cold -> hot is evidence of external restore.
       const restored = next.every(member => member.state === 'restored') && Boolean(entry.restoredAt || entry.members!.some(member => member.state === 'cold'));
-      changed.push({ previous: entry, next: { ...entry, members: next, phase: next.every(member => member.state === 'cold') ? 'archived' : restored ? 'restored-awaiting-start' : 'conflict', ...(restored ? { restoredAt: entry.restoredAt || new Date().toISOString() } : {}), updatedAt: new Date().toISOString() } });
+      changed.push({ previous: entry, next: { ...found, phase: next.every(member => member.state === 'cold') ? 'archived' : restored ? 'restored-awaiting-start' : 'conflict', ...(restored ? { restoredAt: entry.restoredAt || new Date().toISOString() } : {}), updatedAt: new Date().toISOString() } });
     }
     if (changed.length) await this.options.store.putIfUnchanged(changed, id => !this.stopped && id !== this.activeOperation);
     this.publishCold();
@@ -112,19 +118,23 @@ export class RetentionService {
    */
   async restoreSession(id: string): Promise<void> {
     const asked = (member: RetentionMember) => member.sessionId === id || `${member.provider}:${member.nativeId}` === id;
-    const entries = this.options.store.list();
-    const held = (test: (member: RetentionMember) => boolean) => entries.find(entry => entry.members?.some(member => asked(member) && test(member)));
-    const entry = held(member => member.state === 'cold') ?? held(restorable);
-    if (!entry) return;
-    const { sessionId } = entry.members!.find(asked)!;
-    try {
-      // The rest of its family can stay behind: only this conversation was asked for.
-      const left = (await this.serial(() => this.restoreNow(entry.id, randomUUID()))).find(asked);
-      if (left) throw notRestored(left.error ?? 'Its record did not change place.');
-      this.problems.delete(sessionId);
-    } catch (error) { this.problems.set(sessionId, error instanceof Error ? error.message : String(error)); throw error; }
+    const holding = () => {
+      const entries = this.options.store.list();
+      const held = (test: (member: RetentionMember) => boolean) => entries.find(entry => entry.members?.some(member => asked(member) && test(member)));
+      return held(member => member.state === 'cold') ?? held(restorable);
+    };
+    if (!holding()) return;
+    return this.serial(async () => {
+      const entry = holding();
+      if (!entry) return; // Another request brought it back meanwhile.
+      try {
+        // The rest of its family can stay behind: only this conversation was asked for.
+        const left = (await this.restoreNow(entry.id, randomUUID())).find(asked);
+        if (left) throw notRestored(left.error ?? 'Its record did not change place.');
+      } catch (error) { this.problems.set(entry.members!.find(asked)!.sessionId, error instanceof Error ? error.message : String(error)); throw error; }
+    });
   }
-  /** Why each conversation asked back last could not come, by session. */
+  /** Why each conversation asked back last could not come, by session, until it is back in any way. */
   restoreProblems(): Record<string, string> { return Object.fromEntries(this.problems); }
   private readonly problems = new Map<string, string>();
   private context(entry: RetentionJournalEntry, selectedRecords?: readonly RetentionRecord[]): RetentionOperationContext {
@@ -509,6 +519,7 @@ export class RetentionService {
       // An archive request outlives a restore (a closed issue's session resumed by a message goes back
       // once it settles); only reopening the session cancels it.
       for (const member of current.members || []) if (member.state === 'restored') {
+        this.problems.delete(member.sessionId);
         const { archivedAt: _, ...previous } = this.options.store.policy(member.sessionId) || { id: member.sessionId, archiveRevision: 0 };
         await this.options.store.setPolicy({ ...previous, archiveRevision: previous.archiveRevision + 1, restoredAt });
       }

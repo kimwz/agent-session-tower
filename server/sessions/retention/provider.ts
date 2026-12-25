@@ -17,12 +17,10 @@ export interface NativeRetentionOptions {
 }
 function within(root: string, path: string): boolean { const child = relative(resolve(root), path); return child !== '' && child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child); }
 function identity(info: Awaited<ReturnType<typeof lstat>>): RetentionMember['identity'] { return { dev: Number(info.dev), ino: Number(info.ino), size: Number(info.size), mtimeMs: Number(info.mtimeMs) }; }
-/**
- * Whether a file still is what was recorded: its size and modification time say so. Device and inode numbers do not: a
- * home copied to another disk gives every file new ones, and the copy may keep only the whole second of the time.
- */
+/** Whether a file still is what was recorded: its size and time say so, as a home copied to another disk gives every file new numbers. */
 function same(a: RetentionMember['identity'], b: RetentionMember['identity']): boolean { return a.size === b.size && sameTime(a, b); }
-function sameTime(a: RetentionMember['identity'], b: RetentionMember['identity']): boolean { return a.mtimeMs === b.mtimeMs || (!sameFile(a, b) && Math.abs(a.mtimeMs - b.mtimeMs) < 1000); }
+/** Equal times, or one is what a copy that keeps whole seconds made of the other. */
+function sameTime({ mtimeMs: a }: RetentionMember['identity'], { mtimeMs: b }: RetentionMember['identity']): boolean { const cut = (time: number) => Math.floor(time / 1000) * 1000; return a === b || cut(a) === b || a === cut(b); }
 /** Two names of one file. */
 function sameFile(a: RetentionMember['identity'], b: RetentionMember['identity']): boolean { return a.dev === b.dev && a.ino === b.ino; }
 async function exists(path: string): Promise<boolean> { try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; } }
@@ -77,7 +75,7 @@ function codexSubtree(home: string, root: string): string[] {
 export function createNativeRetentionAdapter(roots: Record<Provider, readonly string[]>, options?: NativeRetentionOptions): RetentionAdapter {
   const client = () => options!.codexClient?.() || new CodexMaintenanceClient(options!.codexExecutable || 'codex', options!.codexHome);
   const inspectOnce = () => options!.inspect?.() || inspectNativeRetention(options!.claudeHome, { ...roots, codex: [...roots.codex, join(options!.codexHome, 'thread-writer-locks')] });
-  /** Read anew, up to three times: processes that come and go meanwhile, common on a busy computer, leave a reading incomplete. */
+  /** For a move or a restore, read anew up to three times: processes that come and go meanwhile, common on a busy computer, leave a reading incomplete. */
   const inspect = async () => { let read = await inspectOnce(); for (let again = 0; again < 2 && !read.complete; again++) read = await inspectOnce(); return read; };
   const configured = () => { if (!options) throw new Error('Native retention configuration unavailable.'); };
   /** A member with its paths as this home has them (see `here`). */
@@ -85,6 +83,16 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
     const native = roots[member.provider], stored = member.provider === 'claude' ? [options!.coldRoot] : roots.codex;
     return { ...member, originalPath: await here(member.originalPath, native), ...(member.coldPath ? { coldPath: await here(member.coldPath, stored) } : {}),
       ...(member.sidecars ? { sidecars: await Promise.all(member.sidecars.map(async file => ({ ...file, originalPath: await here(file.originalPath, native), coldPath: await here(file.coldPath, stored) }))) } : {}) };
+  }
+  /** Whether a file of the conversation is neither in storage nor in its own place, nor where Codex keeps it by now. */
+  async function gone(saved: RetentionMember): Promise<boolean> {
+    const member = await local(saved);
+    const nowhere = async (...paths: string[]) => { for (const path of paths) if (await exists(path)) return false; return true; };
+    if (member.provider === 'claude') { for (const file of [member, ...member.sidecars || []]) if (await nowhere(file.originalPath, file.coldPath!)) return true; return false; }
+    const plainOrCompressed = (path: string) => [path, `${path}.zst`];
+    if (!await nowhere(...[member.coldPath!, member.originalPath].flatMap(plainOrCompressed))) return false;
+    const row = codexRows(options!.codexHome, [member.nativeId]).get(member.nativeId);
+    return !row || nowhere(...plainOrCompressed(row.path));
   }
   async function protectedNow(records: RetentionRecord[], context: RetentionOperationContext): Promise<boolean> {
     const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error('Fresh native retention inspection incomplete.');
@@ -103,10 +111,10 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       }
     } return false;
   }
-  async function coldInspection(input: RetentionMember[]): Promise<{ complete: boolean; members: RetentionMember[]; issues: string[] }> {
+  async function coldInspection(input: RetentionMember[], processesNow = inspect): Promise<{ complete: boolean; members: RetentionMember[]; issues: string[] }> {
     configured(); const members: RetentionMember[] = []; const issues: string[] = [];
     if (input.length > 20_000) return { complete: false, members: structuredClone(input), issues: ['Native cold inspection exceeds member budget.'] };
-    const processes = await inspect();
+    const processes = await processesNow();
     if (!processes.complete) return { complete: false, members: structuredClone(input), issues: processes.issues.length ? [...processes.issues] : ['Native cold inspection incomplete.'] };
     const codexIds = [...new Set(input.filter(member => member.provider === 'codex' && member.state !== 'restored').map(member => member.nativeId))];
     let metadata = new Map<string, { path: string; archived: boolean }>(); const folders = new Map<string, string>();
@@ -275,22 +283,29 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       };
     },
     async files(records) { const files = new Map<string, RetentionSourceFile>(); for (const { session } of records) { if (!session.filePath) throw new Error('Native transcript path missing.'); await safeFile(session.filePath, roots[session.provider]); const root = roots[session.provider].find(value => within(value, session.filePath!))!; const prior = files.get(session.filePath); if (prior && (prior.nativeId !== session.nativeId || prior.provider !== session.provider)) throw new Error('Conflicting transcript identity.'); files.set(session.filePath, { path: session.filePath, root, nativeId: session.nativeId, provider: session.provider }); } return [...files.values()]; },
-    inspectCold: coldInspection,
+    // Comes every half minute and the listing waits for it: a reading that fails is left to the next one.
+    inspectCold: members => coldInspection(members, inspectOnce),
     async restore(_manifest, operationId, members, context) {
       configured(); validateOperationId(operationId); if (!context) throw new Error('Restore admission context required.'); const result: RetentionMember[] = []; let maintenance: CodexMaintenance | undefined;
       try {
         for (const saved of members) { const member = structuredClone(saved);
           try {
+            // First, as an original that is gone also keeps the records from ever being read in full.
+            if (await gone(member)) throw new Error(RESTORE_REFUSED.missing);
             const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error(RESTORE_REFUSED.unread);
-            if ([member.sessionId, `${member.provider}:${member.nativeId}`].some(alias => fresh.protectedIds.has(alias) || fresh.blockedIds?.has(alias) || processes.activeIds.has(alias))) throw new Error(RESTORE_REFUSED.active);
+            const clear = (aliases: string[]) => {
+              if (aliases.some(alias => fresh.protectedIds.has(alias) || processes.activeIds.has(alias))) throw new Error(RESTORE_REFUSED.active);
+              if (aliases.some(alias => fresh.blockedIds?.has(alias))) throw new Error(RESTORE_REFUSED.unclear);
+            };
+            clear([member.sessionId, `${member.provider}:${member.nativeId}`]);
             if (member.provider === 'claude') {
               if ((fresh.ancestry?.length || 0) > 20_000) throw new Error('Native ancestry exceeds metadata budget.');
               const records = retentionNodeMap(fresh); const seen = new Set<string>([member.sessionId]); let parent = member.parentId;
               while (parent) {
                 const node = records.get(parent);
-                if (fresh.protectedIds.has(parent) || fresh.blockedIds?.has(parent) || processes.activeIds.has(parent)) throw new Error(RESTORE_REFUSED.active);
+                clear([parent]);
                 if (!node) break; // Missing role/ancestry must not prevent restoration of an owned original.
-                if (seen.has(node.id) || nodeAliases(node).some(alias => fresh.protectedIds.has(alias) || fresh.blockedIds?.has(alias) || processes.activeIds.has(alias))) throw new Error(RESTORE_REFUSED.active);
+                clear(nodeAliases(node)); if (seen.has(node.id)) throw new Error(RESTORE_REFUSED.unclear);
                 seen.add(node.id); parent = node.parentId;
               }
             }
@@ -308,13 +323,11 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
                 const folder = await standingFolder(file.originalPath);
                 if (await realpath(folder) !== folder) throw new Error('Unsafe native restore parent.');
                 const hot = await exists(file.originalPath), cold = await exists(file.coldPath);
-                if (!hot && !cold) throw new Error(RESTORE_REFUSED.missing);
                 if (cold) await safeFile(file.coldPath, [options!.coldRoot]);
                 if (hot) {
                   const current = await safeFile(file.originalPath, roots.claude);
                   const linked = cold && sameFile(current, await safeFile(file.coldPath, [options!.coldRoot]));
-                  if (!linked && !same(current, file.identity)) throw new Error(RESTORE_REFUSED.occupied);
-                  if (cold && !linked) throw new Error(RESTORE_REFUSED.occupied);
+                  if (!linked && (cold || !same(current, file.identity))) throw new Error(RESTORE_REFUSED.occupied);
                 }
               }
               for (const file of files) {
