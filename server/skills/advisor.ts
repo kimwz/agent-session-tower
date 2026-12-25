@@ -112,10 +112,11 @@ export class SkillAdvisor {
 
   constructor(private readonly deps: SkillAdvisorDependencies) {}
 
-  start(): void {
+  /** `unasked`: it also reads finished sessions by itself. What the owner asked for is gone on with either way. */
+  start(unasked: boolean): void {
     this.timer = setInterval(() => {
       // A pass that fails is reported and the next interval tries again; nothing is left unhandled in the worker.
-      this.tick().catch(error => console.error(`The skill advisor's pass failed: ${error instanceof Error ? error.message : String(error)}`));
+      (unasked ? this.tick() : this.goOn()).catch(error => console.error(`The skill advisor's pass failed: ${error instanceof Error ? error.message : String(error)}`));
     }, TICK_MS);
     this.timer.unref?.();
   }
@@ -130,10 +131,9 @@ export class SkillAdvisor {
   resume(): void { this.paused = false; }
   inFlight(): boolean { return this.running || this.backfilling; }
   status() {
-    // One that gave way still counts as running to the owner who asked for it, wherever something will take it up.
-    const waiting = this.timer !== undefined && this.deps.state.get().backfillDays !== undefined;
     return { running: this.running, ...(this.lastRunAt ? { lastRunAt: this.lastRunAt } : {}), ...(this.lastError ? { lastError: this.lastError } : {}),
-      backfill: { running: this.backfilling || waiting, ...this.backfillStatus } };
+      // One that gave way is still under way to the owner who asked for it.
+      backfill: { running: this.backfilling || this.deps.state.get().backfillDays !== undefined, ...this.backfillStatus } };
   }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
@@ -167,13 +167,19 @@ export class SkillAdvisor {
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
   }
 
+  /** A locked store keeps nothing until Tower restarts: no history is read, no model asked, no call counted. */
+  private free(): boolean { return !(this.deps.state.locked || this.paused || this.running || this.backfilling); }
+
+  /** Takes up the analysis the owner asked for that a pause, or an earlier worker, left. */
+  private async goOn(): Promise<void> {
+    const { backfillDays } = this.deps.state.get();
+    if (backfillDays !== undefined && this.free()) await this.backfill(backfillDays);
+  }
+
   async tick(): Promise<void> {
-    const state = this.deps.state.get();
-    // A locked store keeps nothing until Tower restarts: no history is read, no model asked, no call counted.
-    if (this.deps.state.locked || this.paused || this.running || this.backfilling) return;
-    // The owner asked for it, so it is done whether or not the advisor also works by itself.
-    if (state.backfillDays !== undefined) { await this.backfill(state.backfillDays); return; }
-    if (!state.settings.enabled) return;
+    const { backfillDays, settings } = this.deps.state.get();
+    if (backfillDays !== undefined) return this.goOn();
+    if (!settings.enabled || !this.free()) return;
     this.running = true;
     try {
       for (const session of this.due().slice(0, SESSIONS_PER_TICK)) {
@@ -203,9 +209,10 @@ export class SkillAdvisor {
     const text = requests.map(item => item.text.trim()).join('');
     if (text.length < 30) { await this.deps.state.update(next => { next.reflected[session.id] = upTo; }); return; }
     try {
-      const prompt = await this.reflectPrompt(session, requests, messages ?? []);
-      if (!await this.readable(session)) return;
-      const result = await this.deps.model({ ...await this.request(), prompt, schema: REFLECT_SCHEMA as unknown as Record<string, unknown> }, { timeoutMs: REFLECT_TIMEOUT_MS });
+      const prompt = await this.reflectPrompt(session, requests, messages ?? []), request = await this.request();
+      // Nothing is waited for between this and asking the model.
+      if (!await this.readable(session) || this.paused) return;
+      const result = await this.deps.model({ ...request, prompt, schema: REFLECT_SCHEMA as unknown as Record<string, unknown> }, { timeoutMs: REFLECT_TIMEOUT_MS });
       await this.apply(session, result, upTo);
       this.failures.delete(session.id);
       this.lastRunAt = new Date(this.now()).toISOString(); this.lastError = undefined;
@@ -275,13 +282,15 @@ export class SkillAdvisor {
     });
   }
 
-  /** Reads the owner's requests of the last days at once and proposes the ways of working that repeat across them. */
+  /**
+   * Reads the owner's requests of the last days at once and proposes the ways of working that repeat across them. Asked
+   * for by the owner, it is saved until it is over; paused before the model is asked, it is left as a whole for `goOn`.
+   */
   async backfill(days = 7): Promise<number> {
     if (this.backfilling) throw new TowerError('conflict', '이미 분석하고 있습니다.');
     this.backfilling = true; this.backfillStatus = undefined; this.deps.onChange();
-    const giveWay = async () => { await this.deps.state.update(state => { state.backfillDays = days; }); return 0; };
     try {
-      if (this.deps.state.get().backfillDays !== undefined) await this.deps.state.update(state => { delete state.backfillDays; });
+      if (this.deps.state.get().backfillDays !== days) await this.deps.state.update(state => { state.backfillDays = days; });
       const since = new Date(this.now() - days * 24 * 60 * 60_000).toISOString();
       const sessions = this.deps.sessions().filter(session => this.eligible(session) && session.updatedAt >= since && session.lastRequestAt)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -289,7 +298,8 @@ export class SkillAdvisor {
       const blocks: string[] = [];
       let budget = BACKFILL_CHARS;
       for (const session of sessions) {
-        if (this.paused || budget < 2_000) break;
+        if (this.paused) return 0;
+        if (budget < 2_000) break;
         if (!await this.readable(session)) continue;
         const requests = ownerRequests(await this.deps.history(session, 200).catch(() => undefined) ?? [], since).slice(-BACKFILL_REQUESTS_PER_SESSION);
         if (!requests.length) continue;
@@ -301,12 +311,17 @@ export class SkillAdvisor {
         labels.set(label, session);
         blocks.push(block);
       }
-      const context = await this.context();
+      const context = await this.context(), request = await this.request();
       // Sessions someone else joined while the requests were being read are left out of what is sent.
       for (const [label, session] of [...labels]) if (!await this.readable(session)) { labels.delete(label); blocks.splice(blocks.findIndex(block => block.startsWith(`${label} · `)), 1); }
-      if (this.paused) return await giveWay();
-      if (!blocks.length) { this.backfillStatus = { at: new Date(this.now()).toISOString(), proposals: 0 }; return 0; }
-      const result = await this.deps.model({ ...await this.request(), schema: BACKFILL_SCHEMA as unknown as Record<string, unknown>, prompt: [
+      // Nothing is waited for between this and asking the model.
+      if (this.paused) return 0;
+      if (!blocks.length) {
+        await this.deps.state.update(state => { delete state.backfillDays; });
+        this.backfillStatus = { at: new Date(this.now()).toISOString(), proposals: 0 };
+        return 0;
+      }
+      const result = await this.deps.model({ ...request, schema: BACKFILL_SCHEMA as unknown as Record<string, unknown>, prompt: [
         context,
         `The owner's requests over the last ${days} days, by session (newest sessions first):\n\n${blocks.join('\n\n')}`,
         'Find the ways of working the owner repeats across these sessions (the same procedure, review or verification habit, delivery rule or report style asked for again and again) and write each as a skill. Only patterns seen in at least two sessions, or stated by the owner as a standing rule. At most 8.',
@@ -317,6 +332,7 @@ export class SkillAdvisor {
       const at = new Date(this.now()).toISOString();
       let added = 0;
       await this.deps.state.update(state => {
+        delete state.backfillDays;
         for (const item of result.proposals as unknown[]) {
           if (!record(item)) continue;
           const evidence = (Array.isArray(item.sessions) ? item.sessions : []).flatMap(label => {
@@ -337,6 +353,8 @@ export class SkillAdvisor {
       return added;
     } catch (error) {
       this.backfillStatus = { at: new Date(this.now()).toISOString(), error: error instanceof Error ? error.message : String(error) };
+      // The owner sees why it failed, and asks again.
+      if (!this.deps.state.locked) await this.deps.state.update(state => { delete state.backfillDays; });
       throw error;
     } finally { this.backfilling = false; this.deps.onChange(); }
   }

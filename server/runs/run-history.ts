@@ -30,6 +30,10 @@ export const SCHEDULED_OUTPUT = 'Scheduled by the agent. Tower resumes this conv
 export const HANDED_TO_APP_NOT_RESTARTED = 'Agent Session Tower stopped after it handed this task to the open Codex app, which may have run it. It was not started again; check the conversation first, then send an instruction to continue.';
 export const RETIRED_STAGE_NOT_STARTED = 'Agent Session Tower stopped while saving this computer\'s run records, so this queued task may already have started. It was not started again; check the conversation and send an instruction to continue.';
 export const UPDATE_RESUME_WAIT = 'Tower resumes this conversation on its new version.';
+export const INTERRUPTED = 'Agent Session Tower stopped before this task finished. It was not restarted; send the instruction again to continue.';
+
+/** A saved run whose turn outlived the worker goes on as it is; one of which surely nothing was sent waits in the queue again (see HostedTurns). */
+export type RestoredAs = 'going on' | 'unsent';
 
 /**
  * SQL run authority and its ordered owner operations.
@@ -62,8 +66,11 @@ export class RunHistory {
   readonly restoredRetained = new Set<string>();
   private retained: () => Iterable<string> = () => [];
 
-  /** `_stateDir` is no longer read (the JSON transfer that used it is gone); callers still pass it. */
-  constructor(_stateDir: string, storage?: StorageClient) {
+  /**
+   * `_stateDir` is no longer read (the JSON transfer that used it is gone); callers still pass it. `ahead` is what every
+   * save waits for: a run must never be saved with what its turn's journal does not have yet (see HostedTurns).
+   */
+  constructor(_stateDir: string, storage?: StorageClient, private readonly ahead: () => Promise<unknown> | undefined = () => undefined) {
     if (storage) this.repository = new RunsRepository(storage);
   }
 
@@ -123,10 +130,11 @@ export class RunHistory {
     return structuredClone(this.current!.created);
   }
 
-  async restore(): Promise<Run[]> {
+  /** `as` is asked once, with the runs as they were saved. */
+  async restore(as: (rows: readonly Run[]) => ReadonlyMap<string, RestoredAs> = () => new Map()): Promise<Run[]> {
     await this.readDatabase();
     const kept = new Map(Object.entries(this.current!.instructions).map(([id, value]) => [id, { ...checkedInstructions(value), required: true }]));
-    const restored = restoreRuns(this.current!.runs, kept, Date.now(), { afterRetiredStage: this.afterRetiredStage });
+    const restored = restoreRuns(this.current!.runs, kept, Date.now(), { afterRetiredStage: this.afterRetiredStage, as });
     for (const id of restored.restoredRetained) this.restoredRetained.add(id);
     for (const id of restored.carried) this.carried.add(id);
     return restored.runs;
@@ -169,6 +177,8 @@ export class RunHistory {
     const touchedRuns = [...input.runs.map(run => run.id), ...input.deleted];
     const touchedCreated = [...input.created.map(value => value.session.id), ...input.deletedCreated];
     this.writes = this.writes.then(async () => {
+      const ahead = this.ahead();
+      if (ahead) await ahead;
       if (this.unknown) throw this.unknown;
       const id = `runs-${randomUUID()}`;
       const changes: RunChange[] = [];
@@ -226,13 +236,14 @@ export class RunHistory {
  * The saved runs as a new worker takes them over. Every unfinished run and every run an automation still has to
  * report comes back; of the rest, the newest. Nothing interrupted starts again by itself: a running turn ends as an
  * error and a queued one as cancelled, except Tower's own continuations, a scheduled one still within its grace
- * period, and one accepted while Tower switched workers (`carried`).
+ * period, one accepted while Tower switched workers (`carried`), and what `as` says of turns that outlived the worker.
  */
-export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string, RunInstructions>, now = Date.now(), options: { afterRetiredStage?: boolean } = {}): { runs: Run[]; restoredRetained: string[]; carried: string[] } {
+export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string, RunInstructions>, now = Date.now(), options: { afterRetiredStage?: boolean; as?: (rows: readonly Run[]) => ReadonlyMap<string, RestoredAs> } = {}): { runs: Run[]; restoredRetained: string[]; carried: string[] } {
   const runs: Run[] = [], restoredRetained: string[] = [], carried: string[] = [];
   const valid = saved.filter(isSavedRun);
   const marked = (value: Run, key: string) => (value as unknown as Record<string, unknown>)[key] === true;
-  const finished = valid.filter(value => FINISHED.has(value.status) && !marked(value, RETAIN)).sort((a, b) => finishedTime(a) - finishedTime(b));
+  const restoredAs = options.as?.(valid);
+  const finished = valid.filter(value => FINISHED.has(value.status) && !marked(value, RETAIN) && !restoredAs?.has(value.id)).sort((a, b) => finishedTime(a) - finishedTime(b));
   const dropped = new Set(finished.slice(0, Math.max(0, finished.length - MAX_RUNS)));
   for (const row of valid) {
     if (dropped.has(row)) continue;
@@ -245,13 +256,17 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
     delete run.approvals;
     delete run.instructions;
     let needsInstructions = marked(value, NEEDS_INSTRUCTIONS);
-    const keepQueued = marked(value, KEEP_QUEUED);
+    // Tower's own words to that one turn are not worth a turn of their own.
+    const again = restoredAs?.get(run.id) === 'unsent' && !FINISHED.has(run.status) && !run.updateWrapUp;
+    const keepQueued = marked(value, KEEP_QUEUED) || again;
     if (marked(value, RETAIN)) restoredRetained.push(run.id);
     for (const key of [NEEDS_INSTRUCTIONS, KEEP_QUEUED, RETAIN]) delete (run as unknown as Record<string, unknown>)[key];
     const instructions = needsInstructions && !FINISHED.has(run.status) ? kept.get(run.id) : undefined;
     if (instructions) { run.instructions = instructions; needsInstructions = false; }
     delete run.canSteer; delete run.steerBlocked;
     delete run.backgroundWait;
+    if (restoredAs?.get(run.id) === 'going on') { runs.push(run); continue; }
+    if (again) { run.status = 'queued'; run.output = ''; delete run.startedAt; delete run.steering; delete run.towerTools; delete run.turn; }
     if (run.steering?.state === 'sending') run.steering.state = 'uncertain';
     const context = nativeContextObservation(run.contextUsage);
     if (context) run.contextUsage = context; else delete run.contextUsage;
@@ -286,7 +301,7 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
         ? 'Agent Session Tower stopped before this inserted instruction finished. It was not resent. Check the conversation before sending again.'
         : missedSchedule
           ? 'Agent Session Tower was not running when this scheduled continuation was due. It was not started; send an instruction to continue.'
-          : 'Agent Session Tower stopped before this task finished. It was not restarted; send the instruction again to continue.';
+          : INTERRUPTED;
       run.finishedAt = new Date().toISOString();
     }
     runs.push(run);

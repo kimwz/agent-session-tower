@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { APP_VERSION } from '../../shared/app-identity.js';
 
@@ -20,14 +21,24 @@ const REFUSED: ReadonlyArray<readonly [args: string[], says: string]> = [
   [['--storage-contract'], 'Unknown option: --storage-contract. Run with --help for usage.'],
 ];
 
-const run = (args: string[]) => new Promise<{ code: unknown; stdout: string; stderr: string }>(resolve => {
-  execFile(process.execPath, ['--import', 'tsx', join(root, 'server/index.ts'), ...args], { cwd: root }, (error, stdout, stderr) => { resolve({ code: error?.code ?? 0, stdout, stderr }); });
+const run = (args: string[], node: string[] = []) => new Promise<{ code: unknown; stdout: string; stderr: string }>(resolve => {
+  execFile(process.execPath, ['--import', 'tsx', ...node, join(root, 'server/index.ts'), ...args], { cwd: root }, (error, stdout, stderr) => { resolve({ code: error?.code ?? 0, stdout, stderr }); });
 });
 
 test('a process started wrong says what it needs and ends as failed', async () => {
   for (const [args, says] of REFUSED) assert.deepEqual(await run(args), { code: 1, stdout: '', stderr: `Agent Session Tower: ${says}\n` }, args.join(' '));
   assert.deepEqual(await run(['--version']), { code: 0, stdout: `${APP_VERSION}\n`, stderr: '' });
   assert.match((await run(['run', '--help'])).stdout, /^Agent Session Tower .+\n\nUsage: agent-session-tower \[run\] \[options\]\n/);
+});
+
+test('--version answers only for an installation whose every lasting process can load', async () => {
+  // As with a file or a package left out of a release: nothing that is resolved to it loads.
+  const without = (missing: string) => ['--import', `data:text/javascript,${encodeURIComponent(`import { registerHooks } from 'node:module';
+    registerHooks({ resolve(name, context, next) { const found = next(name, context); if (found.url === ${JSON.stringify(missing)} || name === ${JSON.stringify(missing)}) throw new Error('left out'); return found; } });`)}`];
+  const parts = ['server/web.ts', 'server/runs/worker.ts', 'server/terminals/host.ts', 'server/master/host.ts', 'server/turns/host.ts'].map(path => pathToFileURL(join(root, path)).href);
+  // The last is a package only the worker uses.
+  const answers = await Promise.all([...parts, 'croner'].map(async missing => [missing, await run(['--version'], without(missing))] as const));
+  for (const [missing, answer] of answers) assert.deepEqual(answer, { code: 1, stdout: '', stderr: 'Agent Session Tower: left out\n' }, missing);
 });
 
 test('a process loads only what it runs: the entry nothing but the choice, and the hosts that stay no package', async () => {

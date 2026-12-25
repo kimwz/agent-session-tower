@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { Run, Session } from '../../shared/types.js';
 import { MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
 
 export const CALLER_CAPABILITY_ENV = 'TOWER_CALLER_CAPABILITY';
@@ -48,6 +49,16 @@ export interface RunTools {
   claudeChrome?: boolean;
 }
 export const NO_RUN_TOOLS: RunTools = { required: false };
+
+/**
+ * Composes the tools of a run; `toolPort` is that of the turn host its process will run in. The worker's own resolver also
+ * has what the turns in that host need beyond this worker: where their calls go, and the credentials they were given.
+ */
+export interface RunToolResolver {
+  (run: Run, session: Session, toolPort?: number): RunTools;
+  readonly endpoint?: { readonly port?: number; through?(toolPort: number): void };
+  readonly credentials?: { ofRun(runId: string): unknown; restore(saved: unknown): void };
+}
 
 /** The script a tool server runs, if any (the browsers'; Tower's own are served by this worker); its program is the running Node itself or a packaged build. */
 function serverFiles(server: SessionMcpServer): string[] {

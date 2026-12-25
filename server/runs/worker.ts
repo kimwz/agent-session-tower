@@ -19,6 +19,7 @@ import { SlackService } from '../slack/service.js';
 import { takeWorkerRestore } from '../backup/restore-files.js';
 import { lockedPorts } from '../instance/state-lock.js';
 import { hostLock, outliveWeb, thisBuild } from '../ipc/launch.js';
+import { TurnHostClient } from '../turns/client.js';
 import { trustWorkspace } from '../providers/workspace-trust.js';
 import { SessionService } from '../sessions/service.js';
 import { ClosedSessionStore } from '../stores/closed-sessions.js';
@@ -104,7 +105,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   await sessions.quiesce();
   const runOptions: ConstructorParameters<typeof RunManager>[0] = { stateDir, getSession: id => sessions.get(id), refreshSessions: () => sessions.refresh(true),
     latestUserMessage: id => latestNativeUserMessage(runs, id, nativeId => sessions.detail(nativeId, undefined, 200)),
-    openCodexBridge: options => openCodexBridgeRun({ ...options, codexHome: sessions.codexHome }), trustWorkspace, holdUntilReady: true };
+    openCodexBridge: options => openCodexBridgeRun({ ...options, codexHome: sessions.codexHome }), trustWorkspace, holdUntilReady: true,
+    turnHost: new TurnHostClient({ stateDir, instance: randomUUID() }) };
   const runs: RunManager = new RunManager(runOptions);
   const services = new WorkerServices();
   services.add('runs', runs);
@@ -226,7 +228,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     await storage.startupGate();
     await tools?.start(autoUpdateEnabled());
     await storage.startupGate();
-    await runs.start();
+    // What the turn host still runs is taken over first; while that does not answer, pages see why this start waits.
+    await runs.start({ waiting: serveHeld });
     // runs.start() saved the restore (its flush throws otherwise): the queued runs it cancelled stay cancelled.
     if (runsRetirements.length) await settleRunsRetirements(runsRetirements.filter(path => path !== '(unlisted)')).catch(error => console.error(`Retired runs stage evidence stays unsettled: ${error instanceof Error ? error.message : String(error)}`));
     // The web process saves the remote-sharing exclusion list; this copy follows it on every refresh.
@@ -695,7 +698,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     }
     outliveWeb();
   } catch (error) {
-    if (error instanceof StorageCommandError || database.status().state === 'unavailable' || runs.busy() || services.busy('storage')) {
+    if (error instanceof StorageCommandError || database.status().state === 'unavailable' || runs.ownsWork() || services.busy('storage')) {
       // A startup failure is not permission to terminate accepted work or hand its lock to a second writer. Nothing of
       // this start is left for a retry to go on with: the worker serves its diagnosis until a newer one takes over.
       storage.fail({ reason: error instanceof Error ? error.message : String(error) });
@@ -704,7 +707,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       console.error('Startup continuation remains diagnostic; accepted work is preserved:', error);
       return;
     }
-    try { await services.pause(); carry?.fill(0); void tools?.stop(); sessions.stop(); }
+    // The turns of the turn host go on without this worker.
+    try { await services.pause(); await runs.pauseTurns(); carry?.fill(0); void tools?.stop(); sessions.stop(); }
     finally { await storage.close(); await release(); }
     throw error;
   }

@@ -11,11 +11,36 @@ export interface Step { seen: number; key: string; step: StepPart[] }
 export interface ProcessExit { code: number | null; signal: NodeJS.Signals | null; stderr: string }
 /**
  * What went through one process, numbered from 1 (`n`), as a line of JSON each: a line it wrote (`cut`: too long, only
- * its start is kept), a step, a line of a step (by its place there) that did not reach it, and its end, which comes
- * once. A step may still follow the end. A reader meets kinds a newer build added; it keeps them and goes on.
+ * its start is kept), a step, a line of a step (by its place there) that did not reach it, and that a step's lines are
+ * no longer on their way (`sent`, by its key: each has left, or is told as `failed`). `left` says that the process has
+ * ended, while something it started may still hold its output open; `exit`, once, that nothing more comes of it. A step
+ * may still follow the end. A reader meets kinds a newer build added; it keeps them and goes on.
  */
 export type JournalEntry = { n: number; at: number } & JournalItem;
-export type JournalItem = { out: string; cut?: true } | Step | { failed: { key: string; line: number } } | { exit: ProcessExit };
+export type JournalItem = { out: string; cut?: true } | Step | { failed: { key: string; line: number } } | { sent: string }
+  | { left: Omit<ProcessExit, 'stderr'> } | { exit: ProcessExit };
+
+/** Follows the lines of a process's steps on their way to it, and tells its journal what became of them. */
+export class LinesOut {
+  private readonly waiting = new Map<string, Set<number>>();
+  constructor(private readonly tell: (item: JournalItem) => void) {}
+  /** Before the first line of the step is written. */
+  begin(key: string, step: readonly object[]): void {
+    const lines = step.flatMap((part, line) => 'in' in part ? [line] : []);
+    if (lines.length) this.waiting.set(key, new Set(lines));
+  }
+  /** One line has left, or is `lost`. */
+  over(key: string, line: number, lost: boolean): void {
+    const lines = this.waiting.get(key);
+    if (!lines?.delete(line)) return;
+    if (lost) this.tell({ failed: { key, line } });
+    if (lines.size) return;
+    this.waiting.delete(key);
+    this.tell({ sent: key });
+  }
+  /** The process has ended: what had not left did not reach it. */
+  end(): void { for (const [key, lines] of [...this.waiting]) for (const line of [...lines]) this.over(key, line, true); }
+}
 
 const CHUNK = 256 * 1024;
 

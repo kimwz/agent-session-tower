@@ -21,7 +21,7 @@ export interface SkillState {
   /** Requests before this were never read one by one; the 7-day analysis covers them. */
   startedAt: string;
   calls: { day: string; count: number };
-  /** The days of an analysis the owner asked for that gave way to the next worker, which does it. */
+  /** The days of the analysis the owner asked for, until it is over: whichever worker runs meanwhile does it. */
   backfillDays?: number;
   /** Default skills Tower made once (or found already there); never made again, even after the owner removed them. */
   seeded: string[];

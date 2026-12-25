@@ -7,7 +7,7 @@ import { towerInstructionsBlock } from '../sessions/parser.js';
 import { attachmentPrompt, claudeImageBlocks, type StoredAttachment } from '../stores/attachments.js';
 import type { ProcessSpec } from '../turns/host.js';
 import type { JournalEntry, StepPart } from '../turns/journal.js';
-import { directPipe, MAX_LINE, type OpenPipe, type PipeReader, type TurnPipe } from '../turns/pipe.js';
+import { MAX_LINE, type OpenPipe, type PipeReader, type TurnPipe } from '../turns/pipe.js';
 import { automaticApprovals, claudeStartMode } from './approval-policy.js';
 import { BackgroundTaskTracker, messageText, type FinishedTask } from './background-tasks.js';
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
@@ -48,11 +48,13 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
   const executable = await host.executable(session.provider);
   if (!executable) throw new Error(`${session.provider} CLI is no longer available in PATH.`);
   if (!(await stat(session.cwd)).isDirectory()) throw new Error('The session working directory no longer exists.');
+  const place = await host.placeFor(run);
+  if (!place) return { kind: 'refused' };
   const attachments = await host.attachments.resolve(run.sessionId, run.attachments);
   await host.notes.add(run, session, creating);
   host.touch(run);
   const args = creating ? buildCreateArgs(session, run.model, run.effort) : buildResumeArgs(session, run.model, run.effort);
-  const tools = host.runTools(run, session);
+  const tools = host.runTools(run, session, place.toolPort);
   await awaitToolServers(tools);
   const mcpServers = tools.servers;
   if (tools.towerTools) run.towerTools = tools.towerTools;
@@ -98,7 +100,7 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
       run.output = '';
       return turn;
     },
-    start: () => turn.start(host, host.options.openPipe ?? directPipe(host.options.spawnProcess), { command: executable, args, env, cwd: session.cwd }, input, privateConfig) };
+    start: () => turn.start(host, place.open, { command: executable, args, env, cwd: session.cwd }, input, privateConfig) };
 }
 
 type Message = Record<string, any>;
@@ -135,13 +137,13 @@ type TurnNote = { at: number } & (
   /** A message goes into the turn, or a run into a kept process as a turn of its own; or Claude never took that run. */
   | { kind: 'inserted'; id: string; notice?: boolean; background?: boolean }
   | { kind: 'adopted'; run: Run } | { kind: 'returned' }
-  /** The owner answers a request; the answers one step sent have left; the owner stops or reads one background task. */
-  | { kind: 'answered'; id: string; response: RunApprovalResponse } | { kind: 'written'; step: string } | { kind: 'asked'; request: TaskRequest }
+  /** The owner answers a request; the owner stops or reads one background task. */
+  | { kind: 'answered'; id: string; response: RunApprovalResponse } | { kind: 'asked'; request: TaskRequest }
   /** An inserted message is settled in the runs, so the turn may be over. */
   | { kind: 'settled' }
   | { kind: 'stopped' }
-  /** What the pipe says of the process beside its lines (see PipeReader). */
-  | { kind: 'gone'; code: number | null; signal: NodeJS.Signals | null } | { kind: 'broke'; text: string });
+  /** What the pipe says of the process beside its entries (see PipeReader). */
+  | { kind: 'broke'; text: string });
 type Unsaid = TurnNote extends infer Note ? Note extends TurnNote ? Omit<Note, 'at'> : never : never;
 /** What a note does not carry: the run itself, of which it has a copy, and the message, which its step has as a line. */
 interface Given { run?: Run; message?: Message }
@@ -169,6 +171,8 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
   private state: TurnState;
   /** The run it served before the last one, which has the process again if Claude never takes that one's message. */
   private previous?: Run;
+  /** The runs it has served, the last one last. */
+  readonly runIds: string[];
   /** The status of its last run, as the journal has it. */
   private status: Run['status'] = 'running';
   private readonly unsaved = new Set<Save>();
@@ -196,23 +200,29 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
   private parts?: StepPart[];
   /** The last entry that was no step, as each step says what it knew (see asHandled). */
   private seen = 0;
-  /** Who hears that a line did not reach Claude, by its place in the journal; and of those that could not be sent at all. */
-  private readonly ifLost = new Map<string, () => void>();
+  /** Who hears that a line did not reach Claude, by its step and its place there; and of those that could not be sent at all. */
+  private readonly ifLost = new Map<string, Map<number, () => void>>();
   private readonly unsent: (() => void)[] = [];
+
+  // What only a turn being rebuilt has: the ends it told the runs, and whether Claude takes each message that went in.
+  private readonly answers: { id: string; error?: TurnError }[] = [];
+  readonly deliveries = new Map<string, Promise<unknown>>();
 
   // What only a turn that lives has: the way out, and what is under way there.
   private live?: { host: TurnHost; pipe: TurnPipe; config?: PrivateConfig };
-  /** What it was told while it handled an entry: the entries after that one. */
+  /** What it was told while it handled an entry, or was paused: the entries after that one. */
   private readonly told: (() => void)[] = [];
+  private paused?: 'for now' | 'for good';
   private readonly timers = new Map<string, { due: number; handle: ReturnType<typeof setTimeout> }>();
   private readonly saving = new Set<Save>();
-  private reported = false;
+  private report?: Promise<void>;
   private finish!: () => void;
   private readonly done = new Promise<void>(resolve => { this.finish = resolve; });
 
   constructor(private started: Started, options: TurnOptions) {
     const { run, master } = started, now = () => this.at, newId = () => this.id;
     this.state = startedTurn(run);
+    this.runIds = [run.id];
     this.ms = { grace: options.claudeFinishRecheckMs ?? CLAUDE_FINISH_RECHECK_MS, followUp: options.backgroundFollowUpMs ?? BACKGROUND_FOLLOW_UP_MS, waitMax: options.backgroundWaitMaxMs ?? BACKGROUND_WAIT_MAX_MS };
     this.output = new ClaudeOutput({ append: (to, text) => this.append(to, text), notifyOutput: to => this.live?.host.notifyOutput(to), now, newId }, () => servedRun(this.state), master);
     this.output.serve(run);
@@ -268,22 +278,49 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
     void this.tell({ kind: 'returned' });
     return true;
   }
+  outlives(): boolean { return this.live?.pipe.held === true; }
+  get prompted(): boolean { return this.claude.prompted; }
+  async pause(): Promise<void> {
+    this.paused ??= 'for now';
+    this.quiet();
+    await this.report;
+  }
+  resume(): void {
+    if (this.paused !== 'for now') return;
+    this.paused = undefined;
+    // Each goes on with the next one.
+    this.told.shift()?.();
+    this.arm();
+  }
+  private quiet(): void {
+    for (const { handle } of this.timers.values()) clearTimeout(handle);
+    this.timers.clear();
+  }
 
   // The process as its pipe tells of it.
   take(entry: JournalEntry): void {
     // A step is read only to rebuild the turn that took it: what it sent comes again of what is noted in it.
     if ('step' in entry) {
       this.step(entry.key, () => {
-        // best-effort: whoever asked for it heard of it, or is answered by the runs.
-        for (const part of entry.step) if ('note' in part) void this.happens(part.note as TurnNote)?.catch(() => {});
+        for (const part of entry.step) if ('note' in part) {
+          const note = part.note as TurnNote, delivery = this.happens(note);
+          if (delivery && (note.kind === 'inserted' || note.kind === 'adopted')) this.deliveries.set(note.kind === 'inserted' ? note.id : note.run.id, delivery);
+          // best-effort: whoever asked for it heard of it, or asks again (see `deliveries`).
+          void delivery?.catch(() => {});
+        }
       });
       return;
     }
     if (this.status !== this.state.last.status) this.step(randomUUID(), () => this.lookAtRun());
     this.step(`line-${entry.n}`, () => { this.seen = entry.n; this.at = entry.at; this.hear(entry); });
   }
-  left(code: number | null, signal: NodeJS.Signals | null): void { void this.tell({ kind: 'gone', code, signal }); }
   broke(text: string): void { void this.tell({ kind: 'broke', text }); }
+  unstarted(): void {
+    this.replaced();
+    void this.live!.config?.remove().catch(error => console.error('A temporary Claude configuration could not be removed:', error));
+    this.live!.host.exited({ kind: 'unstarted', run: this.started.run });
+  }
+  replaced(): void { this.paused = 'for good'; this.quiet(); this.finish(); }
 
   /** Asks for the process. Claude gets `input` once it has initialized and the start of the run is saved. */
   start(host: TurnHost, open: OpenPipe, spec: ProcessSpec, input: Message, config?: PrivateConfig): void {
@@ -296,8 +333,8 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
 
   /** From here a rebuilt turn lives again, with its process's pipe and the runs its copies stand for; one that is gone needs none. */
   goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined): void {
-    // The journal has the request only as the line that left with it: until then the run is still to be started, elsewhere.
-    if (this.claude.unsent) throw new Error('This turn never got its request, so nothing goes on.');
+    // Until its request left, the run is still to be started, elsewhere: the journal has the request only as that line.
+    if (!this.claude.prompted) throw new Error('This turn never got its request, so nothing goes on.');
     const real = (copy: Run): Run => {
       const run = runs(copy.id);
       // The journal has the turn from its start: the whole of its text takes the place of what was last saved of it.
@@ -309,15 +346,18 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
     this.previous &&= real(this.previous);
     this.output.serve(servedRun(this.state));
     this.live = { host, pipe: open(this) };
-    this.arm();
-    // Their step is in the journal, so they left; only the note of it is missing.
-    for (const step of this.claude.answers()) void this.tell({ kind: 'written', step });
+    // A step is in the journal before what it did to the runs is saved, so only they can have missed how a run ended.
+    for (const { id, error } of this.answers.splice(0)) { const run = runs(id); if (run) host.answered(run, error?.text, error?.limit); }
+    const { last } = this.state;
+    if (FINISHED.has(this.status) && !FINISHED.has(last.status)) { last.status = this.status; last.finishedAt = this.time(); host.changed(last); }
+    // Ended by who did not know that it goes on, as an earlier release does: nobody waits for more of it.
+    if (FINISHED.has(last.status) && !FINISHED.has(this.status)) void this.tell({ kind: 'stopped' }); else this.arm();
   }
 
   /** Something no line says: noted, and handled as every entry is. */
   private tell(note: Unsaid, given?: Given): Promise<any> {
     // An effect may bring the next event at once (a page that is told stops the run): an entry of its own, after this one.
-    if (this.parts) return new Promise(resolve => { this.told.push(() => resolve(this.tell(note, given))); });
+    if (this.parts || this.paused) return new Promise(resolve => { this.told.push(() => resolve(this.tell(note, given))); });
     return this.step(randomUUID(), () => { this.lookAtRun(); return this.happens({ at: Date.now(), ...note } as TurnNote, given); }) as Promise<any>;
   }
   /** Others change the run too, and the turn is judged by that. */
@@ -331,8 +371,7 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
       for (let lost; (lost = this.unsent.shift());) lost();
       this.parts = undefined;
       if (this.live) {
-        const sent = parts.length ? this.live.pipe.step({ seen: this.seen, key: id, step: parts }) : undefined, answers = () => this.claude.answers().includes(id);
-        if (sent && answers()) void sent.then(() => { if (answers()) void this.tell({ kind: 'written', step: id }); });
+        if (parts.length) this.live.pipe.step({ seen: this.seen, key: id, step: parts });
         this.arm();
       }
       this.told.shift()?.();
@@ -351,7 +390,7 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
     }
     for (const what of this.unsaved) if (!this.saving.has(what)) { this.saving.add(what); this.save(what); }
     // A newly bound UUID must be durable before this turn reports success.
-    if (this.state.ended && !this.unsaved.has('identity') && !this.reported) { this.reported = true; void this.report(); }
+    if (this.state.ended && !this.unsaved.has('identity')) this.report ??= this.tellEnd();
   }
 
   /** Claude initializes while the start is saved, so the prompt rarely waits for it. */
@@ -362,7 +401,7 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
     host.runSaved(run).then(saved => { if (saved || what === 'identity') void this.tell({ kind: 'saved', what }); }, error => { void this.tell({ kind: 'saved', what, error: errorMessage(error) }); });
   }
 
-  private async report(): Promise<void> {
+  private async tellEnd(): Promise<void> {
     const { host, config } = this.live!;
     await config?.remove();
     const { phase, last, limitPassed } = this.state, error = turnError(this.state), tasks = this.background;
@@ -396,18 +435,18 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
         const next = run ?? note.run;
         this.previous = this.state.last;
         this.status = next.status;
+        this.runIds.push(next.id);
         this.dispatch({ type: 'adopted', run: next });
         this.limits.begin(); this.output.serve(next);
         return this.claude.steer(message ?? userMessage(this.started.session, [], next.id));
       }
-      case 'returned': this.status = this.previous!.status; this.dispatch({ type: 'returned', previous: this.previous! }); break;
+      case 'returned': this.status = this.previous!.status; this.runIds.pop(); this.dispatch({ type: 'returned', previous: this.previous! }); break;
       case 'answered': return this.claude.respond(note.id, note.response);
-      case 'written': this.claude.written(note.step); break;
       case 'asked': return this.tasks.send(note.request);
       case 'settled': this.dispatch({ type: 'settled' }); break;
       case 'stopped': this.stopProcess(); break;
-      case 'gone': this.ended = note; break;
       case 'broke': this.loseInput(); this.broken(note.text, false); break;
+      default: throw new Error(`This build does not know what "${(note as { kind: string }).kind}" does to a turn.`);
     }
     return undefined;
   }
@@ -419,12 +458,17 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
       try { this.read(entry.out); } catch { this.broken('The provider emitted an invalid output event. The task was stopped.'); }
     } else if ('failed' in entry) {
       this.loseInput();
-      this.ifLost.get(`${entry.failed.key} ${entry.failed.line}`)?.();
+      this.ifLost.get(entry.failed.key)?.get(entry.failed.line)?.();
+    } else if ('sent' in entry) {
+      this.ifLost.delete(entry.sent);
+      this.claude.written(entry.sent);
+    } else if ('left' in entry) {
+      this.ended = entry.left;
     } else if ('exit' in entry) {
       this.dispatch({ type: 'ended' });
       this.exit = { ...entry.exit, pendingApproval: Boolean(servedRun(this.state)?.approvals?.length), pendingSteer: this.claude.hasPendingSteers() };
       delete this.state.last.backgroundWait;
-      this.claude.close();
+      this.claude.ended();
     }
   }
 
@@ -467,7 +511,8 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
         const { run, error, left } = effect;
         if (left) run.backgroundWait = { since: this.time(), ...left }; else delete run.backgroundWait;
         // A copy only follows what the runner made of it then.
-        if (this.live) this.live.host.answered(run, error?.text, error?.limit); else if (!FINISHED.has(run.status)) run.status = error ? 'error' : 'completed';
+        if (this.live) this.live.host.answered(run, error?.text, error?.limit);
+        else if (!FINISHED.has(run.status)) { run.status = error ? 'error' : 'completed'; this.answers.push({ id: run.id, error }); }
         this.status = run.status;
         break;
       }
@@ -480,13 +525,14 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
   }
   private stopProcess(): void { this.claude.close(); this.stopSent = true; this.parts!.push({ stop: true }); }
 
-  private writable(): boolean { return this.input === 'open' && !this.gone && !this.state.ended; }
+  private writable(): boolean { return this.input === 'open' && !this.ended && !this.state.ended; }
   private loseInput(): void { if (this.input === 'open') this.input = 'lost'; }
   private write(message: Message, lost: () => void): void {
     const served = servedRun(this.state);
     // Told once what is being handled is done, as of a line that is lost on its way.
     if (!this.writable() || (served && served.status !== 'running')) { this.unsent.push(lost); return; }
-    this.ifLost.set(`${this.id} ${this.parts!.length}`, lost);
+    const lines = this.ifLost.get(this.id) ?? new Map<number, () => void>();
+    this.ifLost.set(this.id, lines.set(this.parts!.length, lost));
     this.parts!.push({ in: JSON.stringify(message) });
   }
   /** A request in a kept process that no run is there to ask the owner about. Nothing can be written to one that broke. */

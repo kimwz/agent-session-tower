@@ -71,8 +71,8 @@ export async function serveToolBridge(bridge: ToolBridge, input: Readable = proc
 }
 
 /**
- * How long a call waits for a worker that is being replaced by the next one: more than that takes, and less than any
- * provider's own limit for a call.
+ * How long after a call was first made it may still be made to the next worker: more than replacing one takes, and less
+ * than any provider's own limit for a call.
  */
 const REPLACED_WITHIN_MS = 50_000;
 const PACE = { wait: () => new Promise<void>(resolve => { setTimeout(resolve, 200); }), now: () => Date.now() };
@@ -95,7 +95,6 @@ export async function callWorkerTools(stateDir: string, capability: string | und
   if (!capability || !/^[a-f\d]{64}$/.test(capability)) throw new Error('This tool server was started without a Tower capability. Tower tools are available only in turns Tower starts.');
   const paths = await runnerPaths(stateDir);
   const payload = JSON.stringify(body);
-  const failed = () => new Error('Tower connection failed. The operation was not retried; check before trying again.');
   /** The worker's answer; undefined when it is leaving, `absent` when there was none to ask. */
   const send = () => new Promise<{ result?: unknown; error?: { message: string } } | undefined>((resolve, reject) => {
     // A connection of its own each time: one to a worker that has left is never reused for the next call.
@@ -107,17 +106,23 @@ export async function callWorkerTools(stateDir: string, capability: string | und
       res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('Invalid Tower tool response.')); } });
     });
     req.setTimeout(60_000, () => req.destroy(new Error('Tool delivery is uncertain. No automatic retry was made; check the same requestKey before sending again.')));
-    req.on('error', error => reject(Object.assign(failed(), { absent: ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '') })));
+    req.on('error', error => reject(Object.assign(new Error('Tower connection failed. The operation was not retried; check before trying again.'), { absent: ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '') })));
     req.end(payload);
   });
-  for (const started = pace.now(); ; await pace.wait()) {
+  const notBack = () => new Error('Tower is being replaced and did not come back in time. Nothing was carried out; try again.');
+  const started = pace.now();
+  for (let again = false; ; again = true) {
+    if (again) {
+      await pace.wait();
+      if (pace.now() - started >= REPLACED_WITHIN_MS) throw notBack();
+    }
     const reply = await send().catch(async (error: Error & { absent?: boolean }) => {
-      if (error.absent && await workerExpected(paths.runtime, pace.now())) return undefined;
-      throw error;
+      if (!error.absent) throw error;
+      if (!await workerExpected(paths.runtime, pace.now())) throw again ? notBack() : error;
+      return undefined;
     });
     if (reply?.error) throw new Error(reply.error.message);
     if (reply) return reply.result;
-    if (pace.now() - started >= REPLACED_WITHIN_MS) throw failed();
   }
 }
 

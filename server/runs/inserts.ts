@@ -131,8 +131,7 @@ export class Inserts {
       if (!turn.confirms) {
         // The provider takes it later, so the answer is that it was handed over and the run records how it ends.
         this.table.admitting.delete(run.id);
-        // best-effort: what could not be saved of its end is saved with the next change.
-        void delivery.then(() => this.settle(run, target.id), error => this.settle(run, target.id, error)).catch(() => {});
+        this.settles(run, target.id, delivery);
         return;
       }
       // Codex takes one insert at a time: other queued instructions show they wait for this one. Its outcome is
@@ -180,12 +179,26 @@ export class Inserts {
     this.live.handOver(target.id, run.id);
     this.table.admitting.delete(run.id);
     this.table.changed(run);
+    this.adopted(run, target.id, turn, delivery);
+  }
+  private adopted(run: Run, previousId: string, turn: LiveTurn, delivery: Promise<unknown>): void {
     void delivery.catch(error => {
       // Claude never took it: the process goes back to being kept for its background work, under the run it served.
-      if (this.live.get(run.id) === turn && turn.disown?.(run)) this.live.giveBack(target.id, run.id);
+      if (this.live.get(run.id) === turn && turn.disown?.(run)) this.live.giveBack(previousId, run.id);
       if (FINISHED.has(run.status)) return;
       if (error instanceof SteeringError && error.disposition === 'rejected') { run.output = ''; this.requeue(run); } else this.unconfirmed(run, error);
     }).catch(error => console.error('Recording an undelivered request failed:', error));
+  }
+
+  /** What an earlier worker sent into a turn that goes on here: whether Claude takes it (`delivery`) decides the same as there. */
+  resume(run: Run, turn: LiveTurn, delivery: Promise<unknown>, previousId = ''): void {
+    if (run.steering?.state === 'sending') this.settles(run, run.steering.targetRunId, delivery);
+    else if (!run.steering) this.adopted(run, previousId, turn, delivery);
+  }
+
+  private settles(run: Run, targetRunId: string, delivery: Promise<unknown>): void {
+    // best-effort: what could not be saved of its end is saved with the next change.
+    void delivery.then(() => this.settle(run, targetRunId), error => this.settle(run, targetRunId, error)).catch(() => {});
   }
 
   /** Records how an instruction for a running turn ended, then lets that turn close if it has nothing left. */

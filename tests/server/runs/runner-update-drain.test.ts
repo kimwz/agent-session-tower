@@ -106,6 +106,10 @@ test('a wakeup the turn scheduled survives when it finished its own work before 
   const wakeup = f.manager.list().find(item => item.scheduled && item.scheduled.resume === undefined);
   assert.equal(wakeup?.prompt, 'Read the review and continue.');
   assert.equal(wakeup?.scheduled?.afterRunId, f.first.id);
+  // However long the next worker takes to come: one that is only late by accident waits an hour at most.
+  await f.manager.flushState();
+  const saved = (await fixtureDocuments(f.manager)).runs, restored = restoreRuns(saved, new Map(), Date.parse(wakeup!.scheduled!.at) + 5 * 60 * 60_000);
+  assert.equal(restored.runs.find(run => run.id === wakeup!.id)?.status, 'queued');
 });
 
 test('at the deadline a running turn stops with the reason, and its continuation waits', async t => {

@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import type { ClaudeControl } from '../../../server/runs/claude-control.js';
 import { foldClaudeTurn, type ClaudeTurn } from '../../../server/runs/claude-turn.js';
-import { addOutput } from '../../../server/runs/run-records.js';
+import { addOutput, FINISHED } from '../../../server/runs/run-records.js';
 import type { TurnHost } from '../../../server/runs/turn-host.js';
 import { asHandled, type JournalEntry, type Step } from '../../../server/turns/journal.js';
 import type { Run } from '../../../shared/types.js';
@@ -53,7 +52,8 @@ async function sameFromTheHost(order: readonly Entry[], random: Random): Promise
     if ('step' in entry) late.push({ entry, was, lines: random(4) });
     else { host.push({ entry, was }); for (const step of late) step.lines--; }
     // What became of a step's line comes after it.
-    while ('failed' in entry && late.some(step => 'key' in step.entry && step.entry.key === entry.failed.key)) host.splice(-1, 0, late.shift()!);
+    const of = 'failed' in entry ? entry.failed.key : 'sent' in entry ? entry.sent : undefined;
+    while (of !== undefined && late.some(step => 'key' in step.entry && step.entry.key === of)) host.splice(-1, 0, late.shift()!);
     arrive();
   }
   host.push(...late);
@@ -63,15 +63,19 @@ async function sameFromTheHost(order: readonly Entry[], random: Random): Promise
     entry.n = numbers.get(entry.n)!;
     if ('step' in entry) { entry.key = key(entry.key); entry.seen = numbers.get(entry.seen) ?? 0; }
     if ('failed' in entry) entry.failed.key = key(entry.failed.key);
+    if ('sent' in entry) entry.sent = key(entry.sent);
   }
   const back = await inOrder(host.map(({ entry }) => entry));
   assert.deepEqual(back.map(entry => host[entry.n - 1].was), order.map((_, index) => index));
 }
 
-/** What a worker finds of the runs: each one's row as it was saved some time before; of the earlier ones it may have none. */
-function savedRuns(turn: ClaudeTurn, all: boolean): Map<string, Run> {
+/**
+ * What a worker finds of the runs: each one's row as it was saved some time before; of the earlier ones it may have none.
+ * That the last one ended may not have been saved any more (`late`).
+ */
+function savedRuns(turn: ClaudeTurn, all: boolean, late: boolean): Map<string, Run> {
   const { last } = (turn as unknown as { state: { last: Run } }).state;
-  return new Map(runsOf(turn).filter(run => all || run === last).map(run => [run.id, { ...structuredClone(run), prompt: 'Do the work', output: 'What was saved', approvals: [{ id: 'old', toolName: 'Bash', input: {} }], contextUsage: undefined } as Run]));
+  return new Map(runsOf(turn).filter(run => all || run === last).map(run => [run.id, { ...structuredClone(run), ...(late && run === last ? { status: 'running' } : {}), prompt: 'Do the work', output: 'What was saved', approvals: [{ id: 'old', toolName: 'Bash', input: {} }], contextUsage: undefined } as Run]));
 }
 
 /** When this step was its worker's last, the turn goes on in another: the rest has the same outcome, and nothing happens twice. */
@@ -79,23 +83,28 @@ async function goesOnAfter(t: TestContext, count: number, recording: Recording, 
   const all = leaves(steps(order));
   const cut = order.indexOf(steps(order)[count - 1]), done = order.slice(0, cut + 1), journal = copies(order).values();
   const turn = await foldClaudeTurn((async function* () { yield* journal; })(), count, {});
-  // An answer that a full pipe holds up is out of its worker's hands, so a turn that goes on elsewhere closes its input sooner.
-  const next = order.slice(cut + 1), soon = next.slice(0, next.findIndex(entry => !('step' in entry) || entry.at > order[cut].at) >>> 0);
-  const held = (turn as unknown as { claude: ClaudeControl }).claude.answers().some(step => !soon.some(entry => note(entry)?.step === step));
+  const next = order.slice(cut + 1);
   // Its end is told with what came after it was told here; and of two timers of the same time either may be first.
-  if (onlySure && (held || order[cut].n > recording.over)) return;
+  if (onlySure && order[cut].n > recording.over) return;
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: order[cut].at });
   try {
     const sent: Step[] = [], told: Told[] = [];
     const host = watched(turn, { append: addOutput, changed: () => {}, notifyOutput: () => {}, registry: { confirm: () => {} }, runSaved: () => new Promise(() => {}),
-      answered: (run: Run, error?: string) => { run.status = error ? 'error' : 'completed'; }, exited: () => {} } as unknown as TurnHost, told);
-    const rows = savedRuns(turn, count % 2 === 0);
-    const goOn = (): void => turn.goOn(host, () => ({ start: async () => assert.fail('It runs already.'), step: step => { sent.push(step); return new Promise(() => {}); } }), id => rows.get(id));
-    const before = leaves(steps(done)), begun = before.some(line => /^(\(|{"type":"user","session_id")/.test(line)) || done.some(entry => 'exit' in entry);
+      answered: (run: Run, error?: string) => { if (!FINISHED.has(run.status)) run.status = error ? 'error' : 'completed'; }, exited: () => {} } as unknown as TurnHost, told);
+    const statuses = new Map(runsOf(turn).map(({ id, status }) => [id, status])), rows = savedRuns(turn, count % 2 === 0, count % 3 === 0);
+    const goOn = (): void => turn.goOn(host, () => ({ start: async () => assert.fail('It runs already.'), step: step => { sent.push(step); } }), id => rows.get(id));
+    // Its request is the one message without an ID of its own.
+    const before = leaves(steps(done)), begun = steps(done).some(({ key, step }) => step.some((part, line) => 'in' in part && part.in.startsWith('{"type":"user","session_id"')
+      && !done.some(entry => 'failed' in entry && entry.failed.key === key && entry.failed.line === line)));
     if (!begun) { assert.throws(goOn, /never got its request/, where(order[cut])); return; }
     goOn();
-    for (const run of runsOf(turn)) assert.equal(rows.get(run.id) ?? run, run, `what it still does to ${run.id} is done to the saved run`);
-    assert.deepEqual((turn as unknown as { claude: ClaudeControl }).claude.answers(), [], 'an answer that left is not waited for');
+    for (const run of runsOf(turn)) {
+      assert.equal(rows.get(run.id) ?? run, run, `what it still does to ${run.id} is done to the saved run`);
+      assert.equal(run.status, statuses.get(run.id), 'an end that was not saved any more is made up for');
+    }
+    // An end the runs were told is told again, in case it was not saved; they know which one was.
+    const handled = new Set(done.map(entry => 'step' in entry ? entry.key : `line-${entry.n}`)), end = ({ run, how }: Told): unknown => [(run as Run).id, how];
+    assert.deepEqual(told.splice(0).map(end), recording.told.filter(({ by, run }) => by !== undefined && handled.has(by) && rows.has((run as Run).id)).map(end));
     // Its own timers run now. The ID of a step is another one then, and so is that of a message which that step sends.
     const ids = new Map<string, string>(), renamed = (text: string, to: Map<string, string>): string => { for (const [from, id] of to) text = text.replaceAll(from, id); return text; };
     const timed = () => sent.filter(step => note(step)?.kind === 'due');
@@ -107,7 +116,7 @@ async function goesOnAfter(t: TestContext, count: number, recording: Recording, 
       if (entry.at > Date.now() || note(entry)?.kind === 'due') { if (await passUntil(t, turn, entry.at) && onlySure) return; }
       if ('step' in entry && note(entry)?.kind === 'due') {
         const mine = timed()[due++];
-        if (!held) assert.deepEqual(mine && note(mine), note(entry), where(order[cut]));
+        assert.deepEqual(mine && note(mine), note(entry), where(order[cut]));
         if (mine) ids.set(entry.key, mine.key);
       } else turn.take(entry);
     }
@@ -116,7 +125,6 @@ async function goesOnAfter(t: TestContext, count: number, recording: Recording, 
     // The journal has no message anyone sent into the turn but as the line that left.
     const words = (line: string, index: number): string => all[index]?.startsWith('{"type":"user"') && line.includes('"content":[]') ? all[index] : line;
     assert.deepEqual([...before, ...leaves(sent).map(line => renamed(line, back))].map(words), all, where(order[cut]));
-    const handled = new Set(done.map(entry => 'step' in entry ? entry.key : `line-${entry.n}`));
     assert.deepEqual(JSON.parse(renamed(JSON.stringify(told), back)), recording.told.filter(({ by }) => by === undefined || !handled.has(by)), where(order[cut]));
   } finally { t.mock.timers.reset(); }
 }

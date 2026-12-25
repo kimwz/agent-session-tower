@@ -24,6 +24,8 @@ import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { handingOver, TowerError, kindOf, type ErrorKind } from '../../shared/errors.js';
 
 const fail = (message: string, kind: ErrorKind = 'invalid') => new TowerError(kind, message);
+/** What `secrets_cli` is told first to start a program. */
+const RUNS = ['run', 'pipe'];
 const ref = z.string().min(1).max(4096);
 const runInput = z.object({ operationId: z.string().min(1).max(100), command: z.string().min(1).max(4096), args: z.array(z.string().max(32768)).max(256).optional(), cwd: z.string().max(4096).optional(), timeoutMs: z.number().int().positive().max(600000).optional(), env: z.record(z.string(), ref).optional(), envBundle: ref.optional(), stdin: ref.optional(), files: z.record(z.string(), ref).optional() }).strict();
 const schemas = {
@@ -175,13 +177,12 @@ export class SecretRuntime {
   }
   pause(): void { this.paused = true; }
   resume(): void { this.paused = false; }
-  /** A handover has waited long for commands to end: those under way go on, a new one is refused. Everything else is answered. */
+  /**
+   * A handover has waited long for commands to end: those under way go on, and any other is refused, also one that asks
+   * again for the result of one that is done, which it gets from the next worker. Everything else is answered.
+   */
   holdCommands(): void { this.commandsHeld = true; }
   releaseCommands(): void { this.commandsHeld = false; }
-  private command(context: SecretContext, input: Parameters<SecretBroker['run']>[1]): ReturnType<SecretBroker['run']> {
-    if (this.commandsHeld) throw handingOver();
-    return this.broker.run(context, input);
-  }
   async sweep(): Promise<void> {
     if (this.paused || this.blocked || this.housekeeping || this.options.service.status().locked) return;
     this.housekeeping++;
@@ -270,6 +271,8 @@ export class SecretRuntime {
     }
   }
   private async unlockedTool(capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>): Promise<unknown> {
+    // Before the vault gives this run its task.
+    if (this.commandsHeld && (name === 'secrets_run' || name === 'secrets_cli' && RUNS.includes(schemas.secrets_cli.parse(args).argv[0]))) throw handingOver();
     const context = await this.context(capability);
     if (name === 'secrets_list') {
       const secrets = await this.broker.list(context); const followed = await this.following();
@@ -277,19 +280,19 @@ export class SecretRuntime {
       const notShared = followed ? await this.broker.notShared(context, followed, secrets) : [];
       return { secrets: [...secrets, ...notShared], unavailableSources: this.broker.unavailableSources(context), ...(notShared.length ? { notice: SECRET_NOT_SHARED_LIST } : {}), usage: descriptions.secrets_cli };
     }
-    if (name === 'secrets_run') return this.command(context, runInput.parse(args));
+    if (name === 'secrets_run') return this.broker.run(context, runInput.parse(args));
     if (name === 'secrets_compare') { const parsed = schemas.secrets_compare.parse(args); return this.broker.compare(context, parsed.left, parsed.right); }
     if (name === 'secrets_fingerprint') { const parsed = schemas.secrets_fingerprint.parse(args); return this.broker.fingerprint(context, parsed.reference, parsed.domain); }
     const parsed = schemas.secrets_cli.parse(args);
     const argv = [...parsed.argv];
-    if (parsed.operationId && ['run','pipe'].includes(argv[0])) {
+    if (parsed.operationId && RUNS.includes(argv[0])) {
       const existing = argv.indexOf('--operation-id');
       if (existing >= 0 && argv[existing + 1] !== parsed.operationId) throw fail('operationId가 일치하지 않습니다.');
       if (existing < 0) argv.splice(1, 0, '--operation-id', parsed.operationId);
     }
     const cli = parseSecretCli(argv);
     if (cli.kind === 'list') return this.tool(capability, 'secrets_list', {});
-    if (cli.kind === 'run') return this.command(context, { ...cli.input, ...(parsed.operationId ? { operationId: parsed.operationId } : {}) });
+    if (cli.kind === 'run') return this.broker.run(context, { ...cli.input, ...(parsed.operationId ? { operationId: parsed.operationId } : {}) });
     if (cli.kind === 'compare') return this.broker.compare(context, cli.left, cli.right);
     return this.broker.fingerprint(context, cli.reference, cli.domain);
   }

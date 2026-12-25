@@ -1,27 +1,31 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { errorMessage } from '../runs/run-records.js';
 import type { ProcessSpec } from './host.js';
-import type { JournalEntry, JournalItem, Step } from './journal.js';
+import { LinesOut, type JournalEntry, type JournalItem, type Step } from './journal.js';
 
 /** What a turn is told of its process, in the order it happened. After the end nothing more comes. */
 export interface PipeReader {
-  /** A line it wrote, a line that did not reach it, or its end. */
+  /** An entry of its journal that is no step: what the process wrote, what became of the lines sent to it, and its end. */
   take(entry: JournalEntry): void;
-  /** It has ended, and something it started still holds its output open. */
-  left(code: number | null, signal: NodeJS.Signals | null): void;
   /** It could not be started or told to end, or its input broke by itself. */
   broke(message: string): void;
+  /** There is no process, and nothing reached one: the run may start again. */
+  unstarted(): void;
+  /** Another worker goes on with the turn: nothing more is done about it here. */
+  replaced(): void;
 }
 
 /** The only way a turn uses its process, whoever holds that. */
 export interface TurnPipe {
-  /** Asks for the process; steps follow once it is there. Answers its PID, or nothing when it did not start: `broke` and an end say so. */
+  /** Asks for the process; steps may follow at once. Answers its PID, or nothing when there is none: the reader is told why. */
   start(spec: ProcessSpec): Promise<number | undefined>;
   /**
    * Carries out one step as a whole, after those before it: writes its lines, ends the input, or stops the process, which
-   * has three seconds to end by itself. Settles once its lines have left or are lost (`failed`); it never rejects.
+   * has three seconds to end by itself. What becomes of the lines is told as entries (`failed`, `sent`).
    */
-  step(step: Step): Promise<void>;
+  step(step: Step): void;
+  /** The process goes on without this worker, and another one can go on with it. */
+  readonly held?: true;
 }
 export type OpenPipe = (reader: PipeReader) => TurnPipe;
 export type SpawnProcess = (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
@@ -36,7 +40,8 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   const tell = (item: JournalItem): void => { if (!over) reader.take({ n: ++entries, at: Date.now(), ...item }); };
   const broke = (error: Error): void => { if (!over) reader.broke(errorMessage(error)); };
-  const end = (code: number | null, signal: NodeJS.Signals | null, stderr: string): void => { tell({ exit: { code, signal, stderr } }); over = true; clearTimeout(killTimer); };
+  const lines = new LinesOut(tell);
+  const end = (code: number | null, signal: NodeJS.Signals | null, stderr: string): void => { lines.end(); tell({ exit: { code, signal, stderr } }); over = true; clearTimeout(killTimer); };
 
   const listen = (child: ChildProcessWithoutNullStreams): void => {
     let rest = '', cut = false, stderr = '';
@@ -56,7 +61,7 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
     // An input the process closed is told by the line that did not reach it.
     child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') broke(error); });
     child.on('error', broke);
-    child.on('exit', (code, signal) => { if (!over) reader.left(code, signal); });
+    child.on('exit', (code, signal) => tell({ left: { code, signal } }));
     child.on('close', (code, signal) => { if (rest && !cut) tell({ out: rest }); end(code, signal, stderr); });
   };
   const signal = (name: NodeJS.Signals): void => {
@@ -81,15 +86,15 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
       listen(child);
       return child.pid;
     },
-    async step({ key, step }) {
+    step({ key, step }) {
       if (!child || over) return;
-      const { stdin } = child, written: Promise<void>[] = [];
+      const { stdin } = child;
+      lines.begin(key, step);
       for (const [line, part] of step.entries()) {
-        if ('in' in part) written.push(new Promise(resolve => { stdin.write(`${part.in}\n`, error => { if (error) tell({ failed: { key, line } }); resolve(); }); }));
+        if ('in' in part) stdin.write(`${part.in}\n`, error => lines.over(key, line, Boolean(error)));
         else if ('end' in part) { if (!stdin.writableEnded) stdin.end(); }
         else if ('stop' in part) { signal('SIGTERM'); killTimer ??= setTimeout(() => signal('SIGKILL'), 3000).unref(); }
       }
-      await Promise.all(written);
     },
   };
 };

@@ -27,19 +27,27 @@ export class Outcomes {
    * it is settled now, and its conversation is free for its next run, which goes into that process.
    */
   answered(run: Run, error?: string, limit?: LimitStop): void {
-    if (FINISHED.has(run.status)) return;
+    if (run.status === 'cancelled') return;
     this.over(run);
-    if (error) this.table.fail(run, this.withLimit(run, limit, error)); else this.table.finish(run, 'completed');
+    // Told again by a turn that outlived the worker it was told to (see ClaudeTurn.goOn).
+    if (FINISHED.has(run.status)) return;
+    this.table.atOnce(() => { if (error) this.table.fail(run, this.withLimit(run, limit, error)); else this.table.finish(run, 'completed'); });
     if (!this.table.stopping) this.table.wake();
   }
 
   /** The turn leaves the live turns, frees its conversation, and its run gets its outcome. */
-  exited(exit: TurnExit): void {
+  exited(exit: TurnExit): void { this.table.atOnce(() => this.ended(exit)); }
+  private ended(exit: TurnExit): void {
     const { run } = exit;
     this.table.stopWaiting(run.id);
     this.live.remove(run.id);
     // Once the app was asked to take it, never fall back to a new writer: a lost acknowledgement must not double it.
     if (exit.kind === 'not started') { this.table.fail(run, exit.error); return; }
+    if (exit.kind === 'unstarted') {
+      if (!FINISHED.has(run.status)) { run.status = 'queued'; delete run.startedAt; delete run.towerTools; delete run.turn; this.table.changed(run); }
+      if (!this.table.stopping) this.table.wake();
+      return;
+    }
     if (exit.kind === 'claude') this.claudeEnded(run, exit.summary);
     else {
       // Taken back out of the app's queue before it started: it waits in Tower's queue for the new worker.
@@ -68,6 +76,8 @@ export class Outcomes {
 
   private claudeEnded(run: Run, exit: ClaudeExitSummary): void {
     this.over(run);
+    // Saved with the outcome, so no later worker tells this end again. Of one that was lost nobody has seen the end yet.
+    if (run.turn && !this.live.lingering.has(run.id)) run.turn = { ...run.turn, ended: true };
     // The process is gone: nothing it ran keeps its conversation busy any more, whatever set the wait last.
     delete run.backgroundWait;
     const left = exit.outstanding > 0 || exit.noticePending;
@@ -78,7 +88,8 @@ export class Outcomes {
       if (left) this.table.append(run, `\n[Tower] Provider exit: code=${exit.code ?? 'none'}, signal=${exit.signal ?? 'none'}, result=${exit.sawCompletion}, inputClosedByTower=${exit.inputClosedByTower}, runningTasks=${exit.runningTasks}, unreadTasks=${exit.unreadTasks}.\n`);
       const error = exit.streamError || unfinished(exit, left);
       if (error || exit.code !== 0) {
-        const detail = `The provider exited ${exit.signal ? `with signal ${exit.signal}` : `with code ${exit.code ?? 'unknown'}`}.`;
+        // One that never started, or whose end nobody saw, has only the error to tell.
+        const detail = error && exit.code === null && !exit.signal ? undefined : `The provider exited ${exit.signal ? `with signal ${exit.signal}` : `with code ${exit.code ?? 'unknown'}`}.`;
         this.table.fail(run, this.withLimit(run, exit.limit, error, detail, exit.stderr.trim()));
         if (left && !exit.streamError && !exit.waitTimedOut && exit.sawSessionId && !exit.pendingApproval && !exit.pendingSteer && run.origin?.kind === 'owner' && !this.table.stopping) this.recover(run);
       } else {

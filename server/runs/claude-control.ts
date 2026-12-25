@@ -16,6 +16,7 @@ const MAX_PENDING = 256;
 const record = (value: unknown): value is Message => !!value && typeof value === 'object' && !Array.isArray(value);
 const validId = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\x00-\x1f]/.test(value);
 const failed = (message: string) => new TowerError('conflict', message);
+const ANSWER_LOST = 'Claude Code disconnected while the permission response was being sent. It was not sent again.';
 const bytes = (items: Iterable<Pending>) => [...items].reduce((sum, item) => sum + Buffer.byteLength(item.serializedInput), 0);
 
 /** Claude keys its returned answers by question text; Tower uses stable per-request IDs. */
@@ -67,6 +68,8 @@ export class ClaudeControl {
   /** Tool calls refused through here; a `reason` only on Tower's own refusals, which nobody was asked about. */
   private readonly refusals = new Map<string, { reason?: string }>();
   private input?: Message;
+  /** The turn's own request is on its way to Claude, or there. */
+  prompted = false;
   private promptAllowed = false;
   private closed = false;
   private initialized = false;
@@ -76,7 +79,7 @@ export class ClaudeControl {
   private turnIdle = false;
   private readonly submittedSteers = new Set<string>();
   /** Answers on their way out, by the step that sent them: their requests are no longer shown. */
-  private readonly answering = new Map<string, (() => void)[]>();
+  private readonly answering = new Map<string, { resolve(): void; lost(): void }[]>();
 
   constructor(private readonly options: ClaudeControlOptions) {}
 
@@ -217,7 +220,8 @@ export class ClaudeControl {
   private submit(): void {
     if (!this.initialized || !this.promptAllowed || !this.input) return;
     const input = this.input; this.input = undefined;
-    this.send(input);
+    this.prompted = true;
+    this.options.write(input, () => { this.prompted = false; this.disconnected(); });
     this.options.onReady?.();
   }
 
@@ -236,29 +240,25 @@ export class ClaudeControl {
     return new Promise((resolve, reject) => {
       // Claimed at once, so repeated clicks cannot answer twice.
       const step = this.options.newId();
-      this.answering.set(step, [...this.answering.get(step) ?? [], resolve]);
+      const lost = () => reject(failed(ANSWER_LOST));
+      this.answering.set(step, [...this.answering.get(step) ?? [], { resolve, lost }]);
       this.remove(pending);
       if (validated === 'deny') this.refusedCall(pending.toolUseId, {});
       this.options.write({ type: 'control_response', response: { subtype: 'success', request_id: pending.requestId, response } }, () => {
         this.answering.delete(step);
-        const error = failed('Claude Code disconnected while the permission response was being sent. It was not sent again.');
-        this.fail(error); reject(error);
+        this.fail(failed(ANSWER_LOST)); lost();
       });
     });
   }
 
-  /** The steps whose answers are still on their way out; `written` is told of one whose answers have left. */
-  answers(): string[] { return [...this.answering.keys()]; }
+  /** The lines of this step have left. */
   written(step: string): void {
     const answers = this.answering.get(step);
     if (!answers) return;
     this.answering.delete(step);
     this.options.onSettled?.();
-    for (const settle of answers) settle();
+    for (const { resolve } of answers) resolve();
   }
-
-  /** The turn's own request has not gone out. */
-  get unsent(): boolean { return this.input !== undefined; }
 
   canSteer(): boolean { return this.initialized && !this.input && !this.closed && this.options.open?.() !== false; }
 
@@ -278,11 +278,11 @@ export class ClaudeControl {
 
   private steerDue(): number { return this.options.now() + (this.options.steerTimeoutMs ?? 15_000); }
 
-  private failSteer(id: string, message: string): void {
+  private failSteer(id: string, message: string, disposition: 'uncertain' | 'rejected' = 'uncertain'): void {
     const pending = this.steers.get(id);
     if (!pending) return;
     this.steers.delete(id);
-    pending.reject(new SteeringError(message, 'uncertain'));
+    pending.reject(new SteeringError(message, disposition));
   }
 
   /**
@@ -304,7 +304,8 @@ export class ClaudeControl {
       this.steers.set(id, { sessionId: this.sessionId!, resolve, reject, ...(this.turnIdle ? { due: this.steerDue() } : {}), ...(options.background ? { background: true as const } : {}), ...(options.notice ? { notice: true as const } : {}) });
     });
     // "next" folds into the turn's next processing checkpoint (a tool result); "now" only ends the turn there.
-    this.options.write({ ...input, priority: 'next' }, () => this.failSteer(id, 'Claude Code disconnected while the instruction was being sent. Delivery is uncertain.'));
+    // Lost on its way it surely was not read, so it may be sent again.
+    this.options.write({ ...input, priority: 'next' }, () => this.failSteer(id, 'Claude Code disconnected before the instruction reached it.', 'rejected'));
     // In the same step, right behind it: sent later, it could be lost with the worker, or sent twice.
     if (options.background && !this.turnIdle) this.backgroundForegroundWork();
     return taken;
@@ -337,6 +338,13 @@ export class ClaudeControl {
     this.pending.clear(); this.settled.clear();
   }
 
+  /** Nothing more comes of the process. What became of an answer still on its way was told before, unless its host was lost. */
+  ended(): void {
+    this.close();
+    for (const answers of this.answering.values()) for (const { lost } of answers) lost();
+    this.answering.clear();
+  }
+
   private remove(pending: Pending): void {
     this.pending.delete(pending.requestId);
     this.settle(pending.requestId);
@@ -349,8 +357,9 @@ export class ClaudeControl {
     if (this.settled.size > 1000) this.settled.delete(this.settled.values().next().value!);
   }
   private send(message: Message): void {
-    if (!this.closed) this.options.write(message, () => this.fail(new Error('Claude Code disconnected from its permission input channel.')));
+    if (!this.closed) this.options.write(message, () => this.disconnected());
   }
+  private disconnected(): void { this.fail(new Error('Claude Code disconnected from its permission input channel.')); }
   private fail(error: Error): void {
     if (this.closed) return;
     this.close(); this.options.onError(error);

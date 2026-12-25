@@ -1,5 +1,4 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,13 +6,13 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { PassThrough, Writable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
-import type { StorageClient } from '../../../../server/storage/client.js';
-import { StorageCommandError, type ReceiptLookup } from '../../../../server/storage/contract.js';
+import { StorageCommandError } from '../../../../server/storage/contract.js';
 import type { Run, Session } from '../../../../shared/types.js';
-import { savedRows } from '../../../helpers/row-writes.js';
+import type { savedRows } from '../../../helpers/row-writes.js';
 import { until } from '../../../helpers/until.js';
 import { directPipe, type OpenPipe } from '../../../../server/turns/pipe.js';
 import { OpenRunManager as RunManager } from '../sql-fixture.js';
+import { MemoryStorage } from './memory-storage.js';
 
 // ---- What a case is made of: plain data, so another driver can play the same lists -----------------------------------
 
@@ -88,40 +87,6 @@ const NATIVE = '40000000-0000-4000-8000-000000000001', SESSION = `claude:${NATIV
 const NOW = Date.UTC(2026, 11, 1);
 /** The manager's own: telling the page about output, saving output, the notes every turn waits for, and a refused rule's receipt. */
 const OTHER_TIMERS = new Set([200, 2000, 6000, 30_000]);
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
-
-type StoredRow = { kind: string; id: string; ordinal: number; json: string };
-/** The runs' rows in memory, behind the commands RunsRepository sends; every write goes through `save` first. */
-class MemoryStorage {
-  readonly rows: StoredRow[] = [];
-  private readonly receipts = new Map<string, ReceiptLookup>();
-  private revision = 1;
-  save: (rows: ReturnType<typeof savedRows>, write: () => unknown) => Promise<unknown> = async (_rows, write) => write();
-  readonly client = {
-    gate: async () => ({ open: true, reasons: [] }),
-    receipt: async (id: string) => this.receipts.get(id) ?? { found: false },
-    read: async (_scope: string, query: string, at: { kind: string; after: number; ordinal: number; field: 'id' | 'json'; offset: number }) => {
-      if (query === 'head') return { storageId: 'replay', authority: { authority: 'database', generation: 1 }, revision: this.revision };
-      const rows = this.rows.filter(row => row.kind === at.kind);
-      if (query === 'keys') return rows.filter(row => row.ordinal >= at.after).map(row => ({ ordinal: row.ordinal, idBytes: Buffer.byteLength(row.id), bytes: Buffer.byteLength(row.json) }));
-      return Buffer.from(rows.find(row => row.ordinal === at.ordinal)![at.field]).subarray(at.offset, at.offset + 192 * 1024).toString('base64');
-    },
-    write: (scope: string, command: string, payload: { sha256: string }, commandId: string) => {
-      const rows = savedRows([scope, command, payload]);
-      return this.save(rows, () => {
-        for (const row of rows) {
-          const index = this.rows.findIndex(item => item.kind === row.kind && item.id === row.id);
-          if (row.remove) { this.rows.splice(index, 1); continue; }
-          const json = JSON.stringify(row.value);
-          if (index >= 0) this.rows[index].json = json; else this.rows.push({ kind: row.kind, id: row.id, json, ordinal: this.rows.length ? this.rows.at(-1)!.ordinal + 1 : 1 });
-        }
-        this.revision++;
-        this.receipts.set(commandId, { found: true, receipt: { commandId, scope, command, payloadSha256: sha256(JSON.stringify(payload)), ownerEpoch: 1, committedAt: new Date().toISOString(),
-          result: { state: 'included', value: { intentSha256: payload.sha256, requestSha256: '', generation: 1, revision: this.revision } } } });
-      });
-    },
-  } as unknown as StorageClient;
-}
 const failedSave = (disposition: 'not-committed' | 'unknown') => new StorageCommandError({ phase: 'command', code: disposition === 'unknown' ? 'deadline-exceeded' : 'sqlite-error',
   message: disposition === 'unknown' ? 'answer lost' : 'database or disk is full', disposition, retryable: false });
 
@@ -282,12 +247,13 @@ export class Replay {
   private leave(how: number | NodeJS.Signals): [code: number | null, signal: NodeJS.Signals | null] {
     const code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
     Object.assign(this.process!.child, { exitCode: code, signalCode: signal });
+    // As Node does: nothing can be written to a process that has ended.
+    this.process!.child.stdin.destroy();
     this.process!.child.emit('exit', code, signal);
     return [code, signal];
   }
   private exit(how: number | NodeJS.Signals): void {
     const { child } = this.process!, end = this.leave(how);
-    child.stdin.destroy();
     child.emit('close', ...end);
   }
 
@@ -384,6 +350,9 @@ export class Replay {
     if (this.closing) return;
     this.closing = true; this.held = false;
     this.waiting?.end('ok');
+    // One that left has no signal to end by.
+    const child = this.process?.child;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) child.emit('close', child.exitCode, child.signalCode);
     try { await this.manager.close(); } finally { this.time.restore(); await rm(this.directory, { recursive: true, force: true }); }
   }
 }

@@ -240,7 +240,7 @@ for (const autoStarted of [false, true]) test(`production startup failure drains
   const services = new WorkerServices();
   services.add('runs', f.runs); if (autoStarted) services.add('autoPrompts', f.auto);
   services.add('retention', { quiesce: async () => { retentionPaused = true; } } as never); services.add('temporary', { quiesce: async () => { temporaryPaused = true; } } as never);
-  const cleanup = runInNewContext(`(async error => { ${body} })`, { services, carry: undefined, tools: undefined, sessions: { stop() {} },
+  const cleanup = runInNewContext(`(async error => { ${body} })`, { services, runs: f.runs, carry: undefined, tools: undefined, sessions: { stop() {} },
     storage: { close: async () => { await f.auto.close(); await f.runs.close(); assert.equal((await database.close()).ack, 'closed'); closeAcks++; } }, release: async () => { assert.equal(closeAcks, 1); released = true; } }) as (error: Error) => Promise<void>;
   try {
     const failed = assert.rejects(cleanup(new Error('fixture startup failure')), /fixture startup failure/);

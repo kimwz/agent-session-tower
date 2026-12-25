@@ -346,6 +346,11 @@ export interface Run {
   ownerStopped?: true;
   /** The owner took it back to change it, with this `cancelled`: its words are in a composer, and its request is answered. */
   takenBack?: true;
+  /**
+   * The process in the turn host that serves the run, or served it last (see server/runs/hosted-turns.ts); `ended` once
+   * its end was told. Kept in the run's record only, never shown.
+   */
+  turn?: { id: string; pid: number; started?: string; ended?: true };
   /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
   handedToApp?: true;
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;

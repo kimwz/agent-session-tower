@@ -43,6 +43,7 @@ async function fixture(t: TestContext) {
   return { asked, worker, running, call, handedOff, now: () => now };
 }
 const FAILED = /Tower connection failed\. The operation was not retried/;
+const NOT_BACK = /did not come back in time\. Nothing was carried out; try again/;
 
 test('a call that meets a worker being replaced is made to the next one, once', async t => {
   const f = await fixture(t);
@@ -67,12 +68,18 @@ test('a call a worker may have taken is never made again', async t => {
   assert.deepEqual(f.asked, ['only']);
 });
 
-test('a call gives up on a worker that does not come back', async t => {
+test('a call is not made any more once the next worker is 50 seconds late, even to one that opens just then', async t => {
   const f = await fixture(t);
   await f.running();
-  let waited = 0;
-  await assert.rejects(f.call(...Array.from({ length: 50 }, () => () => { waited++; })), FAILED);
-  assert.equal(waited, 50);
+  const leave = await f.worker('old', leaving);
+  await assert.rejects(f.call(...Array.from({ length: 49 }, () => () => {}), async () => { await leave(); await f.worker('late', answers('done')); }), NOT_BACK);
+  assert.deepEqual(f.asked, Array(50).fill('old'));
+});
+
+test('a call that was made again says so too when no worker is expected any more', async t => {
+  const f = await fixture(t);
+  const leave = await f.worker('old', leaving);
+  await assert.rejects(f.call(leave), NOT_BACK);
 });
 
 test('a refusal is the worker’s answer, not a reason to ask again', async t => {

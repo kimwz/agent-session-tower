@@ -7,34 +7,32 @@ import { SLACK_SESSION_TOOLS } from '../slack/channel.js';
 import { SESSION_TOOL_OPERATIONS } from './session-tools.js';
 import type { TowerApi } from './tower-api.js';
 import { TowerError } from '../../shared/errors.js';
-import type { TodoSlackThread } from '../../shared/todo/types.js';
+import { SlackThreadSchema } from '../../shared/todo/slack-thread.js';
 
-/** What a capability lets its holder do. The holder never chooses; the worker decides when it issues one. */
-export type Capability = { kind: 'owner-run'; runId: string; sessionId: string }
-  | { kind: 'slack-workflow'; workflowId: string; runId: string; sessionId: string } | { kind: 'github-workflow'; workflowId: string; runId: string; sessionId: string }
+const id = z.string().min(1), bound = { runId: id, sessionId: id };
+/** What each credential of one run opens. Strict: a field this version does not know may be a limit (CapabilityRegistry.restore). */
+const RUN_CAPABILITY = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('owner-run'), ...bound }),
+  z.strictObject({ kind: z.literal('slack-workflow'), workflowId: id, ...bound }),
+  z.strictObject({ kind: z.literal('github-workflow'), workflowId: id, ...bound }),
   /** Reports who started work through the local HTTP API; grants no API or owner approval rights. */
-  | { kind: 'caller-run'; runId: string; sessionId: string }
-  | { kind: 'secret-run'; runId: string; sessionId: string }
+  z.strictObject({ kind: z.literal('caller-run'), ...bound }),
+  z.strictObject({ kind: z.literal('secret-run'), ...bound }),
   /** One of a turn's tool servers that needs no authority of its own (see turn-tools.ts), with what the turn is bound to there. */
-  | { kind: 'session-tools'; runId: string; sessionId: string }
-  | { kind: 'todo-tools'; runId: string; sessionId: string; slackThread?: TodoSlackThread }
+  z.strictObject({ kind: z.literal('session-tools'), ...bound }),
+  z.strictObject({ kind: z.literal('todo-tools'), ...bound, slackThread: SlackThreadSchema.optional() }),
   /** The todo of the controlling Tower the turn's work is for (todo/host-tools.ts); which one, the run says (Run.hostTodo). */
-  | { kind: 'host-todo'; runId: string; sessionId: string }
-  | { kind: 'master-tools'; runId: string; sessionId: string; instance?: string }
+  z.strictObject({ kind: z.literal('host-todo'), ...bound }),
+  z.strictObject({ kind: z.literal('master-tools'), ...bound, instance: id.optional() }),
+]);
+type RunCapability = z.infer<typeof RUN_CAPABILITY>;
+/** What a capability lets its holder do. The holder never chooses; the worker decides when it issues one. */
+export type Capability = RunCapability
   /** The standing key of the session lookup tools every agent here gets (see session-tools.ts). */
   | { kind: 'session-reader' };
 const MAX_CAPABILITIES = 2000;
 
-const id = z.string().min(1), bound = { runId: id, sessionId: id };
-/** A run's capability as it comes back to a worker (CapabilityRegistry.restore). Strict: an unknown field may be a limit. */
-const RUN_CAPABILITY = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.enum(['owner-run', 'caller-run', 'secret-run', 'session-tools', 'host-todo']), ...bound }),
-  z.strictObject({ kind: z.enum(['slack-workflow', 'github-workflow']), workflowId: id, ...bound }),
-  z.strictObject({ kind: z.literal('todo-tools'), ...bound, slackThread: z.strictObject({ teamId: id, channel: id, threadTs: id }).optional() }),
-  z.strictObject({ kind: z.literal('master-tools'), ...bound, instance: id.optional() }),
-]) satisfies z.ZodType<RunCapability>;
 const SAVED_CREDENTIAL = z.object({ token: z.string().regex(/^[a-f\d]{64}$/), capability: RUN_CAPABILITY });
-type RunCapability = Exclude<Capability, { kind: 'session-reader' }>;
 /** A credential of one run, as a turn host keeps it for the worker after this one. */
 export interface SavedCredential { token: string; capability: RunCapability }
 
