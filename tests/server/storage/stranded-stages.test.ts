@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { before, type TestContext } from 'node:test';
 import { captureStorageBundle, type StorageBundleCapture } from '../../../server/storage/bundle.js';
+import { ROW_CHUNK_BYTES } from '../../../server/storage/rows.js';
 import { StorageCommandError } from '../../../server/storage/contract.js';
 import { openWorkerStorage } from '../../../server/storage/initialize.js';
 import { preflightStorage } from '../../../server/storage/preflight.js';
@@ -110,8 +111,8 @@ test('commit failure reproduction: a refused commit leaves its stage while the w
   const dir = await currentStore(t);
   const storage = await currentStorage(dir, { initialize: false });
   const runs = new RunsRepository(storage);
-  // A guarded change whose previous value is not there: the commit refuses inside its transaction.
-  const failed = await runs.update([{ kind: 'created', id: 'gone', json: '{}', previous: '{"was":1}' }]).then(() => undefined, (error: unknown) => error);
+  // Larger than one chunk, so it is staged; its previous value is not there, so the commit refuses inside its transaction.
+  const failed = await runs.update([{ kind: 'created', id: 'gone', json: JSON.stringify({ text: 'x'.repeat(ROW_CHUNK_BYTES) }), previous: '{"was":1}' }]).then(() => undefined, (error: unknown) => error);
   assert.ok(failed instanceof StorageCommandError && failed.disposition === 'not-committed', String(failed));
   assert.equal(rows(join(dir, DATABASE), 'runs_stages').length, 1, 'the stage outlives the refused commit');
   await storage.close();

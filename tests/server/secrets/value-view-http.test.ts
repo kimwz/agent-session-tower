@@ -14,7 +14,7 @@ import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity.js';
 import type { SecretSessionView, SecretSettingsView, SecretValue } from '../../../shared/secrets.js';
 import type { Snapshot } from '../../../shared/types.js';
 import { createRemoteAuthFixture } from '../../helpers/auth.js';
-import { FixtureRuns, vaultTemplate } from '../../helpers/secrets.js';
+import { FixtureRuns, vaultTemplate, workerUpdatePending } from '../../helpers/secrets.js';
 import { fastVaultKdf } from '../../helpers/fast-kdf.js';
 import { fastScrypt } from '../../helpers/fast-scrypt.js';
 
@@ -41,9 +41,10 @@ async function fixture(t: TestContext, account: 'configured' | 'unconfigured' | 
   let auth: AuthStore | undefined; let cookie = '';
   if (account === 'configured') ({ auth, cookie } = await createRemoteAuthFixture(root));
   else if (account === 'unconfigured') { auth = new AuthStore(join(root, 'auth')); await auth.start(); }
-  const actions: string[] = []; let valueView = true; const masterSecret = 'd'.repeat(64);
+  const actions: string[] = []; let olderWorker = false; const masterSecret = 'd'.repeat(64);
   // The web's owner control in front of this worker, as server/index.ts wires it.
-  const worker = { supports: (capability: string) => capability !== 'secretValueView' || valueView, secretCall: async (operation: string, args: unknown[] = []) => {
+  const worker = { secretCall: async (operation: string, args: unknown[] = []) => {
+    if (olderWorker) throw workerUpdatePending();
     if (operation === 'peers') return runtime.peers(); if (operation === 'device') return runtime.device();
     actions.push(String(args[0])); return runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]);
   } };
@@ -69,9 +70,11 @@ async function fixture(t: TestContext, account: 'configured' | 'unconfigured' | 
     req.once('error', reject); req.end(options.body !== undefined ? JSON.stringify(options.body) : undefined);
   });
   const remote = (path: string, body?: unknown, signedIn = cookie) => call(path, { remote: true, cookie: signedIn, ...(body !== undefined ? { body } : {}) });
-  return { root, stateDir, service, runtime, auth, cookie, actions, call, remote, masterSecret, workerValueView: (value: boolean) => { valueView = value; } };
+  return { root, stateDir, service, runtime, auth, cookie, actions, call, remote, masterSecret, replaceWorker: (value: boolean) => { olderWorker = value; } };
 }
 const code = (answer: Answer) => [answer.status, answer.body.code];
+/** Refused while the worker waits for its update: the page is told why, and that nothing was sent. */
+const updatePending = (answer: Answer) => assert.deepEqual([answer.status, answer.body.code, answer.body.disposition], [503, 'worker-update-pending', 'not-admitted']);
 
 test('a signed-in browser reads and edits values only after unlocking value viewing with the Tower password; nothing is cached', async t => {
   const f = await fixture(t);
@@ -137,11 +140,15 @@ test('a loopback page signs in to unlock value viewing; an older worker and a va
   assert.equal((await read(cookie)).body.value, CANARY);
   assert.equal((await f.call('/api/secrets/settings', { cookie })).body.valueView, true);
   // An older worker is not asked; the page learns that the new one is pending.
-  f.workerValueView(false); const asked = f.actions.length;
-  assert.deepEqual(code(await f.call('/api/secrets/view-unlock', { body: { password: TOWER }, cookie })), [503, 'worker-update-pending']);
-  assert.deepEqual(code(await read(cookie)), [503, 'worker-update-pending']);
+  f.replaceWorker(true); const asked = f.actions.length;
+  updatePending(await f.call('/api/secrets/view-unlock', { body: { password: TOWER }, cookie }));
+  updatePending(await read(cookie));
+  updatePending(await f.call('/api/secrets/settings', { cookie }));
+  const login = f.auth!.currentCredentialId();
+  updatePending(await f.call('/api/auth/credentials', { body: { username: 'monitor', password: 'fixture-changed-password' } }));
+  assert.equal(f.auth!.currentCredentialId(), login, 'the login stays');
   assert.deepEqual(f.actions.slice(asked), [], 'neither reached the worker');
-  f.workerValueView(true);
+  f.replaceWorker(false);
   // A locked vault without a wrapper for this login (changed while locked, or made before this release) needs the recovery password once.
   await f.service.towerPrune('0'.repeat(64)); await f.service.lock();
   const lockedView = (await f.call('/api/secrets/settings', { cookie })).body as unknown as SecretSettingsView;

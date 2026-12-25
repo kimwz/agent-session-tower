@@ -157,7 +157,7 @@ export interface PermissionOverview {
   lost?: string;
   /** After a decision sent to the requesting conversation: whether it was sent. */
   resumed?: { sent: true } | { error: string };
-  /** Absent from older workers. */
+  /** Absent from an older joined computer. */
   autoReview?: PermissionAutoReview;
   /** After the owner saved a rule: rules Tower's reviewer had allowed that overlapped it and were removed. */
   replaced?: string[];

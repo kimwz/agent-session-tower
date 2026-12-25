@@ -14,7 +14,7 @@ import { readWebAsset } from './web-assets.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
 import { CLAUDE_ACCOUNTS_CHECKED } from '../../shared/link.js';
-import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, errorDisposition, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
+import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
 import { MAX_SKILL_BUNDLE_BYTES } from '../../shared/skills.js';
 import type { RequestContext } from './request-context.js';
@@ -26,8 +26,7 @@ import { proxyToNode } from '../link/proxy.js';
 import { normalizeProjectGroupPatch } from '../stores/project-groups.js';
 import { todoRoute, TODO_OPS_PATH, type TodoBackend } from './todo-routes.js';
 import { TODO_TOOLS_PATH } from '../todo/agent-tools.js';
-import type { Attachment, AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, ProjectGroup, ProjectGroupPatch, Snapshot, Session, SessionCompaction, SessionDetail, Run, RunApprovalResponse } from '../../shared/types.js';
-import { isImageAttachment } from '../../shared/attachments.js';
+import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, ProjectGroup, ProjectGroupPatch, Snapshot, Session, SessionCompaction, SessionDetail, Run, RunApprovalResponse } from '../../shared/types.js';
 import { acceptedEncoding, compressedEventStream, isBuildAsset, sendBody, StaticCompression } from './compression.js';
 import { SseClient } from './sse-client.js';
 import { publicSnapshot, scopedViews } from './public-snapshot.js';
@@ -104,9 +103,6 @@ export interface Backend {
   getAutoPrompt?(id: string): AutoPromptJob | undefined;
   cancelAutoPrompt?(id: string): Promise<AutoPromptJob>;
   enqueue(id: string, prompt: string, attachments?: MessageAttachments, context?: RequestContext): Promise<Run>;
-  /** `sessionId` names the conversation the file belongs to; absent from workers that predate it. */
-  attachmentReferences?(): boolean;
-  attachment?(id: string): Promise<{ metadata: Attachment; content: Buffer; sessionId?: string }>;
   /** The session with this Tower or native ID, resolved the same way requests about it are. */
   session?(id: string): Session | undefined;
   /** Coordinator conversations (Slack, GitHub) that stay on this machine. Undefined while unknown. */
@@ -449,12 +445,10 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       };
       const callerContext = (): RequestContext | undefined => {
         const capability = req.headers[CALLER_CAPABILITY_HEADER.toLowerCase()];
-        // The signed-in owner's page or the verified master; never a local agent, a calling turn or loopback alone.
-        const ownerProof = masterCall || (!req.headers['x-tower-agent'] && !req.headers['x-tower-master'] && capability === undefined && Boolean(auth?.session(sessionId, identity.ip)));
         // Which master's own tool call this is, believed only from the verified master (its bookkeeping names none).
         const senderMaster = masterCall ? parseRunSenderMaster(req.headers[MASTER_SENDER_HEADER.toLowerCase()]) : undefined;
-        const sender = masterCall ? { sender: 'master' as const, ...(senderMaster ? { senderMaster } : {}) } : {};
-        if (capability === undefined) return ownerProof ? { brokerOwnerAuthorized: true, ...sender } : undefined;
+        const sender = masterCall ? { sender: 'master' as const, ...(senderMaster ? { senderMaster } : {}) } : undefined;
+        if (capability === undefined) return sender;
         if (!identity.local || typeof capability !== 'string' || !/^[a-f\d]{64}$/.test(capability)) {
           throw new TowerError('forbidden', 'A calling turn must use its local reporting credential.');
         }
@@ -571,7 +565,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         } catch (error) {
           // A refusal the page acts on (an older worker, value viewing) carries its code; an older worker was not asked.
           const code = (error as { code?: unknown }).code;
-          if (typeof code === 'string' && SECRET_CODES.has(code)) return json(res, errorStatus(error), { error: (error as Error).message, code });
+          if (typeof code === 'string' && SECRET_CODES.has(code)) return json(res, errorStatus(error), { ...errorAnswer(error, (error as Error).message), code });
           throw error;
         }
       }
@@ -850,7 +844,6 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       if (req.method === 'POST' && path === '/api/auto-prompts') {
         const body = await readJson(req, ATTACHMENT_BODY_BYTES);
         const request = parseAutoPrompt(masterCall ? { ...body, modelRole: 'master.worker' } : body);
-        if (request.attachmentIds?.length && backend.attachmentReferences?.() !== true) throw Object.assign(new TowerError('unavailable', '실행 작업자가 원본 첨부 지원 업데이트를 기다리고 있습니다. 잠시 후 다시 시도하세요.'), { disposition: 'not-admitted' });
         if (!backend.startAutoPrompt) return json(res, 503, { error: 'Auto Prompt를 현재 사용할 수 없습니다.' });
         const asked = Date.now();
         const job = await backend.startAutoPrompt(request, callerContext());
@@ -978,20 +971,12 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const found = backend.session?.(target.sessionId) ?? backend.snapshot().sessions.find(session => session.id === target.sessionId);
         if (!found) throw new TowerError('not-found', '세션을 찾을 수 없습니다.');
         return { ...target, sessionId: found.id };
-      }, () => backend.attachmentReferences?.() === true)) return;
+      })) return;
       const attachmentMatch = path.match(/^\/api\/attachments\/([^/]+)$/);
       if ((req.method === 'GET' || req.method === 'HEAD') && attachmentMatch) {
         if (!identity.local) trackStream(sessionId, res, () => res.destroy());
-        if (attachmentStores) return await sendStoredAttachment(res, attachmentStores.chat, attachmentMatch[1], req.method === 'HEAD');
-        if (!backend.attachment) return json(res, 404, { error: '첨부 파일을 찾을 수 없습니다.' });
-        const { metadata, content } = await backend.attachment(attachmentMatch[1]);
-        const inline = isImageAttachment(metadata.mimeType);
-        res.setHeader('Content-Type', inline ? metadata.mimeType : 'application/octet-stream');
-        res.setHeader('Content-Length', content.length);
-        res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="attachment"; filename*=UTF-8''${encodeURIComponent(metadata.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`);
-        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-        res.statusCode = 200;
-        return res.end(req.method === 'HEAD' ? undefined : content);
+        if (!attachmentStores) return json(res, 404, { error: '첨부 파일을 찾을 수 없습니다.' });
+        return await sendStoredAttachment(res, attachmentStores.chat, attachmentMatch[1], req.method === 'HEAD');
       }
       if (req.method === 'GET' && path === '/api/events') {
         if (clients.size >= 40) return json(res, 503, { error: '열린 모니터 연결이 너무 많습니다.' });
@@ -1145,8 +1130,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch (error) {
       const message = error instanceof Error ? error.message : '요청을 처리하지 못했습니다.';
-      const disposition = errorDisposition(error);
-      if (!res.headersSent) json(res, errorStatus(error), { error: message, ...(disposition ? { disposition } : {}), ...((error as { commitDisposition?: string }).commitDisposition ? { commitDisposition: (error as { commitDisposition?: string }).commitDisposition } : {}), ...((error as { admission?: unknown; identity?: unknown }).admission || (error as { identity?: unknown }).identity ? { admission: (error as { admission?: unknown }).admission ?? (error as { identity?: unknown }).identity } : {}) });
+      if (!res.headersSent) json(res, errorStatus(error), errorAnswer(error, message));
       else res.end();
     }
   });

@@ -87,11 +87,6 @@ export async function collectWorkerFiles(stateDir: string, owner?: () => Promise
   return files;
 }
 
-/** Worker owner DTO; the web process never reads trigger JSON or opens a second DB. */
-export async function collectTriggers(owner: () => Promise<TriggerBackup | undefined>): Promise<TriggerBackup | undefined> {
-  return owner();
-}
-
 /**
  * Writes the worker's files from a backup, each merged with what this computer holds: the backup's settings, this
  * computer's runtime records. Only called by a worker that holds its lock and has not started its services yet.

@@ -117,7 +117,6 @@
   "server/skills/state.ts": 2,
   "server/skills/store.ts": 7,
   "server/slack/automation.ts": 14,
-  "server/slack/backup.ts": 1,
   "server/slack/service.ts": 1,
   "server/slack/tone.ts": 1,
   "server/stores/attachments.ts": 1,

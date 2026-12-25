@@ -8,11 +8,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import type { Backend } from '../http/server.js';
 import type { RequestContext } from '../http/request-context.js';
-import { attachmentUploadRoute, approvalResponse, ATTACHMENT_BODY_BYTES, errorDisposition, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
+import { attachmentUploadRoute, approvalResponse, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
 import { publicSnapshot } from '../http/public-snapshot.js';
 import { SnapshotStream } from '../http/snapshot-stream.js';
 import { SseClient } from '../http/sse-client.js';
-import { isImageAttachment } from '../../shared/attachments.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile, wroteNothing, type WorkspaceMediaFile } from '../workspace-files.js';
 import type { WorkspaceTerminalBackend } from '../workspace-terminals.js';
@@ -281,28 +280,13 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     if (await attachmentUploadRoute(req, res, url, attachmentUploads, principal.controllerId, async target => {
       if (target.kind === 'chat') return { ...target, sessionId: (await confirm(target.sessionId)).id };
       return target;
-    }, () => backend.attachmentReferences?.() === true, () => limit(principal))) return;
+    }, () => limit(principal))) return;
     const attachment = path.match(/^\/api\/attachments\/([^/]+)$/);
     if ((method === 'GET' || method === 'HEAD') && attachment) {
-      if (attachmentStores) {
-        const release = holdDownload(principal.controllerId, res);
-        try { return await sendStoredAttachment(res, attachmentStores.chat, attachment[1], method === 'HEAD', async id => { await confirm(id); }); }
-        finally { release(); }
-      }
-      if (!backend.attachment) throw notFound();
-      const { metadata, content, sessionId } = await backend.attachment(attachment[1]).catch(() => { throw notFound(); });
-      // A worker too old to say whose file this is cannot prove it is shared.
-      if (!sessionId) throw notFound();
-      await confirm(sessionId);
-      const inline = isImageAttachment(metadata.mimeType);
-      res.writeHead(200, {
-        'Content-Type': inline ? metadata.mimeType : 'application/octet-stream', 'Content-Length': content.length, 'Cache-Control': 'no-store',
-        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="attachment"; filename*=UTF-8''${encodeURIComponent(metadata.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
-        'Content-Security-Policy': "sandbox; default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end(method === 'HEAD' ? undefined : content);
-      return;
+      if (!attachmentStores) throw notFound();
+      const release = holdDownload(principal.controllerId, res);
+      try { return await sendStoredAttachment(res, attachmentStores.chat, attachment[1], method === 'HEAD', async id => { await confirm(id); }); }
+      finally { release(); }
     }
     // Workspace answers are checked against the sharing list again once they are ready: it may have changed
     // while a folder or file was being read.
@@ -564,7 +548,6 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     }
     if (path === '/api/auto-prompts') {
       const request = parseAutoPrompt(await readJson(req, ATTACHMENT_BODY_BYTES));
-      if (request.attachmentIds?.length && backend.attachmentReferences?.() !== true) throw Object.assign(new TowerError('unavailable', '실행 작업자가 원본 첨부 지원 업데이트를 기다리고 있습니다. 잠시 후 다시 시도하세요.'), { disposition: 'not-admitted' });
       if (request.cwd) await listedFolder(request.cwd);
       if (!backend.startAutoPrompt) throw httpError(503, 'Auto Prompt를 현재 사용할 수 없습니다.');
       const job = await backend.startAutoPrompt(request, context(principal, request.requestId.toLowerCase()));
@@ -627,9 +610,8 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
         });
       } catch (error) {
         const status = errorStatus(error);
-        const disposition = errorDisposition(error);
         const message = error instanceof Error && (status < 500 || status === 503 || status === 507 || (error as { shown?: boolean }).shown) ? error.message : '요청을 처리하지 못했습니다.';
-        if (!res.headersSent) json(res, status, { error: message, ...(disposition ? { disposition } : {}), ...((error as { commitDisposition?: string }).commitDisposition ? { commitDisposition: (error as { commitDisposition?: string }).commitDisposition } : {}), ...((error as { admission?: unknown; identity?: unknown }).admission || (error as { identity?: unknown }).identity ? { admission: (error as { admission?: unknown }).admission ?? (error as { identity?: unknown }).identity } : {}) });
+        if (!res.headersSent) json(res, status, errorAnswer(error, message));
         else res.end();
       }
     },

@@ -71,6 +71,8 @@ export function kindOf(error: unknown): ErrorKind | undefined {
 }
 
 export const isKind = (error: unknown, kind: ErrorKind): boolean => kindOf(error) === kind;
+/** Whether a request was refused, unsent, only because the execution worker waits for its update; it works again by itself after. */
+export const isUpdatePending = (error: unknown): boolean => (error as { code?: unknown } | undefined)?.code === 'worker-update-pending';
 
 /** Whether a failure already says how it is answered: a TowerError, or any object that carries a `statusCode`. */
 export function isTyped(error: unknown): boolean {

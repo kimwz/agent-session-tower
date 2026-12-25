@@ -12,6 +12,13 @@ import { projectSessionStates } from '../../../server/sessions/snapshot.js';
 import { WakeupTracker } from '../../../server/runs/wakeup.js';
 import type { Session } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';
+import { callTool, listTools, post } from '../../helpers/tool-endpoint.js';
+import { CapabilityRegistry, handleMcpRequest } from '../../../server/api/mcp.js';
+import { runToolResolver } from '../../../server/api/run-tools.js';
+import type { TowerApi } from '../../../server/api/tower-api.js';
+import { heldByTurn, turnTools } from '../../../server/api/turn-tools.js';
+import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
+import type { HttpMcpServer, RunTools } from '../../../server/runs/session-mcp.js';
 import { SECRET_CONNECTION_INSTRUCTIONS, SECRET_USE_INSTRUCTIONS } from '../../../server/secrets/notices.js';
 
 const ID = '20000000-0000-4000-8000-000000000011';
@@ -482,6 +489,46 @@ test("an owner's turn ends at its answer while a server it started keeps running
   await until(async () => (await entries()).some(entry => entry.end));
   assert.deepEqual(manager.list().map(run => [run.id, run.status, run.output]), before);
   await until(() => manager.list().every(run => !run.backgroundWait));
+});
+
+test("a kept process's tool credentials serve the run it serves now, and open nothing once the process has ended", async t => {
+  // The second answer is never sent: the test looks while that run works, then stops it.
+  let manager!: RunManager, tools: RunTools | undefined;
+  const actors: unknown[] = [];
+  const api = { call: async (...args: unknown[]) => { actors.push(args[2]); return {}; }, toolOperations: async () => undefined } as unknown as TowerApi;
+  const runs = { servingRun: (id: string) => manager.servingRun(id), holdsProcess: (id: string) => manager.holdsProcess(id) };
+  const capabilities = new CapabilityRegistry(heldByTurn(runs)), context = { api, capabilities, run: runs.servingRun };
+  const served = turnTools({ stateDir: '/unused', context, ask: (credential, body) => handleMcpRequest(context, credential, body) });
+  const endpoint = await openToolEndpoint(served.open);
+  t.after(async () => { await endpoint.close(); served.close(); });
+  const resolver = runToolResolver({ stateDir: '/unused', runs: { sessionOrigin: () => undefined }, endpoint, capabilities, browsers: () => ({ playwright: false, claudeInChrome: false }) });
+  const f = await fixture({ first: [...service('server-1'), says('The sample server is up.')], replyDelay: 600_000 }, { resolveRunTools: (run, session) => tools ??= resolver(run, session) });
+  t.after(f.cleanup);
+  manager = f.manager;
+  const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
+  assert.equal((await settled(manager, first.id)).status, 'completed');
+  const server = (name: string) => tools!.servers![name] as HttpMcpServer;
+  assert.ok((await listTools(server('tower_todos'))).length, 'the process is kept, so its tools still answer');
+  const next = await manager.enqueue(SESSION, 'Is it still running?', {}, { origin: { kind: 'owner' } });
+  await until(() => manager.servingRun(first.id)?.id === next.id && find(manager, next.id).status === 'running');
+  assert.deepEqual(await callTool(server('tower'), 'sessions_list'), { value: {} });
+  assert.deepEqual(actors, [{ kind: 'agent', via: 'mcp', sessionId: SESSION, runId: next.id }], 'as the run the process serves now');
+  await manager.cancel(next.id);
+  await until(() => !ownedTurn(manager, next.id));
+  for (const name of Object.keys(tools!.servers!)) assert.equal((await post(server(name), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403, name);
+});
+
+test("stopping a kept process ends its tool credentials at once, not when the process has gone", async t => {
+  const { manager, cleanup } = await fixture({ first: [...service('server-1'), says('The server is up.')] });
+  t.after(cleanup);
+  const run = await manager.enqueue(SESSION, 'Start the server', {}, { origin: { kind: 'owner' } });
+  await settled(manager, run.id);
+  const held = heldByTurn(manager), capability = { kind: 'owner-run' as const, runId: run.id, sessionId: SESSION };
+  assert.equal(held(capability), true);
+  const stopping = manager.cancel(run.id);
+  assert.ok(ownedTurn(manager, run.id), 'its process is still there');
+  assert.equal(held(capability), false);
+  await stopping;
 });
 
 test('work Claude starts in a turn of its own in a kept process shows its conversation as busy until it ends', async t => {

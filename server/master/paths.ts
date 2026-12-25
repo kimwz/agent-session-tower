@@ -22,5 +22,5 @@ export type MasterPaths = Awaited<ReturnType<typeof masterPaths>>;
 export function issueDataDir(masterData: string, taskId?: string): string {
   return taskId === undefined ? join(masterData, 'todo') : join(masterData, 'todo', taskId);
 }
-/** How an issue master's tool server names it to the host (`--instance todo:<taskId>`). */
+/** How an issue master's tool calls name it to the host: `todo:<taskId>`. */
 export const ISSUE_INSTANCE = /^todo:([A-Za-z0-9_-]{1,64})$/;

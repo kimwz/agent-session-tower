@@ -13,10 +13,8 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { isSea } from 'node:sea';
 import { withoutMasterFolder } from './runs/subscription.js';
-import { nativeHistory } from './sessions/native-history.js';
 import { SessionTitleStore } from './stores/session-titles.js';
 import { DismissedRunStore } from './stores/dismissed-runs.js';
-import { ClosedSessionStore } from './stores/closed-sessions.js';
 import { worktreeCleanupFor, worktreeCleanupVisible } from './worktrees/janitor.js';
 import { ProjectGroupStore } from './stores/project-groups.js';
 import { TodoStore } from './todo/store.js';
@@ -99,7 +97,7 @@ import { LatestReleases } from './updates/latest.js';
 import { TowerAutoUpdate } from './updates/tower.js';
 import { autoUpdateEnabled, publicToolUpdates, readToolUpdates, unlessUpdating } from './updates/tools.js';
 import type { AutoUpdateStatus } from '../shared/link.js';
-import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run, Session } from '../shared/types.js';
+import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run } from '../shared/types.js';
 import { defaultStateDir, isDefaultStateDir } from './state-dir.js';
 import { PublicListener } from './public-agents/listener.js';
 import { NotificationService, type FollowingComputer } from './notifications/service.js';
@@ -109,7 +107,7 @@ import { SessionOutcomes } from './sessions/outcomes.js';
 import { autoPromptSuggestionResponse } from './auto-prompt/suggestion.js';
 import { insertInBackground } from './runs/steer-timing.js';
 import { APP_TITLE, APP_VERSION, STATE_DIR_NAME } from '../shared/app-identity.js';
-import { TowerError, statusOf } from '../shared/errors.js';
+import { TowerError, isUpdatePending, statusOf } from '../shared/errors.js';
 
 /** Every request this web server admits comes from the owner's browser session. */
 const OWNER = { kind: 'owner' } as const;
@@ -142,11 +140,6 @@ Native histories are read directly; tasks use the existing Codex app server or C
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args[0] === '--slack-mcp') {
-    if (args.length !== 3) throw new Error('Slack MCP requires a state directory and workflow ID.');
-    await startSlackMcp(resolve(args[1]), args[2]);
-    return;
-  }
   if (args[0] === '--sessions-mcp') {
     if (args.length !== 2) throw new Error('The session tools require a state directory.');
     await startSessionsMcp(resolve(args[1]));
@@ -157,6 +150,8 @@ async function main() {
     await startTodosMcp(resolve(args[1]));
     return;
   }
+  // A turn's own tools are served by the worker (see api/turn-tools.ts). A worker of 1.190 or earlier, still in service after
+  // an update replaced its files, starts these four from the new ones; they go once no such worker is left to serve.
   if (args[0] === '--tower-mcp') {
     if (args.length !== 2) throw new Error('Tower MCP requires a state directory.');
     await startTowerMcp(resolve(args[1]));
@@ -165,6 +160,15 @@ async function main() {
   if (args[0] === '--secrets-mcp') {
     if (args.length !== 2 || !args[1]) throw new Error('Secrets MCP requires a state directory.');
     await startSecretsMcp(resolve(args[1])); return;
+  }
+  if (args[0] === '--slack-mcp') {
+    if (args.length !== 3) throw new Error('Slack MCP requires a state directory and workflow ID.');
+    await startSlackMcp(resolve(args[1]), args[2]);
+    return;
+  }
+  if (args[0] === '--master-mcp') {
+    await runMasterMcp(args.slice(1));
+    return;
   }
   if (args[0] === 'secrets') { await runSecretsCommand(args.slice(1)); return; }
   if (args[0] === '--runner-worker') {
@@ -199,10 +203,6 @@ async function main() {
   if (args[0] === '--review-files-mcp') {
     if (args.length !== 2 || !args[1]) throw new Error('The review file tools require a scope file.');
     await startReviewFilesMcp(resolve(args[1]));
-    return;
-  }
-  if (args[0] === '--master-mcp') {
-    await runMasterMcp(args.slice(1));
     return;
   }
   if (args[0] === '--master-host') {
@@ -261,7 +261,6 @@ async function main() {
   }
   const titles = new SessionTitleStore(stateDir);
   const dismissedRuns = new DismissedRunStore(stateDir);
-  const closedSessions = new ClosedSessionStore(stateDir);
   const groups = new ProjectGroupStore(stateDir);
   const exclusions = new RemoteExclusionStore(stateDir);
   // Opened under the state lock taken above, and closed before it is released.
@@ -331,7 +330,7 @@ async function main() {
   const storageRefusal = webStorageCheck(() => captureStorageBundle().then(bundle => preflightStorage({ bundle })),
     refusal => console.error(`This build's storage runtime is unsupported (${refusal.code}): ${refusal.message}`));
   // Load persisted history before shutdown or an HTTP request can touch the runner.
-  try { await titles.start(); await dismissedRuns.start(); await closedSessions.start(); await groups.start(); await exclusions.start(); await runs.start(); } catch (error) { auth.close(); await releaseLock(); throw error; }
+  try { await titles.start(); await dismissedRuns.start(); await groups.start(); await exclusions.start(); await runs.start(); } catch (error) { auth.close(); await releaseLock(); throw error; }
   todos.start();
   todos.purge();
   const purgeTodoFiles = () => todoFiles.purge().catch(error => console.error(`Todo attachment cleanup failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -357,19 +356,14 @@ async function main() {
     throw error;
   }
   /** Local browser requests are the owner's; a remote controller's carry its own origin and request ID. */
-  // `authored` only keeps a 1.89/1.90 worker's permission reviewer working while an update waits for its handoff; newer workers ignore it.
   const forgetConversation = async (sessionId: string) => {
     const closedAt = new Date().toISOString();
     for (let attempt = 0; attempt < 12; attempt += 1) {
-      try { await runs.api('permissions.forgetConversation', { sessionId, closedAt }); return; } catch (error) {
-        if (error instanceof Error && /Unknown Tower operation/.test(error.message)) return;
-        await new Promise(resolve => setTimeout(resolve, 15_000).unref());
-      }
+      try { await runs.api('permissions.forgetConversation', { sessionId, closedAt }); return; }
+      catch { await new Promise(resolve => setTimeout(resolve, 15_000).unref()); } // best-effort: the worker's own sweep catches the rest
     }
   };
-  const admit = (context?: RequestContext) => ({ ...(context?.brokerOwnerAuthorized === true ? { brokerOwnerAuthorized: true } : {}), ...(context?.heartbeat ? { heartbeat: context.heartbeat } : {}), origin: context?.origin ?? OWNER, ...(context?.callerCapability ? { callerCapability: context.callerCapability } : {}), ...(context?.requestId ? { requestId: context.requestId } : {}), ...(context?.sender ? { sender: context.sender } : {}), ...(context?.senderMaster ? { senderMaster: context.senderMaster } : {}), ...(context?.origin ? {} : { authored: true }) });
-  // The worker has indexed native sessions before it answers, so the session list is complete here.
-  const history = nativeHistory(runs);
+  const admit = (context?: RequestContext) => ({ ...(context?.heartbeat ? { heartbeat: context.heartbeat } : {}), origin: context?.origin ?? OWNER, ...(context?.callerCapability ? { callerCapability: context.callerCapability } : {}), ...(context?.requestId ? { requestId: context.requestId } : {}), ...(context?.sender ? { sender: context.sender } : {}), ...(context?.senderMaster ? { senderMaster: context.senderMaster } : {}) });
   const listeners = new Set<() => void>();
   const changed = () => { for (const listener of listeners) listener(); };
   let componentVersions: ComponentVersions | undefined;
@@ -426,11 +420,10 @@ async function main() {
   const decisions = new DecisionService(stateDir);
   await decisions.start().catch(error => console.error(`Fast judgment settings were not loaded: ${error instanceof Error ? error.message : String(error)}`));
   // Sessions as the page sees them, before the judged outcome of their last turn is added.
-  const applyClosed = (session: Session) => runs.supports('workerClosed') ? runs.applyClosed(session) : closedSessions.apply(session);
-  const sessionViews = (all = runs.sessionList(), managed = runs.list()) => projectSessionStates(all, managed, runs.settledRunIds()).map(session => applyClosed(titles.apply(session)));
+  const sessionViews = (all = runs.sessionList(), managed = runs.list()) => projectSessionStates(all, managed, runs.settledRunIds()).map(session => runs.applyClosed(titles.apply(session)));
   const outcomes = new SessionOutcomes({
     stateDir, engine: () => decisions.engine('sessionOutcomes'), sessions: () => sessionViews(),
-    history: async session => (await history.read(runs.nativeSessionId(session.id), undefined, 60))?.messages,
+    history: async session => (await runs.sessionHistory(runs.nativeSessionId(session.id), undefined, 60))?.messages,
     project: session => groups.list().find(group => group.cwd === session.cwd)?.title || session.project,
     title: session => session.customTitle || session.title,
     record: entry => decisions.record(entry), onChange: changed,
@@ -449,15 +442,14 @@ async function main() {
       todoRevision: todos.revision(),
       repositories: repositories.list(),
       providers: capabilities.list().map(provider => ({ ...provider, sessionCount: all.filter(session => session.provider === provider.provider && !session.master).length })),
-      runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: history.indexing || !runs.sessionsKnown(), hostname: hostname(), version: APP_VERSION,
+      runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: !runs.sessionsKnown(), hostname: hostname(), version: APP_VERSION,
       ...(runs.triggerOverview() ? { triggers: runs.triggerOverview() } : {}),
-      ...(runs.supports('compaction') ? { compaction: true as const } : {}),
-      ...(runs.supports('secretSharing') ? { secretSharing: true as const } : {}),
+      ...(runs.fullService() ? { compaction: true as const, secretSharing: true as const } : {}),
       ...(runs.runnerVersion() ? { runnerVersion: runs.runnerVersion() } : {}),
       ...(componentVersions ? { componentVersions } : {}),
       // Only an older worker is waiting to be replaced; a newer one left by an update that was undone stays as it is.
-      ...(runs.runnerVersion() && (runs.runnerVersion() === 'legacy' || newerVersion(APP_VERSION, runs.runnerVersion()!)) ? { runnerUpdate: runs.supports('handoff') ? 'automatic' as const : 'manual' as const } : {}),
-      ...(runs.runnerVersion() && runs.runnerVersion() !== 'legacy' && newerVersion(APP_VERSION, runs.runnerVersion()!) && runs.supports('forceUpdate') ? { runnerForceUpdate: true } : {}),
+      ...(runs.runnerVersion() && (runs.runnerVersion() === 'legacy' || newerVersion(APP_VERSION, runs.runnerVersion()!)) ? { runnerUpdate: runs.runnerVersion() === 'legacy' ? 'manual' as const : 'automatic' as const } : {}),
+      ...(runs.runnerVersion() && runs.runnerVersion() !== 'legacy' && newerVersion(APP_VERSION, runs.runnerVersion()!) ? { runnerForceUpdate: true } : {}),
       ...(runs.updateDrain() ? { updateDrain: runs.updateDrain() } : {}),
       ...(controllers.length ? { controlledBy: controllers } : {}),
       ...(joined ? { controllerJoined: joined } : {}),
@@ -470,12 +462,12 @@ async function main() {
   const detail = async (id: string, before?: number, limit?: number) => {
     const session = runs.getSession(id);
     if (!session) return undefined;
-    const page = await history.read(runs.nativeSessionId(id), before, limit);
+    const page = await runs.sessionHistory(runs.nativeSessionId(id), before, limit);
     // What became of the worktrees it made, once its work was over; the worker records it. Why one was kept only holds while
     // the conversation stays closed (or its automated work finished).
-    const over = worktreeCleanupVisible(session, id => runs.getSession(id), root => Boolean(applyClosed(root).closed));
+    const over = worktreeCleanupVisible(session, id => runs.getSession(id), root => Boolean(runs.applyClosed(root).closed));
     const worktrees = before === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
-    return { ...(page || { messages: [], hasMore: false }), session: applyClosed(titles.apply(session)), ...(worktrees.length ? { worktrees } : {}) };
+    return { ...(page || { messages: [], hasMore: false }), session: runs.applyClosed(titles.apply(session)), ...(worktrees.length ? { worktrees } : {}) };
   };
   // A retried request returns the message it already queued; that message is judged once only.
   const judgedMessages = { ids: new Set<string>(), claim(id: string) {
@@ -516,28 +508,25 @@ async function main() {
     storageStatus: () => runs.storageStatus(), storageRetry: () => runs.storageRetry(), storageRecovery: (action, input) => runs.storageRecovery(action, input),
     snapshot, detail,
     retention: (action, value, extra) => runs.retention(action, value, extra),
-    session: id => { const found = runs.getSession(id); return found && applyClosed(titles.apply(found)); },
+    session: id => { const found = runs.getSession(id); return found && runs.applyClosed(titles.apply(found)); },
     coordinators: () => runs.coordinators(),
     setTitle: async (id, title) => {
       const session = runs.getSession(id);
       if (!session) return undefined;
       const updated = await titles.set(session, title);
       changed();
-      return applyClosed(updated);
+      return runs.applyClosed(updated);
     },
     setClosed: async (id, closed) => {
-      // Reopening asks the worker first: it brings back a session moved to compressed storage, which this web does not list.
-      const reopened = !closed && runs.supports('workerClosed') ? await runs.setClosed(id, false) : undefined;
-      const session = reopened ?? runs.getSession(id);
-      if (!session) return undefined;
-      if (closed && runs.supports('secrets')) await runs.secretCall('close-session', [session.id]);
-      const updated = reopened ?? (runs.supports('workerClosed') ? await runs.setClosed(session.id, closed) : await closedSessions.set(session, closed));
+      const session = runs.getSession(id);
+      if (closed) { if (!session) return undefined; await runs.secretCall('close-session', [session.id]); }
+      // Reopening is the worker's to answer: it brings back a session moved to compressed storage, which this web does not list.
+      const updated = await runs.setClosed(session?.id ?? id, closed);
       if (!updated) return undefined;
       // Closing a conversation also stops what its agent planned to do in it later.
-      if (closed) for (const run of runs.list()) if (run.sessionId === session.id && run.status === 'queued' && run.scheduled) await runs.cancel(run.id).catch(() => {});
-      // Its rules for this conversation go now. A worker busy handing off is asked again for a few minutes; one older
-      // than 1.92 refuses at once, and its sweep catches the rest.
-      if (closed) void forgetConversation(session.id);
+      if (closed) for (const run of runs.list()) if (run.sessionId === updated.id && run.status === 'queued' && run.scheduled) await runs.cancel(run.id).catch(() => {});
+      // Its rules for this conversation go now. A worker busy handing off is asked again for a few minutes.
+      if (closed) void forgetConversation(updated.id);
       changed();
       return titles.apply(updated);
     },
@@ -589,8 +578,7 @@ async function main() {
       overview: input => runs.skills('skillsOverview', [input]) as Promise<SkillOverview>,
       detail: input => runs.skills('skillsDetail', [input]) as Promise<SkillDetail>,
       summary: () => runs.skills('skillsSummary', []) as Promise<SkillSummary>,
-      // The third value only lets a 1.89/1.90 worker keep its skill confirmations during an update; newer workers ignore it.
-      mutate: (action, body) => runs.skills('skillsMutate', [action, body, true]) as Promise<SkillOverview>,
+      mutate: (action, body) => runs.skills('skillsMutate', [action, body]) as Promise<SkillOverview>,
       exportBundle: body => runs.skills('skillsExport', [body]) as Promise<SkillBundle>,
       importPlan: bundle => runs.skills('skillsImportPlan', [bundle]) as Promise<SkillImportPlan>,
     },
@@ -624,13 +612,12 @@ async function main() {
       const run = await runs.enqueue(id, prompt, attachments, admit(context));
       // A message sent from this computer's page while the conversation works may belong to that work; the answer does
       // not wait for the judgment. Requests from a controlling computer (with `context`) are left as they are.
-      if (!context?.origin) insertInBackground({ engine: () => decisions.engine('steerTiming'), canTarget: () => runs.supports('steerTargets'), runs: () => runs.list(),
+      if (!context?.origin) insertInBackground({ engine: () => decisions.engine('steerTiming'), canTarget: () => true, runs: () => runs.list(),
         steer: (runId, targetRunId) => runs.steer(runId, { targetRunId }), record: entry => decisions.record(entry), claim: runId => judgedMessages.claim(runId) }, run);
       return run;
     },
     repositoryAction: (cwd, action) => repositories.act(cwd, action),
-    attachmentReferences: () => runs.supports('attachmentReferences'),
-    attachment: id => runs.attachment(id), cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options),
+    cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options),
     respondToApproval: (runId, approvalId, decision) => runs.respondToApproval(runId, approvalId, decision),
     dismiss: async id => {
       await dismissedRuns.dismiss(id, runs.list().find(run => run.id === id));
@@ -664,7 +651,7 @@ async function main() {
     console.error(`Remote computers are unavailable: ${error instanceof Error ? error.message : String(error)}`);
     return undefined;
   });
-  const workspaceTerminals = new TerminalHostClient({ stateDir, legacy: runs.terminals });
+  const workspaceTerminals = new TerminalHostClient({ stateDir });
   // What controlling computers change here is kept for this computer's owner to read, with each one's name then.
   let controllerName = (_id: string): string | undefined => undefined;
   const remoteChanges = new RemoteAudit(stateDir, { name: id => controllerName(id) });
@@ -714,7 +701,7 @@ async function main() {
   const nodeLinks = identity && new NodeLinks({ stateDir, identity, version: APP_VERSION, hostname, follow: followedHost,
     // What this computer can do for a controller depends on the worker it runs with right now; reporting on itself
     // and updating do not.
-    features: () => [...runs.coordinators() ? ['read', 'workspace', ...(runs.supports('remoteOrigins') ? ['work'] : []), ...(runs.supports('remoteTriggers') ? ['triggers'] : []), ...(runs.supports('models') ? ['models'] : []), ...(runs.supports('secrets') ? ['secrets'] : []), ...(runs.supports('secretSharing') ? [SECRET_SHARING_FEATURE] : []), ...(runs.supports('secretExclusions') ? [SECRET_EXCLUSIONS_FEATURE] : []), ...(runs.supports('compaction') ? ['compaction'] : []), 'followHost', ...(runs.supports('managedSettings') ? ['managedSettings'] : []), ...(runs.supports('secretMachines') ? [SECRET_MACHINES_FEATURE] : [])] : [], 'status', ...updates.managed ? ['update'] : [], 'claudeAccounts'],
+    features: () => [...runs.coordinators() ? ['read', 'workspace', 'followHost', ...runs.fullService() ? ['work', 'triggers', 'models', 'secrets', SECRET_SHARING_FEATURE, SECRET_EXCLUSIONS_FEATURE, 'compaction', 'managedSettings', SECRET_MACHINES_FEATURE] : []] : [], 'status', ...updates.managed ? ['update'] : [], 'claudeAccounts'],
     handle: async (req, res, principal) => {
       if (await managedReceiver.handle(req, res, principal)) return;
       // Its saved Claude accounts, managed from the controller's owner page; each change is recorded for this computer's owner.
@@ -742,7 +729,7 @@ async function main() {
       remoteRouter.disconnect(controllerId);
       // What that controller's relay said its worker serves no longer holds.
       // best-effort: an unconfirmed relay also lapses by itself within 30 seconds.
-      if (runs.supports('secretSharing')) void runs.secretCall('peer-offline', [controllerId]).catch(() => {});
+      void runs.secretCall('peer-offline', [controllerId]).catch(() => {});
     });
     controlledBy = () => nodeLinks.list().filter(item => item.status === 'connected').map(item => item.name);
     nodeLinks.on('change', changed);
@@ -773,11 +760,12 @@ async function main() {
     followingSecrets = new FollowingSecrets({ controller: controllerLinks, worker: runs, link: nodeSecretLink(nodes), canonical: (node, path) => folderSources(nodes, runs).ask(node, path), folders: id => managedSync?.folders(id) ?? [] });
     followingSecrets.on('change', changed);
     // Folders of a following computer, reported on connect, after a clone and every few minutes.
-    managedSync?.on('folders', (id: string, folders: ManagedFolder[]) => { void followingSecrets?.shareFolders(id, folders).catch(error => console.warn(`Secrets were not shared with a following computer's folders: ${error instanceof Error ? error.message : String(error)}`)); });
+    managedSync?.on('folders', (id: string, folders: ManagedFolder[]) => { void followingSecrets?.shareFolders(id, folders).catch(error => { if (!isUpdatePending(error)) console.warn(`Secrets were not shared with a following computer's folders: ${error instanceof Error ? error.message : String(error)}`); }); });
     followerName = id => controllerLinks.list().find(node => node.id === id)?.name;
   }
-  // While following a host, this computer's vault opens by itself; the worker checks again as the switch changes.
-  followedHost.on('change', () => { if (runs.supports('secretMachines')) void runs.secretCall('machine-vault').catch(() => console.warn('This computer\'s vault did not open by itself; the owner can open it once.')); });
+  // While following a host, this computer's vault opens by itself; the worker checks again as the switch changes, and
+  // one that waits for its update leaves that to its successor's start.
+  followedHost.on('change', () => { void runs.secretCall('machine-vault').catch(error => { if (!isUpdatePending(error)) console.warn('This computer\'s vault did not open by itself; the owner can open it once.'); }); });
   // The master agent runs in its own process; this web only starts it, tells it how to reach this API, and relays.
   let webCredentials: WebCredentials | undefined;
   const localMcp = ownerMcpOverHttp(stateDir, () => webCredentials?.port);
@@ -789,7 +777,6 @@ async function main() {
   const master = new MasterClient({ stateDir, credentials: () => webCredentials, issueMastersOpen: () => todos.hasOpenAgents() });
   // Full backups: the worker gives its skills; restores go through each process's own stores (see BackupService.apply).
   const backups = new BackupService({ stateDir, version: APP_VERSION, skills: () => runs.skillsBackup(), triggers: () => runs.triggersBackup(), settings: () => runs.settingsBackup(), restartWorker: () => runs.restartWorker(),
-    unavailable: () => runs.supports('backup') ? undefined : '실행 워커가 아직 새 버전으로 바뀌지 않아 백업을 만들 수 없습니다. 진행 중인 작업이 끝나 워커가 바뀌면 쓸 수 있습니다.',
     stores: { groups, exclusions, decisions }, master: body => master.call('settings', { body }), todos: todoBackup, onChange: () => { changed(); void todoAgents.recheckAll(); } });
   await backups.start();
   // The terminal and master hosts keep their own code until they restart; what they run is looked at every half
@@ -876,7 +863,7 @@ async function main() {
     todoAgents.close();
     todoBackup.close();
     todos.close();
-    try { await finishCleanup([auth.flush(), titles.flush(), dismissedRuns.flush(), closedSessions.flush(), groups.flush(), runs.close()]); } finally { await releaseLock(); }
+    try { await finishCleanup([auth.flush(), titles.flush(), dismissedRuns.flush(), groups.flush(), runs.close()]); } finally { await releaseLock(); }
     if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') throw new Error(`Port ${port} is already in use. Open http://localhost:${port} if Agent Session Tower is already running, or choose --port 8001.`);
     throw error;
   });
@@ -907,13 +894,12 @@ async function main() {
   backups.schedule();
   void towerUpdates.start().catch(error => console.error(`Automatic updates are unavailable: ${error instanceof Error ? error.message : String(error)}`));
   if (remoteNodes) {
-    secretRelay = new SecretRelay({ nodes: remoteNodes, peers: async () => runs.supports('secrets') ? await runs.secretCall('peers') as SecretPeer[] : [],
+    secretRelay = new SecretRelay({ nodes: remoteNodes, peers: () => runs.secretCall('peers') as Promise<SecretPeer[]>,
       // Whether that computer follows this Tower now decides whether it gets the catalog and refusal reasons.
       workerAnswer: (id, request) => runs.secretCall('answer', [id, request, { following: controllerLinks?.list().some(node => node.id === id && node.followHost) === true && controllerLinks?.following(id) === true }]) as Promise<RemoteSecretResponse>,
-      features: () => [...runs.supports('secretSharing') ? ['available'] : [], ...runs.supports('secretMachines') ? ['catalog'] : []],
       lockedNodes: async () => {
         const followers = controllerLinks?.list().filter(node => node.followHost && node.following && node.status === 'connected' && node.features.includes(SECRET_MACHINES_FEATURE)).map(node => node.id) ?? [];
-        if (!followers.length || !runs.supports('secretMachines')) return [];
+        if (!followers.length) return [];
         const status = await runs.secretCall('status') as { initialized?: boolean; locked?: boolean };
         return status.initialized && status.locked ? followers : [];
       },
@@ -948,7 +934,6 @@ async function main() {
     const stoppingCapabilities = Promise.all([capabilities.stop(), claudeAccounts.stop(), claudeLogin.stop()]);
     const stoppingRepositories = repositories.stop();
     const stoppingPublic = publicListener.close();
-    history.stop();
     auth.close();
     // The master host keeps running; this web only lets go of it.
     master.dispose();
@@ -963,17 +948,14 @@ async function main() {
     todoBackup.close();
     todos.close();
     server.close();
-    try { await finishCleanup([auth.flush(), stoppingLinks, stoppingPublic, stoppingCapabilities, stoppingRepositories, titles.flush(), dismissedRuns.flush(), closedSessions.flush(), groups.flush(), exclusions.flush(), remoteChanges.flush(), backups.flush(), notifications.close(), outcomes.close(), decisions.close(), runs.close()]); } finally { await releaseLock(); }
+    try { await finishCleanup([auth.flush(), stoppingLinks, stoppingPublic, stoppingCapabilities, stoppingRepositories, titles.flush(), dismissedRuns.flush(), groups.flush(), exclusions.flush(), remoteChanges.flush(), backups.flush(), notifications.close(), outcomes.close(), decisions.close(), runs.close()]); } finally { await releaseLock(); }
   };
   const onSignal = () => { void shutdown().catch(error => { console.error(`Agent Session Tower shutdown: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }); };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
-  try {
-    await history.start();
-    if (closing) { history.stop(); return; }
-    changed();
-    console.log(`  Ready: ${runs.sessionList().length} sessions discovered.\n`);
-  } catch (error) { await shutdown(); throw error; }
+  changed();
+  // The worker has indexed native sessions before it answers, so the session list is complete here.
+  console.log(`  Ready: ${runs.sessionList().length} sessions discovered.\n`);
 }
 
 async function finishCleanup(operations: Promise<unknown>[]): Promise<void> {

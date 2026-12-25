@@ -55,18 +55,21 @@ export class TowerTools {
 
   constructor(private readonly options: TowerToolsOptions) {}
 
-  /** `headers` go with tower_api's changes on this computer (a calling turn's reporting credential), never to a joined one. */
-  async call(name: string, args: Record<string, unknown>, headers?: Record<string, string>): Promise<unknown> {
+  /**
+   * `headers` go with tower_api's changes on this computer (a calling turn's reporting credential), never to a joined one.
+   * `live` says whether the caller still goes on: a change that had to wait is not sent for one that has ended.
+   */
+  async call(name: string, args: Record<string, unknown>, headers?: Record<string, string>, live?: () => boolean): Promise<unknown> {
     if (!this.options.tower.hasCredentials()) return { error: 'Tower 웹에 아직 연결되지 않았습니다. 잠시 뒤 다시 하세요.' };
     const signal = AbortSignal.timeout(this.options.toolMs ?? TOOL_MS);
-    if (name === 'tower_api') return this.towerApi(args, signal, headers);
+    if (name === 'tower_api') return this.towerApi(args, signal, headers, live);
     if (name === 'tower_query') return this.towerQuery(args);
     if (name === 'session_read') return this.sessionRead(args, signal);
     if (name === 'terminal_read') return this.terminalRead(args);
     return { error: `알 수 없는 도구: ${name}` };
   }
 
-  private async towerApi(args: Record<string, unknown>, signal: AbortSignal, local: Record<string, string> = {}): Promise<unknown> {
+  private async towerApi(args: Record<string, unknown>, signal: AbortSignal, local: Record<string, string> = {}, live?: () => boolean): Promise<unknown> {
     let target: ApiTarget;
     try { target = apiTarget(String(args.method), String(args.path), typeof args.node === 'string' && args.node ? args.node : undefined, this.options.refused); }
     catch (error) { return { error: (error as Error).message }; }
@@ -82,7 +85,7 @@ export class TowerTools {
     const headers: Record<string, string> = target.node ? { 'X-Tower-Request-Id': remoteRequestId() } : { ...local };
     if (target.local === '/api/auto-prompts' && body && !body.requestId) body.requestId = randomUUID();
     // Past the deadline a change still waiting for the web does not go; one on its way is not cut off.
-    const response = await this.options.tower.call('POST', target.path, body, { write: true, headers, beforeSend: signal })
+    const response = await this.options.tower.call('POST', target.path, body, { write: true, headers, beforeSend: signal, ...(live ? { gate: async () => live() } : {}) })
       .catch((error: unknown): TowerResponse => ({ status: 0, body: { error: error instanceof Error ? error.message : String(error) }, state: 'uncertain' }));
     let trackingWarning: string | undefined;
     if (response.state === 'succeeded') {
@@ -96,17 +99,21 @@ export class TowerTools {
 
   /**
    * A joined computer counts changes per controlling computer, shared with the owner's pages there; these tools keep
-   * to part of that budget so the pages always have room.
+   * to part of that budget so the pages always have room. Each change takes its time before it waits, so changes asked
+   * for together go one after another as the minute allows.
    */
   private async paceRemote(node: string, signal: AbortSignal): Promise<void> {
-    const window = 60_000;
-    const recent = (this.remoteWrites.get(node) ?? []).filter(at => Date.now() - at < window);
-    if (recent.length >= REMOTE_WRITES_PER_MINUTE) await new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, window - (Date.now() - recent[0]) + 10);
+    const window = 60_000, now = Date.now();
+    const taken = (this.remoteWrites.get(node) ?? []).filter(at => now - at < window);
+    // When the change a whole budget before this one is out of the last minute.
+    const at = taken.length < REMOTE_WRITES_PER_MINUTE ? now : taken[taken.length - REMOTE_WRITES_PER_MINUTE]! + window + 10;
+    this.remoteWrites.set(node, [...taken, at]);
+    if (at > now) await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, at - now);
       signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
     });
-    if (signal.aborted) return;
-    this.remoteWrites.set(node, [...recent.filter(at => Date.now() - at < window), Date.now()]);
+    // Given up: it counts no more.
+    if (signal.aborted) { const times = this.remoteWrites.get(node)!; times.splice(times.indexOf(at), 1); }
   }
 
   /** A quick read-only SQL question over the live state. */

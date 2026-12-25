@@ -5,7 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import { isSea } from 'node:sea';
 import type { Provider } from '../../shared/types.js';
 import { providerDirectories } from '../providers/discovery.js';
-import type { SessionMcpServer, SessionMcpServers } from '../runs/session-mcp.js';
+import type { StdioMcpServer } from '../runs/session-mcp.js';
 import type { StrongBrowser } from './server.js';
 
 /**
@@ -14,7 +14,7 @@ import type { StrongBrowser } from './server.js';
  * The strong browser is Aside when its CLI is installed, otherwise Claude in Chrome for Claude turns when its
  * extension is set up; Codex has no other.
  */
-export interface BrowserTools { servers: SessionMcpServers; claudeChrome: boolean }
+export interface BrowserTools { servers: Record<string, StdioMcpServer>; claudeChrome: boolean }
 
 export interface BrowserEnvironment {
   /** Whether this build can start the Playwright tool servers (not the standalone executable, package installed). */
@@ -26,9 +26,9 @@ export interface BrowserEnvironment {
 export function browserTools(entry: { command: string; args: string[] }, stateDir: string, provider: Provider, outsideContent: boolean, environment: BrowserEnvironment = browserEnvironment()): BrowserTools {
   const strong: StrongBrowser | undefined = outsideContent ? undefined
     : environment.aside ? 'aside' : provider === 'claude' && environment.claudeInChrome ? 'claude-in-chrome' : undefined;
-  const servers: SessionMcpServers = {};
+  const servers: BrowserTools['servers'] = {};
   if (environment.playwright) {
-    const server = (tier: 'light' | 'general'): SessionMcpServer => ({ command: entry.command, args: [...browserEntry(entry.args), tier, stateDir,
+    const server = (tier: 'light' | 'general'): StdioMcpServer => ({ command: entry.command, args: [...browserEntry(entry.args), tier, stateDir,
       ...(outsideContent ? ['--outside-content'] : []), ...(strong ? ['--strong', strong] : [])] });
     servers.browser_light = server('light');
     servers.browser = server('general');

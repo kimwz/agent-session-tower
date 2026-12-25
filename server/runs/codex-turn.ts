@@ -5,7 +5,7 @@ import { codexReviewer } from './approval-policy.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
 import { ReplyLog } from './replies.js';
-import { errorMessage, FINISHED, RunError } from './run-records.js';
+import { FINISHED, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers } from './session-mcp.js';
 import { turnEnv } from './turn-env.js';
@@ -71,9 +71,10 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
         if (!host.registry.confirm(session.id, id)) throw new Error('The new conversation identity changed. No message was submitted.');
         session.nativeId = id;
         host.changed(run);
-        try { if (!await host.persistNativeIdentity(run)) return; }
-        catch (error) { throw new Error(`Cannot save the new conversation identity: ${errorMessage(error)}`); }
       }
+      // The message follows this. When it is false, the turn was stopped, which the adapter knows.
+      try { await host.runSaved(run); }
+      catch (error) { throw new Error(startNotSaved(error, creating ? 'new conversation identity' : undefined)); }
     },
     onStarted: (_turnId, startedAt) => {
       if (FINISHED.has(run.status)) return;

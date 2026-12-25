@@ -1,8 +1,4 @@
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { request } from 'node:http';
 import { isAbsolute } from 'node:path';
-import { runnerPaths, RUNNER_PROTOCOL, type RunnerReply } from '../runs/runner-protocol.js';
 import type { Readable, Writable } from 'node:stream';
 import { callWorkerTools, serveToolBridge } from '../mcp/stdio.js';
 
@@ -18,43 +14,9 @@ export const SLACK_SESSION_TOOLS = [
   { name: 'slack_reply', description: 'Save an immutable reply proposal for review in Tower chat. This NEVER sends to Slack. Display each option using the returned stable proposalNumber and discuss with the owner; never renumber revised proposals. The owner can approve a saved proposal through chat or button, or authorize an agent-composed reply through chat (use slack_send or tower_task_complete then). Reply guidelines are proposal guidance, not permission. Reuse requestKey for the same proposal.', inputSchema: schema({ requestKey: key, text: { type: 'string', minLength: 1, maxLength: 4000 } }, ['requestKey', 'text']) },
 ];
 
-/**
- * A worker from before tool capabilities starts this server without one, from the same installation that was
- * just updated on disk. Only such a worker is served over its own RPC; a current worker always gives a capability.
- */
-async function callLegacySlackTool(stateDir: string, workflowId: string, name: string, args: unknown): Promise<unknown> {
-  const paths = await runnerPaths(stateDir);
-  const file = await open(paths.token, constants.O_RDONLY | constants.O_NOFOLLOW);
-  let token: string;
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size !== 64 || (info.mode & 0o077) || (process.getuid && info.uid !== process.getuid())) throw new Error('Invalid runner credential file.');
-    token = await file.readFile('utf8');
-  } finally { await file.close(); }
-  const rpc = (method: string, rpcArgs: unknown[]) => new Promise<RunnerReply>((resolve, reject) => {
-    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args: rpcArgs });
-    const req = request({ socketPath: paths.socket, method: 'POST', path: '/rpc', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('error', reject);
-      res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('Invalid runner tool response.')); } });
-    });
-    req.setTimeout(60000, () => req.destroy(new Error('Tool delivery is uncertain. No automatic retry was made; check the same requestKey before sending again.')));
-    req.on('error', () => reject(new Error('Runner connection failed. The operation was not retried; check the same requestKey before sending again.')));
-    req.end(body);
-  });
-  if ((await rpc('snapshot', [])).snapshot?.capabilities?.includes('toolCapabilities')) throw new Error('This Slack tool server has no capability. A current Tower gives one to every conversation it starts.');
-  const reply = await rpc('slackTool', [workflowId, name, args]);
-  if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== paths.stateDir) throw new Error('Runner identity mismatch.');
-  if (reply.error) throw new Error(reply.error.message);
-  return reply.result;
-}
-
 /** Slack conversation tools, served for one coordinator conversation with the capability the worker gave it. */
 export async function startSlackMcp(stateDir: string, workflowId: string, input: Readable = process.stdin, output: Writable = process.stdout,
-  call = (name: string, args: unknown) => process.env.TOWER_MCP_CAPABILITY
-    ? callWorkerTools(stateDir, process.env.TOWER_MCP_CAPABILITY, { method: 'tools/call', name, arguments: args })
-    : callLegacySlackTool(stateDir, workflowId, name, args)): Promise<void> {
+  call = (name: string, args: unknown) => callWorkerTools(stateDir, process.env.TOWER_MCP_CAPABILITY, { method: 'tools/call', name, arguments: args })): Promise<void> {
   if (!isAbsolute(stateDir) || !/^[a-f\d-]{36}$/i.test(workflowId)) throw new Error('Invalid Slack session tool binding.');
   await serveToolBridge({ name: 'tower-slack-session', listTools: async () => SLACK_SESSION_TOOLS,
     callTool: async (name, args) => {

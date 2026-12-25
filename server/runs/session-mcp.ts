@@ -1,18 +1,35 @@
-import { access, chmod, writeFile } from 'node:fs/promises';
-import { createPrivateTemporary } from '../temporary/directories.js';
-import { isAbsolute, join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
 
 export const CALLER_CAPABILITY_ENV = 'TOWER_CALLER_CAPABILITY';
 export const CALLER_CAPABILITY_HEADER = 'X-Tower-Run-Capability';
 
-/** Trusted worker configuration; never accepted from a public session request. */
-export interface SessionMcpServer {
+/** A tool server the provider starts as a program of its own and speaks to over stdio. */
+export interface StdioMcpServer {
   command: string;
   args: string[];
-  /** Carries the run's capability; never logged, and Claude receives it in a private file rather than argv. */
   env?: Record<string, string>;
 }
+/** One of Tower's own servers, served by this worker over loopback (see mcp/endpoint.ts). */
+export interface HttpMcpServer {
+  url: string;
+  /** Carry the run's capability; never logged. */
+  headers: Record<string, string>;
+}
+/**
+ * How long one call to a tool server of the worker may take: Claude Code's own limit for a silent call over stdio, as
+ * these once were. Without it Claude Code (2.1.355) and Codex (0.178.0) both end a silent call over HTTP after five
+ * minutes, too short for a command run with a secret or a wait for the owner.
+ */
+export const TOWER_TOOL_TIMEOUT_SECONDS = 1800;
+/** What a turn is told for one of these servers, whichever CLI runs it: only a master's page tools have a limit of their own. */
+export function toolTimeoutSeconds(server: string, master: boolean): number {
+  return master && server === 'tower_master' ? MASTER_TOOL_TIMEOUT_SECONDS : TOWER_TOOL_TIMEOUT_SECONDS;
+}
+/** Trusted worker configuration; never accepted from a public session request. */
+export type SessionMcpServer = StdioMcpServer | HttpMcpServer;
 export type SessionMcpServers = Record<string, SessionMcpServer>;
 
 /**
@@ -32,42 +49,21 @@ export interface RunTools {
 }
 export const NO_RUN_TOOLS: RunTools = { required: false };
 
-/** The script a tool server runs, if any; its program is the running Node itself or a packaged build. */
+/** The script a tool server runs, if any (the browsers'; Tower's own are served by this worker); its program is the running Node itself or a packaged build. */
 function serverFiles(server: SessionMcpServer): string[] {
-  return server.args.filter(arg => isAbsolute(arg) && /\.[cm]?[jt]s$/.test(arg));
+  return 'url' in server ? [] : server.args.filter(arg => isAbsolute(arg) && /\.[cm]?[jt]s$/.test(arg));
 }
 
 /**
- * Waits while a tool server's script is missing, as they briefly may be while this build is replaced, so a turn
- * does not start with tools that cannot connect. Required tools still missing afterwards fail the turn; optional
- * ones are attached anyway and the provider reports them unavailable.
+ * Waits while a tool server's script is missing, as it briefly may be while this build is replaced, so a turn does not
+ * start with tools that cannot connect. A turn goes on without one that stays missing, and its provider says so: what a
+ * turn cannot do without (`required`) is served by this worker.
  */
 export async function awaitToolServers(tools: RunTools, options: { timeoutMs?: number; intervalMs?: number } = {}): Promise<void> {
   const files = [...new Set(Object.values(tools.servers ?? {}).flatMap(serverFiles))];
   const deadline = Date.now() + (options.timeoutMs ?? 120_000);
   for (;;) {
-    const missing = (await Promise.all(files.map(file => access(file).then(() => '', () => file)))).filter(Boolean);
-    if (!missing.length) return;
-    if (Date.now() >= deadline) {
-      if (tools.required) throw new Error(`Tower's tools for this turn cannot start: ${missing.join(', ')} is missing.`);
-      return;
-    }
+    if (files.every(file => existsSync(file)) || Date.now() >= deadline) return;
     await delay(options.intervalMs ?? 250);
   }
-}
-
-/**
- * A capability in a tool server's environment would be visible in the process list as an argument, so such a
- * configuration goes to a private file (0600 in its own 0700 folder) that lives only as long as the turn.
- */
-export async function privateMcpConfig(mcpServers: SessionMcpServers): Promise<{ path: string; bindConsumer(pid: number): Promise<void>; remove: () => Promise<void> }> {
-  const temporary = await createPrivateTemporary('mcp');
-  const { directory } = temporary;
-  const remove = () => temporary.release();
-  try {
-    await chmod(directory, 0o700);
-    const path = join(directory, 'config.json');
-    await writeFile(path, JSON.stringify({ mcpServers }), { mode: 0o600, flag: 'wx' });
-    return { path, bindConsumer: pid => temporary.bindConsumer(pid), remove };
-  } catch (error) { await remove(); throw error; }
 }

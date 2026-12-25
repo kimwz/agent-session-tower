@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { codexMcpServers } from '../../../server/runs/codex-mcp.js';
+import { credentialOf, NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import type { Run, Session } from '../../../shared/types.js';
 import type { RunApproval } from '../../../shared/types.js';
 import { openCodexStdioRun, type CodexStdioOptions, type CodexStdioResult } from '../../../server/runs/codex-stdio.js';
@@ -73,17 +75,23 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'account/read') { reply(request, { account: process.env.FIXTURE_ACCOUNT === 'apiKey' ? { type: 'apiKey' } : { type: 'chatgpt', email: null, planType: 'pro' }, requiresOpenaiAuth: true }); return; }
   if (request.method === 'thread/start' || request.method === 'thread/resume') {
     if (mode === 'writer-conflict') { send({ id: request.id, error: { code: -32000, message: 'thread-store conflict: already has an active writer' } }); return; }
+    // As Codex 0.178.0 does when its own configuration has a stdio server under a name the thread gives a URL for.
+    const clash = (process.env.FIXTURE_USER_SERVERS ?? '').split(',').find(name => request.params.config?.mcp_servers?.[name]?.url);
+    if (clash) { send({ id: request.id, error: { code: -32600, message: 'failed to load configuration: url is not supported for stdio\\nin \`mcp_servers.' + clash + '\`\\n' } }); return; }
     reply(request, { thread: { id: mode === 'mismatch' ? '${OTHER}' : threadId, status: { type: mode === 'active' ? 'active' : 'idle' } }, modelProvider: process.env.FIXTURE_PROVIDER || 'openai', approvalPolicy: 'on-request', approvalsReviewer: mode === 'reviewer-missing' ? undefined : mode === 'reviewer-mismatch' ? 'user' : request.params.approvalsReviewer || 'user', sandbox: { type: 'readOnly', networkAccess: false } }); return;
   }
   if (request.method === 'turn/start') {
     if (mode === 'lost-start') { process.exit(3); return; }
     if (mode === 'badframe') { process.stdout.write('null\\n'); return; }
+    if (mode === 'last-words') { process.stderr.write('codex: the provider fell over\\n', () => process.exit(3)); return; }
+    if (mode === 'silent-start') return;
+    if (mode === 'clock') send({ id: 0, method: 'currentTime/read', params: { threadId } });
     if (mode === 'early-approval') approval();
     if (mode === 'early-complete') finish();
     reply(request, { turn: { id: turnId, status: 'inProgress', startedAt: 1789516800, items: [] } });
     if (mode === 'early-approval' || mode === 'early-complete') return;
     if (mode === 'thread-closed') { notice('thread/closed', {}); return; }
-    if (mode.startsWith('steer-') || mode === 'hold' || mode === 'cancel-no-ack' || mode === 'ignore-stop') return;
+    if (mode.startsWith('steer-') || mode === 'hold' || mode === 'clock' || mode === 'cancel-no-ack' || mode === 'ignore-stop') return;
     if (mode === 'orphan') { spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', process.stdout, process.stderr] }); process.exit(0); return; }
     if (mode === 'premature-exit') { process.exit(0); return; }
     if (mode === 'image') notice('item/completed', { item: { id: 'image', type: 'imageGeneration', result: 'A'.repeat(3_000_000) } });
@@ -102,6 +110,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     if (mode !== 'cancel-no-ack') setTimeout(() => finish('interrupted'), 80);
     return;
   }
+  if (mode === 'clock' && request.id === 0) { finish(); return; }
   if (request.id === 'native-approval' || request.id === 0) {
     if (mode === 'resolved') return;
     if (!request.error) finish();
@@ -298,6 +307,47 @@ test('lost acknowledgement, invalid frames and exit without terminal status neve
   });
 });
 
+test('the owner reads why the connection to Codex ended, and that a request already sent was not sent again', async t => {
+  const sent = ' Codex may have received the request. It was not resent automatically; check the native conversation before retrying.';
+  for (const [mode, error] of [
+    ['lost-start', `Codex exited with code 3.${sent}`],
+    ['last-words', `codex: the provider fell over${sent}`],
+    ['badframe', 'Could not read the Codex protocol: Invalid protocol frame.'],
+  ] as const) await t.test(mode, async t => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.run.start(), { message: error });
+    await f.run.done;
+    assert.deepEqual(f.finished, [{ status: 'error', error }]);
+  });
+  await t.test('its input broke', async t => {
+    const f = await fixture(t, 'hold');
+    await f.run.start();
+    f.child().stdin.destroy(new Error('write EPIPE'));
+    await f.run.done;
+    assert.deepEqual(f.finished, [{ status: 'error', error: `write EPIPE${sent}` }]);
+  });
+  await t.test('no answer in time', async t => {
+    const f = await fixture(t, 'silent-start');
+    const start = assert.rejects(f.run.start(), { message: `Codex did not acknowledge turn/start within 15 seconds.${sent}` });
+    // Mocked before the turn is submitted: its 15 s deadline is on the fake clock, the provider process stays real.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await settle(() => f.sent.some(frame => frame.method === 'turn/start'));
+    t.mock.timers.tick(15_000);
+    await start; await f.run.done;
+    assert.equal(f.finished[0].status, 'error');
+    assert.equal(f.child().signalCode, 'SIGTERM', 'the owned process is stopped');
+  });
+});
+
+test('a Codex up to 0.170 that asks for the time, also before it confirmed the turn, is told', async t => {
+  const f = await fixture(t, 'clock');
+  const before = Math.floor(Date.now() / 1000);
+  await f.run.start(); await f.run.done;
+  const { currentTimeAt } = f.sent.find(frame => frame.id === 0)!.result;
+  assert.ok(currentTimeAt >= before && currentTimeAt <= Date.now() / 1000);
+  assert.equal(f.finished[0].status, 'completed');
+});
+
 test('a generated image frame larger than a text frame does not abort the turn', async t => {
   const f = await fixture(t, 'image');
   await f.run.start(); await f.run.done;
@@ -366,6 +416,16 @@ test('owned processes that ignore termination or leave stdout descendants are re
     assert.ok(f.child().exitCode !== null || f.child().signalCode !== null);
     if (mode === 'ignore-stop') assert.equal(f.child().signalCode, 'SIGKILL');
   });
+});
+
+test('a Codex that ended by itself is not signalled, as what its commands left in the background shares its process group', async t => {
+  const f = await fixture(t, 'premature-exit');
+  const kill = t.mock.method(process, 'kill');
+  // Its moment for last messages never passes on the fake clock: the run ends with the process itself.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.run.start().catch(() => {}); await f.run.done;
+  assert.equal(f.finished[0].status, 'error');
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments), []);
 });
 
 test('secret guidance and invalidation use hidden blocks on the existing native turn', async t => {
@@ -457,25 +517,39 @@ test('the agent\'s words go out by message as they stream, and what it did not s
 });
 
 
+test('a program the user registered with Codex under the name of one of Tower’s servers is off for the turn, which keeps its own under another', async t => {
+  const servers = Object.fromEntries(['tower', 'tower_sessions', 'tower_todos', 'tower_local', 'tower_secrets'].map(name => [name, { url: `http://127.0.0.1:1/mcp/${name}`, headers: { Authorization: `Bearer ${'a'.repeat(64)}` } }]));
+  const mcpServers = codexMcpServers(servers, false)!;
+  const f = await fixture(t, 'complete', { mcpServers, env: { ...process.env, FIXTURE_MODE: 'complete', FIXTURE_USER_SERVERS: 'tower_todos,tower_local' } });
+  await f.run.start(); await f.run.done;
+  assert.equal(f.finished[0]?.status, 'completed');
+  const opened = f.sent.filter(frame => frame.method === 'thread/resume').map(frame => frame.params.config.mcp_servers);
+  assert.equal(opened.length, 3);
+  // The same servers with this turn's credentials (its caller, its Slack thread), limits and approvals.
+  assert.deepEqual(opened.at(-1), { ...mcpServers, tower_todos: { enabled: false }, tower_todos_turn: mcpServers.tower_todos, tower_local: { enabled: false }, tower_local_turn: mcpServers.tower_local });
+  assert.ok(opened.at(-1).tower_todos_turn.tools.todos_add);
+  assert.match(f.output.join(''), /has its own tower_todos server\. This turn uses Tower's as tower_todos_turn\.[\s\S]*as tower_local_turn\./);
+});
+
 test('a resumed agent session receives fresh secret MCP configuration, and loses it once it may not use secrets', async t => {
   const session: Session = { id: `codex:${ID}`, nativeId: ID, provider: 'codex', title: 'Fixture', cwd: '/fixture', project: 'fixture', status: 'idle', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 0, isSubagent: false, resumable: true };
   const capabilities = new CapabilityRegistry();
   let eligible = false;
-  const resolver = runToolResolver({ stateDir: '/fixture/state', runs: { sessionOrigin: () => ({ kind: 'agent', untrustedInput: false }) }, capabilities,
+  const resolver = runToolResolver({ stateDir: '/fixture/state', runs: { sessionOrigin: () => ({ kind: 'agent', untrustedInput: false }) }, endpoint: NO_ENDPOINT, capabilities,
     secrets: { initialized: () => true, subject: () => eligible ? { mode: 'reviewed' } : { mode: 'none', reason: 'closed' } } });
   const turn = (id: string): Run => ({ id, sessionId: session.id, prompt: '', status: 'running', origin: { kind: 'owner' }, createdAt: '', output: '' });
   assert.equal(resolver(turn('before'), session).servers?.tower_secrets, undefined);
   eligible = true;
   const tools = resolver(turn('eligible'), session);
   assert.equal(tools.towerTools, 'not-owner-session');
-  const f = await fixture(t, 'complete', { mcpServers: tools.servers });
+  const f = await fixture(t, 'complete', { mcpServers: codexMcpServers(tools.servers, false) });
   await f.run.start(); await f.run.done;
   const config = f.sent.find(frame => frame.method === 'thread/resume')!.params.config.mcp_servers;
-  assert.deepEqual(config.tower_secrets, tools.servers!.tower_secrets);
+  assert.deepEqual(config.tower_secrets, { url: 'http://127.0.0.1:1/mcp/tower_secrets', http_headers: { Authorization: `Bearer ${credentialOf(tools.servers!.tower_secrets)}` }, tool_timeout_sec: 1800, tools: { secrets_list: { approval_mode: 'approve' } } });
   for (const name of ['tower', 'tower_local', 'tower_master']) assert.equal(config[name], undefined);
   eligible = false;
   const removed = resolver(turn('closed'), session);
-  const next = await fixture(t, 'complete', { mcpServers: removed.servers });
+  const next = await fixture(t, 'complete', { mcpServers: codexMcpServers(removed.servers, false) });
   await next.run.start(); await next.run.done;
   assert.equal(next.sent.find(frame => frame.method === 'thread/resume')!.params.config.mcp_servers.tower_secrets, undefined);
 });

@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { SecretPeer, SecretSessionView, SecretSettingsItem, SecretSettingsView, SecretUsage, SecretValue } from '../../../shared/secrets.js';
 import {
   addPayload, computerName, describeFolder, filePreview, fileSize, folderIdentity, folderKey, pastePayload, pollDelay, quickSecretKind, secretFolderChoices, secretSession, secretSessionPath,
-  secretFailure, sessionBlocked, sharingDraft, sharingPayload, sharingSummary, suggestedSecretName, unlockMode, unlockRequest, usedSecrets, valueText, WORKER_PENDING,
+  secretFailure, secretLoadFailure, sessionBlocked, sharingDraft, sharingPayload, sharingSummary, suggestedSecretName, unlockMode, unlockRequest, usedSecrets, valueText,
   type SecretCanvas, type SecretFolderChoice,
 } from '../../../client/src/secrets/secrets-client.js';
 import { ApiError } from '../../../client/src/common/lib.js';
@@ -152,7 +152,8 @@ test('a removed saved folder is not sent', () => {
 test('a refused save names its reason: a disconnected joined computer, an outdated worker, or the generic hint', () => {
   const t = (key: string) => key;
   assert.equal(secretFailure(new ApiError('그 컴퓨터가 지금 연결되어 있지 않습니다.', 503), t), '그 컴퓨터가 지금 연결되어 있지 않습니다.');
-  assert.equal(secretFailure(new ApiError('ignored', 503, undefined, 'worker-update-pending'), t), WORKER_PENDING);
+  const pending = new ApiError('실행 워커를 새 버전으로 바꾸는 중입니다.', 503, 'not-admitted', 'worker-update-pending');
+  assert.equal(secretFailure(pending, t), pending.message); assert.equal(secretLoadFailure(pending, t), pending.message, 'an older worker’s refusal says what to wait for');
   assert.equal(secretFailure(new ApiError('internal detail', 500), t), '시크릿 요청을 완료하지 못했습니다. 잠금 상태와 입력을 확인하세요.');
   assert.equal(secretFailure(new ApiError('폴더가 아닙니다.', 400), t), '폴더가 아닙니다.');
 });
@@ -289,16 +290,9 @@ test('keys this session stopped that no connection offers again are listed to al
   assert.doesNotMatch(renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView(), busy: false, change, onPaste: noop, onSharing: noop })), /이 세션에서 끊은 시크릿/);
 });
 
-test('while the worker handoff is pending, settings and chat still offer the vault’s lock or unlock, and nothing else', () => {
-  const pending = (locked: boolean): SecretSettingsView => ({ status: { initialized: true, locked }, peers: [], secrets: [], workerUpdatePending: true });
-  const locked = renderToStaticMarkup(createElement(SecretSettingsWorkspace, { view: pending(true), canvas, busy: false, change }));
-  assert.match(locked, /새 실행 워커 적용 대기 중입니다/); assert.match(locked, /type="password"/); assert.doesNotMatch(locked, /시크릿 추가|등록한 시크릿이 없습니다|고급/);
-  const open = renderToStaticMarkup(createElement(SecretSettingsWorkspace, { view: pending(false), canvas, busy: false, change }));
-  assert.match(open, /잠그기/); assert.doesNotMatch(open, /type="password"|시크릿 추가|등록한 시크릿이 없습니다/);
-  const none = renderToStaticMarkup(createElement(SecretSettingsWorkspace, { view: { ...pending(false), status: { initialized: false, locked: true } }, canvas, busy: false, change }));
-  assert.doesNotMatch(none, /type="password"|잠그기/, 'a vault is never set up through an older worker');
-  const chat = renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView({ error: 'worker-update-pending', status: { initialized: true, locked: true }, available: [], connectable: [] }), busy: false, change, onPaste: noop, onSharing: noop }));
-  assert.match(chat, /새 실행 워커 적용 대기/); assert.match(chat, /type="password"/);
+test('a session of a joined computer that waits for its update offers nothing to change', () => {
+  const chat = renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView({ status: { initialized: true, locked: true }, error: 'worker-update-pending', available: [], connectable: [] }), busy: false, change, onPaste: noop, onSharing: noop }));
+  assert.match(chat, /새 실행 워커 적용 대기/); assert.doesNotMatch(chat, /type="password"|기존 시크릿 연결|새 시크릿 추가/);
 });
 
 test('the paste tab shows the paste input first, even before vault setup, and connects to this session by default', () => {
@@ -434,10 +428,9 @@ test('secret controls have English translations while key names remain exact', (
   const usable = renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView(), busy: false, change, onPaste: noop, onSharing: noop }));
   assert.match(usable, /Connect a saved secret/); assert.match(usable, /This session/);
   const visible = (markup: string) => markup.replace(/<[^>]*>/g, ' ');
-  const pending = renderToStaticMarkup(createElement(SecretSettingsWorkspace, { view: { status: { initialized: true, locked: false }, peers: [], secrets: [], workerUpdatePending: true }, canvas, busy: false, change }));
   const stopped = renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView({ disconnected: [{ id: 'x', name: 'X_KEY', groupId: 'g', kind: 'scalar', version: 1, reference: reference('x'), remote: true }] }), busy: false, change, onPaste: noop, onSharing: noop }));
-  assert.match(pending, /only lock and unlock/); assert.match(stopped, /Allow again/);
-  for (const markup of [settings, available, usable, pending, stopped]) assert.doesNotMatch(visible(markup).replace(/원본 맥|빌드 서버|상위 Tower/g, ''), /[가-힣]/, 'every control is translated; computer names stay as they are');
+  assert.match(stopped, /Allow again/);
+  for (const markup of [settings, available, usable, stopped]) assert.doesNotMatch(visible(markup).replace(/원본 맥|빌드 서버|상위 Tower/g, ''), /[가-힣]/, 'every control is translated; computer names stay as they are');
 });
 
 test('pending encrypted vault restores remain waiting and direct the owner to Secrets settings', async () => {

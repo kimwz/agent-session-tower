@@ -212,11 +212,6 @@ export class SlackAutomationManager extends EventEmitter {
   }
   private async effectsGate(): Promise<void> { if (!this.options.effectGate) throw new Error('Workflow effects require the worker effect gate.'); await this.options.effectGate(); await this.options.repository!.gate(); }
   async hasUnfinished(): Promise<boolean> { const durable = await this.options.repository!.unfinished(this.storageChannel); return durable || this.hasPending(); }
-  async exportSettings(): Promise<{ rules: SlackRule[] }> {
-    const source = this.options.repository!.source(await this.options.repository!.loadRows(), this.storageChannel);
-    return { rules: source.rules };
-  }
-  async restoreSettings(value: { rules: SlackRule[] }): Promise<void> { await this.setRules(value.rules); }
   rules(): SlackRule[] { return structuredClone(this.configured); }
   list(): SlackWorkflow[] { return structuredClone(this.items.map(item => this.asItStands(item))); }
   /** The same conversations for lists, made without copying their messages. */

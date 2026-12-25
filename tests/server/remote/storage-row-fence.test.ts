@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { externalStorageFixture } from './external-storage-fixture.js';
 import { canonical } from '../../../server/remote/storage-rows.js';
-import { FENCE_ATTEMPTS } from '../../../server/remote/storage-row-repository.js';
+import { FENCE_ATTEMPTS } from '../../../server/storage/row-repository.js';
 
 /**
  * Fenced reads run outside the repository's write queue (Slack and GitHub share one WorkflowRepository). A write that

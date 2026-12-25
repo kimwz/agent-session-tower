@@ -126,6 +126,8 @@ test('a request is never sent twice: an answer lost after sending is uncertain, 
   assert.equal(reached, 0, 'never sent to the next one');
   assert.deepEqual(await call([closed, forbid, ok]), { done: true });
   assert.equal(reached, 1);
+  await assert.rejects(callWebTools('/state', TODO_TOOLS_PATH, 'k'.repeat(64), { method: 'tools/call' }, async () => [ok], () => false), /Nothing was sent/);
+  assert.equal(reached, 1, 'the turn was stopped while the web was looked for');
   await assert.rejects(call([forbid]), /did not accept the todo tools key/);
   await assert.rejects(call([closed]), /not running/);
 });

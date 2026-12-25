@@ -108,7 +108,7 @@ export function TriggerPanel({ token, overview: ownOverview, providers: ownProvi
       {away && !editing ? <section className="trigger-list"><p className="slack-empty">{computer?.connected
         ? t('{0}의 Tower를 업데이트하면 여기서 트리거를 관리할 수 있습니다.', { 0: name })
         : t('{0}에 지금 연결되어 있지 않습니다. 다시 연결되면 트리거를 보여 줍니다. 그 컴퓨터의 트리거는 그대로 실행됩니다.', { 0: name })}</p></section>
-      : !available && !target ? <section className="trigger-list"><p className="slack-empty">{t('실행 워커가 새 버전으로 교체되면 트리거를 사용할 수 있습니다. 진행 중인 작업이 끝나면 자동으로 교체됩니다.')}</p>
+      : !available && !target ? <section className="trigger-list"><p className="slack-empty">{t('실행 워커가 준비되면 트리거를 사용할 수 있습니다.')}</p>
         <ol className="slack-rule-list"><SlackRow onOpen={onOpenSlack} /></ol></section>
         : (tab === 'triggers' || tab === 'archived') ? view.page === 'edit'
           ? <TriggerEditor key={view.trigger?.id ?? `new:${view.kind}`} kind={view.kind} trigger={view.trigger} token={token} providers={providers} projects={projects} sessions={sessions} busy={busy || away}
@@ -150,7 +150,7 @@ export function TriggerPanel({ token, overview: ownOverview, providers: ownProvi
   </SettingsPane></TriggerMachine.Provider>;
 }
 
-/** Slack's own settings are one click away, even while an older worker cannot report on triggers. */
+/** Slack's own settings are one click away, even before the worker reports on triggers. */
 function SlackRow({ summary, onOpen }: { summary?: TriggerSummary; onOpen: () => void }) {
   const { t } = useI18n();
   const Icon = KIND_ICONS.slack;

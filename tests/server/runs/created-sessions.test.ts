@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { savedRows } from '../../helpers/row-writes.js';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -59,13 +60,9 @@ function processPrompt() {
   await manager.start();
   if (mode === 'break-registry') {
     const client = manager.sqlFixture(), write = client.write.bind(client);
-    let identity = false, failed = false;
+    let failed = false;
     client.write = async <T>(...args: Parameters<typeof client.write>) => {
-      if (args[0] === 'runs' && args[1] === 'stage') {
-        const rows = Buffer.from((args[2] as { data: string }).data, 'base64').toString('utf8').trim().split('\n').slice(1).map(line => JSON.parse(line));
-        identity ||= rows.some(row => row.kind === 'created' && row.value.confirmed === true);
-      }
-      if (identity && !failed && args[0] === 'runs' && args[1] === 'commit') { failed = true; throw new Error('Known identity commit refusal'); }
+      if (!failed && savedRows(args).some(row => row.kind === 'created' && row.value.confirmed === true)) { failed = true; throw new Error('Known identity commit refusal'); }
       return write<T>(...args);
     };
   }
@@ -363,7 +360,7 @@ test('invalid input and a partially committed admission cannot launch a provider
   const client = f.manager.sqlFixture(), write = client.write.bind(client);
   let refused = false;
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (!refused && args[0] === 'runs' && args[1] === 'commit') { refused = true; throw new Error('Known SQL admission refusal'); }
+    if (!refused && savedRows(args).length) { refused = true; throw new Error('Known SQL admission refusal'); }
     return write<T>(...args);
   };
   await assert.rejects(f.manager.create({ provider: 'codex', cwd: f.directory, prompt: 'must not run later' }), { kind: 'unavailable' });

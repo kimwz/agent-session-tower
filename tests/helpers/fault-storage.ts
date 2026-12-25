@@ -2,7 +2,6 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, type TestContext } from 'node:test';
-import { APP_VERSION } from '../../shared/app-identity.js';
 import { retentionBuild } from '../server/storage/fixtures/retention-build.js';
 
 export type FaultBuild = Awaited<ReturnType<typeof retentionBuild>>;
@@ -20,5 +19,5 @@ export async function faultBuild(t: TestContext | undefined, options: { threadFa
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'tower-fault-build-')));
   const remove = () => rm(directory, { recursive: true, force: true });
   if (t) t.after(remove); else after(remove);
-  return retentionBuild(APP_VERSION, directory, true, true, true, undefined, options.threadFaultDomain ?? false);
+  return retentionBuild(directory, true, true, undefined, options.threadFaultDomain ?? false);
 }

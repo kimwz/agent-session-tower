@@ -16,17 +16,16 @@ export const MAX_RUNS = 100;
 const MAX_RETAINED = 50;
 /** A retained finished run keeps what its result notice uses. */
 const RETAINED_OUTPUT = 20_000;
-/** What builds before 1.86.0 read at most. */
-const LEGACY_SAVED_BYTES = 11_500_000;
-/** Marks, in runs.json, a turn still to run whose instructions (kept only in memory) it cannot go without. */
+/** Marks, in a saved run, a turn still to run whose instructions (kept only in memory) it cannot go without. */
 const NEEDS_INSTRUCTIONS = 'needsInstructions';
-/** Marks, in runs.json, a queued turn accepted while Tower switched workers: a restart keeps it queued. */
+/** Marks, in a saved run, a queued turn accepted while Tower switched workers: a restart keeps it queued. */
 const KEEP_QUEUED = 'keepQueued';
-/** Marks, in runs.json, a finished run an automation still has to report. */
+/** Marks, in a saved run, a finished run an automation still has to report. */
 const RETAIN = 'retain';
 /** A scheduled continuation Tower was not running for is still delivered this long after its time. */
 const SCHEDULE_GRACE_MS = 60 * 60 * 1000;
 export const SCHEDULED_OUTPUT = 'Scheduled by the agent. Tower resumes this conversation at the scheduled time.';
+export const HANDED_TO_APP_NOT_RESTARTED = 'Agent Session Tower stopped after it handed this task to the open Codex app, which may have run it. It was not started again; check the conversation first, then send an instruction to continue.';
 export const RETIRED_STAGE_NOT_STARTED = 'Agent Session Tower stopped while saving this computer\'s run records, so this queued task may already have started. It was not started again; check the conversation and send an instruction to continue.';
 export const UPDATE_RESUME_WAIT = 'Tower resumes this conversation on its new version.';
 
@@ -68,8 +67,10 @@ export class RunHistory {
 
   /**
    * Bind exactly the worker's SDK, before restoration. The repository survives its close/reopen. `afterRetiredStage`:
-   * this start removed a runs write an earlier worker never finished (see server/storage/stranded-stages.ts), so the
-   * last committed state may predate a run having started; restore then starts no queued run by itself.
+   * this start removed a runs write an earlier worker never finished (see server/storage/stranded-stages.ts). A worker
+   * up to 1.190.0 may have left it while a run was starting, so restore then starts no queued run by itself. This build
+   * sends nothing before the start is committed (TurnHost.runSaved); its own stages, of large saves, cancel the same way
+   * because a stage does not say which build left it.
    */
   useStorage(storage: StorageClient, options: { afterRetiredStage?: boolean } = {}): void {
     if (this.repository && this.repository.storage !== storage) throw new Error('Runs already belongs to another storage owner.');
@@ -176,7 +177,7 @@ export class RunHistory {
       }
       const triggerLinks = changes.filter(row => row.kind === 'run' && row.previous === null && !row.remove)
         .flatMap(row => { const link = this.triggerLinks.get(row.id); return link ? [link] : []; });
-      try { await this.repository!.update(changes, 'update', id, triggerLinks.length ? triggerLinks : undefined); }
+      try { await this.repository!.update(changes, id, triggerLinks); }
       catch (error) {
         if (admissionUncertain(error)) {
           this.unknown = new RunAdmissionUncertain('Run admission has an uncertain durable result. Resolve its fixed receipt before starting or resending.',
@@ -249,8 +250,14 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
     if (context) run.contextUsage = context; else delete run.contextUsage;
     // A continuation that has not started is only a time and the agent's own prompt; it waits again, unless it needed
     // instructions, which did not survive the restart.
-    if (run.status === 'queued' && options.afterRetiredStage) {
-      // Its start may have been the write that never finished: starting it again could send the same request twice.
+    if (run.status === 'queued' && (run.ownerStopped || run.handedToApp)) {
+      // Stopping saves the owner's word before the outcome, so it can be all that reached the disk.
+      run.status = 'cancelled';
+      run.finishedAt = new Date().toISOString();
+      if (run.handedToApp) run.error = HANDED_TO_APP_NOT_RESTARTED;
+      delete run.handedToApp;
+    } else if (run.status === 'queued' && options.afterRetiredStage) {
+      // Releases up to 1.190.0 sent the prompt while the start was still being staged, so a stage they left may be one.
       run.status = 'cancelled';
       run.error = RETIRED_STAGE_NOT_STARTED;
       run.finishedAt = new Date().toISOString();
@@ -278,25 +285,12 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
   return { runs, restoredRetained, carried };
 }
 
-/**
- * runs.json's text: live-only fields left out, the markers a restore reads added. Older builds refuse a history over
- * 12 MB, so a rollback could not start: long finished output is shortened first.
- */
-/** SQL row projection; historical size limiting is exclusively the export codec below. */
-export function savedRun(run: Run, marks: { required: boolean; carried: boolean; retained: boolean }, finishedOutput?: number): Record<string, unknown> {
+/** A run as its row keeps it: live-only fields left out, the markers a restore reads added. */
+export function savedRun(run: Run, marks: { required: boolean; carried: boolean; retained: boolean }): Record<string, unknown> {
   const { approvals: _approvals, canSteer: _canSteer, steerBlocked: _steerBlocked, instructions: _instructions, ...saved } = run;
   const value: Record<string, unknown> = { ...saved };
-  if (finishedOutput !== undefined && FINISHED.has(run.status)) value.output = run.output.slice(-finishedOutput);
   if (marks.required && !FINISHED.has(run.status)) value[NEEDS_INSTRUCTIONS] = true;
   if (marks.carried) value[KEEP_QUEUED] = true;
   if (marks.retained && FINISHED.has(run.status)) { value[RETAIN] = true; value.output = run.output.slice(-RETAINED_OUTPUT); }
   return value;
-}
-
-export function serializeRuns(listed: readonly Run[], marks: { required(id: string): boolean; carried: ReadonlySet<string>; retained: ReadonlySet<string> }): string {
-  const serialize = (finishedOutput?: number) => JSON.stringify(listed.map(run => savedRun(run, {
-    required: marks.required(run.id), carried: marks.carried.has(run.id), retained: marks.retained.has(run.id),
-  }, finishedOutput)));
-  const data = serialize();
-  return Buffer.byteLength(data) > LEGACY_SAVED_BYTES ? serialize(2_000) : data;
 }

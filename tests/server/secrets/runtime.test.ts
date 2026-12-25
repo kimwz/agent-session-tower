@@ -8,6 +8,7 @@ import type { Run, Session } from '../../../shared/types.js';
 import type { SecretMetadata, SecretRunResult, SecretSessionView, SecretSettingsView } from '../../../shared/secrets.js';
 import { CapabilityRegistry, delegationOf, handleMcpRequest, type McpContext, type Capability } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { credentialOf, NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { PUBLIC_TRIGGER_PREFIX, type SessionOrigin } from '../../../server/runs/origin.js';
 import { SecretRuntime, SECRET_TOOLS } from '../../../server/secrets/runtime.js';
 import { SecretService } from '../../../server/secrets/service.js';
@@ -51,14 +52,12 @@ async function fixture() {
     capabilities, run: id => runs.get(id), secretAuthorize: capability => runtime.authorizeCapability(capability), secretTools: SECRET_TOOLS, secretTool: (capability, name, args) => runtime.tool(capability, name, args),
     api: { call: async (...args: unknown[]) => { ledger.push(args); throw new Error('Secret input reached the generic ledger'); } } as unknown as McpContext['api'],
   };
-  const resolver = runToolResolver({ stateDir, runs: registry, capabilities, secrets: runtime });
+  const resolver = runToolResolver({ stateDir, runs: registry, endpoint: NO_ENDPOINT, capabilities, secrets: runtime });
   const addRun = (id: string, owner = session, patch: Partial<Run> = {}) => { const run = runRecord(owner.id, id, { createdAt: new Date(now).toISOString(), ...patch }); runs.set(id, run); return run; };
   const tokenFor = (run: Run, owner = session): string => {
     const tools = resolver(run, owner); if (tools.towerTools) run.towerTools = tools.towerTools; const server = tools.servers?.tower_secrets;
     assert.ok(server, 'eligible owner receives the secret MCP server');
-    assert.ok(server.env?.TOWER_SECRET_CAPABILITY); assert.ok(!server.args.includes(server.env.TOWER_SECRET_CAPABILITY));
-    assert.equal(server.env.TOWER_MCP_CAPABILITY, undefined);
-    return server.env.TOWER_SECRET_CAPABILITY;
+    return credentialOf(server);
   };
   const call = (token: string, name: string, args: Record<string, unknown> = {}) => handleMcpRequest(context, token, { method: 'tools/call', name, arguments: args });
   const list = async (token: string) => (await call(token, 'secrets_list')) as { secrets: SecretMetadata[]; usage: string };
@@ -619,8 +618,8 @@ test('locked session closure survives runtime restart and removes task-only secr
     await assert.rejects(restarted.resolve({ ...target, runId: run.id }, secret.reference, 'env'), /Unknown or ambiguous secret reference/);
     f.session.closed = false; f.advance(10);
     const next = f.addRun('run-reopened', f.session, { startedAt: new Date(f.now()).toISOString() });
-    const resolver = runToolResolver({ stateDir: f.stateDir, runs: registry, capabilities, secrets: restartedRuntime });
-    const nextToken = resolver(next, f.session).servers!.tower_secrets.env!.TOWER_SECRET_CAPABILITY;
+    const resolver = runToolResolver({ stateDir: f.stateDir, runs: registry, endpoint: NO_ENDPOINT, capabilities, secrets: restartedRuntime });
+    const nextToken = credentialOf(resolver(next, f.session).servers!.tower_secrets);
     const listed = await handleMcpRequest(context, nextToken, { method: 'tools/call', name: 'secrets_list', arguments: {} }) as { secrets: SecretMetadata[] };
     assert.deepEqual(listed.secrets, []); assert.notEqual(restarted.currentTask(f.session.id, f.projectRoot)?.taskId, target.taskId);
     assert.equal(stored(restarted).secrets.some(item => item.metadata.name === 'TASK_ONLY_KEY'), false);

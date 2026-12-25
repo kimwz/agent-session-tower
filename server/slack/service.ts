@@ -4,9 +4,6 @@ import { slackLanguageInstruction } from './language.js';
 import { EventEmitter } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { isSea } from 'node:sea';
-import type { SessionMcpServers } from '../runs/session-mcp.js';
 import type { AutoPromptManager } from '../auto-prompt/manager.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { resolveModel } from '../models/settings.js';
@@ -180,15 +177,6 @@ export class SlackService extends EventEmitter {
     if (!this.options.effectGate) throw new Error('Slack service requires the worker effect gate.');
     await this.options.effectGate(); await this.options.repository!.gate();
   }
-  /** Connection credentials remain owned by their existing secret file; SQL unfinished work guards replacement. */
-  restoreConnection(incoming: unknown): Promise<void> { return this.withOwnerTurnAdmission(() => this.performRestoreConnection(incoming)); }
-  private async performRestoreConnection(incoming: unknown): Promise<void> {
-    if (!validSlackConnection(incoming)) throw invalid('Invalid Slack connection settings.');
-    if (`${incoming.account?.teamId ?? ''}:${incoming.account?.userId ?? ''}` !== `${this.settings.account?.teamId ?? ''}:${this.settings.account?.userId ?? ''}` && await this.automation.hasUnfinished()) throw invalid('진행 중이거나 전송 결과가 불확실한 Slack 작업이 있어 계정을 변경할 수 없습니다.');
-    await this.options.repository!.assertAccountTeam('slack', incoming.account?.teamId ?? '');
-    if (await this.automation.hasUnfinished()) throw invalid('진행 중이거나 전송 결과가 불확실한 Slack 작업이 있어 복원할 수 없습니다.');
-    await writePrivateJson(this.path, JSON.stringify(incoming)); this.settings = incoming;
-  }
   private startTicking() {
     if (this.timer) clearInterval(this.timer);
     const timer = setInterval(() => { if (this.settings.userToken) void this.poll(timer); }, 1000);
@@ -257,12 +245,7 @@ export class SlackService extends EventEmitter {
     const runs = this.options.runs.list(sessionId);
     return this.automation.list().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)));
   }
-  sessionMcp(sessionId: string): SessionMcpServers | undefined {
-    const item = this.conversationOf(sessionId);
-    if (!item) return undefined;
-    return { tower_slack: { command: process.execPath, args: isSea() ? ['--slack-mcp', this.options.stateDir, item.id]
-      : [fileURLToPath(new URL('../index.js', import.meta.url)), '--slack-mcp', this.options.stateDir, item.id] } };
-  }
+  sessionWorkflow(sessionId: string): string | undefined { return this.conversationOf(sessionId)?.id; }
   /** The Slack thread a session's conversation is in, for the todos its turns add (todo/agent-mcp.ts). */
   sessionThread(sessionId: string): TodoSlackThread | undefined {
     const mention = this.conversationOf(sessionId)?.mention;

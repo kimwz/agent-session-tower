@@ -29,7 +29,7 @@ export interface MasterClientOptions {
   startupTimeoutMs?: number;
   /** How often the web says hello to the host, and brings back one that is gone (15 s). */
   helloMs?: number;
-  /** Only talk to a running host, never start or replace one (the master session's tool server, of the worker's build). */
+  /** Only talk to a running host, never start or replace one (the worker, for the master session's tools). */
   attachOnly?: boolean;
   /** Whether the web knows an open issue master, which needs the host even before the host has seen it. */
   issueMastersOpen?: () => boolean | Promise<boolean>;
@@ -109,12 +109,6 @@ export class MasterClient {
   async call(method: string, args: Record<string, unknown> = {}): Promise<unknown> {
     if (!this.options.attachOnly) await this.ensureHost();
     return (await this.exchange(method, args)).result;
-  }
-
-  /** Whether the host (started if none runs) is this build's: an older one, still busy, would drop what it does not know. */
-  async sameBuild(): Promise<boolean> {
-    await this.ensureHost();
-    return (await this.exchange('ping')).version === APP_VERSION;
   }
 
   /** The running host's version, without starting one: null when none runs; a failure to ask is an error. */

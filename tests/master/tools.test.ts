@@ -6,14 +6,12 @@ import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
 import { startMasterHost } from '../../server/master/host.js';
 import { MasterClient } from '../../server/master/client.js';
-import { startMasterMcp } from '../../server/master/mcp.js';
+import { masterBridge } from '../../server/master/mcp.js';
 import { MasterTools } from '../../server/master/tools.js';
 import { TowerClient } from '../../server/tower-tools/tower-client.js';
 import type { MasterStreamEvent } from '../../shared/master.js';
-import { until } from '../helpers/until.js';
 
 const TOKEN = 'a'.repeat(64);
 const SECRET = 'b'.repeat(64);
@@ -66,36 +64,24 @@ test('the master\'s tools call Tower like a page, follow the work they start, an
   assert.match(String((await tools.call('nothing', {}) as { error: string }).error), /알 수 없는 도구/);
 });
 
-test('the master session\'s tool server lists the tools and relays each call to the running master host, never starting one', async t => {
+test('the master session\'s tools are its own, and each call is relayed to the running master host, never starting one', async t => {
   const stateDir = await temporaryFixture('tower-master-mcp-');
   const cleanup: Array<() => unknown> = [];
   t.after(async () => { for (const step of cleanup.reverse()) await step(); await removeTemporaryFixture(stateDir); });
   const web = await fakeWeb(t);
-  const input = new PassThrough();
-  const output = new PassThrough();
-  const lines: Array<Record<string, any>> = [];
-  let buffer = '';
-  output.on('data', chunk => { buffer += String(chunk); for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) { lines.push(JSON.parse(buffer.slice(0, end))); buffer = buffer.slice(end + 1); } });
-  const serving = startMasterMcp(stateDir, input, output);
-  cleanup.push(async () => { input.end(); await serving; });
-  const ask = async (id: number, method: string, params: Record<string, unknown> = {}) => {
-    input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    return until(() => lines.find(line => line.id === id));
-  };
-  const list = await ask(1, 'tools/list');
-  assert.deepEqual(list.result.tools.map((tool: { name: string }) => tool.name), ['tower_api', 'tower_query', 'session_read', 'session_start', 'session_message', 'ui', 'master_reply', 'terminal_read']);
+  const client = new MasterClient({ stateDir, credentials: () => undefined, attachOnly: true });
+  cleanup.push(() => client.dispose());
+  const bridge = masterBridge(client);
+  assert.deepEqual((await bridge.listTools() as Array<{ name: string }>).map(tool => tool.name), ['tower_api', 'tower_query', 'session_read', 'session_start', 'session_message', 'ui', 'master_reply', 'terminal_read']);
   // No host runs: the call says so, and none is started.
-  const absent = await ask(2, 'tools/call', { name: 'tower_api', arguments: { method: 'GET', path: '/api/snapshot' } });
-  assert.equal(absent.result.isError, true);
-  assert.match(absent.result.content[0].text, /not running/);
+  await assert.rejects(bridge.callTool('tower_api', { method: 'GET', path: '/api/snapshot' }), /not running/);
   const host = await startMasterHost({ stateDir, idleMs: 60_000 });
   cleanup.push(() => host.close());
   const page = new MasterClient({ stateDir, credentials: () => ({ port: web.port, token: TOKEN, callerSecret: SECRET }) });
   cleanup.push(() => page.dispose());
   await page.call('hello');
-  const answered = await ask(3, 'tools/call', { name: 'tower_api', arguments: { method: 'GET', path: '/api/snapshot' } });
-  assert.equal(answered.result.isError, undefined);
-  assert.equal(JSON.parse(answered.result.content[0].text).body.path, '/api/snapshot');
+  const answered = await bridge.callTool('tower_api', { method: 'GET', path: '/api/snapshot' }) as { body: { path: string } };
+  assert.equal(answered.body.path, '/api/snapshot');
 });
 
 test('a failed report subscription preserves the accepted work and exposes a warning without replay', async t => {

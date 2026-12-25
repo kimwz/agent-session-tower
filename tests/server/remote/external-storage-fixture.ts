@@ -1,6 +1,7 @@
 import { TriggersRepository } from '../../../server/triggers/storage-repository.js';
 import { triggerBackupOf } from '../../../server/triggers/backup.js';
 import { serializeState, type EngineState } from '../../../server/triggers/state.js';
+import { changesOf, rowsOf as triggerRowsOf } from '../../../server/triggers/storage-codec.js';
 import { slackRequestId, workflowRows } from '../../../server/slack/storage-codec.js';
 import { randomUUID } from 'node:crypto';
 import { PermissionsRepository } from '../../../server/permissions/storage-repository.js';
@@ -20,13 +21,13 @@ import { currentStorage } from '../../helpers/current-storage.js';
 import { faultBuild } from '../../helpers/fault-storage.js';
 
 /** The build a fixture storage runs: the product's storage module and captured bundle, or a fault build. */
-export interface FixtureCapture { storage: typeof productStorage; bundle(): productStorage.CapturedStorageBundle; manifest: productStorage.StorageBuildManifest; version: string }
+export interface FixtureCapture { storage: typeof productStorage; bundle(): productStorage.CapturedStorageBundle; manifest: productStorage.StorageBuildManifest }
 async function productCapture(): Promise<FixtureCapture> {
  const bundle = await productStorage.captureStorageBundle();
  if (!bundle.ok) throw new Error(bundle.failure.message);
  const context = productStorage.storageBuildContext(bundle);
  if (!context.ok) throw new Error(context.failure.message);
- return { storage: productStorage, bundle: () => bundle, manifest: context.manifest, version: context.identity.appVersion };
+ return { storage: productStorage, bundle: () => bundle, manifest: context.manifest };
 }
 
 /**
@@ -120,7 +121,7 @@ async function openSettingsOwner(stateDir: string) {
  const beforeClose: Array<() => Promise<void>> = [];
  const seedTriggers = async (state: EngineState) => {
   if (!await triggers.databaseAuthority()) await triggers.importPrepared(state, 'c'.repeat(64), 'backup-fixture-triggers', f.checkActivation);
-  else await triggers.restore(state, `backup-fixture-triggers-${randomUUID()}`);
+  else await triggers.update(changesOf((await triggers.exportCurrent()).rows, triggerRowsOf(state)), 'settle');
  };
  const triggerState = async () => (await triggers.exportCurrent()).documents;
  const triggersBackup = async () => await triggers.databaseAuthority() ? triggerBackupOf(JSON.parse(serializeState(await triggerState()))) : undefined;

@@ -36,7 +36,6 @@ import { ClosedSessionStore } from '../stores/closed-sessions.js';
 import { ProjectGroupStore } from '../stores/project-groups.js';
 import { cloneRepository, folderRepository, workspaceClones } from '../repositories/clone.js';
 import { gitRunner } from '../repositories/git.js';
-import { WorkspaceTerminals } from '../workspace-terminals.js';
 import { SessionTitleStore } from '../stores/session-titles.js';
 import { WorktreeJanitor } from '../worktrees/janitor.js';
 import { openCodexBridgeRun } from './codex-bridge.js';
@@ -56,6 +55,8 @@ import { sessionToolsKey } from '../api/session-tools.js';
 import { DecisionService } from '../decisions/service.js';
 import { relatedSessionNotes } from '../sessions/related.js';
 import { runToolResolver, sessionBrowsers, thisBuild } from '../api/run-tools.js';
+import { heldByTurn, turnTools } from '../api/turn-tools.js';
+import { openToolEndpoint, type ToolEndpoint } from '../mcp/endpoint.js';
 import { browserNote } from '../browser/tools.js';
 import { RemoteExclusionStore } from '../remote/exclusions.js';
 import { FollowedHostStore } from '../link/follow.js';
@@ -88,7 +89,6 @@ import { modelRoleNotes } from '../models/notes.js';
 import { keepEndpoint } from './endpoint-keeper.js';
 import { FORCE_UPDATE_DEADLINE_MS, FORCE_UPDATE_GIVE_UP_MS, MAX_RPC_BYTES, RUNNER_CAPABILITIES, RUNNER_PROTOCOL, runnerPaths, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage } from './runner-protocol.js';
 import { TowerError, statusOf } from '../../shared/errors.js';
-import { sseSink } from '../http/sinks.js';
 import { RetentionService } from '../sessions/retention/service.js';
 import { RetentionCycleLog } from '../sessions/retention/cycle-log.js';
 import { RetentionArchive } from '../sessions/retention/archive.js';
@@ -97,7 +97,7 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -130,7 +130,6 @@ export interface RunnerHostOptions {
   compactions?: SessionCompactions;
   api?: TowerApi;
   secrets?: SecretRuntime;
-  terminals?: WorkspaceTerminals;
   idleMs?: number;
   onIdle?: () => void | Promise<void>;
   /** Startup owns this lock before loading any engine state. */
@@ -207,13 +206,12 @@ export interface WorkerManagedSection {
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /** Only these read state; every other request is refused while the worker hands off, never half-accepted. */
-const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'attachment', 'cancel', 'respondToApproval', 'terminalInput', 'terminalResize', 'terminalClose', 'compactionGet']);
-const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
+const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'cancel', 'respondToApproval', 'compactionGet']);
+const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
 
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
 export async function startRunnerHost(options: RunnerHostOptions) {
-  let capabilities = options.capabilities ?? new CapabilityRegistry();
-  options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
+  let capabilities = options.capabilities ?? new CapabilityRegistry(heldByTurn(options.runs));
   const [paths, self] = await Promise.all([runnerPaths(options.stateDir), processIdentity(process.pid)]);
   const release = options.releaseStateLock ?? await acquireStateLock(paths.runtime, 0);
   let context: Awaited<ReturnType<typeof runnerContext>> | undefined;
@@ -305,7 +303,6 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   };
   // Explicit dispatch prevents access to prototype methods or lifecycle controls.
   const dispatch = async (method: string, args: unknown[]) => {
-    if (method === 'storageStatus') return options.storage?.();
     if (method === 'storageRecovery') {
       if (draining) throw new TowerError('unavailable', 'Worker handoff is underway.');
       if (typeof args[0] !== 'string' || !options.storageRecovery) throw new TowerError('invalid', 'Unknown storage recovery action.');
@@ -455,14 +452,6 @@ export async function startRunnerHost(options: RunnerHostOptions) {
           value => ({ kind: 'compaction', sessionId: value.sessionId, jobId: value.id }),
           result => { if (result.kind !== 'compaction') return undefined; const job = compactions.get(result.sessionId); return job?.id === result.jobId ? job : undefined; });
       }
-      case 'attachment': {
-        const attachment = await options.runs.attachment(args[0] as string);
-        return { metadata: attachment.metadata, content: attachment.content.toString('base64'), sessionId: attachment.sessionId };
-      }
-      case 'terminalCreate': if (options.terminals) return options.terminals.create(args[0] as string, args[1], args[2]); break;
-      case 'terminalInput': if (options.terminals) return options.terminals.input(args[0] as string, args[1]); break;
-      case 'terminalResize': if (options.terminals) return options.terminals.resize(args[0] as string, args[1], args[2]); break;
-      case 'terminalClose': if (options.terminals) return options.terminals.close(args[0] as string); break;
       case 'submitAutoPrompt': if (options.autoPrompts) {
         const admitted = admit(args[1]);
         const autoPrompts = options.autoPrompts;
@@ -532,7 +521,6 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         validate();
         return options.api.call(args[0], args[1], controllerId ? { kind: 'owner', via: 'remote', controllerId } : { kind: 'owner', via: 'ui' }, admitted?.requestId, { delegation: admitted?.delegation, ...(admitted?.sender ? { sender: admitted.sender } : {}), ...(admitted?.senderMaster ? { senderMaster: admitted.senderMaster } : {}), validate });
       } break;
-      case 'slackTool': if (options.slack) return options.slack.tool(args[0] as string, args[1] as string, args[2] as Record<string, unknown>); break;
       case 'skillsOverview': if (options.skills) return options.skills.overview(record(args[0])); break;
       case 'skillsDetail': if (options.skills) return options.skills.detail(record(args[0])); break;
       case 'skillsSummary': if (options.skills) return options.skills.summary(); break;
@@ -578,25 +566,32 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined,
     heartbeatAllowed: (run: Run) => { const origin = options.runs.sessionOrigin(run.sessionId); return !origin?.untrustedInput && (!origin || origin.kind === 'owner'); },
     run: (runId: string) => options.runs.servingRun(runId) };
+  /** One tool request answered with a credential: a turn's own (over the endpoint) or a tool server process's (over the socket). */
+  const answerTool = async (credential: string, body: { method?: unknown; name?: unknown; arguments?: unknown }): Promise<unknown> => {
+    pending++; lastRequest = Date.now();
+    try {
+      const storage = options.storage?.();
+      if (storage && !storage.admissionOpen && body.method !== 'tools/list') {
+        const operation = typeof body.name === 'string' ? (Object.keys(OPERATIONS) as OperationName[]).find(name => name.replace('.', '_') === body.name) : undefined;
+        if (!operation || OPERATIONS[operation].write || !storage.sessionsAvailable && operation.startsWith('sessions.')) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
+      }
+      return await handleMcpRequest(mcp, credential, body) ?? null;
+    } finally { pending--; }
+  };
+  const tools = turnTools({ stateDir: options.stateDir, context: mcp, ask: answerTool });
+  let toolEndpoint: ToolEndpoint | undefined;
+  const giveTools = (endpoint: ToolEndpoint) => options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, endpoint, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
   const server = createServer(async (req, res) => {
-    // Tool servers attached to provider turns hold a capability, not the worker credential; it opens only /mcp.
+    // A tool server process holds a capability, not the worker credential; it opens only /mcp.
     const capability = req.headers.authorization?.match(/^Capability ([a-f\d]{64})$/)?.[1];
     if (capability) {
       if (closing || draining || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(closing || draining ? 503 : 404); res.end(); return; }
-      pending++; lastRequest = Date.now();
       let reply: { result?: unknown; error?: { message: string } };
       try {
         const chunks: Buffer[] = []; let bytes = 0;
         for await (const chunk of req) { bytes += chunk.length; if (bytes > 1_000_000) throw new Error('Tool request too large.'); chunks.push(chunk); }
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { method?: unknown; name?: unknown; arguments?: unknown };
-        const storage = options.storage?.();
-        if (storage && !storage.admissionOpen && body.method !== 'tools/list') {
-          const operation = typeof body.name === 'string' ? (Object.keys(OPERATIONS) as OperationName[]).find(name => name.replace('.', '_') === body.name) : undefined;
-          if (!operation || OPERATIONS[operation].write || !storage.sessionsAvailable && operation.startsWith('sessions.')) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
-        }
-        reply = { result: await handleMcpRequest(mcp, capability, body) ?? null };
+        reply = { result: await answerTool(capability, JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) };
       } catch (error) { reply = { error: { message: error instanceof Error ? error.message : 'Tool failed.' } }; }
-      finally { pending--; }
       if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(reply)); }
       return;
     }
@@ -604,15 +599,6 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     const expected = Buffer.from(`Bearer ${token}`);
     if (closing || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       res.writeHead(403); res.end(); return;
-    }
-    const terminalMatch = req.url?.match(/^\/terminals\/([0-9a-f-]{36})\/events$/);
-    if (req.method === 'GET' && terminalMatch && options.terminals && req.headers['x-runner-instance'] === instance) {
-      const cursor = req.headers['last-event-id'];
-      try {
-        if (Array.isArray(cursor)) throw new TowerError('invalid', 'Invalid terminal cursor.');
-        options.terminals.attach(terminalMatch[1], sseSink(res), cursor);
-      } catch (error) { res.writeHead(statusOf(error) || 500); res.end(); }
-      return;
     }
     if (req.method !== 'POST' || req.url !== '/rpc') { res.writeHead(404); res.end(); return; }
     lastRequest = Date.now(); pending++;
@@ -629,9 +615,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         throw new TowerError('conflict', 'Incompatible runner request.');
       }
       reply.result = await dispatch(input.method, input.args);
-      // Keystrokes, resizes and attachment downloads do not change run state.
-      // Keep their replies small; the regular snapshot poll publishes engine changes.
-      if (input.method !== 'slackTool' && (input.instance !== instance || (input.method === 'snapshot' ? input.revision !== revision : !SNAPSHOT_FREE_OPERATIONS.has(input.method)))) reply.snapshot = snapshot();
+      // Reads do not change run state. Keep their replies small; the regular snapshot poll publishes engine changes.
+      if (input.instance !== instance || (input.method === 'snapshot' ? input.revision !== revision : !SNAPSHOT_FREE_OPERATIONS.has(input.method))) reply.snapshot = snapshot();
     } catch (error) {
       const value = error as { message?: string; disposition?: string; code?: unknown; commitDisposition?: 'committed' | 'not-committed' | 'unknown'; identity?: { commandId: string; sha256: string } };
       // Only Tower's own named refusals travel; a system error's code (ENOENT) stays here.
@@ -654,7 +639,6 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   // Status alone is not enough: a cancelled turn may still be closing its provider process.
   const quiet = () => pending === 0 && !options.runs.busy() && !options.autoPrompts?.busy()
     && (options.storage && !options.storage().admissionOpen || !options.autoPrompts?.list().some(job => !['completed', 'error', 'cancelled'].includes(job.status)))
-    && !options.terminals?.hasActive()
     // A forced update hands queued turns and the workflows waiting on them to the successor; otherwise a continuation
     // scheduled for later is saved and delivered by the successor, but nothing due soon or underway may be left behind.
     && (options.storage && !options.storage().admissionOpen ? !(options.storageBusy ?? options.transient ?? options.inFlight)?.() && !options.runs.list().some(run => run.status === 'running' || run.approvals?.length) : forced ? !(options.transient ?? options.inFlight)?.() : !options.runs.hasWorkWithin(5 * 60 * 1000) && !options.inFlight?.());
@@ -721,6 +705,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       options.runs.off('change', changed); options.sessions.off('change', changed); options.autoPrompts?.off('change', changed); options.triggers?.off('change', changed); options.publicAgents?.off('change', changed);
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
+      await toolEndpoint?.close();
+      tools.close();
       await unlink(paths.socket).catch(() => {});
       await unlink(paths.token).catch(() => {});
       await release();
@@ -735,6 +721,10 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     await unlink(paths.socket).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     await unlink(paths.token).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     await writeFile(paths.token, token, { flag: 'wx', mode: 0o600 });
+    // Before this worker takes any run. One that cannot open it does not start, as without its socket: its turns would miss
+    // their tools without a word, while every page shows that there is no worker.
+    const endpoint = toolEndpoint = await openToolEndpoint(tools.open);
+    giveTools(endpoint);
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(paths.socket, () => { server.off('error', reject); resolve(); }); });
     await chmod(paths.socket, 0o600);
     stopKeeping = keepEndpoint({ socket: paths.socket, token: paths.token, value: token });
@@ -747,7 +737,6 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         // A Claude process kept for background work (a dev server) after its run ended lives in this worker too.
         if (options.runs.keepsProcess()) return;
         if (options.autoPrompts?.list().some(job => !['completed', 'error', 'cancelled'].includes(job.status))) return;
-        if (options.terminals?.hasActive()) return;
         if (options.slack?.hasActive()) return;
         if (options.github?.hasPending() || options.github?.inFlight()) return;
         if (options.triggers?.hasActive() || options.triggers?.inFlight()) return;
@@ -771,7 +760,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         secretTool: options.secrets ? (capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>) => options.secrets!.tool(capability, name, args) : undefined,
         slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
         githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined });
-      options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
+      giveTools(endpoint);
       options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed); options.slack?.on('change', changed); options.sessionTasks?.on('change', changed);
       changed();
     } };
@@ -792,7 +781,6 @@ async function sessionHistory(sessions: SessionService, [nativeId, before, limit
  * turn's agent asked for. Trigger and Slack origins are assigned inside the worker, never over RPC.
  */
 function admission(value: unknown): RunAdmission {
-  // An older web may still send `brokerOwnerAuthorized`; nothing reads it any more.
   const input = value && typeof value === 'object' ? value as { autoPromptId?: string; origin?: unknown; requestId?: unknown; heartbeat?: unknown; sender?: unknown; senderMaster?: unknown } : {};
   const origin = input.origin === undefined ? { kind: 'owner' as const } : parseRunOrigin(input.origin);
   if (!origin || (origin.kind !== 'owner' && origin.kind !== 'agent')) throw new TowerError('invalid', 'The web connection can only admit owner or agent work.');
@@ -878,7 +866,6 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   let storageHoldGeneration = 0;
   const sessions = new SessionService({ launchProofs: join(stateDir, 'agent-launches.json'), launchMarks: launchMarksDir(stateDir) });
   await sessions.quiesce();
-  const terminals = new WorkspaceTerminals({ keepAliveOnDisconnect: true });
   const runOptions: ConstructorParameters<typeof RunManager>[0] = { stateDir, getSession: id => sessions.get(id), refreshSessions: () => sessions.refresh(true),
     latestUserMessage: id => latestNativeUserMessage(runs, id, nativeId => sessions.detail(nativeId, undefined, 200)),
     openCodexBridge: options => openCodexBridgeRun({ ...options, codexHome: sessions.codexHome }), trustWorkspace, holdUntilReady: true };
@@ -976,6 +963,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       return await reconcileRecovery(stateDir, { barrierId: input.barrierId as string, scopes: input.scopes as string[], by: input.by as string, evidence: input.evidence as string, context: build });
     } finally { recoveryBusy = false; }
   };
+  // Every host has it, the diagnostic ones too: pages know what the owner closed only from the worker.
+  const closedSessions = new ClosedSessionStore(stateDir);
   let ready = await attempt();
   let retryNormal: (() => Promise<WorkerStorageStatus>) | undefined;
   let retryRuntime: (() => Promise<WorkerStorageStatus>) | undefined;
@@ -989,7 +978,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       try { ready = await attempt(Boolean(database)); if (ready) wake?.(); return storageStatus; }
       finally { trying = false; }
     };
-    diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, terminals, releaseStateLock: release, handoffNonce,
+    diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
       storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: retry, storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(),
       onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
     // Only the owner's explicit retry starts the storage again: a refused or failed storage never retries itself.
@@ -1052,7 +1041,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         finally { retrying = false; }
       };
     });
-    if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, terminals, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
+    if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
       storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()),
       quiesce: async () => { await maintenanceHeld; await sessions.quiesce(); await runs.flushState(); }, resume: () => { if (storageStatus.sessionsAvailable) sessions.resume(); }, onHandedOff: () => { sessions.stop(); setTimeout(() => process.exit(0), 100); } });
     republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume();
@@ -1140,7 +1129,6 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     issues: [...inspected.issues, ...(sessions.scanning ? ['session-scan-in-progress'] : [])], openedPaths: inspected.openedPaths, paths: [...inspected.paths, ...temporaryReferences(), stateDir, paths.directory,
       ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || runs.list().some(run => run.sessionId === session.id && ['queued', 'running'].includes(run.status))).map(session => session.cwd)] }; } });
   try {
-    const closedSessions = new ClosedSessionStore(stateDir);
     await closedSessions.start();
     try {
       await startRetention();
@@ -1169,7 +1157,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         storageStatus = { ...storageStatus, state: 'unavailable', code: 'cold-journal-unavailable', reason: String(error), healthStatus: 503, admissionOpen: false, sessionsAvailable: false };
       };
       holdColdJournal(retentionBootstrapError);
-      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, terminals, releaseStateLock: release, handoffNonce, storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(), onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
+      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce, storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(), onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
       await new Promise<void>(resolve => {
         retryNormal = async () => {
           try {
@@ -1233,12 +1221,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     coordinators = () => new Set([...slack.coordinatorSessionIds(), ...github.coordinatorSessionIds()]);
     // A delegated task's run stays until its coordinator has finished with it, across pruning and restarts.
     runs.setRetained(() => [...slack.automation.retainedRuns(), ...github.automation.retainedRuns()]);
-    const capabilities = new CapabilityRegistry(capability => {
-      if (capability.kind !== 'owner-run' && capability.kind !== 'caller-run' && capability.kind !== 'secret-run') return true;
-      const run = runs.servingRun(capability.runId);
-      // A process kept for background work keeps its credentials for the run it takes next.
-      return run?.status === 'running' || run?.status === 'queued' || runs.holdsProcess(capability.runId);
-    });
+    const capabilities = new CapabilityRegistry(heldByTurn(runs));
     capabilities.grant(await sessionToolsKey(stateDir), { kind: 'session-reader' });
     const secretService = new SecretService({ stateDir });
     await secretService.start();
@@ -1260,7 +1243,6 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       isClosed: async id => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds().has(id); },
       migrate: () => secretStore.migrate(), pendingImports: () => listPendingSecretImports(stateDir),
       importPending: (id, password) => importPendingSecret(stateDir, id, password, secretService, { openLegacy: openLegacyImport, restoreTriggers: async backup => { if (!triggerEngine) throw new Error('Triggers are still starting.'); await triggerEngine.restoreBackup(backup); } }) });
-    runs.setRunToolResolver(runToolResolver({ stateDir, runs, slack, github, capabilities, secrets }));
     // The previous worker's open vault: turns restored below find it as the owner left it.
     if (carry) await secrets.adopt(carry).catch(() => { console.error('The vault handed over by the previous worker did not open; it stays locked until unlocked.'); }).finally(() => { carry?.fill(0); carry = undefined; });
     // A computer that follows a host opens its vault by itself (made first when it has none).
@@ -1672,8 +1654,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // The gate also refuses while a permission commit kept on disk is unresolved. Writes lost since the start are the cleaner's own check.
       ready: async () => { if (paused) return false; await requireEffects(); return !paused; },
       onError: error => console.error(`Old storage receipts were not removed: ${error instanceof Error ? error.message : String(error)}`) });
-    const hostOptions: RunnerHostOptions = { ...testing, settingsBackup, stateDir, sessions, runs, closedSessions, retention, retentionUnavailable, autoPrompts, terminals, slack, github, triggers, publicAgents, skills, sessionTasks: tasks, compactions, api, secrets, capabilities, ledger, exclusions, managed, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
-      onIdle: async () => { receiptCleanup.stop(); await retention?.service.quiesce(); await temporary.quiesce(); await Promise.all([runs.pauseAttachmentCleanup(), autoPrompts.pauseAttachmentCleanup()]); clearInterval(secretExpiry); secrets.close(); stopTelling(); await tools?.stop(); triggers.close(); await triggers.settle(); github.close(); slack.close(); publicAgents.close(); await publicAgents.flush(); skills.close(); await skills.flush(); await tasks.close(); await compactions.close(); worktrees.close(); await worktrees.flush(); reviewer.close(); await reviewer.flush(); await runner.flush(); clearInterval(expiryTimer); permissions.close(); await permissions.flush(); await sessions.quiesce().catch(() => {}); sessions.stop(); terminals.dispose(); await autoPrompts.close(); await runs.close(); },
+    const hostOptions: RunnerHostOptions = { ...testing, settingsBackup, stateDir, sessions, runs, closedSessions, retention, retentionUnavailable, autoPrompts, slack, github, triggers, publicAgents, skills, sessionTasks: tasks, compactions, api, secrets, capabilities, ledger, exclusions, managed, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
+      onIdle: async () => { receiptCleanup.stop(); await retention?.service.quiesce(); await temporary.quiesce(); await Promise.all([runs.pauseAttachmentCleanup(), autoPrompts.pauseAttachmentCleanup()]); clearInterval(secretExpiry); secrets.close(); stopTelling(); await tools?.stop(); triggers.close(); await triggers.settle(); github.close(); slack.close(); publicAgents.close(); await publicAgents.flush(); skills.close(); await skills.flush(); await tasks.close(); await compactions.close(); worktrees.close(); await worktrees.flush(); reviewer.close(); await reviewer.flush(); await runner.flush(); clearInterval(expiryTimer); permissions.close(); await permissions.flush(); await sessions.quiesce().catch(() => {}); sessions.stop(); await autoPrompts.close(); await runs.close(); },
       inFlight: () => secrets.inFlight() || restoringSkills || slack.hasInFlight() || triggers.inFlight() || github.inFlight() || publicAgents.inFlight() || skills.inFlight() || tasks.inFlight() || compactions.inFlight() || worktrees.inFlight() || reviewer.inFlight() || runner.inFlight() || runNotices.size > 0 || Boolean(tools?.busy()),
       // A forced update waits only for a compaction creating its session; one still reading or summarizing stops with the worker.
       storageBusy: () => recoveryBusy || secrets.inFlight() || restoringSkills || slack.hasTransient() || triggers.inFlight() || github.automation.transient() || publicAgents.inFlight() || skills.inFlight() || tasks.inFlight() || compactions.inFlight() || worktrees.inFlight() || reviewer.inFlight() || runner.active() || runNotices.size > 0 || Boolean(tools?.busy()),
@@ -1719,7 +1701,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // A startup failure is not permission to terminate accepted work or hand its lock to a second writer.
       unavailable(); storageStatus.reason = error instanceof Error ? error.message : String(error);
       republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume();
-      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, terminals, releaseStateLock: release, handoffNonce,
+      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
         storage: () => storageStatus, storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
         storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()),
         retryStorage: async () => storageStatus,

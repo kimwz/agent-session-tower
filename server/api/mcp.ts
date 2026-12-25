@@ -7,19 +7,26 @@ import { SLACK_SESSION_TOOLS } from '../slack/mcp-bridge.js';
 import { SESSION_TOOL_OPERATIONS } from './session-tools.js';
 import type { TowerApi } from './tower-api.js';
 import { TowerError } from '../../shared/errors.js';
+import type { TodoSlackThread } from '../../shared/todo/types.js';
 
 /** What a capability lets its holder do. The holder never chooses; the worker decides when it issues one. */
-export type Capability = { kind: 'owner-run'; runId: string; sessionId: string } | { kind: 'slack-workflow'; workflowId: string } | { kind: 'github-workflow'; workflowId: string }
+export type Capability = { kind: 'owner-run'; runId: string; sessionId: string }
+  | { kind: 'slack-workflow'; workflowId: string; runId: string; sessionId: string } | { kind: 'github-workflow'; workflowId: string; runId: string; sessionId: string }
   /** Reports who started work through the local HTTP API; grants no API or owner approval rights. */
   | { kind: 'caller-run'; runId: string; sessionId: string }
   | { kind: 'secret-run'; runId: string; sessionId: string }
+  /** One of a turn's tool servers that needs no authority of its own (see turn-tools.ts), with what the turn is bound to there. */
+  | { kind: 'session-tools'; runId: string; sessionId: string }
+  | { kind: 'todo-tools'; runId: string; sessionId: string; slackThread?: TodoSlackThread }
+  | { kind: 'master-tools'; runId: string; sessionId: string; instance?: string }
   /** The standing key of the session lookup tools every agent here gets (see session-tools.ts). */
   | { kind: 'session-reader' };
 const MAX_CAPABILITIES = 2000;
 
 /**
- * Run-scoped credentials for tool servers the worker attaches to provider turns. They live only in this
- * worker's memory, never in a file or in native configuration, and differ from the worker's own RPC credential.
+ * Run-scoped credentials for the tool servers of provider turns. What each opens is known only here, in this worker's
+ * memory. A turn holds its own in its provider's private configuration (a 0600 file, a Codex thread's settings) while it
+ * runs; they never reach the user's configuration or an argument, and differ from the worker's own RPC credential.
  */
 export class CapabilityRegistry {
   private readonly tokens = new Map<string, Capability>();
@@ -45,6 +52,8 @@ export class CapabilityRegistry {
   }
   /** A credential that is never forgotten, for tools that outlive any one run. */
   grant(token: string, capability: Capability): void { this.standing.set(token, capability); }
+  /** What `token` opens while the turn it was issued for has a provider process: nothing after that. */
+  usable(token: string): Capability | undefined { const capability = this.resolve(token); return capability && this.live(capability) ? capability : undefined; }
   resolve(token: string): Capability | undefined { return /^[a-f\d]{64}$/.test(token) ? this.standing.get(token) ?? this.tokens.get(token) : undefined; }
 }
 
@@ -59,7 +68,7 @@ export function delegationOf(run: Run, chain?: PublicChain): RunDelegation {
 }
 
 export function callerDelegation(registry: CapabilityRegistry, find: (id: string) => Run | undefined, token: string, chain?: PublicChain): RunDelegation {
-  const capability = registry.resolve(token);
+  const capability = registry.usable(token);
   const run = capability?.kind === 'caller-run' ? find(capability.runId) : undefined;
   if (!run || capability?.kind !== 'caller-run' || run.sessionId !== capability.sessionId || run.status !== 'running' || run.origin?.controllerId) {
     throw new TowerError('forbidden', 'The calling turn is no longer running here, or its reporting credential is invalid. Nothing was submitted.', { disposition: 'not-admitted' });
@@ -94,7 +103,7 @@ export interface McpContext {
   secretTool?(capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>): Promise<unknown>;
 }
 
-/** Handles one request from a tool server process. Only the capability decides what it may do. */
+/** Handles one tool request, from the worker's endpoint or a tool server process. Only the capability decides what it may do. */
 export async function handleMcpRequest(context: McpContext, token: string, body: { method?: unknown; name?: unknown; arguments?: unknown }): Promise<unknown> {
   const capability = context.capabilities.resolve(token);
   if (!capability) throw new TowerError('forbidden', 'This tool credential is not valid.');
@@ -106,7 +115,9 @@ export async function handleMcpRequest(context: McpContext, token: string, body:
     }
     return { runId: run.id, rootRunId: run.heartbeatRootRunId ?? run.id, sessionId: run.sessionId, heartbeat: structuredClone(run.heartbeat) };
   }
-  if (capability.kind === 'session-reader') {
+  // The web and the master host answer these two themselves (see turn-tools.ts).
+  if (capability.kind === 'todo-tools' || capability.kind === 'master-tools') throw new TowerError('forbidden', 'This credential opens its own tools only.');
+  if (capability.kind === 'session-reader' || capability.kind === 'session-tools') {
     if (body.method === 'tools/list') return { tools: towerTools(SESSION_TOOL_OPERATIONS) };
     const operation = typeof body.name === 'string' ? operationOf(body.name) : undefined;
     if (body.method !== 'tools/call' || !operation || !SESSION_TOOL_OPERATIONS.has(operation)) throw new TowerError('not-found', 'Unknown session tool.');
@@ -152,7 +163,7 @@ export async function handleMcpRequest(context: McpContext, token: string, body:
   const controllerId = run.origin.controllerId;
   const validate = () => {
     const current = context.run(capability.runId);
-    if (context.capabilities.resolve(token) !== capability || !current || current.sessionId !== capability.sessionId
+    if (context.capabilities.usable(token) !== capability || !current || current.sessionId !== capability.sessionId
       || current.status !== 'running' || current.origin?.kind !== 'owner' || current.towerTools !== 'attached'
       || current.origin.controllerId !== controllerId) {
       throw new TowerError('forbidden', 'The calling turn lost its Tower authority before admission. Nothing was submitted.', { disposition: 'not-admitted' });

@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import { AppServerClient, RequestRefused, type Fault, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
@@ -9,7 +10,7 @@ import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identi
 type Result = { status: 'completed' | 'error' | 'cancelled'; error?: string; withdrawn?: boolean };
 type Item = { id: string; type: string; clientId?: string | null; text?: string; command?: string; aggregatedOutput?: string; changes?: { path: string }[] };
 type Turn = { id: string; status: 'completed' | 'interrupted' | 'failed' | 'inProgress'; items?: Item[]; error?: { message?: string } | null };
-type Notice = { method: string; params: { threadId?: string; turnId?: string; itemId?: string; delta?: string; item?: Item; turn?: Turn } };
+type Params = { threadId?: string; turnId?: string; itemId?: string; delta?: string; item?: Item; turn?: Turn };
 type Page<T> = { data: T[]; nextCursor?: string | null };
 
 export interface CodexBridgeOptions {
@@ -40,72 +41,12 @@ export interface CodexBridgeRun {
   done: Promise<void>;
 }
 
-const connectionLost = () => new Error('Codex 데스크톱 연결이 끊겼습니다. 요청이 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다. 원래 앱에서 확인하세요.');
+const CONNECTION_LOST = 'Codex 데스크톱 연결이 끊겼습니다. 요청이 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다. 원래 앱에서 확인하세요.';
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const explain = (fault: Fault) => fault.kind === 'timeout' ? `Codex ${fault.method} 응답을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다. 원래 앱에서 확인하세요.`
+  : fault.kind === 'invalid' ? 'Codex 데스크톱이 올바르지 않은 응답을 보냈습니다.' : fault.message;
 
-class Rpc {
-  private nextId = 0;
-  private stopped = false;
-  private pending = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
-  onNotice?: (notice: Notice) => void;
-  onLost?: (error: Error) => void;
-
-  constructor(private readonly socket: WebSocket) {
-    socket.on('message', data => {
-      let value;
-      try { value = JSON.parse(data.toString()); }
-      catch { this.fail(new Error('Codex 데스크톱이 올바르지 않은 응답을 보냈습니다.')); return; }
-      if (!value || typeof value !== 'object') { this.fail(new Error('Codex 데스크톱 응답 형식이 올바르지 않습니다.')); return; }
-      if (typeof value.method === 'string') {
-        // Server requests (including approvals) remain owned by the existing app.
-        if (value.id === undefined && value.params && typeof value.params === 'object') this.onNotice?.(value);
-        return;
-      }
-      const request = this.pending.get(value.id);
-      if (!request) return;
-      this.pending.delete(value.id); clearTimeout(request.timer);
-      if (value.error) request.reject(Object.assign(new Error(String(value.error.message || 'Codex request failed.')), { rpcRejected: true }));
-      else if ('result' in value) request.resolve(value.result);
-      else request.reject(new Error('Codex 데스크톱 응답에 결과가 없습니다.'));
-    });
-    socket.on('error', () => this.fail(connectionLost()));
-    socket.on('close', () => this.fail(connectionLost()));
-  }
-
-  request<T>(method: string, params: object, fatal = true): Promise<T> {
-    if (this.stopped || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(connectionLost());
-    const id = ++this.nextId;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const error = new Error(`Codex ${method} 응답을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다. 원래 앱에서 확인하세요.`);
-        if (fatal) this.fail(error);
-        else { this.pending.delete(id); reject(error); }
-      }, 15_000);
-      timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
-      this.socket.send(JSON.stringify({ id, method, params }), error => { if (error) this.fail(connectionLost()); });
-    });
-  }
-
-  initialized(): void { this.socket.send(JSON.stringify({ method: 'initialized' })); }
-
-  close(): void {
-    if (this.stopped) return;
-    this.stopped = true;
-    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(connectionLost()); }
-    this.pending.clear();
-    this.socket.terminate();
-  }
-
-  private fail(error: Error): void {
-    if (this.stopped) return;
-    const lost = this.onLost;
-    this.close();
-    lost?.(error);
-  }
-}
-
-async function loaded(rpc: Rpc, threadId: string): Promise<boolean> {
+async function loaded(rpc: AppServerClient, threadId: string): Promise<boolean> {
   let cursor: string | undefined;
   const cursors = new Set<string>();
   do {
@@ -128,19 +69,23 @@ export async function openCodexBridgeRun(options: CodexBridgeOptions): Promise<C
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
   // ws supports WebSocket-over-Unix directly; raw JSONL is not this transport.
   const socket = new WebSocket(`ws+unix://${path}:/`, { perMessageDeflate: false, handshakeTimeout: 3000, maxPayload: 16 * 1024 * 1024 });
-  const rpc = new Rpc(socket);
+  const lost = () => rpc.fail({ kind: 'lost', message: CONNECTION_LOST });
+  const rpc = new AppServerClient(frame => socket.send(frame, error => { if (error) lost(); }), { explain });
+  const disconnect = () => { rpc.close(new Error(CONNECTION_LOST)); socket.terminate(); };
+  socket.on('message', data => rpc.receive(data.toString()));
+  socket.on('error', lost);
+  socket.on('close', lost);
   try {
     await new Promise<void>((resolve, reject) => {
       socket.once('open', resolve);
       socket.once('error', reject);
-      socket.once('close', () => reject(connectionLost()));
+      socket.once('close', () => reject(new Error(CONNECTION_LOST)));
     });
-    await rpc.request('initialize', { clientInfo: { name: LEGACY_APP_NAME, title: APP_TITLE, version: APP_VERSION }, capabilities: { experimentalApi: true, requestAttestation: false } });
-    rpc.initialized();
-    if (!await loaded(rpc, options.threadId)) { rpc.close(); return undefined; }
-    return new BridgeRun(rpc, options);
+    await rpc.initialize({ name: LEGACY_APP_NAME, title: APP_TITLE, version: APP_VERSION });
+    if (!await loaded(rpc, options.threadId)) { disconnect(); return undefined; }
+    return new BridgeRun(rpc, disconnect, options);
   } catch (error) {
-    rpc.close();
+    disconnect();
     if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') return undefined;
     throw error;
   }
@@ -168,14 +113,15 @@ class BridgeRun implements CodexBridgeRun {
   private previousTurnIds = new Set<string>();
   /** Shown once the turn has started, since starting clears the run's output. */
   private reviewerNotice?: string;
-  private early = new Map<string, { events: Notice[]; size: number }>();
+  private early = new Map<string, { events: ServerFrame[]; size: number }>();
   private output = new Map<string, string>();
   private completedItems = new Set<string>();
 
-  constructor(private readonly rpc: Rpc, private readonly options: CodexBridgeOptions) {
+  constructor(private readonly rpc: AppServerClient, private readonly disconnect: () => void, private readonly options: CodexBridgeOptions) {
     this.done = new Promise(resolve => { this.resolveDone = resolve; });
     this.turnKnown = new Promise(resolve => { this.resolveTurnKnown = resolve; });
-    rpc.onNotice = notice => this.notice(notice);
+    // Server requests (including approvals) remain owned by the existing app.
+    rpc.onMethod = frame => { if (frame.id === undefined) this.notice(frame); };
     rpc.onLost = error => this.finish({ status: 'error', error: message(error) });
   }
 
@@ -204,7 +150,7 @@ class BridgeRun implements CodexBridgeRun {
       if (!result || (result as { turnId?: unknown }).turnId !== turnId) throw new SteeringError('Codex did not confirm the expected turn. The message was not resent.', 'uncertain');
     } catch (error) {
       if (error instanceof SteeringError) throw error;
-      throw new SteeringError(message(error), (error as { rpcRejected?: boolean })?.rpcRejected ? 'rejected' : 'uncertain');
+      throw new SteeringError(message(error), error instanceof RequestRefused ? 'rejected' : 'uncertain');
     } finally { this.steeringPending = false; }
   }
 
@@ -388,9 +334,9 @@ class BridgeRun implements CodexBridgeRun {
     }
   }
 
-  private notice(notice: Notice): void {
-    if (this.settled || !this.submitted || notice.params.threadId !== this.options.threadId) return;
-    const { params, method } = notice;
+  private notice(notice: ServerFrame): void {
+    if (this.settled || !this.submitted || notice.params?.threadId !== this.options.threadId) return;
+    const { method } = notice, params: Params = notice.params;
     if (method === 'thread/queue/changed' || method === 'thread/status/changed') { this.schedule(0); return; }
     const turnId = params.turnId || params.turn?.id;
     if (!turnId || this.previousTurnIds.has(turnId)) return;
@@ -457,7 +403,7 @@ class BridgeRun implements CodexBridgeRun {
     this.result = result;
     if (this.timer) clearTimeout(this.timer);
     this.early.clear(); this.output.clear();
-    this.rpc.close();
+    this.disconnect();
     this.resolveTurnKnown();
     try { this.options.onFinished(result); } finally { this.resolveDone(); }
   }

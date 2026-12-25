@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import type { SkillBundle } from '../../../shared/skills.js';
 import { targetsRevision } from '../../../shared/skills.js';
 import type { Session } from '../../../shared/types.js';
-import { skillsCapability } from '../../../server/runs/durable-runner.js';
 import { SkillService } from '../../../server/skills/service.js';
 import { writeMoves } from '../../../server/skills/store.js';
 import { DEFAULT_SKILLS } from '../../../server/skills/defaults.js';
@@ -181,16 +180,6 @@ test('a backup carries each skill’s projects; a replaced skill keeps where it 
   await f.service.mutate('import', { bundle, choices: [{ index: 0, action: 'replace' }] });
   assert.deepEqual((await f.service.overview()).stored!.find(item => item.name === 'deploy')!.targets, { all: false, projects: [f.docs] });
   assert.equal(await f.linked(f.shop, 'deploy'), false);
-});
-
-test('an older execution worker is never asked for projects per skill', () => {
-  assert.equal(skillsCapability('skillsMutate', ['assign', {}]), 'skillTargets');
-  assert.equal(skillsCapability('skillsMutate', ['save', { targets: { all: true } }]), 'skillTargets');
-  assert.equal(skillsCapability('skillsMutate', ['save', { name: 'x' }]), 'skills');
-  const bundle = { skills: [{ name: 'x', targets: { all: true } }] };
-  assert.equal(skillsCapability('skillsImportPlan', [bundle]), 'skillTargets');
-  assert.equal(skillsCapability('skillsMutate', ['import', { bundle }]), 'skillTargets');
-  assert.equal(skillsCapability('skillsImportPlan', [{ skills: [{ name: 'x' }] }]), 'towerSkills');
 });
 
 test('narrowing a skill keeps the links it still needs: one reaching it through a global link, or a project named through a link', async t => {

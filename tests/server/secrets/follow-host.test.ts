@@ -10,7 +10,7 @@ import { FollowingSecrets } from '../../../server/link/secret-follow.js';
 import { SECRET_MACHINES_FEATURE } from '../../../server/secrets/folders.js';
 import type { SecretMetadata, SecretRunResult } from '../../../shared/secrets.js';
 import type { NodeSummary } from '../../../shared/link.js';
-import { FixtureRuns, vaultTemplate } from '../../helpers/secrets.js';
+import { FixtureRuns, vaultTemplate, workerUpdatePending } from '../../helpers/secrets.js';
 import { fastVaultKdf } from '../../helpers/fast-kdf.js';
 
 fastVaultKdf();
@@ -39,7 +39,7 @@ async function pair(t: TestContext) {
   let node = await nodeWorker(stateB, runsB, follow);
   t.after(() => { source.close(); node.runtime.close(); });
   // What A's worker serves its web, as worker.ts dispatches it.
-  const worker = { supports: () => true, secretCall: async (operation: string, args: unknown[] = []) => {
+  const worker = { secretCall: async (operation: string, args: unknown[] = []) => {
     if (operation === 'align') return source.align(args[0]);
     if (operation === 'peers') return source.peers();
     if (operation === 'shared-folders') return source.sharedFolders();
@@ -181,7 +181,7 @@ test('a clone’s folder is added to the secrets of the same repository once, an
   const hostFolder = join(f.project, '..', 'host-repo');
   const repo = await f.a.create({ name: 'REPO_TOKEN', kind: 'scalar', value: CANARY, sharing: { allMachines: false, folders: [{ hostId: f.a.device().id, root: hostFolder }] } });
   const following = new FollowingSecrets({ controller: { list: () => [{ id: NODE_ROUTE, name: 'n', fingerprint: 'f', status: 'connected', features: [SECRET_MACHINES_FEATURE], pairedAt: '', followHost: true }], following: () => true, on: () => undefined },
-    worker: { supports: () => true, secretCall: async (operation: string, args: unknown[] = []) => operation === 'peers' ? f.source.peers() : operation === 'shared-folders' ? f.source.sharedFolders() : operation === 'auto-share' ? f.source.autoShare(args[0]) : f.source.align(args[0]) },
+    worker: { secretCall: async (operation: string, args: unknown[] = []) => operation === 'peers' ? f.source.peers() : operation === 'shared-folders' ? f.source.sharedFolders() : operation === 'auto-share' ? f.source.autoShare(args[0]) : f.source.align(args[0]) },
     link: async (_id, _path, body) => ({ status: 200, json: await f.node.runtime.align({ routeId: HOST_ROUTE, direction: 'controller', ...body as object }) }),
     canonical: async (_id, path) => `/real${path}`, repository: async root => root === hostFolder ? 'github.com/kimwz/repo' : undefined });
   const folders = [{ cwd: '/clones/repo', remoteUrl: 'github.com/kimwz/repo' }, { cwd: '/clones/other', remoteUrl: 'github.com/kimwz/other' }, { cwd: '/scratch' }];
@@ -198,12 +198,24 @@ test('a clone’s folder is added to the secrets of the same repository once, an
   assert.deepEqual(f.a.settings().secrets[0]!.sharing?.folders, [{ hostId: f.a.device().id, root: hostFolder }], 'the owner’s removal stays');
 });
 
+test('while this Tower’s worker waits for its update the trust check is left for later without a word; another failure is said', async t => {
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  let failure: Error = workerUpdatePending();
+  const following = new FollowingSecrets({ controller: { list: () => [{ id: NODE_ROUTE, name: 'n', fingerprint: 'f', status: 'connected', features: [SECRET_MACHINES_FEATURE], pairedAt: '', followHost: true }], following: () => true, on: () => undefined },
+    worker: { secretCall: async () => { throw failure; } }, link: async () => { throw new Error('not asked'); }, canonical: async (_id, path) => path });
+  await following.align(NODE_ROUTE);
+  assert.equal(warn.mock.callCount(), 0);
+  failure = new Error('disk full');
+  await following.align(NODE_ROUTE);
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /disk full/);
+});
+
 test('a computer that stops following while the trust is being made is not trusted with what came back', async t => {
   const f = await pair(t); await f.node.runtime.machineVault();
   let following = true; const listeners = new Map<string, (id: string) => void>();
   const summary = (): NodeSummary => ({ id: NODE_ROUTE, name: 'n', fingerprint: 'f', status: 'connected', features: [SECRET_MACHINES_FEATURE], pairedAt: '', followHost: following, following });
   const aligning = new FollowingSecrets({ controller: { list: () => [summary()], following: () => following, on: (event, listener) => { listeners.set(event, listener); } },
-    worker: { supports: () => true, secretCall: async (operation: string, args: unknown[] = []) => { assert.equal(operation, 'align'); return f.source.align(args[0]); } },
+    worker: { secretCall: async (operation: string, args: unknown[] = []) => { assert.equal(operation, 'align'); return f.source.align(args[0]); } },
     link: async (_id, _path, body) => {
       const answer = await f.node.runtime.align({ routeId: HOST_ROUTE, direction: 'controller', ...body as object });
       // The owner turns following off while the answer is on its way.

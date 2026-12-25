@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { RunManager } from '../../../server/runs/manager.js';
-import { restoreRuns, RETIRED_STAGE_NOT_STARTED, SCHEDULED_OUTPUT, serializeRuns, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
+import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns, RETIRED_STAGE_NOT_STARTED, savedRun, SCHEDULED_OUTPUT, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import { checkedInstructions } from '../../../server/runs/turn-notes.js';
 import { UUID, type CreatedSession } from '../../../server/runs/saved-state.js';
@@ -15,8 +15,13 @@ import { retainedReceipts } from '../../../server/runs/permission-continuation.j
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { parseRunDocuments } from '../../../server/runs/storage-codec.js';
 import { until } from '../../helpers/until.ts';
+import { savedText } from '../../helpers/row-writes.js';
 
 const ID = '10000000-0000-4000-8000-000000000001';
+
+/** Runs as their rows keep them, in the text older builds saved as runs.json. */
+const runsText = (listed: readonly Run[], marks: { required(id: string): boolean; carried: ReadonlySet<string>; retained: ReadonlySet<string> }) =>
+  JSON.stringify(listed.map(run => savedRun(run, { required: marks.required(run.id), carried: marks.carried.has(run.id), retained: marks.retained.has(run.id) })));
 
 /** The private save path, reached directly to order writes deterministically. */
 interface Internals { touch(...ids: string[]): void; changed(...runs: Run[]): void; registry: { load(saved: CreatedSession[]): string }; persist(): void; flush(): Promise<void>; runs: Map<string, Run> }
@@ -155,11 +160,8 @@ test('a known SQL failure retries only the touched run and does not rewrite save
   const write = f.db.write.bind(f.db);
   let failed = false, identityWrites = 0;
   f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => {
-    if (!failed && args[0] === 'runs' && args[1] === 'begin') { failed = true; throw new Error('Known refusal before staging'); }
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      const payload = Buffer.from((args[2] as { data: string }).data, 'base64').toString('utf8');
-      if (payload.includes(createdId)) identityWrites++;
-    }
+    if (!failed && savedText(args)) { failed = true; throw new Error('Known refusal'); }
+    if (savedText(args)?.includes(createdId)) identityWrites++;
     return write<T>(...args);
   };
   live.prompt = 'Saved after the failure'; f.internals.changed(live);
@@ -198,12 +200,12 @@ test('the previous-build DTO reads back unchanged through explicit fixture impor
   }
   assert.deepEqual([...kept.keys()], ['20000000-0000-4000-8000-000000000004']);
   const historical = restoreRuns(oldRuns, kept);
-  const historicalText = serializeRuns(historical.runs, {
+  const historicalText = runsText(historical.runs, {
     required: id => Boolean(historical.runs.find(run => run.id === id)?.instructions?.required),
     carried: new Set(historical.carried), retained: new Set([...historical.restoredRetained, ...retainedReceipts(historical.runs)]),
   });
   assert.equal(await normalizedRestore(historicalText), await readFile(join(SAVED_STATE, 'expected-runs.json'), 'utf8'), 'historical run export retains its exact golden bytes');
-  const initial = parseRunDocuments({ runs: Buffer.from(serializeRuns(oldRuns, { required: runId => (oldRuns.find(run => run.id === runId) as unknown as { needsInstructions?: boolean })?.needsInstructions === true, carried: new Set(), retained: new Set() })), created: await readFile(join(stateDir, 'created-sessions.json')), instructions: Buffer.from(JSON.stringify(Object.fromEntries(kept))) });
+  const initial = parseRunDocuments({ runs: Buffer.from(runsText(oldRuns, { required: runId => (oldRuns.find(run => run.id === runId) as unknown as { needsInstructions?: boolean })?.needsInstructions === true, carried: new Set(), retained: new Set() })), created: await readFile(join(stateDir, 'created-sessions.json')), instructions: Buffer.from(JSON.stringify(Object.fromEntries(kept))) });
   const db = await actualStorage(stateDir, initial);
   // Nothing starts: queued runs wait for markReady, and a launch would throw.
   const manager = new RunManager({ stateDir, storage: db, getSession: () => undefined, refreshSessions: async () => {}, pollMs: 60_000, holdUntilReady: true,
@@ -214,7 +216,7 @@ test('the previous-build DTO reads back unchanged through explicit fixture impor
   const actual: Record<string, string> = { 'list.json': await normalizedRestore(`${JSON.stringify(manager.list(), null, 1)}\n`) };
   for (const file of STATE_FILES) {
     const current = (await new RunsRepository(db).exportCurrent()).documents;
-    const data = file === 'runs.json' ? serializeRuns(current.runs, { required: id => !!current.instructions[id]?.required, carried: new Set(current.runs.filter(run => (run as unknown as { keepQueued?: boolean }).keepQueued).map(run => run.id)), retained: new Set(current.runs.filter(run => (run as unknown as { retain?: boolean }).retain).map(run => run.id)) }) : JSON.stringify(file === 'created-sessions.json' ? current.created : current.instructions);
+    const data = file === 'runs.json' ? runsText(current.runs, { required: id => !!current.instructions[id]?.required, carried: new Set(current.runs.filter(run => (run as unknown as { keepQueued?: boolean }).keepQueued).map(run => run.id)), retained: new Set(current.runs.filter(run => (run as unknown as { retain?: boolean }).retain).map(run => run.id)) }) : JSON.stringify(file === 'created-sessions.json' ? current.created : current.instructions);
     actual[file] = await normalizedRestore(data);
     assert.equal((await stat(join(stateDir, file))).mode & 0o777, 0o600, file);
   }
@@ -246,25 +248,13 @@ async function quiet(t: TestContext) {
 }
 const finishedRun = (id: string, output: string): Run => ({ id, sessionId: `codex:${ID}`, origin: { kind: 'owner' }, prompt: 'Long', status: 'completed', createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), output });
 
-test('historical export over 11.5 MB keeps 2,000 characters of finished output while SQL remains lossless', async t => {
-  const f = await quiet(t);
-  const ids = Array.from({ length: 4 }, (_, index) => `50000000-0000-4000-8000-00000000000${index}`);
-  for (const id of ids) f.internals.runs.set(id, finishedRun(id, 'o'.repeat(3_000_000)));
-  f.internals.touch(...ids); f.internals.persist(); await f.internals.flush();
-  const sql = await f.saved();
-  for (const id of ids) assert.equal(sql.find(run => run.id === id)?.output.length, 3_000_000);
-  const saved = JSON.parse(serializeRuns(sql, { required: () => false, carried: new Set(), retained: new Set() })) as Run[];
-  for (const id of ids) assert.equal(saved.find(run => run.id === id)?.output.length, 2_000);
-  assert.equal(f.manager.list().find(run => run.id === ids[0])?.output.length, 3_000_000, 'only the historical export copy is shortened');
-});
-
 test('a required-instruction SQL failure admits neither the run nor its instruction marker', async t => {
   const f = await quiet(t);
   const id = '50000000-0000-4000-8000-000000000010';
   const run: Run = { id, sessionId: `codex:${ID}`, origin: { kind: 'owner' }, prompt: 'Needs policy', status: 'queued', createdAt: new Date().toISOString(), output: '', instructions: { text: 'Policy', required: true } };
   f.internals.runs.set(id, run);
   const write = f.db.write.bind(f.db);
-  f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => { if (args[0] === 'runs' && args[1] === 'commit') throw new Error('Known instruction commit failure'); return write<T>(...args); };
+  f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => { if (savedText(args)) throw new Error('Known instruction commit failure'); return write<T>(...args); };
   f.internals.changed(run);
   await assert.rejects(f.manager.flushState(), { kind: 'unavailable', message: /Cannot save the instruction queue/ });
   const current = (await new RunsRepository(f.db).exportCurrent()).documents;
@@ -313,6 +303,21 @@ test('restoreRuns keeps a scheduled continuation within its hour of grace and en
   assert.deepEqual([carried, restoredRetained], [[], []]);
 });
 
+test('restoreRuns starts no run the owner stopped or that was handed to the Codex app, whatever would restart it', () => {
+  const now = Date.parse('2026-01-01T12:00:00.000Z'), at = new Date(now).toISOString();
+  const restart = [{ scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001' } }, { scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001', resume: 'update' } },
+    { scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001', resume: 'permission' } }, { keepQueued: true }];
+  const saved = (mark: object) => restart.map((rule, index) => ({ id: `50000000-0000-4000-8000-00000000000${index}`, sessionId: 'codex:one', prompt: 'p', status: 'queued', createdAt: at, output: '', ...rule, ...mark }));
+  assert.deepEqual(restoreRuns(saved({}), new Map(), now).runs.map(run => run.status), restart.map(() => 'queued'));
+  const stopped = restoreRuns(saved({ ownerStopped: true }), new Map(), now);
+  assert.deepEqual([stopped.carried, stopped.runs.map(run => [run.status, run.error, run.finishedAt !== undefined])], [[], restart.map(() => ['cancelled', undefined, true])]);
+  for (const mark of [{ handedToApp: true }, { handedToApp: true, ownerStopped: true }]) {
+    const handed = restoreRuns(saved(mark), new Map(), now);
+    assert.deepEqual([handed.carried, handed.runs.map(run => [run.status, run.error, run.handedToApp])], [[], restart.map(() => ['cancelled', HANDED_TO_APP_NOT_RESTARTED, undefined])]);
+  }
+  assert.match(HANDED_TO_APP_NOT_RESTARTED, /check the conversation/);
+});
+
 test('restoreRuns after a retired runs stage starts no queued run by itself: each may already have started', () => {
   const now = Date.parse('2026-10-01T12:00:00.000Z');
   const base = { sessionId: `codex:${ID}`, prompt: 'p', createdAt: '2026-10-01T00:00:00.000Z', output: '' };
@@ -333,13 +338,13 @@ test('restoreRuns after a retired runs stage starts no queued run by itself: eac
   assert.deepEqual(held.carried, [], 'nothing is carried into a start');
 });
 
-test('serializeRuns adds the markers a restore reads and leaves live fields out', () => {
+test('a saved run has the markers a restore reads and leaves live fields out', () => {
   const base = { sessionId: `codex:${ID}`, prompt: 'p', createdAt: '2026-10-01T00:00:00.000Z' };
   const listed: Run[] = [
     { ...base, id: 'queued', status: 'queued', output: '', canSteer: true, steerBlocked: 'starting', approvals: [] },
     { ...base, id: 'kept', status: 'completed', output: 'k'.repeat(25_000) },
   ];
-  const saved = JSON.parse(serializeRuns(listed, { required: id => id === 'queued', carried: new Set(['queued']), retained: new Set(['kept']) })) as Array<Record<string, unknown>>;
+  const saved = JSON.parse(runsText(listed, { required: id => id === 'queued', carried: new Set(['queued']), retained: new Set(['kept']) })) as Array<Record<string, unknown>>;
   assert.deepEqual(saved[0], { ...base, id: 'queued', status: 'queued', output: '', needsInstructions: true, keepQueued: true });
   assert.equal(saved[1].retain, true);
   assert.equal((saved[1].output as string).length, 20_000);

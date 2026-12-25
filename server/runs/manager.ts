@@ -249,7 +249,7 @@ export class RunManager extends EventEmitter {
   private readonly heldProviders = new Set<Provider>();
   private readonly admissions = new Set<string>();
   private readonly uncertainAdmissions = new Set<string>();
-  private readonly nativeIdentityWaiters = new Map<string, { commandId: string; settle(saved: boolean, error?: Error): void }>();
+  private readonly saveWaiters = new Map<string, { commandId: string; settle(saved: boolean, error?: Error): void }>();
   private readonly unsentSteering = new Map<string, string>();
   private readonly steeringAdmissions = new Map<string, Promise<Run>>();
   /** A run whose Claude process went on to serve another run, while that process lives (see servingRun). */
@@ -300,7 +300,7 @@ export class RunManager extends EventEmitter {
     const manager = this;
     this.turnHost = {
       get options() { return manager.options; }, registry: this.registry, attachments: this.attachments, notes: this.notes,
-      changed: (...runs) => this.changed(...runs), touch: run => this.touch(run.id), append: (run, text) => this.append(run, text), notifyOutput: run => { this.touch(run.id); this.notifyOutput(); }, flush: () => this.flush(), persistNativeIdentity: run => this.persistNativeIdentity(run),
+      changed: (...runs) => this.changed(...runs), touch: run => this.touch(run.id), append: (run, text) => this.append(run, text), notifyOutput: run => { this.touch(run.id); this.notifyOutput(); }, flush: () => this.flush(), runSaved: run => this.runSaved(run),
       stopping: () => this.stopping, updating: () => this.updating, goalMayContinue: run => this.goalMayContinue(run), stop: (id, owned) => this.stopOwned(id, owned),
       prepareLaunch: run => this.prepareLaunch(run), refusedAtLaunch: (run, session) => this.refusedAtLaunch(run, session),
       release: sessionId => { this.reservedSessions.delete(sessionId); }, exited: exit => this.exited(exit), answered: (run, _owned, error) => this.answered(run, error),
@@ -413,24 +413,32 @@ export class RunManager extends EventEmitter {
 
   useStorage(storage: StorageClient, options: { afterRetiredStage?: boolean } = {}): void { this.history.useStorage(storage, options); }
   pendingAdmission(): { commandId: string; sha256: string } | undefined { return this.history.pendingAdmission(); }
-  private async persistNativeIdentity(run: Run): Promise<boolean> {
+  private async runSaved(run: Run): Promise<boolean> {
     for (;;) {
       try { await this.flush(); return true; }
       catch (error) {
-        if (!admissionUncertain(error)) throw error;
+        if (!admissionUncertain(error)) {
+          // Another conversation's refused save: this run's own rows are on disk.
+          const { runIds, createdIds } = this.history.retryRows();
+          if (!runIds.includes(run.id) && !createdIds.includes(run.sessionId)) return true;
+          throw error;
+        }
         const pending = this.history.pendingAdmission();
         if (!pending) throw error;
         if (this.stopping || this.ownerStopped.has(run.id) || run.status === 'cancelled' || FINISHED.has(run.status)) return false;
         // Only explicit receipt resolution wakes this wait. No polling or provider replay.
         const saved = await new Promise<boolean>((resolve, reject) => {
-          this.nativeIdentityWaiters.set(run.id, { commandId: pending.commandId, settle: (saved, failure) => {
-            this.nativeIdentityWaiters.delete(run.id);
+          // A new conversation's start and identity can wait at once, for the same receipt.
+          const other = this.saveWaiters.get(run.id);
+          this.saveWaiters.set(run.id, { commandId: pending.commandId, settle: (saved, failure) => {
+            this.saveWaiters.delete(run.id);
+            other?.settle(saved, failure);
             if (failure) reject(failure); else resolve(saved);
           } });
-        }).finally(() => { this.nativeIdentityWaiters.delete(run.id); });
+        });
         if (!saved) return false;
-        // Resolution saves the live identity/output again: the lost receipt may belong
-        // to an earlier write that blocked this identity's queued save.
+        // Whatever the receipt said, this run's own state was queued for saving again: the write may
+        // have been another conversation's, or this one's and not committed.
       }
     }
   }
@@ -439,13 +447,16 @@ export class RunManager extends EventEmitter {
   async resolveAdmission(commandId: string): Promise<{ disposition: 'committed' | 'not-committed'; runIds: string[] }> {
     if (this.history.pendingAdmission()?.commandId !== commandId) throw new RunError('Unknown admission receipt identity.', 'conflict');
     const resolved = await this.history.resolveAdmission(), runIds = [...new Set([...resolved.newRunIds, ...this.uncertainAdmissions])];
+    // The history holds nothing any more, so until the current state is queued again below, a turn that asks whether its
+    // start is saved (runSaved) would hear yes. Nothing is awaited in between; the files follow.
+    const files: Promise<void>[] = [];
     for (const id of runIds) {
       const prepared = this.uncertainPrepared.get(id), run = resolved.newRuns.get(id) ?? this.runs.get(id);
       const unsentTarget = this.unsentSteering.get(id);
       if (resolved.newRunIds.includes(id) && !resolved.runIds.has(id) && !unsentTarget) {
         this.runs.delete(id);
         if (prepared?.sessionId) this.registry.removeUnconfirmed(prepared.sessionId,id);
-        if (prepared) await this.attachments.rollback(prepared.createdIds);
+        if (prepared) files.push(this.attachments.rollback(prepared.createdIds));
       } else if (run) {
         if (resolved.newRuns.has(id)) this.runs.set(id, run);
         if (unsentTarget) {
@@ -454,7 +465,7 @@ export class RunManager extends EventEmitter {
           run.status = 'error'; run.finishedAt = new Date().toISOString();
           run.error = 'Instruction was not sent to the target turn. Send a new instruction to deliver it.';
         }
-        await this.retainAttachments(run);
+        files.push(this.retainAttachments(run));
       }
       this.uncertainPrepared.delete(id); this.uncertainAdmissions.delete(id); this.admissions.delete(id);
       this.unsentSteering.delete(id);
@@ -462,11 +473,12 @@ export class RunManager extends EventEmitter {
     this.touch(...resolved.touchedRunIds, ...runIds);
     for (const id of resolved.touchedCreatedIds) this.registry.touch(id);
     this.changed();
-    // Queue the current identity before waking waiters: this receipt may cover an older projection.
-    for (const waiter of [...this.nativeIdentityWaiters.values()]) if (waiter.commandId === commandId) {
-      waiter.settle(resolved.disposition === 'committed', resolved.disposition === 'not-committed'
-        ? new Error('The new conversation identity was not saved. No receipt authorized delivery.') : undefined);
+    // The current state is queued by now: a waiter goes on with its save, and only a run whose admission was undone ends.
+    for (const [id, waiter] of [...this.saveWaiters]) if (waiter.commandId === commandId) {
+      if (this.runs.has(id)) waiter.settle(true);
+      else waiter.settle(false, new Error('The write was not committed. No receipt authorized delivery.'));
     }
+    await Promise.all(files);
     await this.flush();
     return { disposition: resolved.disposition, runIds };
   }
@@ -506,10 +518,6 @@ export class RunManager extends EventEmitter {
   list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map((run) => ({ ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}) })); }
-  async attachment(id: string) {
-    const { metadata, content, sessionId } = await this.attachments.readLegacyDownload(id);
-    return { metadata, content, sessionId };
-  }
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
 
   private sessionWithContext(session: Session): Session {
@@ -800,7 +808,11 @@ export class RunManager extends EventEmitter {
   }
 
   /** Whether the Claude process a run's credentials were issued to still lives (they are kept while it does). */
-  holdsProcess(runId: string): boolean { return this.owned.has(this.servedBy(runId)); }
+  holdsProcess(runId: string): boolean {
+    const owned = this.owned.get(this.servedBy(runId));
+    // One told to stop still takes a moment to go.
+    return owned !== undefined && !owned.killTimer;
+  }
 
   private servedBy(runId: string): string {
     let id = runId;
@@ -972,7 +984,7 @@ export class RunManager extends EventEmitter {
     const noted = () => { if (reason && run.status === 'cancelled' && run.error !== reason) { run.error = reason; this.changed(run); } };
     // Stopped by the owner, not by the update's deadline: the update does not bring the work back.
     if (!reason) { this.ownerStopped.add(runId); run.ownerStopped = true; this.changed(run); }
-    this.nativeIdentityWaiters.get(runId)?.settle(false);
+    this.saveWaiters.get(runId)?.settle(false);
     const bridge = this.bridged.get(runId);
     if (bridge) {
       // The shared server owns the process. Interrupt only our correlated turn.
@@ -1049,7 +1061,7 @@ export class RunManager extends EventEmitter {
     await this.pauseAttachmentCleanup();
     if (this.stopping) return;
     this.stopping = true;
-    for (const waiter of [...this.nativeIdentityWaiters.values()]) waiter.settle(false);
+    for (const waiter of [...this.saveWaiters.values()]) waiter.settle(false);
     this.toolNotices.clear();
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.notifyTimer) { clearTimeout(this.notifyTimer); this.notifyTimer = undefined; }
@@ -1312,7 +1324,7 @@ export class RunManager extends EventEmitter {
   /** The only place a turn's end is decided: it leaves the live turns, frees its conversation, and gets its outcome. */
   private exited(exit: TurnExit): void {
     const { run, session } = exit;
-    this.nativeIdentityWaiters.get(run.id)?.settle(false);
+    this.saveWaiters.get(run.id)?.settle(false);
     if (exit.kind === 'claude') {
       const { owned, summary } = exit;
       if (owned.killTimer) clearTimeout(owned.killTimer);
@@ -1378,7 +1390,7 @@ export class RunManager extends EventEmitter {
       this.reservedSessions.delete(session.id);
       // Taken back out of the app's queue before it started: it waits in Tower's queue for the new worker.
       if ((result.withdrawn || exit.heldForUpdate) && !started && run.status === 'queued' && !this.ownerStopped.has(run.id)) {
-        run.output = UPDATE_WAIT; delete run.towerTools;
+        run.output = UPDATE_WAIT; delete run.towerTools; delete run.handedToApp;
         this.changed(run);
         return;
       }

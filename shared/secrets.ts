@@ -95,8 +95,6 @@ export interface SecretDisconnected extends SecretMetadata { remote: boolean }
 export interface SecretSettingsItem extends SecretMetadata { sharing?: SecretSharing; legacy?: SecretLegacySummary; withheld?: boolean }
 export interface SecretSettingsView {
   status: VaultStatus; device?: SecretDevice; peers: SecretPeer[]; secrets: SecretSettingsItem[];
-  /** The attached worker predates per-secret sharing: only the vault's status is known, and only lock/unlock work. */
-  workerUpdatePending?: boolean;
   /** This signed-in browser unlocked value viewing with the Tower password, and the vault has not been locked since. */
   valueView?: boolean;
 }

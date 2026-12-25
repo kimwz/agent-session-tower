@@ -14,7 +14,8 @@ import { createMonitorServer } from '../../../server/http/server.js';
 import { RetentionStore } from '../../../server/sessions/retention/store.js';
 import { RetentionObserver } from '../../../server/sessions/retention/observer.js';
 import { RetentionRepository } from '../../../server/sessions/retention/storage-repository.js';
-import { journalDocument, observationDocument, retentionHash, RETENTION_INTENT_BYTES, RETENTION_CHUNK_BYTES, type RetentionDocuments } from '../../../server/sessions/retention/storage-codec.js';
+import { journalDocument, observationDocument, RETENTION_INTENT_BYTES, type RetentionDocuments } from '../../../server/sessions/retention/storage-codec.js';
+import { sha256, ROW_CHUNK_BYTES } from '../../../server/storage/rows.js';
 import { RetentionService } from '../../../server/sessions/retention/service.js';
 import { RetentionArchive } from '../../../server/sessions/retention/archive.js';
 import type { RetentionRecord } from '../../../server/sessions/retention/policy.js';
@@ -252,7 +253,7 @@ test('all-owner reservations enforce count 16/17 and bytes boundary through the 
   for (const reservations of [Array(16).fill(1), [RETENTION_INTENT_BYTES, RETENTION_INTENT_BYTES], [RETENTION_INTENT_BYTES, RETENTION_INTENT_BYTES - 1, 1]]) {
     const stateDir = await folder(t), client = await currentStorage(stateDir, { initialize: false }); t.after(() => client.close());
     for (const [index, bytes] of reservations.entries()) {
-      const payload = { intent: `reserved-${index}`, bytes, chunks: Math.ceil(bytes / RETENTION_CHUNK_BYTES), sha256: 'a'.repeat(64) };
+      const payload = { intent: `reserved-${index}`, bytes, chunks: Math.ceil(bytes / ROW_CHUNK_BYTES), sha256: 'a'.repeat(64) };
       await client.write('retention', 'begin', payload, `reserve-${index}`);
       await client.write('retention', 'begin', payload, `reserve-${index}`); // receipt replay does not reserve again
       await assert.rejects(client.write('retention', 'commit', { intent: payload.intent }, `failed-${index}`), error => {
@@ -281,8 +282,8 @@ test('all-owner reservations enforce count 16/17 and bytes boundary through the 
 test('failed current guards reserve their intent until the all-owner cap; receipts never authorize replay', async t => {
   const stateDir = await seeded(t, documents(), 'guard-import'), open = opener(t), client = await open(stateDir);
   for (let index = 0; index < 16; index++) {
-    const intent = `guard-${index}`, bytes = Buffer.from(JSON.stringify({ mode: 'update', revision: 0, generation: 1, changes: [] }));
-    await client.write('retention', 'begin', { intent, bytes: bytes.length, chunks: 1, sha256: retentionHash(bytes) }, `${intent}-begin`);
+    const intent = `guard-${index}`, bytes = Buffer.from(JSON.stringify({ mode: 'update', revision: 0, generation: 1 }) + '\n');
+    await client.write('retention', 'begin', { intent, bytes: bytes.length, chunks: 1, sha256: sha256(bytes) }, `${intent}-begin`);
     await client.write('retention', 'stage', { intent, part: 0, data: bytes.toString('base64') }, `${intent}-stage`);
     await assert.rejects(client.write('retention', 'commit', { intent }, `${intent}-commit`), /current generation/);
     assert.equal((await client.receipt(`${intent}-begin`)).found, true);

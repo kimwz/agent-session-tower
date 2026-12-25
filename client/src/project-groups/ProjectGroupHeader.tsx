@@ -105,7 +105,7 @@ export function ProjectGroupMenu({ data, onEditTitle, onDone }: { data: ProjectG
   const workspaceNote = workspaceUnavailable && actionable ? data.workspaceNote : undefined;
   const act = (action: () => void) => () => { onDone(); action(); };
   const skillSummary = useSkillSummary();
-  const proposed = Boolean(skillSummary.projects?.includes(localPart(data.path)));
+  const proposed = skillSummary.projects.includes(localPart(data.path));
   return <>
     <button type="button" disabled={data.disabled || !actionable} onClick={act(() => data.onCreate(data.path))}><Plus size={15} />{t("이 폴더에 새 세션")}</button>
     {data.repository && data.onIssue && <button type="button" disabled={data.disabled || !actionable} onClick={act(() => data.onIssue!(data.path))}><CircleDot size={15} />{t("이 저장소에 이슈 등록")}</button>}

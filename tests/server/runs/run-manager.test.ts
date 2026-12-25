@@ -10,11 +10,13 @@ import { PassThrough, Writable } from 'node:stream';
 import { MASTER_FOLDER } from '../../../shared/master.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { RunManager, fixtureDocuments, fixtureReplaceRuns, fixtureCommandError } from './sql-fixture.js';
-import { canonical, runHash } from '../../../server/runs/storage-codec.js';
+import { canonical } from '../../../server/runs/storage-codec.js';
+import { sha256 } from '../../../server/storage/rows.js';
+import { savedText } from '../../helpers/row-writes.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
-import { MAX_ATTACHMENT_BYTES } from '../../../shared/attachments.js';
 import { buildCreateArgs, buildResumeArgs } from '../../../server/runs/claude-args.js';
 import { findExecutable } from '../../../server/providers/discovery.js';
 import { nativeContextObservation } from '../../../server/sessions/context.js';
@@ -412,7 +414,7 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} receives 
     assert.doesNotMatch(JSON.stringify(f.manager.list()), /private attachment contents|base64|\/attachments\//);
     assert.equal(f.manager.list()[0].prompt, '');
     assert.deepEqual(Object.keys(run.attachments![0]).sort(), ['id', 'mimeType', 'name', 'size']);
-    assert.equal((await f.manager.attachment(run.attachments![1].id)).content.toString(), 'private attachment contents');
+    assert.equal((await new AttachmentStore(f.stateDir).read(run.attachments![1].id)).content.toString(), 'private attachment contents');
     await assert.rejects(stat(join(f.directory, 'INJECTION')), { code: 'ENOENT' });
   } finally { await f.cleanup(); }
 });
@@ -462,7 +464,7 @@ test('failed admission and full queues roll back only newly saved attachment fil
     const client = f.manager.sqlFixture(), write = client.write.bind(client);
     let refused = false;
     client.write = async <T>(...args: Parameters<typeof client.write>) => {
-      if (!refused && args[0] === 'runs' && args[1] === 'begin') { refused = true; throw new Error('Known SQL admission refusal'); }
+      if (!refused && savedText(args)) { refused = true; throw new Error('Known SQL admission refusal'); }
       return write<T>(...args);
     };
     await assert.rejects(f.manager.enqueue(f.session.id, 'rejected', { attachmentIds: [first.attachments![0].id], attachments: [input] }), /Cannot save/);
@@ -715,28 +717,20 @@ test('rejected persistence never launches an instruction later from the polling 
   try{
     const before = await fixtureDocuments(f.manager);
     const repository = new RunsRepository(client), head = await repository.head();
-    let staged: Buffer | undefined, failedCommand: string | undefined, commits = 0;
+    let failedCommand: string | undefined, commits = 0;
     client.write = async <T>(...args: Parameters<typeof client.write>) => {
-      if (args[0] === 'runs' && args[1] === 'stage') {
-        const payload = args[2] as { part: number; data: string };
-        assert.equal(payload.part, 0, 'this small admission fits in one fixture chunk');
-        staged = Buffer.from(payload.data, 'base64');
-      }
-      if (args[0] === 'runs' && args[1] === 'commit') {
+      const text = savedText(args);
+      if (text) {
         commits++;
-        assert.ok(staged);
-        const lines = staged.toString('utf8').trimEnd().split('\n');
+        const lines = text.trimEnd().split('\n');
         const header = JSON.parse(lines[0]);
         assert.ok(lines.slice(1).some(line => JSON.parse(line).kind === 'instruction'));
-        // The real SQL handler writes both rows, then rejects the canonical request hash.
-        // Its transaction must roll back those writes before admission can be acknowledged.
+        // The real SQL handler rejects the canonical request hash; no row may stay behind,
+        // and admission must not be acknowledged.
         lines[0] = canonical({ ...header, requestSha256: '0'.repeat(64) });
         const bytes = Buffer.from(lines.join('\n') + '\n');
-        const intent = `${(args[2] as { intent: string }).intent}-fault`;
-        await write('runs', 'begin', { intent, bytes: bytes.length, sha256: runHash(bytes), chunks: 1 }, `${intent}-begin`);
-        await write('runs', 'stage', { intent, part: 0, data: bytes.toString('base64') }, `${intent}-stage`);
         failedCommand = args[3];
-        try { return await write<T>('runs', 'commit', { intent }, args[3]); }
+        try { return await write<T>('runs', 'apply', { intent: 'fault', sha256: sha256(bytes), data: bytes.toString('base64') }, args[3]); }
         catch (error) {
           assert.ok(error instanceof fixtureCommandError(client));
           assert.equal(error.code, 'domain-failed');
@@ -906,16 +900,6 @@ test('session-scoped tools bypass the desktop writer and resolve again for follo
   assert.equal(f.launches.length, 2);
   assert.ok(resolved.length >= 2);
   assert.ok(resolved.every(id => id === f.session.id));
-});
-
-test('Claude receives only the session-bound MCP configuration as a single argument', async t => {
-  const mcpServers = { tower_slack: { command: '/fixture/node', args: ['a path/bridge.mjs', 'workflow-id'] } };
-  const f = await fixture({ provider: 'claude', resolveRunTools: () => ({ servers: mcpServers, required: true }) });
-  t.after(f.cleanup);
-  const run = await f.manager.enqueue(f.session.id, 'Reply to this mention');
-  assert.equal((await finished(f.manager, run.id)).status, 'completed');
-  const args = f.launches[0].args;
-  assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]), { mcpServers });
 });
 
 test('Claude may call the todo tools without asking wherever the turn has them, and gets no such allowance otherwise', async t => {
@@ -1090,7 +1074,8 @@ test("a bridged Codex turn asks the desktop app for the automatic reviewer for T
 });
 
 test('a tool capability reaches Claude through a private file that is gone when the turn ends, never through argv', async t => {
-  const mcpServers = { tower: { command: '/fixture/node', args: ['index.js', '--tower-mcp', '/state'], env: { TOWER_MCP_CAPABILITY: 'a'.repeat(64) } } };
+  const headers = { Authorization: `Bearer ${'a'.repeat(64)}` }, browser = { command: '/fixture/node', args: ['a path/browser.js'] };
+  const mcpServers = { tower: { url: 'http://127.0.0.1:1/mcp/tower', headers }, browser };
   // The fake provider holds the turn open until the test ends it, so the file is looked at while the turn runs.
   const f = await fakeClaude(t, { resolveRunTools: () => ({ servers: mcpServers, required: false, towerTools: 'attached' }) });
   const args = f.spawned[0];
@@ -1098,7 +1083,7 @@ test('a tool capability reaches Claude through a private file that is gone when 
   assert.equal(args.join(' ').includes('a'.repeat(64)), false);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   assert.equal((await stat(dirname(path))).mode & 0o777, 0o700);
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { mcpServers });
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { mcpServers: { tower: { type: 'http', url: 'http://127.0.0.1:1/mcp/tower', headers, timeout: 1_800_000 }, browser } });
   f.send({ type: 'system', subtype: 'init', session_id: ID, permissionMode: 'auto' });
   f.send({ type: 'result', is_error: false, result: 'Set up' });
   const result = await finished(f.manager, f.run.id);
@@ -1127,7 +1112,7 @@ test('fake CLI launches inherit only the resolver-issued caller credential, and 
     let resolve!: ReturnType<typeof runToolResolver>;
     const f = await fixture({ provider, inheritedCaller: 'stale-caller', resolveRunTools: (run, session) => resolve(run, session) });
     t.after(f.cleanup);
-    resolve = runToolResolver({ stateDir: f.stateDir, runs: { sessionOrigin: () => undefined }, capabilities });
+    resolve = runToolResolver({ stateDir: f.stateDir, runs: { sessionOrigin: () => undefined }, endpoint: NO_ENDPOINT, capabilities });
     const run = await f.manager.enqueue(f.session.id, 'fake launch with caller identity', {}, { origin: { kind: 'owner' } });
     assert.equal((await finished(f.manager, run.id)).status, 'completed', provider);
     const observed = JSON.parse(await readFile(join(f.directory, 'received.json.env'), 'utf8'));
@@ -1564,18 +1549,3 @@ for (const kind of ['codex', 'bridge'] as const) {
     else assert.equal((await finished(f.manager, second.id)).status, 'completed');
   });
 }
-
-test('legacy attachment RPC returns the whole original above the native excerpt budget and rejects oversized originals', async t => {
-  const f = await fixture(); t.after(f.cleanup);
-  const store = new AttachmentStore(f.stateDir); await store.start();
-  const bytes = Buffer.alloc(6 * 1024 * 1024, 193);
-  const saved = await store.upload(f.session.id, 'legacy.bin', 'application/octet-stream', (async function* () { yield bytes; })());
-  const downloaded = await f.manager.attachment(saved.id);
-  assert.equal(downloaded.metadata.size, bytes.length);
-  assert.equal(downloaded.content.length, bytes.length);
-  assert.deepEqual(downloaded.content, bytes);
-  assert.equal(downloaded.sessionId, f.session.id);
-  assert.equal((await store.read(saved.id)).content.length, 4000);
-  const oversized = await store.upload(f.session.id, 'new-large.bin', 'application/octet-stream', (async function* () { yield Buffer.alloc(MAX_ATTACHMENT_BYTES + 1, 37); })());
-  await assert.rejects(f.manager.attachment(oversized.id), { kind: 'too-large' });
-});

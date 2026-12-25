@@ -121,8 +121,7 @@ test('dedicated coordinator exposes scoped MCP during creation and follows later
       const run: import('../../../shared/types.js').Run = { id: 'r1', sessionId: 'codex:test', prompt: input.prompt, status: 'running', output: '', createdAt: '2026-01-01', autoPromptId: internal?.autoPromptId };
       runs.push(run);
       assert.equal(service.overview().events[0].sessionId, undefined);
-      assert.ok(service.sessionMcp(run.sessionId)?.tower_slack.args.includes('--slack-mcp'));
-      assert.equal(service.sessionMcp('unrelated'), undefined);
+      assert.deepEqual([service.sessionWorkflow(run.sessionId), service.sessionWorkflow('unrelated')], [service.automation.list()[0]!.id, undefined]);
       assert.deepEqual([service.sessionThread(run.sessionId), service.sessionThread('unrelated')], [{ teamId: 'T1', channel: 'G1', threadTs: '1' }, undefined], 'its thread, for the todos it adds');
       return { run, session: { id: run.sessionId, nativeId: 'test', provider: 'codex', title: 'Slack', cwd: input.cwd, project: 'Slack', status: 'working', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 0, isSubagent: false, resumable: true } };
     },
@@ -148,7 +147,6 @@ test('dedicated coordinator exposes scoped MCP during creation and follows later
   release(); await turn;
   await assert.rejects(replacing, /진행 중/);
   await assert.rejects(service.mutate('disconnect', {}), /진행 중/);
-  await assert.rejects(service.restoreConnection({ enabled: false }), /진행 중/);
   assert.equal(await service.automation.hasUnfinished(), true);
   assert.equal(service.overview().events[0].status, 'running'); assert.equal(service.hasActive(), true);
 });

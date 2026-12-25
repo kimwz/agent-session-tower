@@ -69,8 +69,7 @@ test('only a request that proves it is the master is marked as sent by the maste
 test('the web passes the master mark to the worker with every admission', async () => {
   const manager = new DurableRunManager({ stateDir: join(tmpdir(), `tower-master-sender-${randomUUID()}`) });
   const calls: Array<[string, unknown[]]> = [];
-  Object.assign(manager, { snapshot: { capabilities: ['delegation', 'origins', 'remoteOrigins', 'triggers', 'remoteTriggers', 'autoPromptTargets'], sessions: [], runs: [], nativeIds: {} },
-    call: async (method: string, args: unknown[]) => { calls.push([method, args]); return {}; } });
+  Object.assign(manager, { call: async (method: string, args: unknown[]) => { calls.push([method, args]); return {}; } });
   const admission = (method: string) => { const [, args] = calls.findLast(([name]) => name === method)!; return args.at(-1) as Record<string, unknown> | undefined; };
   const internal = { origin: { kind: 'owner' as const }, sender: 'master' as const };
   await manager.create({ provider: 'codex', cwd: '/fixture', prompt: 'New work' }, internal); assert.equal(admission('create')?.sender, 'master');
@@ -83,18 +82,6 @@ test('the web passes the master mark to the worker with every admission', async 
   await manager.enqueue('codex:fixture', 'Follow-up', {}, named); assert.equal(admission('enqueue')?.senderMaster, 'todo:task-1');
   await manager.api('autoPrompt.submit', { requestId: randomUUID(), provider: 'codex', prompt: 'Work' }, named); assert.equal(admission('api')?.senderMaster, 'todo:task-1');
   await manager.submitAutoPrompt({ requestId: randomUUID(), provider: 'codex', prompt: 'Work' }, named); assert.equal(admission('submitAutoPrompt')?.senderMaster, 'todo:task-1');
-  // A worker that would drop which master sent it, and file it as the owner's there, is not sent a message into a master's conversation.
-  const stateDir = (manager as unknown as { options: { stateDir: string } }).options.stateDir;
-  const snapshot = (manager as unknown as { snapshot: { capabilities: string[]; sessions: Array<Partial<Session>> } }).snapshot;
-  snapshot.capabilities.push('subscriptionOnly');
-  snapshot.sessions.push({ id: 'claude:issue-b', cwd: join(stateDir, TODO_MASTERS_FOLDER, 'task-b') });
-  const sent = calls.length;
-  await assert.rejects(manager.enqueue('claude:issue-b', 'Check', {}, named), (error: { disposition?: string }) => error.disposition === 'not-admitted');
-  await assert.rejects(manager.create({ provider: 'claude', cwd: join(stateDir, MASTER_FOLDER), prompt: 'Check' }, named), (error: { disposition?: string }) => error.disposition === 'not-admitted');
-  assert.equal(calls.length, sent, 'nothing reached the worker');
-  await manager.enqueue('claude:issue-b', '[voice] 상태?', {}, internal); assert.equal(admission('enqueue')?.sender, 'master', 'the host\'s own relay still goes');
-  snapshot.capabilities.push('masterOrigin');
-  await manager.enqueue('claude:issue-b', 'Check', {}, named); assert.equal(admission('enqueue')?.senderMaster, 'todo:task-1');
 });
 
 test('the worker saves the master mark on the turn it admits and refuses any other value', async t => {

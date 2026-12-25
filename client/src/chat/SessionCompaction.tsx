@@ -31,9 +31,10 @@ export function compactBlock(session: Session | undefined, runs: readonly Run[],
 
 /**
  * The conversation's compaction as the page follows it: read when the conversation opens and while one runs. Only a
- * compaction this page started (or saw running) moves the page to the new session when it is made.
+ * compaction this page started (or saw running) moves the page to the new session when it is made. A computer that can
+ * start none now may still have one under way, so it is read whether or not the button is offered.
  */
-export function useSessionCompaction(sessionId: string, token: string, connected: boolean, supported: boolean, onNavigate: (id: string) => void) {
+export function useSessionCompaction(sessionId: string, token: string, connected: boolean, onNavigate: (id: string) => void) {
   const [job, setJob] = useState<SessionCompaction | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<'' | 'start' | 'cancel'>('');
@@ -48,7 +49,7 @@ export function useSessionCompaction(sessionId: string, token: string, connected
   useEffect(() => { current.current = sessionId; setJob(null); setError(''); setBusy(''); followed.current = undefined; }, [sessionId]);
 
   useEffect(() => {
-    if (!connected || !supported) return;
+    if (!connected) return;
     let timer: number | undefined;
     let stopped = false;
     const read = async () => {
@@ -70,7 +71,7 @@ export function useSessionCompaction(sessionId: string, token: string, connected
     };
     void read();
     return () => { stopped = true; window.clearTimeout(timer); };
-  }, [sessionId, connected, supported, watch]);
+  }, [sessionId, connected, watch]);
 
   useEffect(() => {
     if (job?.state !== 'done' || !job.newSessionId || followed.current !== job.id) return;

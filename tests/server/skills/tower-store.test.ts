@@ -8,7 +8,6 @@ import { SkillFiles } from '../../../server/skills/files.js';
 import { parseBundle, readMoves, writeMoves } from '../../../server/skills/store.js';
 import { asideNames, blockQuarantine, captureErrors } from '../../helpers/quarantine.js';
 import { SkillService } from '../../../server/skills/service.js';
-import { skillsCapability } from '../../../server/runs/durable-runner.js';
 import { installAgentGuidance, OWNER_GUIDANCE_FILE } from '../../../server/agent-guidance/install.js';
 import type { Session } from '../../../shared/types.js';
 
@@ -359,15 +358,6 @@ test('a skill move record that cannot be moved aside is not replaced', async t =
   assert.equal(await readFile(f.journal, 'utf8'), '{not json');
   assert.deepEqual(await readdir(blocked.aside), ['occupied'], 'the move failed');
   assert.equal(logged[0].args[0], 'The skill move record could not be read and was set aside.');
-});
-
-test('an older execution worker is never asked for what came with Tower’s own skill folder', () => {
-  for (const [operation, action] of [['skillsExport'], ['skillsImportPlan'], ['skillsMutate', 'adopt'], ['skillsMutate', 'guidance'], ['skillsMutate', 'import']]) {
-    assert.equal(skillsCapability(operation, [action]), 'towerSkills', `${operation} ${action ?? ''}`);
-  }
-  for (const [operation, action] of [['skillsOverview'], ['skillsDetail'], ['skillsSummary'], ['skillsMutate', 'save'], ['skillsMutate', 'merge'], ['skillsMutate', 'pin']]) {
-    assert.equal(skillsCapability(operation, [action]), 'skills', `${operation} ${action ?? ''}`);
-  }
 });
 
 test('a project skill moved into Tower goes to that project’s folder in Tower and stays out of git status', async t => {

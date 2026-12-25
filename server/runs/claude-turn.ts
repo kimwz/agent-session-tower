@@ -13,10 +13,11 @@ import { BackgroundTaskTracker, messageText, type FinishedTask } from './backgro
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
 import { ReplyLog } from './replies.js';
-import { errorMessage, MAX_PROMPT, RunError } from './run-records.js';
+import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
-import { awaitToolServers, privateMcpConfig } from './session-mcp.js';
-import { checkClaudeSubscription, MASTER_APPROVED_TOOLS, MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
+import { privateMcpConfig } from './claude-mcp.js';
+import { awaitToolServers } from './session-mcp.js';
+import { checkClaudeSubscription, MASTER_APPROVED_TOOLS } from './subscription.js';
 import { turnEnv } from './turn-env.js';
 import type { OwnedProcess, Prepared, TurnHost } from './turn-host.js';
 import { WakeupTracker } from './wakeup.js';
@@ -78,15 +79,13 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
   const master = host.masterSession(session);
   const env = turnEnv(host.options.env, master, tools, host.options.launchMarks);
   if (master) {
-    env.MCP_TOOL_TIMEOUT = String(MASTER_TOOL_TIMEOUT_SECONDS * 1000);
     // Asked the way the turn will start: same program, folder and environment.
     await (host.options.checkClaudeSubscription ?? checkClaudeSubscription)(executable, session.cwd, env);
     await host.prepareLaunch(run);
     if (run.status !== 'queued' || host.stopping() || host.refusedAtLaunch(run, session)) { host.release(session.id); return { kind: 'refused' }; }
   }
-  // A capability in a tool server's environment would be visible in the process list as an argument (see privateMcpConfig).
-  const privateConfig = mcpServers && Object.values(mcpServers).some(server => server.env) ? await privateMcpConfig(mcpServers) : undefined;
-  if (mcpServers) args.push('--mcp-config', privateConfig?.path ?? JSON.stringify({ mcpServers }));
+  const privateConfig = mcpServers && await privateMcpConfig(mcpServers, master);
+  if (privateConfig) args.push('--mcp-config', privateConfig.path);
   // Writing the file yielded; nothing may have stopped the run in the meantime. The manager looks once more after this.
   if (privateConfig || run.permissionRequestIds?.length) {
     try { await host.prepareLaunch(run); } catch (error) { await privateConfig?.remove(); throw error; }
@@ -438,7 +437,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         session.nativeId = actualId;
         host.changed(run);
         identitySaving = true;
-        identitySaved = host.persistNativeIdentity(run).then(() => {}).catch(error => {
+        identitySaved = host.runSaved(run).then(() => {}).catch(error => {
           streamError = `Cannot save the new conversation identity: ${errorMessage(error)}`;
           host.stop(last.id, owned);
         }).finally(() => { identitySaving = false; });
@@ -582,8 +581,13 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         outstanding: tasks.outstanding, noticePending: Boolean(noticeId), runningTasks: tasks.runningCount, unreadTasks: tasks.unreadCount,
         pendingApproval, pendingSteer: Boolean(pendingSteer), wakeup: wakeups.pending } });
     });
-    owned.claude.start(input);
     host.changed(run);
+    owned.claude.start(input);
+    // Saved while Claude Code initializes, so the prompt rarely waits for it.
+    void host.runSaved(run).then(saved => { if (saved) owned.claude?.allowPrompt(); }, error => {
+      streamError = startNotSaved(error);
+      host.stop(last.id, owned);
+    });
   };
   return { spawn: spawnTurn, start };
 }

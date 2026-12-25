@@ -61,6 +61,11 @@ export class TowerClient {
     for (const wake of this.waiters.splice(0)) wake();
   }
   hasCredentials(): boolean { return Boolean(this.credentials); }
+  /** Waits for a web as long as a call does; false when none came. */
+  async connected(): Promise<boolean> {
+    try { await this.waitForCredentials(Date.now() + this.waitForWebMs); return true; }
+    catch (error) { if (error instanceof NotSent) return false; throw error; }
+  }
   /** When a web (a new one, or the same one again after it was lost) last handed over its credentials. */
   connectedSince(): number { return this.changedAt; }
 

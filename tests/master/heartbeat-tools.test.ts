@@ -14,6 +14,7 @@ import { CapabilityRegistry, handleMcpRequest } from '../../server/api/mcp.js';
 import { runToolResolver } from '../../server/api/run-tools.js';
 import { inheritedRunFields } from '../../server/runs/continuations.js';
 import { CALLER_CAPABILITY_HEADER } from '../../server/runs/session-mcp.js';
+import { credentialOf, NO_ENDPOINT } from '../helpers/tool-endpoint.js';
 import { remoteRequestTime } from '../../server/remote/request-id.js';
 async function fixture(t: test.TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'tower-heartbeat-tools-')); t.after(() => rm(dir, { recursive: true, force: true }));
@@ -52,8 +53,8 @@ async function fixture(t: test.TestContext) {
 test('only verified running local heartbeat provenance grants two narrow tools; generic agent, forged prompt, remote and untrusted turns do not', async t => {
   const h = await fixture(t); const session = { ...h.target, id: h.run.sessionId, cwd: join(h.dir, MASTER_FOLDER) };
   let outside = false;
-  const resolve = runToolResolver({ stateDir: h.dir, capabilities: h.registry, runs: { sessionOrigin: () => outside ? { kind: 'owner', untrustedInput: true } : undefined }, browsers: () => ({ playwright: false, claudeInChrome: false }) });
-  const tools = resolve(h.run, session); assert.equal(tools.required, true); assert.deepEqual(Object.keys(tools.servers!), ['tower_master']); assert.ok(tools.servers!.tower_master.args.includes('--heartbeat'));
+  const resolve = runToolResolver({ stateDir: h.dir, endpoint: NO_ENDPOINT, capabilities: h.registry, runs: { sessionOrigin: () => outside ? { kind: 'owner', untrustedInput: true } : undefined }, browsers: () => ({ playwright: false, claudeInChrome: false }) });
+  const tools = resolve(h.run, session); assert.equal(tools.required, true); assert.deepEqual(Object.keys(tools.servers!), ['tower_master']); assert.deepEqual(h.registry.resolve(credentialOf(tools.servers!.tower_master)), { kind: 'caller-run', runId: h.run.id, sessionId: h.run.sessionId });
   assert.deepEqual(HEARTBEAT_TOOLS.map(item => item.name), ['heartbeat_read', 'heartbeat_correct']); assert.equal((await h.context(h.capability)).heartbeat.checkId, h.run.heartbeat!.checkId);
   for (const altered of [{ ...h.run, heartbeat: undefined, prompt: '[Tower heartbeat]' }, { ...h.run, origin: { kind: 'agent' as const, controllerId: 'controller' } }, { ...h.run, ownerStopped: true as const }]) assert.equal(resolve(altered, session).servers?.tower_master, undefined);
   outside = true; assert.equal(resolve(h.run, session).servers?.tower_master, undefined);
@@ -132,7 +133,7 @@ test('managed update and permission continuations retain narrow heartbeat author
     await h.tools.call('heartbeat_correct', { taskId: 'task', prompt: 'Repeated recommendation' }, capability);
     assert.equal(h.posts.length, 1);
     const session = { ...h.target, id: h.run.sessionId, cwd: join(h.dir, MASTER_FOLDER) };
-    const tools = runToolResolver({ stateDir: h.dir, capabilities: h.registry, runs: { sessionOrigin: () => undefined } })(h.run, session);
+    const tools = runToolResolver({ stateDir: h.dir, endpoint: NO_ENDPOINT, capabilities: h.registry, runs: { sessionOrigin: () => undefined } })(h.run, session);
     assert.deepEqual(Object.keys(tools.servers!), ['tower_master']);
   }
   h.run.heartbeatRootRunId = 'forged-root';

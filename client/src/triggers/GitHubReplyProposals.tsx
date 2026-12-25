@@ -30,8 +30,8 @@ export function GitHubReplyProposals({ token, sessionId, enabled }: { token: str
         timer = setTimeout(() => void load(), 4000);
       } catch (cause) {
         if (disposed) return;
-        // Not a coordinator conversation, or a worker without them: nothing to show or ask again. Anything else is tried again.
-        if (/not a GitHub coordinator conversation|Unknown Tower operation/.test(String(cause))) setConversation(null);
+        // Not a coordinator conversation: nothing to show or ask again. Anything else is tried again.
+        if (/not a GitHub coordinator conversation/.test(String(cause))) setConversation(null);
         else timer = setTimeout(() => void load(), 8000);
       }
     };

@@ -151,21 +151,20 @@ export function reconcileSnapshot(previous: TriggerEvent[], recent: TriggerEvent
 
 /**
  * Reads runs again a few at a time until each is done. A read that fails for a moment waits before it is
- * tried again, however often the run is added meanwhile; one the worker cannot answer at all is left alone.
+ * tried again, however often the run is added meanwhile.
  * After `stop`, reads still out change nothing and schedule nothing.
  */
 export class RecheckQueue {
   private readonly waiting = new Set<string>();
   private readonly active = new Set<string>();
   private readonly cooling = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly abandoned = new Set<string>();
   private epoch = 0;
   private stopped = false;
   constructor(private readonly read: (id: string, current: () => boolean) => Promise<void>,
-    private readonly options: { concurrency?: number; retryMs?: number; permanent?: (error: unknown) => boolean } = {}) {}
+    private readonly options: { concurrency?: number; retryMs?: number } = {}) {}
   add(ids: Iterable<string>): void {
     if (this.stopped) return;
-    for (const id of ids) if (!this.active.has(id) && !this.cooling.has(id) && !this.abandoned.has(id)) this.waiting.add(id);
+    for (const id of ids) if (!this.active.has(id) && !this.cooling.has(id)) this.waiting.add(id);
     this.pump();
   }
   get busy(): number { return this.active.size; }
@@ -185,9 +184,8 @@ export class RecheckQueue {
       const current = () => epoch === this.epoch;
       this.waiting.delete(id);
       this.active.add(id);
-      this.read(id, current).catch(error => {
+      this.read(id, current).catch(() => {
         if (!current()) return;
-        if (this.options.permanent?.(error)) { this.abandoned.add(id); return; }
         this.cooling.set(id, setTimeout(() => { this.cooling.delete(id); this.add([id]); }, this.options.retryMs ?? 15_000));
       }).finally(() => { if (!current()) return; this.active.delete(id); this.pump(); });
     }

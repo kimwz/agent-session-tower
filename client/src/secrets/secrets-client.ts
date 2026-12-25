@@ -22,8 +22,6 @@ export const postSecret = <T,>(action: string, token: string, body: unknown) => 
 /** The owner's value view: one saved value, read only on request and kept in component state alone. */
 export const readSecretValue = (token: string, secretId: string, expectedVersion: number) => postSecret<SecretValue>('value', token, { secretId, expectedVersion });
 
-/** The server's 503 for a route the attached execution worker does not support yet. */
-export const workerPending = (failure: unknown) => failure instanceof ApiError && failure.code === 'worker-update-pending';
 /** The server's 409 for a stale sharing revision or value version: something changed elsewhere since it was read. */
 export const staleConflict = (failure: unknown) => failure instanceof ApiError && failure.status === 409;
 /** A value read or saved against a version that moved, or a secret removed since: what is stored now is read again. */
@@ -32,21 +30,19 @@ export const valueStale = (failure: unknown) => failure instanceof ApiError && (
 export const failureCode = (failure: unknown) => failure instanceof ApiError ? failure.code : undefined;
 /** Value viewing ended on the server (a lock, idle expiry, a sign-out): the Tower password is asked for again. */
 export const viewLost = (failure: unknown) => failureCode(failure) === 'view-locked' || failureCode(failure) === 'login-required';
-export const WORKER_PENDING = '새 실행 워커 적용 대기 중입니다. 진행 중인 작업이 끝나면 다시 시도하세요.';
 /** A 401 `login-required` from anything but the Tower-password check: the sign-in ended. */
 export const LOGIN_EXPIRED = '로그인이 만료되었습니다. 다시 로그인하세요.';
 /** The server names why it refused (a locked vault, a folder it cannot share); anything else keeps the generic hint. `action` is the request's. */
 export function secretFailure(failure: unknown, t: (key: string) => string, action?: string): string {
-  if (workerPending(failure)) return t(WORKER_PENDING);
   // `view-unlock` answers it for a wrong Tower password; any other request, for a sign-in that expired.
   if (failureCode(failure) === 'login-required' && failure instanceof ApiError && failure.status === 401) return t(action === 'view-unlock' ? 'Tower 비밀번호가 맞지 않습니다.' : LOGIN_EXPIRED);
   if (failure instanceof ApiError && failure.status === 423) return t('시크릿 보관함이 잠겨 있습니다. 잠금을 해제한 뒤 다시 시도하세요.');
-  // A 503 names a joined computer that is not connected now.
+  // A 503 names a joined computer that is not connected now, or the execution worker being replaced.
   if (failure instanceof ApiError && ((failure.status >= 400 && failure.status < 500 && failure.status !== 401) || failure.status === 503) && failure.message) return t(failure.message);
   return t('시크릿 요청을 완료하지 못했습니다. 잠금 상태와 입력을 확인하세요.');
 }
 export function secretLoadFailure(failure: unknown, t: (key: string) => string): string {
-  if (workerPending(failure)) return t(WORKER_PENDING);
+  if (failure instanceof ApiError && failure.code === 'worker-update-pending') return t(failure.message);
   return t('시크릿 보관함을 불러오지 못했습니다.');
 }
 

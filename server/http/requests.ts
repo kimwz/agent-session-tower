@@ -7,7 +7,7 @@ import { requestedEffort, requestedModel } from '../providers/models.js';
 import { requestedApprovalsReviewer } from '../providers/approvals.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { AUTO_PROMPT_SUGGESTION_MIN_CHARS, type AutoPromptSuggestionRequest } from '../../shared/decisions.js';
-import { fromStatus, statusOf, TowerError } from '../../shared/errors.js';
+import { fromStatus, isUpdatePending, statusOf, TowerError } from '../../shared/errors.js';
 
 /** Request bodies that carry attachments may hold the base64 form of the largest allowed upload. */
 export const ATTACHMENT_BODY_BYTES = Math.ceil(MAX_TOTAL_ATTACHMENT_BYTES / 3) * 4 + 256 * 1024;
@@ -142,6 +142,17 @@ export function errorDisposition(error: unknown): Disposition | undefined {
   if (value === 'uncertain' || value === 'unknown' || value === 'committed') return 'uncertain';
   return undefined;
 }
+/**
+ * What a failure answers with, to this computer's page and to a controlling one: the message, whether the request ran,
+ * and what the storage said of it. Of the codes only the one any request can meet (the worker waits for its update) is
+ * named here; a route whose page acts on others adds them.
+ */
+export function errorAnswer(error: unknown, message: string): Record<string, unknown> {
+  const disposition = errorDisposition(error);
+  const { commitDisposition, admission, identity } = (error ?? {}) as { commitDisposition?: string; admission?: unknown; identity?: unknown };
+  return { error: message, ...(disposition ? { disposition } : {}), ...(isUpdatePending(error) ? { code: 'worker-update-pending' } : {}),
+    ...(commitDisposition ? { commitDisposition } : {}), ...(admission || identity ? { admission: admission ?? identity } : {}) };
+}
 
 type Request = IncomingMessage | Http2ServerRequest;
 type Target = { kind: 'chat' | 'auto'; sessionId: string };
@@ -151,7 +162,7 @@ export const uploadProgressPath = (path: string) => /^\/api\/(?:(?:nodes\/[a-f0-
 export const uploadAppendPath = (path: string) => /^\/api\/(?:(?:nodes\/[a-f0-9]{32}\/)?attachment-uploads|todos\/uploads)\/[a-f0-9-]{36}$/.test(path);
 const running = new WeakMap<AttachmentUploads, number>();
 export async function attachmentUploadRoute(req: Request, res: ServerResponse, url: URL, uploads: AttachmentUploads | undefined, owner: string,
-  authorize: (target: Target) => Promise<Target>, available: () => boolean, mutation: () => void = () => {}): Promise<boolean> {
+  authorize: (target: Target) => Promise<Target>, mutation: () => void = () => {}): Promise<boolean> {
   const path = decodeURIComponent(url.pathname);
   const start = path.match(/^\/api\/(sessions|auto-prompts)\/([^/]+)\/attachment-uploads$/);
   const item = path.match(/^\/api\/attachment-uploads\/([a-f0-9-]{36})(?:\/(complete|cancel))?$/);
@@ -160,7 +171,6 @@ export async function attachmentUploadRoute(req: Request, res: ServerResponse, u
   const json = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
   if (start && req.method === 'POST') {
     mutation();
-    if (!available()) throw Object.assign(httpError(503, '실행 작업자가 원본 첨부 지원 업데이트를 기다리고 있습니다. 잠시 후 다시 시도하세요.'), { disposition: 'not-admitted' });
     if (!req.headers['content-type']?.startsWith('application/json')) throw httpError(415, 'JSON 요청이 필요합니다.');
     const target = await authorize({ kind: start[1] === 'sessions' ? 'chat' : 'auto', sessionId: start[2] });
     if (target.kind === 'auto') {

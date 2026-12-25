@@ -6,7 +6,7 @@ import { openSettings } from '../settings/settings-open';
 export function openSkills(cwd?: string): boolean { return openSettings({ section: 'skills', cwd }); }
 
 /** The latest proposal count the settings button fetched, so a project folder's menu can point at its own proposals. */
-let summary: SkillSummary = { proposals: 0 };
+let summary: SkillSummary = { proposals: 0, projects: [] };
 const watchers = new Set<() => void>();
 export function publishSkillSummary(next: SkillSummary): void { summary = next; for (const watcher of watchers) watcher(); }
 export function useSkillSummary(): SkillSummary {

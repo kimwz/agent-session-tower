@@ -1,32 +1,26 @@
-import { createHash } from 'node:crypto';
 import type { Run, RunInstructions } from '../../shared/types.js';
 import { isCreatedSession, isSavedRun, UUID, type CreatedSession } from './saved-state.js';
 import { checkedInstructions } from './turn-notes.js';
-import type { TriggerAdmissionLink } from '../triggers/storage-commands.js';
+import { canonical, object, rowKey, type RowChange, type RowFormat } from '../storage/rows.js';
+
+export { canonical };
 
 export const RUN_SOURCE_BYTES = 64 * 1024 * 1024;
 export const RUN_DEPENDENCY_BYTES = 12_000_000;
-export const RUN_CHUNK_BYTES = 192 * 1024;
-// Six times raw JSON bounds finite numeric canonicalization. Records are transferred
-// as NDJSON, so a 64MiB source never requires one >512MiB JS string (including guards).
+// Six times raw JSON bounds finite numeric canonicalization, which adds nothing to escape; escaping a row's
+// text for its transfer line at most doubles the rest.
 export const RUN_INTENT_BYTES = 6 * (RUN_SOURCE_BYTES + 2 * RUN_DEPENDENCY_BYTES) + 1024 * 1024;
-export const runHash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
-export function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid runs object.');
-  return value as Record<string, unknown>;
-}
-/** Stable payload identity; unknown JSON fields remain part of the hash and stored record. */
-export function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === 'object' && !Array.isArray(item)
-    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
-}
+export const runsFormat: RowFormat = { scope: 'runs', label: 'Runs', moved: 'Runs authority or current generation changed.', intentBytes: RUN_INTENT_BYTES, collection: ['kind'], order: 'insertion' };
 export interface RunDocuments { runs: Run[]; created: CreatedSession[]; instructions: Record<string, RunInstructions> }
 export type RunRowKind = 'run' | 'created' | 'instruction';
+/** The collections in the order documents list them. */
+export const RUN_ROW_KINDS: readonly RunRowKind[] = ['created', 'run', 'instruction'];
 export interface RunRow { kind: RunRowKind; id: string; json: string }
-export interface RunChange extends RunRow { previous: string | null; previousSha256?: string; remove?: boolean }
+export type RunChange = RowChange<RunRow>;
 export function validateRow(row: RunRow): void {
   if (typeof row.id !== 'string' || typeof row.json !== 'string') throw new Error('Invalid run storage row.');
   const value: unknown = JSON.parse(row.json);
+  if (canonical(value) !== row.json) throw new Error('Run storage row is not canonical JSON.');
   if (row.kind === 'run') {
     if (!isSavedRun(value) || value.id !== row.id) throw new Error('Invalid saved run.');
     const data = object(value);
@@ -50,7 +44,7 @@ export function rowsOf(documents: RunDocuments): RunRow[] {
     ...Object.entries(documents.instructions).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, value]) => ({ kind: 'instruction' as const, id, json: canonical(value) })),
   ];
   const keys = new Set<string>();
-  for (const row of rows) { validateRow(row); const key = canonical([row.kind, row.id]); if (keys.has(key)) throw new Error('Duplicate run storage identity.'); keys.add(key); }
+  for (const row of rows) { validateRow(row); const key = rowKey(runsFormat, row); if (keys.has(key)) throw new Error('Duplicate run storage identity.'); keys.add(key); }
   for (const [name, bytes] of [['runs', RUN_SOURCE_BYTES], ['created', RUN_DEPENDENCY_BYTES], ['instructions', RUN_DEPENDENCY_BYTES]] as const) {
     if (Buffer.byteLength(canonical(documents[name])) > 6 * bytes) throw new Error(`Current ${name} exceeds its lossless canonical source allowance.`);
   }
@@ -76,21 +70,4 @@ export function parseRunDocuments(raw: { runs: Buffer; created: Buffer; instruct
   const documents = Object.fromEntries(Object.entries(raw).map(([key, bytes]) => [key, JSON.parse(bytes.toString('utf8'))])) as unknown as RunDocuments;
   rowsOf(documents);
   return documents;
-}
-/** Ordered row digest also includes deletions/order; no giant combined document string. */
-export function documentsHash(documents: RunDocuments): string {
-  const hash = createHash('sha256');
-  for (const row of rowsOf(documents)) hash.update(canonical([row.kind, row.id])).update('\n').update(row.json).update('\n');
-  return hash.digest('hex');
-}
-
-export function transferRow(row: RunRow | RunChange, replacing: boolean): string {
-  const change = row as RunChange;
-  return canonical({ kind: row.kind,id: row.id,value: JSON.parse(row.json),
-    ...(replacing ? {} : { previousSha256: change.previousSha256 ?? (change.previous === null ? null : runHash(change.previous)), ...(change.remove ? { remove: true } : {}) }) }) + '\n';
-}
-export function requestHash(mode: string, rows: readonly (RunRow | RunChange)[], triggerLinks?: readonly TriggerAdmissionLink[]): string {
-  const hash = createHash('sha256').update(canonical({ mode,...(triggerLinks ? { triggerLinks } : {}) }) + '\n');
-  for (const row of rows) hash.update(transferRow(row,mode === 'import' || mode === 'restore'));
-  return hash.digest('hex');
 }

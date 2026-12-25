@@ -213,10 +213,6 @@ test('runs are read again a few at a time until all are done, and a failed read 
   assert.equal(new Set(done).size, 41, 'every run was read, the failed one on a later try');
   queue.add(['late']);
   queue.stop();
-  const permanent = new RecheckQueue(async () => { throw new Error('Unknown Tower operation.'); }, { retryMs: 1, permanent: error => /Unknown Tower operation/.test(String(error)) });
-  permanent.add(['x']);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(permanent.busy + permanent.queued, 0, 'a worker that cannot answer is not asked again');
 });
 
 test('a failed read waits before it is tried again, however often the run is added, and nothing continues after stop', async t => {
@@ -236,9 +232,6 @@ test('a failed read waits before it is tried again, however often the run is add
   t.mock.timers.tick(1);
   await flush();
   assert.equal(calls, 2, 'read again once the wait is over');
-  const permanent = new RecheckQueue(async () => { calls++; throw new Error('Unknown Tower operation.'); }, { retryMs: 1, permanent: error => /Unknown Tower operation/.test(String(error)) });
-  permanent.add(['x']); await flush(); permanent.add(['x']); await flush();
-  assert.equal(calls, 3, 'a worker that cannot answer is asked once');
   // A read that finishes after stop, even once the queue has started again, changes nothing.
   const releases: Array<() => void> = [];
   const seen: boolean[] = [];
