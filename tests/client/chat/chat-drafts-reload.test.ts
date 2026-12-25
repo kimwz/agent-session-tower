@@ -131,9 +131,23 @@ test('on this computer a request cut off by a reload is cleared once the convers
   after.confirmSend(HERE, before);
   after.confirmSend(HERE, [...before, run(HERE, 'something else', time(1)), run('claude:2', 'go on', time(1)), run(HERE, 'go on', time(1), { attachments: [{ id: 'f', name: 'f', mimeType: 'text/plain', size: 1 }] })]);
   assert.equal(after.getComposerState(HERE).draft.prompt, ' go on ', 'the same words before it, elsewhere or with a file are not this request');
-  after.confirmSend(HERE, [...before, run(HERE, 'go on', time(1))]);
+  after.confirmSend(HERE, [...before, run(HERE, 'go on', time(1), { model: 'sonnet' })]);
+  assert.equal(after.getComposerState(HERE).draft.prompt, ' go on ', 'another tab asked another model');
+  after.confirmSend(HERE, [...before, run(HERE, 'go on', time(1), { model: 'opus' })]);
   assert.deepEqual(after.getComposerState(HERE).draft, { prompt: '', attachments: [], model: 'opus' });
   assert.equal(show(tab.load(), HERE).draft.prompt, '');
+});
+
+test('words sent without the files a reload lost are cleared like any other once the conversation shows them', t => {
+  clock(t);
+  const tab = open().tab(), page = tab.load();
+  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
+  const second = tab.load(); show(second, HERE);
+  send(second, HERE);
+  const after = tab.load();
+  assert.deepEqual(after.restoredNotice(show(after, HERE)), { files: [], sent: 'unknown' });
+  after.confirmSend(HERE, [run(HERE, 'read this', time(1))]);
+  assert.equal(after.getComposerState(HERE).draft.prompt, '');
 });
 
 test('words changed after the lost request stay when the conversation shows it', t => {
