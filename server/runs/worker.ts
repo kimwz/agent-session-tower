@@ -259,7 +259,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       ...(options.storage ? { storage: options.storage() } : {}),
       ...(options.restoring ? { restoring: true as const } : {}),
       ...(options.closedSessions ? { closedIds: [...options.closedSessions.closedIds()] } : {}),
-      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds() } : {}),
+      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds(), restoreProblems: options.retention.service.restoreProblems() } : {}),
       ...(options.handoffNonce ? { handoff: options.handoffNonce } : {}),
       ...(options.triggers ? { triggers: options.triggers.overview() } : {}),
       coordinators: [...new Set([...(options.slack?.coordinatorSessionIds() ?? []), ...(options.github?.coordinatorSessionIds() ?? [])])],
@@ -384,7 +384,11 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       case 'setClosed': {
         if (!options.closedSessions) throw new TowerError('unavailable', 'Session closure is unavailable.');
         if (typeof args[0] !== 'string' || typeof args[1] !== 'boolean') throw new TowerError('invalid', 'Invalid session closure request.');
-        if (!args[1] && options.retention) await options.retention.service.restoreSession(args[0]);
+        // One still listed needs nothing brought back, whatever retention holds of it.
+        if (!args[1] && options.retention && !(options.runs.getSession(args[0]) && options.sessions.get(options.runs.nativeSessionId(args[0])))) {
+          try { await options.retention.service.restoreSession(args[0]); }
+          finally { changed(); }
+        }
         const session = options.runs.getSession(args[0]);
         if (!session) return undefined;
         if (!args[1]) {
@@ -1128,7 +1132,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     runs.setRetentionLineage(allMembers,sessions.retentionRecords().launchers);
     const members = allMembers.filter(member => member.state === 'cold');
     sessions.setColdRegistry(members.flatMap(member => [member.originalPath, ...(member.coldPath ? [member.coldPath] : [])]), allMembers.filter(member => member.state !== 'restored').map(member => `${member.provider}:${member.nativeId}`), async () => { if (storageStatus.state !== 'ready') return { complete: false, issues: ['storage-held'] }; await initializedRetention?.reconcileCold(); const issues = initializedRetention?.coldInspectionIssues() || (retentionBootstrapError ? ['cold-registry-bootstrap-failed'] : retentionBootstrapIssues); return { complete: !issues.length, issues }; });
-    runs.setColdSessions(members.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
+    // One in conflict whose record is not read here either is as far away: a message brings it back, or says why it cannot.
+    const away = allMembers.filter(member => member.state === 'cold' || member.state === 'conflict' && !sessions.get(`${member.provider}:${member.nativeId}`));
+    runs.setColdSessions(away.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
   };
   republishCold = publishCold;
   let temporaryReferences = (): string[] => [];

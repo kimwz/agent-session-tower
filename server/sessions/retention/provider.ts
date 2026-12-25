@@ -1,10 +1,10 @@
-import { lstat, realpath, rename, link, unlink, open } from 'node:fs/promises';
+import { lstat, realpath, rename, link, unlink, open, mkdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { channel } from 'node:diagnostics_channel';
 import type { Provider } from '../../../shared/types.js';
 import type { RetentionRecord } from './policy.js';
-import type { RetentionAdapter, RetentionMember, RetentionNode, RetentionOperationContext, RetentionSourceFile } from './types.js';
+import { RESTORE_REFUSED, type RetentionAdapter, type RetentionMember, type RetentionNode, type RetentionOperationContext, type RetentionSourceFile } from './types.js';
 import { privateDirectory, validateOperationId } from './store.js';
 import { CodexMaintenanceClient, type CodexMaintenance } from './codex-maintenance.js';
 import { inspectNativeRetention, type NativeInspection } from './native-inspection.js';
@@ -17,9 +17,28 @@ export interface NativeRetentionOptions {
 }
 function within(root: string, path: string): boolean { const child = relative(resolve(root), path); return child !== '' && child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child); }
 function identity(info: Awaited<ReturnType<typeof lstat>>): RetentionMember['identity'] { return { dev: Number(info.dev), ino: Number(info.ino), size: Number(info.size), mtimeMs: Number(info.mtimeMs) }; }
-function same(a: RetentionMember['identity'], b: RetentionMember['identity']): boolean { return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs; }
+/** Whether a file still is what was recorded: its size and time say so, as a home copied to another disk gives every file new numbers. */
+function same(a: RetentionMember['identity'], b: RetentionMember['identity']): boolean { return a.size === b.size && sameTime(a, b); }
+/** Equal times, or one is what a copy that keeps whole seconds made of the other. */
+function sameTime({ mtimeMs: a }: RetentionMember['identity'], { mtimeMs: b }: RetentionMember['identity']): boolean { const cut = (time: number) => Math.floor(time / 1000) * 1000; return a === b || cut(a) === b || a === cut(b); }
+/** Two names of one file. */
+function sameFile(a: RetentionMember['identity'], b: RetentionMember['identity']): boolean { return a.dev === b.dev && a.ino === b.ino; }
 async function exists(path: string): Promise<boolean> { try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; } }
 async function sync(path: string): Promise<void> { const handle = await open(path, 'r'); try { await handle.sync(); } finally { await handle.close(); } }
+/** The deepest folder of a path that is there; the file and its last folders can be gone. */
+async function standingFolder(path: string): Promise<string> { let folder = dirname(path); while (!await exists(folder)) folder = dirname(folder); return folder; }
+/**
+ * Where a recorded path is under our own roots. After the home moved, Tower's journal and Codex's database still name
+ * the old one, which leads here through a link. A path that leads anywhere else stays as it is, for the checks to refuse.
+ * `folders` keeps where each folder led, for many paths looked at together.
+ */
+async function here(path: string, roots: readonly string[], folders = new Map<string, string>()): Promise<string> {
+  if (!isAbsolute(path) || roots.some(root => within(root, path))) return path;
+  const folder = dirname(path); let real = folders.get(folder);
+  if (real === undefined) { const standing = await standingFolder(path); real = join(await realpath(standing), relative(standing, folder)); folders.set(folder, real); }
+  const file = join(real, basename(path));
+  return roots.some(root => within(root, file)) ? file : path;
+}
 async function safeFile(path: string, roots: readonly string[]): Promise<RetentionMember['identity']> {
   if (!isAbsolute(path)) throw new Error('Transcript must be absolute.');
   const root = roots.find(value => within(value, path)); if (!root) throw new Error('Transcript outside native roots.');
@@ -28,15 +47,15 @@ async function safeFile(path: string, roots: readonly string[]): Promise<Retenti
   return identity(info);
 }
 /**
- * Whether a Codex archived original is still the one recorded. Codex's rollout compression worker replaces a rollout it
- * has not touched for a while with `<name>.zst`, keeping its modification time, while its state database still names
- * `<name>`: that copy is the same original when it keeps the recorded device and modification time (size and inode
- * change with compression).
+ * What a Codex archived original is known by now, or nothing when it is no longer the one recorded. Codex's rollout
+ * compression worker replaces a rollout it has not touched for a while with `<name>.zst`, keeping its modification time,
+ * while its state database still names `<name>`: that copy is the same original when it keeps the recorded time (size and
+ * inode change with compression, so the recorded ones stay).
  */
-async function sameCodexArchived(path: string, roots: readonly string[], recorded: RetentionMember['identity']): Promise<boolean> {
-  if (await exists(path) || !await exists(`${path}.zst`)) return same(await safeFile(path, roots), recorded);
+async function codexArchived(path: string, roots: readonly string[], recorded: RetentionMember['identity']): Promise<RetentionMember['identity'] | undefined> {
+  if (await exists(path) || !await exists(`${path}.zst`)) { const found = await safeFile(path, roots); return same(found, recorded) ? found : undefined; }
   const compressed = await safeFile(`${path}.zst`, roots);
-  return compressed.dev === recorded.dev && compressed.mtimeMs === recorded.mtimeMs;
+  return sameTime(compressed, recorded) ? { ...recorded, dev: compressed.dev, mtimeMs: compressed.mtimeMs } : undefined;
 }
 function codexRows(home: string, ids: readonly string[]): Map<string, { path: string; archived: boolean }> {
   const db = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true });
@@ -55,8 +74,26 @@ function codexSubtree(home: string, root: string): string[] {
 /** Originals remain in provider archive or managed cold storage; no thread/delete. */
 export function createNativeRetentionAdapter(roots: Record<Provider, readonly string[]>, options?: NativeRetentionOptions): RetentionAdapter {
   const client = () => options!.codexClient?.() || new CodexMaintenanceClient(options!.codexExecutable || 'codex', options!.codexHome);
-  const inspect = () => options!.inspect?.() || inspectNativeRetention(options!.claudeHome, { ...roots, codex: [...roots.codex, join(options!.codexHome, 'thread-writer-locks')] });
+  const inspectOnce = () => options!.inspect?.() || inspectNativeRetention(options!.claudeHome, { ...roots, codex: [...roots.codex, join(options!.codexHome, 'thread-writer-locks')] });
+  /** For a move or a restore, read anew up to three times: processes that come and go meanwhile, common on a busy computer, leave a reading incomplete. */
+  const inspect = async () => { let read = await inspectOnce(); for (let again = 0; again < 2 && !read.complete; again++) read = await inspectOnce(); return read; };
   const configured = () => { if (!options) throw new Error('Native retention configuration unavailable.'); };
+  /** A member with its paths as this home has them (see `here`). */
+  async function local(member: RetentionMember): Promise<RetentionMember> {
+    const native = roots[member.provider], stored = member.provider === 'claude' ? [options!.coldRoot] : roots.codex;
+    return { ...member, originalPath: await here(member.originalPath, native), ...(member.coldPath ? { coldPath: await here(member.coldPath, stored) } : {}),
+      ...(member.sidecars ? { sidecars: await Promise.all(member.sidecars.map(async file => ({ ...file, originalPath: await here(file.originalPath, native), coldPath: await here(file.coldPath, stored) }))) } : {}) };
+  }
+  /** Whether a file of the conversation is neither in storage nor in its own place, nor where Codex keeps it by now. */
+  async function gone(saved: RetentionMember, rows?: ReturnType<typeof codexRows>): Promise<boolean> {
+    const member = await local(saved);
+    const nowhere = async (...paths: string[]) => { for (const path of paths) if (await exists(path)) return false; return true; };
+    if (member.provider === 'claude') { for (const file of [member, ...member.sidecars || []]) if (await nowhere(file.originalPath, file.coldPath!)) return true; return false; }
+    const plainOrCompressed = (path: string) => [path, `${path}.zst`];
+    if (!await nowhere(...[member.coldPath!, member.originalPath].flatMap(plainOrCompressed))) return false;
+    const row = (rows ?? codexRows(options!.codexHome, [member.nativeId])).get(member.nativeId);
+    return !row || nowhere(...plainOrCompressed(row.path));
+  }
   async function protectedNow(records: RetentionRecord[], context: RetentionOperationContext): Promise<boolean> {
     const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error('Fresh native retention inspection incomplete.');
     if ((fresh.ancestry?.length || 0) > 20_000) throw new Error('Native ancestry exceeds metadata budget.');
@@ -74,21 +111,24 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       }
     } return false;
   }
-  async function coldInspection(input: RetentionMember[]): Promise<{ complete: boolean; members: RetentionMember[]; issues: string[] }> {
+  async function coldInspection(input: RetentionMember[], processesNow = inspect): Promise<{ complete: boolean; members: RetentionMember[]; issues: string[] }> {
     configured(); const members: RetentionMember[] = []; const issues: string[] = [];
     if (input.length > 20_000) return { complete: false, members: structuredClone(input), issues: ['Native cold inspection exceeds member budget.'] };
-    const processes = await inspect();
+    const processes = await processesNow();
     if (!processes.complete) return { complete: false, members: structuredClone(input), issues: processes.issues.length ? [...processes.issues] : ['Native cold inspection incomplete.'] };
     const codexIds = [...new Set(input.filter(member => member.provider === 'codex' && member.state !== 'restored').map(member => member.nativeId))];
-    let metadata = new Map<string, { path: string; archived: boolean }>();
+    let metadata = new Map<string, { path: string; archived: boolean }>(); const folders = new Map<string, string>();
     try { if (codexIds.length) metadata = codexRows(options!.codexHome, codexIds); }
     catch { return { complete: false, members: structuredClone(input), issues: ['Native cold metadata inspection failed.'] }; }
     for (const saved of input) { const member = structuredClone(saved); if (member.state === 'restored') { members.push(member); continue; }
       try {
+        // The journal follows a home that moved: the paths and numbers its records have here are what it keeps from now on.
+        Object.assign(member, await local(member));
         if (member.provider === 'codex') {
           const row = metadata.get(member.nativeId); if (!row) throw new Error('Native archived metadata missing.');
-          if (row.archived && roots.codex.some(root => basename(root) === 'archived_sessions' && within(root, row.path))) { member.coldPath = row.path; const unchanged = await sameCodexArchived(row.path, roots.codex, member.identity); if ((processes.activeIds.has(member.sessionId) || processes.activeIds.has(`${member.provider}:${member.nativeId}`)) || !unchanged) { member.state = 'conflict'; member.error = 'Archived original changed; latest original preserved.'; } else { member.state = 'cold'; delete member.error; } }
-          else if (!row.archived && roots.codex.some(root => basename(root) === 'sessions' && within(root, row.path))) { member.state = 'restored'; delete member.error; }
+          const path = await here(row.path, roots.codex, folders);
+          if (row.archived && roots.codex.some(root => basename(root) === 'archived_sessions' && within(root, path))) { member.coldPath = path; const observed = await codexArchived(path, roots.codex, member.identity); if ((processes.activeIds.has(member.sessionId) || processes.activeIds.has(`${member.provider}:${member.nativeId}`)) || !observed) { member.state = 'conflict'; member.error = 'Archived original changed; latest original preserved.'; } else { member.state = 'cold'; member.identity = observed; delete member.error; } }
+          else if (!row.archived && roots.codex.some(root => basename(root) === 'sessions' && within(root, path))) { member.state = 'restored'; delete member.error; }
           else throw new Error('Unexpected native archived path.');
         } else {
           if (!member.coldPath || !within(options!.coldRoot, member.coldPath)) throw new Error('Invalid managed cold path.');
@@ -96,14 +136,20 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
           if (hot && !cold) { member.state = 'restored'; delete member.error; }
           else if (cold) { const observed = await safeFile(member.coldPath, [options!.coldRoot]);
             if (hot || (processes.activeIds.has(member.sessionId) || processes.activeIds.has(`${member.provider}:${member.nativeId}`)) || !same(observed, member.identity)) { member.state = 'conflict'; member.error = 'New hot source or changed cold original preserved.'; }
-            else { member.state = 'cold'; delete member.error; }
+            else { member.state = 'cold'; member.identity = observed; delete member.error; }
           } else throw new Error('Native source and managed cold original missing.');
           for (const sidecar of member.sidecars || []) {
             const source = await exists(sidecar.originalPath); const savedCold = await exists(sidecar.coldPath);
-            if ((member.state === 'restored' && savedCold) || (member.state === 'cold' && (!savedCold || source || !same(sidecar.identity, await safeFile(sidecar.coldPath, [options!.coldRoot]))))) { member.state = 'conflict'; member.error = 'Sidecar move incomplete or changed; both originals preserved.'; }
+            const observed = member.state === 'cold' && savedCold && !source ? await safeFile(sidecar.coldPath, [options!.coldRoot]) : undefined;
+            if ((member.state === 'restored' && savedCold) || (member.state === 'cold' && (!observed || !same(observed, sidecar.identity)))) { member.state = 'conflict'; member.error = 'Sidecar move incomplete or changed; both originals preserved.'; }
+            else if (observed) sidecar.identity = observed;
           }
         }
-      } catch (error) { issues.push(`${member.sessionId}: ${error instanceof Error ? error.message : 'Cold inspection failed.'}`); }
+      } catch (error) {
+        // One that is nowhere any more is that conversation's loss alone: the others are read in full all the same.
+        try { if (!await gone(member, metadata)) throw error; member.state = 'conflict'; member.error = RESTORE_REFUSED.missing; }
+        catch (error) { issues.push(`${member.sessionId}: ${error instanceof Error ? error.message : 'Cold inspection failed.'}`); }
+      }
       members.push(member);
     } return { complete: !issues.length, members, issues };
   }
@@ -130,9 +176,10 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
           };
           for (const id of extras) {
             const member = managed.get(id), row = rows.get(id);
-            if (!member || !coveredByAdmission(member)) return undefined;
-            if (!member || !row?.archived || row.path !== member.coldPath || fresh.protectedIds.has(member.sessionId) || fresh.protectedIds.has(`codex:${id}`) || processes.activeIds.has(member.sessionId) || processes.activeIds.has(`codex:${id}`)) return undefined;
-            if (!roots.codex.some(root => basename(root) === 'archived_sessions' && within(root, row.path)) || !await sameCodexArchived(row.path, roots.codex, member.identity)) return undefined;
+            if (!member || !coveredByAdmission(member) || !row?.archived) return undefined;
+            const path = await here(row.path, roots.codex);
+            if (path !== member.coldPath || fresh.protectedIds.has(member.sessionId) || fresh.protectedIds.has(`codex:${id}`) || processes.activeIds.has(member.sessionId) || processes.activeIds.has(`codex:${id}`)) return undefined;
+            if (!roots.codex.some(root => basename(root) === 'archived_sessions' && within(root, path)) || !await codexArchived(path, roots.codex, member.identity)) return undefined;
           }
         }
       }
@@ -168,7 +215,7 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       };
       for (const { session } of records) {
         if (!session.filePath || !/^[A-Za-z0-9_-]+$/.test(session.nativeId)) throw new Error('Native transcript identity missing.');
-        const owners = ownersByNative.get(`${session.provider}:${session.nativeId}`) || [];
+        const owners = await Promise.all((ownersByNative.get(`${session.provider}:${session.nativeId}`) || []).map(local));
         for (const owner of owners.filter(member => member.operationId !== context.operationId)) {
           // A newer revision must not adopt a partially moved original belonging to an older journal.
           // Restored history alone is harmless; only an actually retained original defers this candidate.
@@ -210,13 +257,15 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
               if (await protectedNow(records, context)) throw new Error('Native work resumed before cold move.');
               if (member.provider === 'codex') { const row = codexRows(options!.codexHome, [member.nativeId]).get(member.nativeId); if (!row?.archived) { maintenance ||= client(); await maintenance.archive(member.nativeId); } }
               else {
-                const destination = await privateDirectory(dirname(member.coldPath!)); if ((await lstat(destination)).dev !== member.identity.dev) throw new Error('Cold move requires the same filesystem.');
+                const destination = await privateDirectory(dirname(member.coldPath!)), disk = (await lstat(destination)).dev;
                 for (const file of [...member.sidecars || [], { originalPath: member.originalPath, coldPath: member.coldPath!, identity: member.identity }]) {
                   if (await exists(file.coldPath)) {
                     if (!await claudeFileReady(file)) throw new Error('Existing cold original changed or hot source appeared.');
                     continue;
                   }
-                  if (!same(await safeFile(file.originalPath, roots.claude), file.identity)) throw new Error('Native source changed before cold move.');
+                  const source = await safeFile(file.originalPath, roots.claude);
+                  if (source.dev !== disk) throw new Error('Cold move requires the same filesystem.');
+                  if (!same(source, file.identity)) throw new Error('Native source changed before cold move.');
                   await rename(file.originalPath, file.coldPath); await sync(dirname(file.originalPath)); await sync(destination);
                 }
               }
@@ -238,22 +287,29 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
       };
     },
     async files(records) { const files = new Map<string, RetentionSourceFile>(); for (const { session } of records) { if (!session.filePath) throw new Error('Native transcript path missing.'); await safeFile(session.filePath, roots[session.provider]); const root = roots[session.provider].find(value => within(value, session.filePath!))!; const prior = files.get(session.filePath); if (prior && (prior.nativeId !== session.nativeId || prior.provider !== session.provider)) throw new Error('Conflicting transcript identity.'); files.set(session.filePath, { path: session.filePath, root, nativeId: session.nativeId, provider: session.provider }); } return [...files.values()]; },
-    inspectCold: coldInspection,
+    // Comes every half minute and the listing waits for it: a reading that fails is left to the next one.
+    inspectCold: members => coldInspection(members, inspectOnce),
     async restore(_manifest, operationId, members, context) {
       configured(); validateOperationId(operationId); if (!context) throw new Error('Restore admission context required.'); const result: RetentionMember[] = []; let maintenance: CodexMaintenance | undefined;
       try {
         for (const saved of members) { const member = structuredClone(saved);
           try {
-            const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error('Fresh restore inspection incomplete.');
-            if ([member.sessionId, `${member.provider}:${member.nativeId}`].some(alias => fresh.protectedIds.has(alias) || fresh.blockedIds?.has(alias) || processes.activeIds.has(alias))) throw new Error('Native restore target active or conflicted.');
+            // First: waiting for the records to be read in full brings back nothing that is gone.
+            if (await gone(member)) throw new Error(RESTORE_REFUSED.missing);
+            const fresh = await context.fresh(); const processes = await inspect(); if (!fresh.complete || !processes.complete) throw new Error(RESTORE_REFUSED.unread);
+            const clear = (aliases: string[]) => {
+              if (aliases.some(alias => fresh.protectedIds.has(alias) || processes.activeIds.has(alias))) throw new Error(RESTORE_REFUSED.active);
+              if (aliases.some(alias => fresh.blockedIds?.has(alias))) throw new Error(RESTORE_REFUSED.unclear);
+            };
+            clear([member.sessionId, `${member.provider}:${member.nativeId}`]);
             if (member.provider === 'claude') {
               if ((fresh.ancestry?.length || 0) > 20_000) throw new Error('Native ancestry exceeds metadata budget.');
               const records = retentionNodeMap(fresh); const seen = new Set<string>([member.sessionId]); let parent = member.parentId;
               while (parent) {
                 const node = records.get(parent);
-                if (fresh.protectedIds.has(parent) || fresh.blockedIds?.has(parent) || processes.activeIds.has(parent)) throw new Error('Native parent active or conflicted.');
+                clear([parent]);
                 if (!node) break; // Missing role/ancestry must not prevent restoration of an owned original.
-                if (seen.has(node.id) || nodeAliases(node).some(alias => fresh.protectedIds.has(alias) || fresh.blockedIds?.has(alias) || processes.activeIds.has(alias))) throw new Error('Native parent active or conflicted.');
+                clear(nodeAliases(node)); if (seen.has(node.id)) throw new Error(RESTORE_REFUSED.unclear);
                 seen.add(node.id); parent = node.parentId;
               }
             }
@@ -261,26 +317,28 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
               const observation = await coldInspection([member]); if (!observation.complete) throw new Error(observation.issues.join('; '));
               if (observation.members[0]!.state !== 'restored') { maintenance ||= client(); await maintenance.unarchive(member.nativeId); }
             } else {
-              if (!member.coldPath || !within(options!.coldRoot, member.coldPath)) throw new Error('Invalid managed restore path.');
-              const files = [{ originalPath: member.originalPath, coldPath: member.coldPath, identity: member.identity }, ...member.sidecars || []];
+              // The record keeps its paths; only the files are looked for where this home has them.
+              const stored = await local(member);
+              if (!stored.coldPath || !within(options!.coldRoot, stored.coldPath)) throw new Error('Invalid managed restore path.');
+              const files = [{ originalPath: stored.originalPath, coldPath: stored.coldPath, identity: stored.identity }, ...stored.sidecars || []];
               // Preflight every member before publication. Partial moves can be repaired without replacing a hot source.
               for (const file of files) {
                 if (!roots.claude.some(root => within(root, file.originalPath)) || !within(options!.coldRoot, file.coldPath)) throw new Error('Restore outside approved roots.');
-                if (await realpath(dirname(file.originalPath)) !== dirname(file.originalPath)) throw new Error('Unsafe native restore parent.');
+                const folder = await standingFolder(file.originalPath);
+                if (await realpath(folder) !== folder) throw new Error('Unsafe native restore parent.');
                 const hot = await exists(file.originalPath), cold = await exists(file.coldPath);
-                if (!hot && !cold) throw new Error('Restore source missing.');
                 if (cold) await safeFile(file.coldPath, [options!.coldRoot]);
                 if (hot) {
                   const current = await safeFile(file.originalPath, roots.claude);
-                  const linked = cold && same(current, await safeFile(file.coldPath, [options!.coldRoot]));
-                  if (!linked && !same(current, file.identity)) throw new Error('New hot source preserved; restore refused.');
-                  if (cold && !linked) throw new Error('Conflicting hot and cold sources preserved.');
+                  const linked = cold && sameFile(current, await safeFile(file.coldPath, [options!.coldRoot]));
+                  if (!linked && (cold || !same(current, file.identity))) throw new Error(RESTORE_REFUSED.occupied);
                 }
               }
               for (const file of files) {
                 if (!await exists(file.coldPath)) continue;
-                if (!await exists(file.originalPath)) await link(file.coldPath, file.originalPath);
-                else if (!same(await safeFile(file.originalPath, roots.claude), await safeFile(file.coldPath, [options!.coldRoot]))) throw new Error('Hot source appeared during restore; both copies preserved.');
+                // Claude Code removes a project's folder once it holds no conversation.
+                if (!await exists(file.originalPath)) { await mkdir(dirname(file.originalPath), { recursive: true, mode: 0o700 }); await link(file.coldPath, file.originalPath); }
+                else if (!sameFile(await safeFile(file.originalPath, roots.claude), await safeFile(file.coldPath, [options!.coldRoot]))) throw new Error(RESTORE_REFUSED.occupied);
                 await sync(dirname(file.originalPath)); await unlink(file.coldPath); await sync(dirname(file.coldPath));
               }
             }
