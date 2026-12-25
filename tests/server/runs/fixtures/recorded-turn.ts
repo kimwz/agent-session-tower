@@ -9,8 +9,8 @@ import type { Run } from '../../../../shared/types.js';
 
 // ---- What a turn is, as text -----------------------------------------------------------------------------------------
 
-/** What only a turn that lives has. Everything else must come out of its journal, a field somebody adds later as well. */
-const LIVING = new Set(['live', 'told', 'timers', 'saving', 'reported', 'finish', 'done']);
+/** What only a turn that lives, or one being rebuilt, has. Everything else must come out of its journal, a field somebody adds later as well. */
+const LIVING = new Set(['live', 'told', 'paused', 'timers', 'saving', 'report', 'finish', 'done', 'answers', 'deliveries']);
 /** What a turn changes in its runs, with what it judges them by. */
 const OF_A_RUN = ['id', 'status', 'output', 'replies', 'repliesTrimmed', 'approvals', 'backgroundWait', 'denied', 'contextUsage'] as const;
 const isRun = (value: object): value is Run => 'sessionId' in value && 'status' in value && 'output' in value;
@@ -72,7 +72,7 @@ export const recorded = (open: OpenPipe, recordings: Recording[]): OpenPipe => r
   const turn = reader as ClaudeTurn, recording = new Recording(turn);
   recordings.push(recording);
   const pipe = open({
-    left: (code, signal) => reader.left(code, signal), broke: message => reader.broke(message),
+    broke: message => reader.broke(message), unstarted: () => reader.unstarted(), replaced: () => reader.replaced(),
     take: ({ n: _n, at: _at, ...item }) => {
       const entry = recording.add(item);
       reader.take(entry);

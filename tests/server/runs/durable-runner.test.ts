@@ -25,7 +25,6 @@ import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import type { Session } from '../../../shared/types.js';
 import { realDelay, until } from '../../helpers/until.ts';
 import { callWorkerTools } from '../../../server/mcp/stdio.js';
-import type { HostedTurns } from '../../../server/runs/worker-handover.js';
 import { startLegacyRunner } from './fixtures/legacy-runner.ts';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
@@ -1210,7 +1209,7 @@ test('what the owner does while the worker is replaced reaches the next one, onc
 function hosted(f: Awaited<ReturnType<typeof fixture>>) {
   const calls: string[] = [];
   Object.assign(f.runs, { ownsWork: () => false, outlives: () => true, pauseTurns: async () => { calls.push('paused'); }, resumeTurns: () => { calls.push('resumed'); },
-    serveTools: async (port: number | null) => { calls.push(port === null ? 'tools held' : 'tools served'); } } satisfies HostedTurns);
+    serveTools: async (port: number | null) => { calls.push(port === null ? 'tools held' : 'tools served'); } } satisfies Pick<RunManager, 'ownsWork' | 'outlives' | 'pauseTurns' | 'resumeTurns' | 'serveTools'>);
   return calls;
 }
 
@@ -1561,8 +1560,8 @@ test('a turn that is still closing its provider keeps the old worker, whatever i
   const f = await fixture(); t.after(f.cleanup);
   await f.host.close();
   let closing = true;
-  const busy = f.runs.busy.bind(f.runs);
-  f.runs.busy = () => closing || busy();
+  const ownsWork = f.runs.ownsWork.bind(f.runs);
+  f.runs.ownsWork = () => closing || ownsWork();
   let started = 0;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, quiesce: async () => {}, startSuccessor: () => { started++; } });
   t.after(() => host.close());
@@ -1663,8 +1662,8 @@ test('an idle shutdown that started first is never joined by a handoff', { timeo
   const f = await fixture(); t.after(f.cleanup);
   // Quiet is false (a provider is still closing) while the idle conditions hold, so the idle tick comes first.
   let closingProvider = true;
-  const busy = f.runs.busy.bind(f.runs);
-  f.runs.busy = () => closingProvider || busy();
+  const ownsWork = f.runs.ownsWork.bind(f.runs);
+  f.runs.ownsWork = () => closingProvider || ownsWork();
   let open!: () => void;
   const gate = new Promise<void>(resolve => { open = resolve; });
   const w = await idleWorker(f, {

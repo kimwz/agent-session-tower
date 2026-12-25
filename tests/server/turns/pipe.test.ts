@@ -24,15 +24,16 @@ class FakeProcess extends EventEmitter {
   async close(code: number | null, signal: NodeJS.Signals | null = null): Promise<void> { await settle(); this.emit('close', code, signal); }
 }
 /** What a turn is told by its pipe, in order; an entry without its time. */
-type Heard = JournalItem | { left: [number | null, string | null] } | { broke: string };
+type Heard = JournalItem | { broke: string };
+const unexpected = { unstarted: () => assert.fail('It is here.'), replaced: () => assert.fail('Nobody else has it.') };
 async function opened(child = new FakeProcess()): Promise<{ child: FakeProcess; pipe: TurnPipe; heard: Heard[]; step: (key: string, ...step: StepPart[]) => Promise<void> }> {
   const heard: Heard[] = [];
   let entries = 0;
   const pipe = directPipe(() => child as unknown as ChildProcessWithoutNullStreams)({
     take: ({ n, at: _at, ...item }) => { assert.equal(n, ++entries, 'entries are numbered one by one'); heard.push(item); },
-    left: (code, signal) => heard.push({ left: [code, signal] }), broke: message => heard.push({ broke: message }) });
+    broke: message => heard.push({ broke: message }), ...unexpected });
   await pipe.start(SPEC);
-  return { child, pipe, heard, step: (key, ...step) => pipe.step({ seen: entries, key, step }) };
+  return { child, pipe, heard, step: (key, ...step) => { pipe.step({ seen: entries, key, step }); return settle(); } };
 }
 const clock = (t: TestContext): ((ms: number) => void) => { t.mock.timers.enable({ apis: ['setTimeout'] }); return ms => t.mock.timers.tick(ms); };
 
@@ -58,9 +59,9 @@ test('the lines of a step leave in order, and one the process does not take is t
   await step('second', { note: 'why' }, { in: 'c' });
   await settle();
   // The pipe's own error says no more than that.
-  assert.deepEqual(heard, [{ failed: { key: 'second', line: 1 } }]);
+  assert.deepEqual(heard, [{ sent: 'first' }, { failed: { key: 'second', line: 1 } }, { sent: 'second' }], 'and when none of a step\'s lines is on its way any more');
   child.stdin.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
-  assert.deepEqual(heard.slice(1), [{ broke: 'read ECONNRESET' }]);
+  assert.deepEqual(heard.slice(3), [{ broke: 'read ECONNRESET' }]);
 });
 
 test('lines the process has not taken when it ends are lost, and say so before its end', async () => {
@@ -68,12 +69,12 @@ test('lines the process has not taken when it ends are lost, and say so before i
   // As a full pipe does: the first line waits there, and its write is told of only after the process is gone.
   let told: ((error?: Error) => void) | undefined;
   child.stdin._write = (_line, _encoding, done) => { told = done; };
-  const steps = [pipe.step({ seen: 0, key: 'answer', step: [{ in: 'yes' }] }), pipe.step({ seen: 0, key: 'message', step: [{ note: 'why' }, { in: 'more' }] })];
+  pipe.step({ seen: 0, key: 'answer', step: [{ in: 'yes' }] }); pipe.step({ seen: 0, key: 'message', step: [{ note: 'why' }, { in: 'more' }, { in: 'and more' }] });
   await child.close(1);
-  assert.deepEqual(heard.splice(0), [{ failed: { key: 'answer', line: 0 } }, { failed: { key: 'message', line: 1 } }, { exit: { code: 1, signal: null, stderr: '' } }]);
+  assert.deepEqual(heard.splice(0), [{ failed: { key: 'answer', line: 0 } }, { sent: 'answer' }, { failed: { key: 'message', line: 1 } }, { failed: { key: 'message', line: 2 } }, { sent: 'message' }, { exit: { code: 1, signal: null, stderr: '' } }]);
   told!(Object.assign(new Error('write ECANCELED'), { code: 'ECANCELED' }));
   child.stdin.destroy();
-  await Promise.all(steps);
+  await settle();
   assert.deepEqual(heard, []);
 });
 
@@ -82,7 +83,7 @@ test('the input ends after the lines of its step, and only once', async () => {
   await step('last', { in: 'a' }, { end: true });
   await step('again', { end: true });
   await settle();
-  assert.deepEqual([child.written, heard], [['a\n', '(end)'], []]);
+  assert.deepEqual([child.written, heard], [['a\n', '(end)'], [{ sent: 'last' }]]);
 });
 
 test('a process that is told to stop has three seconds, counted from the first time', async t => {
@@ -111,7 +112,7 @@ test('that a process left is told at once, and its end once nothing holds its ou
   child.exitCode = 1; child.emit('exit', 1, null);
   child.stdout.write('from what it started\nand a last line without its end');
   await settle();
-  assert.deepEqual(heard.splice(0), [{ left: [1, null] }, { out: 'from what it started' }]);
+  assert.deepEqual(heard.splice(0), [{ left: { code: 1, signal: null } }, { out: 'from what it started' }]);
   await child.close(1);
   assert.deepEqual(heard, [{ out: 'and a last line without its end' }, { exit: { code: 1, signal: null, stderr: `${'x'.repeat(7997)}why` } }]);
 });
@@ -121,7 +122,7 @@ test('a process that cannot be started says why, and ends', async () => {
     const heard: Heard[] = [];
     let ended!: () => void;
     const end = new Promise<void>(resolve => { ended = resolve; });
-    const pipe = directPipe(spawnProcess)({ take: ({ n: _n, at: _at, ...item }) => { heard.push(item); ended(); }, left: (code, signal) => heard.push({ left: [code, signal] }), broke: message => heard.push({ broke: message }) });
+    const pipe = directPipe(spawnProcess)({ take: ({ n: _n, at: _at, ...item }) => { heard.push(item); ended(); }, broke: message => heard.push({ broke: message }), ...unexpected });
     const pid = pipe.start({ ...SPEC, command: '/nowhere/claude' });
     // Whoever starts it is not told before `start` has returned.
     assert.deepEqual(heard, []);

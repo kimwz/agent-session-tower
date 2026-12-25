@@ -36,26 +36,6 @@ interface HandoverHost {
   shut(): Promise<void>;
 }
 
-/** The turns whose processes a turn host holds: they go on without this worker, and the next one takes them over. */
-export interface HostedTurns {
-  /** Whether anything of the runs would end with this worker: a turn in a process of its own, or one being started. */
-  ownsWork(): boolean;
-  outlives(runId: string): boolean;
-  /** No turn takes a line, sends a step or changes its run any more, until `resumeTurns`. */
-  pauseTurns(): Promise<void>;
-  resumeTurns(): void;
-  /** Where the host sends the tool calls of its turns; null holds them for the next worker. */
-  serveTools(port: number | null): Promise<void>;
-}
-
-/** Without a turn host every turn ends with the worker, and there is nothing to pause. */
-export function hostedTurns(runs: RunnerHostOptions['runs'] & Partial<HostedTurns>): HostedTurns {
-  return {
-    ownsWork: () => runs.ownsWork?.() ?? runs.busy(), outlives: runId => runs.outlives?.(runId) === true,
-    pauseTurns: async () => runs.pauseTurns?.(), resumeTurns: () => runs.resumeTurns?.(), serveTools: async port => runs.serveTools?.(port),
-  };
-}
-
 /** Something came in between: the worker stays, and looks again at the next moment, or after `later` ms. */
 class NotNow extends Error { constructor(readonly later = 0) { super(); } }
 
@@ -83,9 +63,8 @@ export class WorkerHandover {
   private readonly holding = new Set<HoldReason>();
   /** What pages were told last (see `heldUp`). */
   private toldHeldUp = false;
-  private readonly turns: HostedTurns;
 
-  constructor(private readonly options: RunnerHostOptions, private readonly host: HandoverHost) { this.turns = hostedTurns(options.runs); }
+  constructor(private readonly options: RunnerHostOptions, private readonly host: HandoverHost) {}
 
   /** The latest web build wins; the worker leaves only at a moment when nothing it would end is running. */
   request(command: unknown, how: unknown): { accepted: true } {
@@ -119,7 +98,7 @@ export class WorkerHandover {
   private running() { return this.options.runs.list().filter(run => run.status === 'running' && !run.steering); }
 
   /** How many of the running turns end with this worker, so that it waits for them. */
-  endingTurns(): number { return this.running().filter(run => !this.turns.outlives(run.id)).length; }
+  endingTurns(): number { return this.running().filter(run => !this.options.runs.outlives(run.id)).length; }
 
   /** Whether the update takes longer than a change of workers does: for a turn that ends with this one, or for anything else by now. */
   heldUp(): boolean { return this.endingTurns() > 0 || this.asked !== undefined && Date.now() - this.asked.requestedAt >= HELD_UP_MS; }
@@ -142,7 +121,7 @@ export class WorkerHandover {
     if (this.storageHeld()) return !runs.busy() && !busy?.('storage') && !runs.list().some(run => run.status === 'running' || run.approvals?.length);
     if (this.restores()) return !runs.busy() && !busy?.('ordinary') && !runs.hasWorkWithin(5 * 60 * 1000) && !autoPrompts?.list().some(job => !JOB_ENDED.includes(job.status));
     // Queued messages, and the workflows waiting on them, are saved: the next worker takes them up.
-    return !this.turns.ownsWork() && !busy?.(this.forced ? 'forced' : 'handoff');
+    return !this.options.runs.ownsWork() && !busy?.(this.forced ? 'forced' : 'handoff');
   }
 
   /** The worker's regular look at whether it can leave now. */
@@ -172,7 +151,7 @@ export class WorkerHandover {
     const now = Date.now(), waited = now - asked.requestedAt;
     if (!asked.held && waited >= (this.options.handoffHoldMs ?? HOLD_MS)) { asked.held = true; this.options.hold?.('intake'); }
     // Before a restore every turn is waited for, also one that would go on.
-    const [turns, kept] = this.restores() ? [this.running().length, this.options.runs.busy()] : [this.endingTurns(), this.turns.ownsWork()];
+    const [turns, kept] = this.restores() ? [this.running().length, this.options.runs.busy()] : [this.endingTurns(), this.options.runs.ownsWork()];
     this.turnSince = kept ? this.turnSince ?? now : undefined;
     const forTurn = turns > 0 || this.turnSince !== undefined && now - this.turnSince >= TURN_START_MS;
     this.holdFor('waiting', !forTurn);
@@ -203,10 +182,10 @@ export class WorkerHandover {
       // May take seconds, in which the turns keep their tools: once those are held, nothing but writes is waited for.
       await this.options.settle?.();
       if (!this.free()) throw new NotNow();
-      again.push(() => { void this.turns.serveTools(this.host.toolPort()).catch(error => { console.error('The turn host was not told that this worker serves the tools again:', error); }); });
+      again.push(() => { void this.options.runs.serveTools(this.host.toolPort()).catch(error => { console.error('The turn host was not told that this worker serves the tools again:', error); }); });
       // One limit for both waits: so long the turns go without their tools for a handover that does not happen.
       const until = performance.now() + SETTLE_MS;
-      await this.turns.serveTools(null);
+      await this.options.runs.serveTools(null);
       // Requests are still taken: a tool call may need one for its own answer.
       if (!await this.host.toolsSettled(Math.max(0, until - performance.now()))) throw new NotNow(UNSETTLED_RETRY_MS);
       this.draining = true;
@@ -217,8 +196,8 @@ export class WorkerHandover {
       }
       // A review or a cleanup begun meanwhile takes minutes, which the services would wait for with the turns paused.
       if (!this.quiet()) throw new NotNow();
-      again.push(() => this.turns.resumeTurns());
-      await this.turns.pauseTurns();
+      again.push(() => this.options.runs.resumeTurns());
+      await this.options.runs.pauseTurns();
       await this.options.quiesce?.();
       if (!this.quiet()) throw new NotNow();
       await writeHandoff(this.host.runtime, { previous: this.host.instance, successor: nonce, version: APP_VERSION, clean: true, at: new Date().toISOString(), turns: this.running().map(run => run.id), ...(this.storageHeld() ? { storageTransition: true } : {}) });

@@ -15,7 +15,7 @@ test('the worker restores in order: files before services, the Vault before trig
   assert.ok(at('takeWorkerRestore(stateDir') < at('sessions.start()'));
   // A retired runs stage: restore cancels queued runs before anything can start them; the mark goes only after that restore was saved.
   assert.ok(at('await unsettledRunsRetirements(stateDir).catch(') < restoredRuns);
-  assert.ok(at('    await runs.start();') < at('settleRunsRetirements(runsRetirements.filter('));
+  assert.ok(at('    await runs.start(') < at('settleRunsRetirements(runsRetirements.filter('));
   assert.ok(at('settleRunsRetirements(runsRetirements.filter(') < at('runs.markReady()'));
   // A storage retry while running retired this worker's own runs stage: settled once its live runs were saved again.
   const storage = await file('worker-storage.ts'), retry = storage.slice(finder(storage)('private async again()'), finder(storage)('readonly recover ='));

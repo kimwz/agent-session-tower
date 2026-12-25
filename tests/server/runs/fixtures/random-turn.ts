@@ -49,19 +49,21 @@ export async function randomTurn(t: TestContext, random: Random): Promise<Record
       for (const [line, part] of step.entries()) {
         if ('stop' in part) stopping = true;
         if (!('in' in part)) continue;
-        if (over || chance(40)) { reader.take({ n: 0, at: Date.now(), failed: { key, line } }); continue; }
+        if (over) return;
+        if (chance(40)) { reader.take({ n: 0, at: Date.now(), failed: { key, line } }); continue; }
         const { type, uuid, request_id, request } = JSON.parse(part.in);
         if (type === 'user' && uuid) heard.message.push({ id: uuid });
         else if (request?.subtype === 'initialize') heard.initialize.push({ id: request_id });
         else if (request?.task_id) heard.task.push({ id: request_id, subtype: request.subtype });
       }
+      if (step.some(part => 'in' in part)) reader.take({ n: 0, at: Date.now(), sent: key });
     };
     const pipe: OpenPipe = to => {
       reader = to;
-      return { start: async () => 1, step: step => new Promise(resolve => {
-        const arrives = (): void => { arrive(step); resolve(); };
+      return { start: async () => 1, step: step => {
+        const arrives = (): void => arrive(step);
         if (onTheWay.length || chance(8)) onTheWay.push({ step, arrives }); else queueMicrotask(arrives);
-      }) };
+      } };
     };
     // Whoever is told of a change may do the next thing at once, in the middle of what is being handled.
     let atOnce: (() => void) | undefined;
@@ -136,9 +138,14 @@ export async function randomTurn(t: TestContext, random: Random): Promise<Record
     const exit = (): void => {
       if (over) return;
       const code = stopping || chance(3) ? null : one([0, 0, 1]), signal = code === null ? 'SIGTERM' as const : null;
-      if (!gone) reader.left(code, signal);
+      if (!gone) reader.take({ n: 0, at: Date.now(), left: { code, signal } });
       gone = true;
       if (chance(3)) return;
+      for (const { step: { key, step } } of onTheWay.splice(0)) {
+        const lines = step.flatMap((part, line) => 'in' in part ? [line] : []);
+        for (const line of lines) reader.take({ n: 0, at: Date.now(), failed: { key, line } });
+        if (lines.length) reader.take({ n: 0, at: Date.now(), sent: key });
+      }
       over = true;
       reader.take({ n: 0, at: Date.now(), exit: { code, signal, stderr: 'Some error output' } });
     };

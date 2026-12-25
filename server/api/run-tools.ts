@@ -3,7 +3,7 @@ import { inMasterFolder, subscriptionOnly, todoMasterTaskId } from '../runs/subs
 import type { Run, Session } from '../../shared/types.js';
 import { browserTools, type BrowserEnvironment, type BrowserTools } from '../browser/tools.js';
 import type { RunManager } from '../runs/manager.js';
-import { CALLER_CAPABILITY_ENV, type RunTools, type SessionMcpServers } from '../runs/session-mcp.js';
+import { CALLER_CAPABILITY_ENV, type RunToolResolver, type RunTools, type SessionMcpServers } from '../runs/session-mcp.js';
 import type { SlackService } from '../slack/service.js';
 import type { ToolEndpoint } from '../mcp/endpoint.js';
 import { MASTER_TOOLS_SERVER } from '../master/mcp.js';
@@ -36,7 +36,7 @@ export function sessionBrowsers(stateDir: string, runs: Pick<RunManager, 'sessio
  * credential of this run alone: a later turn, even in the same conversation, gets its own. `toolPort` is that of the turn
  * host the turn's process is about to be started on, whose address it is then given; a turn of this worker's own has none.
  */
-export function runToolResolver(options: { stateDir: string; runs: Pick<RunManager, 'sessionOrigin'>; endpoint: Pick<ToolEndpoint, 'server'>; slack?: Pick<SlackService, 'sessionWorkflow' | 'sessionThread'>; github?: Pick<GitHubCoordinator, 'sessionWorkflow'>; capabilities: CapabilityRegistry; secrets?: Pick<SecretRuntime, 'initialized' | 'subject'>; browsers?: () => BrowserEnvironment }) {
+export function runToolResolver(options: { stateDir: string; runs: Pick<RunManager, 'sessionOrigin'>; endpoint: Pick<ToolEndpoint, 'server'> & Partial<Pick<ToolEndpoint, 'port' | 'through'>>; slack?: Pick<SlackService, 'sessionWorkflow' | 'sessionThread'>; github?: Pick<GitHubCoordinator, 'sessionWorkflow'>; capabilities: CapabilityRegistry; secrets?: Pick<SecretRuntime, 'initialized' | 'subject'>; browsers?: () => BrowserEnvironment }): RunToolResolver {
   /** The one place that says at which address a turn reaches a server. */
   const servedAt = (toolPort?: number) => (name: string, capability: Capability): SessionMcpServers => ({ [name]: options.endpoint.server(name, options.capabilities.issue(capability), toolPort) });
   type Served = ReturnType<typeof servedAt>;
@@ -61,7 +61,7 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
     if (!subject || subject === 'none' || (subject !== 'owner' && !options.secrets!.initialized())) return {};
     return served('tower_secrets', { kind: 'secret-run', runId: run.id, sessionId: session.id });
   };
-  return (run: Run, session: Session, toolPort?: number): RunTools => {
+  const compose = (run: Run, session: Session, toolPort?: number): RunTools => {
     const served = servedAt(toolPort);
     const provenance = options.runs.sessionOrigin(session.id);
     const secrets = secretTools(served, run, session);
@@ -82,6 +82,7 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
     const lookups = served(SESSION_TOOLS_SERVER, { kind: 'session-tools', runId: run.id, sessionId: session.id });
     return withBrowsers(served, run, session, { ...tools, env: { [CALLER_CAPABILITY_ENV]: options.capabilities.issue(caller) }, servers: { ...tools.servers, ...local, ...lookups } });
   };
+  return Object.assign(compose, { endpoint: options.endpoint, credentials: options.capabilities });
   /** `secrets` joins whatever else the turn gets; a turn that gains only them never waits or fails for them (`required` unchanged). */
   function resolve(served: Served, run: Run, session: Session, secrets: SessionMcpServers): RunTools {
     const origin = run.origin;
