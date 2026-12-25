@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Session } from '../../shared/types.js';
+import { byActivity } from '../../shared/session-activity.js';
 import { getMainSessionId, getMainSessions, getSessionFamily } from '../../shared/session-family.js';
 import { sessionActivityAt, sortSessions } from '../../client/src/common/lib.js';
 import { graphSessionGroups } from '../../client/src/graph/graph-layout.js';
@@ -91,6 +92,8 @@ test('main ordering changes only for requests or completion, with deterministic 
   assert.deepEqual(ids(values.map(item => ({ ...item, status: item.status === 'working' ? 'completed' : 'working', updatedAt: '2026-10-01T00:00:00.000Z', lastMessage: 'Streaming delta' }))), ids(values));
   assert.deepEqual(ids(values.map(item => item.id === 'request' ? { ...item, lastRequestAt: '2026-09-15T04:00:00.000Z' } : item)), ['request', 'complete', 'a', 'b']);
   assert.deepEqual(ids(values.map(item => item.id === 'a' ? { ...item, lastCompletedAt: '2026-09-15T05:00:00.000Z' } : item)), ['a', 'complete', 'request', 'b']);
+  const many = [...values, session('invalid', { lastRequestAt: 'invalid', createdAt: 'invalid' }), session('b2', { createdAt: b.createdAt })];
+  assert.deepEqual(byActivity(many), [...many].sort(sortSessions), 'a long list sorted at once has the same order');
   assert.equal(sessionActivityAt(session('invalid', { lastRequestAt: 'invalid', lastCompletedAt: 'invalid' })), a.createdAt);
 });
 

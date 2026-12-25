@@ -79,7 +79,7 @@ export class SlackService extends EventEmitter {
   private changedAt = new Date().toISOString();
   readonly tone: SlackToneStore;
   readonly automation: ConversationCoordinator;
-  constructor(private readonly options: { stateDir: string; repository?: WorkflowRepository; effectGate?: () => Promise<void>; runs: Pick<RunManager, 'list'> & Partial<Pick<RunManager, 'create' | 'enqueue' | 'getSession' | 'sessionList'>>; autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>; refresh: () => Promise<void>;
+  constructor(private readonly options: { stateDir: string; repository?: WorkflowRepository; effectGate?: () => Promise<void>; runs: Pick<RunManager, 'list' | 'followed'> & Partial<Pick<RunManager, 'create' | 'enqueue' | 'getSession' | 'sessionList'>>; autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>; refresh: () => Promise<void>;
     /** The fast-judgment engine for Slack follow-ups, read again each time; nothing when that feature is off. */
     followUpEngine?: () => Promise<DecisionEngine | undefined> }, private readonly dependencies: Dependencies = {}) {
     super();
@@ -214,7 +214,7 @@ export class SlackService extends EventEmitter {
     const requestIds = new Set<string>();
     const sessionIds = new Set<string>();
     const job = (id: string) => this.options.autoPrompts.get(id)?.sessionId;
-    for (const item of this.automation.list()) {
+    for (const item of this.automation.workflows()) {
       requestIds.add(item.id);
       for (const id of [item.sessionId, item.autoPromptId && job(item.autoPromptId)]) if (id) sessionIds.add(id);
       if (item.autoPromptId) requestIds.add(item.autoPromptId);

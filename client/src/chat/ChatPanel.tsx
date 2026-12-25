@@ -159,7 +159,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (followRef.current && scroller.current && !loadingOlder) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [detail?.messages, runs, loadingOlder, appearance.fontSize, appearance.width]);
 
-  // A panel kept hidden behind another page (Todo) has no height, so it could not follow; shown again, it catches up.
+  // A panel kept hidden behind another page (Todo), or whose room all went to an approval, has no height: it could not
+  // follow and shows nothing to read. Shown again, it catches up.
+  const [inView, setInView] = useState(true);
   useEffect(() => {
     const element = scroller.current;
     if (!element || typeof ResizeObserver === 'undefined') return;
@@ -168,6 +170,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       const hidden = !height;
       height = element.clientHeight;
       if (hidden && height && followRef.current) element.scrollTop = element.scrollHeight;
+      setInView(height > 0);
     });
     observer.observe(element);
     return () => observer.disconnect();
@@ -180,13 +183,13 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   }, []);
 
   useEffect(() => {
-    if (!onRead || !readRevision || !pageVisible || !following || loading || loadError || !detail || detail.session.id !== sessionId) return;
+    if (!onRead || !readRevision || !pageVisible || !inView || !following || loading || loadError || !detail || detail.session.id !== sessionId) return;
     // A selected panel may still be showing an older page while its fetch is
     // pending. Acknowledge only content that reached the latest visible view.
     if (session && (detail.session.messageCount !== session.messageCount || detail.session.lastMessage !== session.lastMessage)) return;
     const frame = requestAnimationFrame(() => onRead(sessionId, readRevision));
     return () => cancelAnimationFrame(frame);
-  }, [detail, following, loadError, loading, onRead, pageVisible, readRevision, session, sessionId]);
+  }, [detail, following, inView, loadError, loading, onRead, pageVisible, readRevision, session, sessionId]);
 
   const current = session || detail?.session;
   const openWorkspace = useOpenWorkspace();

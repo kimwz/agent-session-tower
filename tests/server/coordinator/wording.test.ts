@@ -1,3 +1,4 @@
+import { followedRun } from '../../../server/runs/continuations.js';
 import { externalStorageFixture } from '../remote/external-storage-fixture.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -83,7 +84,7 @@ async function open(t: TestContext, kind: Kind, language: 'ko' | 'en' = 'ko') {
     runs.push(run); return run;
   };
   const native = {
-    list: (id?: string) => structuredClone(id ? runs.filter(run => run.sessionId === id) : runs),
+    list: (id?: string) => structuredClone(id ? runs.filter(run => run.sessionId === id) : runs), followed: (id: string) => structuredClone(followedRun(runs, id)),
     create: async (input: CreateSessionRequest, admission: RunAdmission) => {
       const run = turn(`codex:session-${runs.length + 1}`, input, admission);
       return { run, session: { id: run.sessionId } };
@@ -399,7 +400,7 @@ test('the one-shot path and the tone guide keep their words', async t => {
   let job: AutoPromptJob | undefined;
   const answers = [{ ruleId: 'review', reason: 'It asks for a review' }, { text: '확인했습니다.' }, { guide: 'Short.' }];
   const service = new SlackService({ stateDir, repository: storage.workflows, effectGate: storage.effectGate, refresh: async () => {},
-    runs: { list: () => job ? [{ id: 'run', sessionId: 's', prompt: '', status: 'completed', createdAt: '', output: 'Reviewed' }] : [] },
+    runs: { list: () => [], followed: id => job && { id, sessionId: 's', prompt: '', status: 'completed', createdAt: '', output: 'Reviewed' } },
     autoPrompts: { get: () => job, submit: async (request, admission) => { submitted.push({ request, admission }); return job = { id: request.requestId, provider: 'codex', prompt: request.prompt, routerModel: '', status: 'completed', createdAt: '', updatedAt: '', runId: 'run', sessionId: 's' }; } } }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', ts: '1.0', text: 'Review PR 5' }], reply: async () => { throw new Error('Must not send'); }, searchOwnMessages: async () => ['네, 확인했습니다'] }),
     model: (async (request: Record<string, unknown>) => { asked.push({ provider: request.provider, model: request.model, systemPrompt: request.systemPrompt, prompt: request.prompt, schema: request.schema }); return answers.shift(); }) as never,

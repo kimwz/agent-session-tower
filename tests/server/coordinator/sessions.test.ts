@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { conversationAdmission, conversationRuns, coordinatorSessionIds, turnAdmission, workflowOfSession } from '../../../server/coordinator/sessions.js';
+import { followedRun } from '../../../server/runs/continuations.js';
 import type { Run } from '../../../shared/types.js';
 
 const run = (id: string, sessionId: string, more: Partial<Run> = {}): Run => ({ id, sessionId, prompt: '', status: 'completed', output: '', createdAt: '2026-12-01T00:00:00Z', ...more });
 const runs = [run('later', 'claude:a', { createdAt: '2026-12-02T00:00:00Z' }), run('first', 'claude:a', { autoPromptId: 'A' }), run('unrecorded', 'claude:b', { autoPromptId: 'B' }), run('other', 'claude:other', { autoPromptId: 'someone-else' })];
 // A stand-in may ignore the session it is asked about; the answers must hold anyway.
-const sources = { scoped: { list: (id?: string) => runs.filter(item => !id || item.sessionId === id) }, unscoped: { list: () => [...runs] } };
-const coordinator = { conversations: () => [{ id: 'A', sessionId: 'claude:a' }, { id: 'B' }, { id: 'waiting' }] };
+const followed = (id: string) => followedRun(runs, id);
+const sources = { scoped: { list: (id?: string) => runs.filter(item => !id || item.sessionId === id), followed }, unscoped: { list: () => [...runs], followed } };
+const coordinator = { workflows: () => [{ id: 'older', sessionId: 'claude:other' }, ...[{ id: 'A', sessionId: 'claude:a' }, { id: 'B' }, { id: 'waiting' }].map(item => ({ ...item, mode: 'conversation' as const }))] };
 
 for (const [kind, source] of Object.entries(sources)) test(`a conversation is found by its session before and after that session is recorded (${kind} runs)`, () => {
   assert.deepEqual(coordinatorSessionIds(coordinator, source), ['claude:a', 'claude:b']);

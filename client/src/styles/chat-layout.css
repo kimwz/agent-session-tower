@@ -42,12 +42,6 @@
   .chat-panel .chat-context-row { gap: 6px; }
   .chat-context-row .session-family-nav { max-width: 46%; }
 }
-/* Archive sits next to close; give touch screens larger targets with a clear gap between them. */
-@media (max-width: 680px), (pointer: coarse) {
-  .chat-header-actions { gap: 12px; }
-  .chat-panel .chat-header-actions .icon-button { width: 36px; height: 36px; }
-  .chat-panel .chat-header-actions .icon-button svg { width: 20px; height: 20px; }
-}
 /* The judged outcome in the header; one waiting on the owner is a button that marks it looked at. */
 .chat-context-row > .chat-outcome { flex-shrink: 0; gap: 4px; padding: 3px 6px; border-radius: 4px; font-size: 10px; line-height: 1; }
 .chat-context-row > .chat-outcome > i { width: 5px; height: 5px; box-shadow: none; }
@@ -55,3 +49,48 @@
 .chat-outcome.acknowledge:hover:not(:disabled) { background: color-mix(in srgb, var(--outcome) 22%, transparent); }
 .chat-outcome.acknowledge:disabled { cursor: default; opacity: .6; }
 .chat-outcome-action { display: inline-flex; align-items: center; gap: 3px; margin-left: 2px; padding-left: 5px; border-left: 1px solid color-mix(in srgb, var(--outcome) 38%, transparent); font-weight: 500; }
+/* A finger's size for the header's buttons. Archive sits next to close, so a clear gap stays between them. */
+@media (max-width: 680px), (pointer: coarse) {
+  .chat-header-actions { gap: 8px; }
+  .chat-panel .chat-header-actions .icon-button, .chat-panel .title-edit-button { width: 40px; height: 40px; }
+  .chat-panel .chat-header-actions .icon-button svg { width: 20px; height: 20px; }
+  .chat-panel .chat-project, .chat-context-row > .chat-outcome.acknowledge { min-height: 40px; }
+  .chat-context-row .project-group-action { width: 40px; height: 40px; }
+  .chat-context-row .session-family-nav select { height: 40px; font-size: 16px; }
+}
+/* The height is shared out so that the message box never leaves the screen: what is above it, what waits for the owner and
+   an opened task list, takes what the conversation can spare and scrolls inside that. */
+@media (max-width: 680px), (pointer: coarse) {
+  .chat-panel .chat-scroll { min-height: 10%; }
+  .composer-section { display: flex; flex-direction: column; flex-shrink: 1; min-height: 0; }
+  .composer-section > * { flex-shrink: 0; }
+  .composer-section > :is(.run-controls, .session-tasks.open) { flex-shrink: 1; }
+  .session-tasks.open { display: flex; flex-direction: column; min-height: min(120px, 20dvh); }
+  .session-tasks-line { flex-shrink: 0; }
+  /* What is approved is read before its button is within reach. So while an approval waits everything else gives it its
+     room, the conversation too unless there is plenty, and its buttons come after all of it, below an edge that fades
+     while there is more. */
+  .chat-panel:has(.has-approvals) .chat-scroll { min-height: clamp(0px, 100% - 660px, 10%); padding-bottom: 0; }
+  .run-controls.has-approvals { max-height: none; margin-bottom: 0; padding-bottom: 10px; mask-image: linear-gradient(#000 calc(100% - 15px), #0000); }
+  .has-approvals ~ .session-tasks, .has-approvals ~ .composer-note, .workspace-overlay-stacked .composer-note { display: none; }
+  :is(.has-approvals ~ .composer, .workspace-overlay-stacked .composer) textarea { height: 46px; min-height: 46px; }
+}
+/* From this height on the buttons stay in sight, where 180px of their own card, some lines of what is asked, show above them. */
+@media (max-width: 680px) and (min-height: 620px), (pointer: coarse) and (min-height: 620px) {
+  body:not(.workspace-overlay-stacked) .run-controls.has-approvals { margin-bottom: 10px; padding-bottom: 0; mask-image: none; scroll-padding-bottom: 80px; }
+  body:not(.workspace-overlay-stacked) .run-approval-actions { position: sticky; bottom: 0; margin: 180px -10px -10px; padding: 8px 10px 10px; border-radius: 0 0 7px 7px; background: #26251f; }
+  body:not(.workspace-overlay-stacked) .run-approval :has(+ .run-approval-actions) { margin-bottom: -176px; }
+  body:not(.workspace-overlay-stacked) .run-approval-actions::before { content: ''; position: absolute; inset: auto 0 100%; height: 16px; background: linear-gradient(#26251f00, #26251f); pointer-events: none; }
+}
+/* On a low screen the files of a message take one row and scroll in it. */
+@media (max-width: 680px) and (max-height: 560px), (pointer: coarse) and (max-height: 560px) {
+  .draft-attachments { max-height: 66px; }
+}
+/* On its side a phone has the width for one line of controls and not the height for two. */
+@media (min-width: 681px) and (max-height: 560px) and (pointer: coarse) {
+  .composer-section { padding-block: 8px; }
+  .chat-panel .composer textarea { height: 46px; min-height: 46px; }
+  .composer-note { display: none; }
+  .composer-bottom { flex-wrap: nowrap; }
+  .composer-bottom .model-picker { order: 0; flex: 1 1 0; }
+}

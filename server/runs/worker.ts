@@ -101,6 +101,16 @@ import { createNativeRetentionAdapter } from '../sessions/retention/provider.js'
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
 const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+/** Whether a request is a Tower operation that only reads. */
+const typedRead = (method: string, args: readonly unknown[]): boolean =>
+  method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
+/**
+ * Whether a reply goes without a snapshot, which holds every session: the caller gets its answer, and what else changed
+ * reaches the web with its next poll. The check of a joined computer's conversation (server/remote/router.ts) reads the
+ * permission requests and then the runs, which must be as they are now.
+ */
+const withoutSnapshot = (method: string, args: readonly unknown[]): boolean =>
+  SNAPSHOT_FREE_OPERATIONS.has(method) || typedRead(method, args) && args[0] !== 'permissions.overview';
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -240,7 +250,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     const secretBlocks = options.secretBlocks?.() ?? [];
     const secretShares = options.secretShares?.() ?? [];
     return { instance, process: self, revision: ++revision, runs: options.runs.list(), sessions,
-      nativeIds: Object.fromEntries(sessions.map(session => [session.id, options.runs.nativeSessionId(session.id)])),
+      nativeIds: Object.fromEntries(sessions.map(session => [session.id, options.runs.nativeSessionId(session.id)]).filter(([id, native]) => id !== native)),
       settled: [...options.runs.settledRunIds()], autoPrompts: options.autoPrompts?.list() ?? [], version: APP_VERSION,
       capabilities: RUNNER_CAPABILITIES.filter(capability => capability !== 'workerClosed' || !!options.closedSessions).filter(capability => capability !== 'retention' || !!options.retention)
         .filter(capability => capability !== 'sessionSearch' || !!options.pageSearch),
@@ -266,7 +276,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     return options.ledger.once(controllerId, operation, admitted.requestId, content, execute, record, replay);
   };
   const ownRequests = new OwnRequests(id => options.runs.requested(id));
-  const findRun = (id: string) => options.runs.list().find(run => run.id === id);
+  const findRun = (id: string) => options.runs.get(id);
   /** The run a calling-turn credential serves now: the one its Claude process serves (see RunManager.servingRun). */
   const callerRun = (id: string) => options.runs.servingRun(id);
   // Kept on each delegated turn when it is admitted, so its later turns keep their secret tools after its callers leave history.
@@ -294,7 +304,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       if (corrective) {
         const current = findRun(callingRun!.id);
         const target = targetSessionId && options.runs.getSession(targetSessionId);
-        const turns = target ? options.runs.list().filter(run => run.sessionId === target.id) : [];
+        const turns = target ? options.runs.list(target.id) : [];
         const latest = [...turns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
         const selected = corrective.targets?.find(item => !item.node && item.sessionId === targetSessionId);
         if (!target || !current || current.origin?.kind !== 'agent' || current.origin.controllerId || current.ownerStopped || current.approvals?.length
@@ -317,8 +327,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     }
     if (method === 'storageRetry') { if (draining) throw new TowerError('unavailable', 'Worker handoff is underway.'); return options.retryStorage?.(); }
     const storage = options.storage?.();
-    const typedRead = method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && OPERATIONS[args[0] as OperationName].write === false;
-    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !typedRead || typedRead && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
+    const reads = typedRead(method, args);
+    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !reads || reads && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
       throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
     }
     if (storage && !storage.sessionsAvailable && (method === 'sessionHistory' || method === 'sessionSearch')) throw new TowerError('unavailable', storage.reason);
@@ -625,8 +635,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         const code = failure instanceof TowerError && typeof value.code === 'string' && /^[a-z][a-z-]{0,63}$/.test(value.code) ? value.code : undefined;
         Object.assign(reply.error, { ...(value.disposition ? { disposition: value.disposition } : {}), ...(code ? { code } : {}), ...(value.identity ? { admission: value.identity } : {}), ...(value.commitDisposition ? { commitDisposition: value.commitDisposition } : {}) });
       }
-      // Reads do not change run state. Keep their replies small; the regular snapshot poll publishes engine changes.
-      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !SNAPSHOT_FREE_OPERATIONS.has(request.method))) reply.snapshot = snapshot();
+      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !withoutSnapshot(request.method, request.args as unknown[]))) reply.snapshot = snapshot();
     },
   });
   options.runs.on('change', changed);
@@ -822,7 +831,7 @@ async function runnerContext({ stateDir, runs, sessions, slack, exclusions }: Pi
   const projectedSessions = () => projectSessionStates(runs.sessionList(sessions.list()), runs.list(), runs.settledRunIds());
   const visibleSessions = () => {
     const projected = projectedSessions();
-    const finished = finishedAutomationSessionIds(slack?.automation.list() ?? [], projected, runs.list());
+    const finished = finishedAutomationSessionIds(slack?.automation.workflows() ?? [], projected, runs.list());
     const coordinators = new Set(slack?.coordinatorSessionIds() ?? []);
     return projected.filter(session => !finished.has(session.id) && !coordinators.has(session.id)).map(session => closed.apply(titles.apply(session)));
   };
@@ -1117,9 +1126,10 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   let temporaryReferences = (): string[] => [];
   const temporary = new TemporaryCollector({ protection: async () => {
     const inspected = await inspectTemporaryProtection();
+    const underway = new Set(runs.list().filter(run => run.status === 'queued' || run.status === 'running').map(run => run.sessionId));
     return { complete: inspected.complete && !sessions.scanning,
     issues: [...inspected.issues, ...(sessions.scanning ? ['session-scan-in-progress'] : [])], openedPaths: inspected.openedPaths, paths: [...inspected.paths, ...temporaryReferences(), stateDir, paths.directory,
-      ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || runs.list().some(run => run.sessionId === session.id && ['queued', 'running'].includes(run.status))).map(session => session.cwd)] }; } });
+      ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || underway.has(session.id)).map(session => session.cwd)] }; } });
   try {
     await closedSessions.start();
     try {
@@ -1223,7 +1233,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       model: (request, options) => runAutoPromptModel(request, { stateDir, timeoutMs: options.timeoutMs, beforeSpawn: options.beforeSpawn }),
       sources: {
         subject: context => {
-          const origin = runs.list().find(item => item.id === context.runId)?.origin ?? runs.sessionOrigin(context.sessionId);
+          const origin = runs.get(context.runId)?.origin ?? runs.sessionOrigin(context.sessionId);
           return { ...(origin ? { origin: { kind: origin.kind, workflowId: origin.workflowId, triggerId: origin.triggerId, controllerId: origin.controllerId } } : {}), outsideInput: runs.sessionOrigin(context.sessionId)?.untrustedInput === true };
         },
         // One page from the end: the review reads only the last few messages.
@@ -1336,7 +1346,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         || request.provider && request.provider !== (current.provider === 'codex' ? 'codex' : 'claude')) throw new TowerError('forbidden', 'Permission current conversation/provider refused.');
       if (request.decidedBy === 'auto') {
         const origin = runs.sessionOrigin(request.sessionId);
-        const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
+        const run = request.runId ? runs.get(request.runId) : undefined;
         if (origin?.untrustedInput || [origin?.triggerId, run?.origin?.triggerId].some(id => id?.startsWith(PUBLIC_TRIGGER_PREFIX))) throw new TowerError('forbidden', 'Permission source policy refused.');
       }
     };
@@ -1345,10 +1355,10 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       const now = permissions.overview().requests.find(item => item.id === request.id);
       if (!now?.run || now.run.delivered || !now.run.notify) return 'done';
       // The result reaches the conversation as the work it already was; a turn that can no longer be found is not guessed at.
-      const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
+      const run = request.runId ? runs.get(request.runId) : undefined;
       // Nobody left to tell, or the owner closed the conversation: nothing is sent, and it is not tried again.
       if (!run?.origin || !runs.getSession(request.sessionId) || await closedNow(request.sessionId)) { await permissions.markTold(request.id); return 'done'; }
-      const timing = noticeTiming(runs.list().filter(item => item.sessionId === request.sessionId));
+      const timing = noticeTiming(runs.list(request.sessionId));
       if (timing === 'later') return 'later';
       if (timing === 'unneeded') { await permissions.markTold(request.id); return 'done'; }
       const result = now.run.status === 'failed' ? `실패: ${now.run.error ?? '알 수 없는 이유'}` : now.run.timedOut ? '시간 제한으로 중단됨' : `종료 코드 ${now.run.exitCode ?? now.run.signal ?? '?'}${now.run.error ? `, ${now.run.error}` : ''}`;
@@ -1388,11 +1398,11 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       requestGate: async request => { await closedSessions.start(); permissionAdmission(request); }, requestAdmission: permissionAdmission, session: id => runs.getSession(id), globalCodex: isDefaultStateDir(stateDir),
       decision: async (request, prompt, options) => runs.permissionDecision(request, prompt, { ...options, closed: await closedNow(request.sessionId) }),
       // Told to the work that asked, with its authority and review; a run no longer known is told as the owner's, as before.
-      resume: async (request, prompt) => { await runs.enqueue(request.sessionId, prompt, {}, noticeAdmission(request.runId ? runs.list().find(item => item.id === request.runId) : undefined)); },
+      resume: async (request, prompt) => { await runs.enqueue(request.sessionId, prompt, {}, noticeAdmission(request.runId ? runs.get(request.runId) : undefined)); },
       // A public agent's requests always wait for the owner: its conversations carry outsiders' words.
       autoReviewSkip: request => {
         const origin = runs.sessionOrigin(request.sessionId);
-        const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
+        const run = request.runId ? runs.get(request.runId) : undefined;
         if ([origin?.triggerId, run?.origin?.triggerId].some(id => id?.startsWith(PUBLIC_TRIGGER_PREFIX))) return '공개 에이전트의 요청은 소유자가 정합니다.';
         return undefined;
       },
@@ -1455,7 +1465,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         hostPrecedents: cwd => permissions.hostPrecedents(cwd),
       },
       // The decision reaches the conversation as the work it already was: the requesting turn's origin and approvals.
-      reachable: request => Boolean(request.runId && runs.list().find(item => item.id === request.runId)?.origin),
+      reachable: request => Boolean(request.runId && runs.get(request.runId)?.origin),
       notify: (request, message, options) => runs.permissionDecision(request, `${TOWER_NOTICE} ${message}`, options).then(() => undefined) });
     let startupComplete = false;
     registerStorageHold(() => { reviewer.hold(); }, () => { if (startupComplete) reviewer.release(); }, () => reviewer.inFlight());
@@ -1473,7 +1483,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     // Worktrees a conversation made are removed once the owner closes it or automation finishes it.
     const worktrees = new WorktreeJanitor({ stateDir, sessions: () => visible.allSessions(), runs: () => runs.list(),
       closedIds: async () => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds(); },
-      finishedAutomation: () => finishedAutomationSessionIds(slack.automation.list(), visible.allSessions(), runs.list()),
+      finishedAutomation: () => finishedAutomationSessionIds(slack.automation.workflows(), visible.allSessions(), runs.list()),
       // Folders a trigger works in, and projects the owner pinned, are in use even with no conversation open there.
       // Pins are read from the web's saved file each time: this worker's copy is only read when it starts.
       reserved: async () => { const groups = new ProjectGroupStore(stateDir); await groups.start();

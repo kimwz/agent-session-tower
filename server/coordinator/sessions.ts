@@ -1,31 +1,32 @@
 /** How a channel's conversations are found among Tower's runs, and how their turns are admitted. */
-import type { RunOrigin } from '../../shared/types.js';
+import type { Run, RunOrigin } from '../../shared/types.js';
 import type { RunManager } from '../runs/manager.js';
-import { followedRun } from '../runs/continuations.js';
-import type { ConversationCoordinator, ConversationOptions } from './conversations.js';
+import type { SlackWorkflow } from '../../shared/slack.js';
+import type { ConversationOptions } from './conversations.js';
 
 type Runs = Pick<RunManager, 'list'>;
-type Conversations = Pick<ConversationCoordinator, 'conversations'>;
+interface Conversations { workflows(): ReadonlyArray<Pick<SlackWorkflow, 'id' | 'mode' | 'sessionId'>> }
+const conversations = (coordinator: Conversations) => coordinator.workflows().filter(item => item.mode === 'conversation');
 
 /** Every conversation's session, including the one a conversation still waiting to record it was given. */
 export function coordinatorSessionIds(coordinator: Conversations, runs: Runs): string[] {
-  const all = runs.list();
-  return [...new Set(coordinator.conversations().flatMap(item => item.sessionId ? [item.sessionId] : all.filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
+  let all: Run[] | undefined;
+  return [...new Set(conversations(coordinator).flatMap(item => item.sessionId ? [item.sessionId] : (all ??= runs.list()).filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
 }
 
 /** The conversation a session is: its own, or the one whose run made it. */
 export function workflowOfSession(coordinator: Conversations, runs: Runs, sessionId: string): string | undefined {
   // list(id) keeps the copying to this session's runs; the filter also holds for stand-ins that ignore it.
   const own = new Set(runs.list(sessionId).filter(run => run.sessionId === sessionId).map(run => run.autoPromptId));
-  return coordinator.conversations().find(item => item.sessionId === sessionId || own.has(item.id))?.id;
+  return conversations(coordinator).find(item => item.sessionId === sessionId || own.has(item.id))?.id;
 }
 
 /** What the coordinator reads of Tower's runs. */
-export function conversationRuns(runs: Runs): Required<Pick<ConversationOptions, 'findConversation' | 'getSessionRuns' | 'getRun'>> {
+export function conversationRuns(runs: Pick<RunManager, 'list' | 'followed'>): Required<Pick<ConversationOptions, 'findConversation' | 'getSessionRuns' | 'getRun'>> {
   return {
     findConversation: id => { const run = runs.list().find(run => run.autoPromptId === id); return run && { sessionId: run.sessionId, runId: run.id }; },
     getSessionRuns: id => runs.list(id).filter(run => run.sessionId === id).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-    getRun: id => followedRun(runs.list(), id),
+    getRun: id => runs.followed(id),
   };
 }
 
