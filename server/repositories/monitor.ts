@@ -1,5 +1,6 @@
 import type { ProjectGroup, Session } from '../../shared/types.js';
-import { pullBlocker, pushBlocker, type RepositoryAction, type RepositoryActionResult, type RepositoryStatus } from '../../shared/repositories.js';
+import type { DurableRunManager } from '../runs/durable-runner.js';
+import { overlapsRepository, pullBlocker, pushBlocker, type RepositoryAction, type RepositoryActionResult, type RepositoryStatus } from '../../shared/repositories.js';
 import { gitRunner, parseStatus, type GitRunner } from './git.js';
 import { TowerError, type ErrorKind } from '../../shared/errors.js';
 
@@ -30,6 +31,15 @@ export function watchedRepositoryPaths(sessions: readonly Session[], groups: rea
     latest.set(session.cwd, Math.max(latest.get(session.cwd) ?? 0, at));
   }
   return [...latest].filter(([cwd]) => !temporary(cwd)).sort((a, b) => b[1] - a[1]).slice(0, MAX_WATCHED).map(([cwd]) => cwd);
+}
+
+/**
+ * Whether an agent works in the repository or is about to. While the worker has not restored its runs its lists are
+ * empty, which does not mean that nobody does.
+ */
+export function repositoryInUse(status: RepositoryStatus, runs: Pick<DurableRunManager, 'sessionsKnown' | 'sessionList' | 'list' | 'getSession'>, now = Date.now()): boolean {
+  return !runs.sessionsKnown() || runs.sessionList().some(session => session.status === 'working' && overlapsRepository(status, session.cwd))
+    || runs.list().some(run => (run.status === 'running' || run.status === 'queued' && !(run.scheduled && Date.parse(run.scheduled.at) > now)) && overlapsRepository(status, runs.getSession(run.sessionId)?.cwd ?? ''));
 }
 
 const repositoryError = (message: string, kind: ErrorKind) => new TowerError(kind, message);

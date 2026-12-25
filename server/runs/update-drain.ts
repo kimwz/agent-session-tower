@@ -33,13 +33,15 @@ export interface DrainHost {
   cancel(runId: string, reason?: string): Promise<void>;
   /** A forced update carries the turn on once: a permission continuation waiting for it becomes the update's. */
   mergePermission(run: Run, scheduled: NonNullable<Run['scheduled']>, resumeNotice: string, resumeWait: string): boolean;
+  /** Whether the run's process goes on without this worker (a turn host holds it): the switch neither asks nor stops it. */
+  outlives?(runId: string): boolean;
 }
 
 /**
- * The owner asked Tower to switch to its new version now. From here no new turn starts, each running turn is asked to
- * wrap up, and at `deadline` the turns still running are stopped. When a turn the update interrupted ends, Tower
- * queues its own continuation in that same step (see settle). Delegated work of a Slack or GitHub workflow is neither
- * asked nor resumed: its coordinator hears how it ended and decides.
+ * The owner asked Tower to switch to its new version now. From here no new turn starts, each running turn that would end
+ * with this worker is asked to wrap up, and at `deadline` those still running are stopped. When a turn the update
+ * interrupted ends, Tower queues its own continuation in that same step (see settle). Delegated work of a Slack or
+ * GitHub workflow is neither asked nor resumed: its coordinator hears how it ended and decides.
  */
 export class UpdateDrain {
   private state?: DrainState;
@@ -49,8 +51,9 @@ export class UpdateDrain {
   get active(): boolean { return this.state?.active === true; }
 
   begin(deadline: number, delegated: (run: Run) => boolean): void {
-    if (this.active || this.table.stopping) return;
-    // Turns from an earlier forced update that gave up are still followed until they end.
+    if (this.table.stopping) return;
+    // Turns from an earlier forced update that gave up are still followed until they end. One asked for while the worker
+    // already holds new turns back, about to leave, goes on from there with its own deadline.
     this.state = { sequence: (this.state?.sequence ?? 0) + 1, startedAt: Date.now(), deadline, delegated, active: true, targets: this.state?.targets ?? new Map(), stoppingBridges: new Set(), wrapUps: this.state?.wrapUps ?? new Set() };
     this.table.changed();
   }
@@ -70,7 +73,7 @@ export class UpdateDrain {
   status(): { startedAt: string; deadline: string; running: number } | undefined {
     const drain = this.state;
     if (!drain?.active) return undefined;
-    const running = [...drain.targets.keys()].filter(id => this.table.runs.get(id)?.status === 'running').length
+    const running = [...drain.targets.keys()].filter(id => this.table.runs.get(id)?.status === 'running' && !this.host.outlives?.(id)).length
       + this.live.submitted().length;
     return { startedAt: new Date(drain.startedAt).toISOString(), deadline: new Date(drain.deadline).toISOString(), running };
   }
@@ -85,7 +88,7 @@ export class UpdateDrain {
     }
     for (const [id, target] of drain.targets) {
       const run = this.table.runs.get(id);
-      if (run?.status !== 'running') continue;
+      if (run?.status !== 'running' || this.host.outlives?.(id)) continue;
       if (now >= drain.deadline) {
         if (target.stopSent !== drain.sequence) { target.stopSent = drain.sequence; target.stopping = true; void this.host.cancel(id, target.delegated ? DELEGATED_STOPPED : UPDATE_STOPPED).catch(() => {}); }
       } else if (!target.delegated && !target.stopping && !target.reached && !target.sending && now >= target.retryAt) this.sendWrapUp(run, target);
@@ -95,7 +98,7 @@ export class UpdateDrain {
     if (now >= drain.deadline) for (const [id, turn] of this.live.entries()) {
       const run = this.table.runs.get(id);
       // best-effort: a Codex turn refuses a stop nobody confirmed, but has reported its end by then.
-      if (run && FINISHED.has(run.status)) void turn.stop().catch(() => {});
+      if (run && FINISHED.has(run.status) && !this.host.outlives?.(id)) void turn.stop().catch(() => {});
     }
   }
 

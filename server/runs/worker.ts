@@ -115,12 +115,11 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const closedSessions = new ClosedSessionStore(stateDir);
   const everyHost: RunnerHostOptions = { ...testing, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
     storage: () => storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(),
-    inFlight: () => services.busy('ordinary'), transient: () => services.busy('forced'), storageBusy: () => storage.busy() || services.busy('storage'),
-    holdIntake: () => { void services.hold('intake'); }, releaseIntake: () => services.release('intake') };
+    busy: exit => exit === 'storage' && storage.busy() || services.busy(exit), hold: reason => { void services.hold(reason); }, release: reason => services.release(reason) };
   /** The diagnostic host: pages see why the start waits or failed, and the owner can retry, recover or hand over. */
   const serveHeld = async () => {
     host ??= await startRunnerHost({ ...everyHost, restoring: true,
-      quiesce: async () => { await storage.settled(); await sessions.quiesce(); await runs.flushState(); }, resume: () => storage.show(),
+      settle: async () => { await storage.settled(); await sessions.quiesce(); }, quiesce: () => runs.flushState(), resume: () => storage.show(),
       onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
   };
   await storage.attempt();
@@ -659,7 +658,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // Work a Slack or GitHub coordinator delegated: its coordinator hears how it ended and decides what follows.
       delegated: run => Boolean(run.origin?.workflowId) && !coordinators().has(run.sessionId),
       ...leaving({ services, sessions, runs, autoPrompts, stopTimers, show: () => storage.show() }),
-      // Nothing is running, so nothing is cancelled; the successor owns the state from here.
+      // What still runs goes on without this worker, so nothing is cancelled; the successor owns the state from here.
       onHandedOff: () => {
         stopTimers();
         void services.close().catch(error => console.error('A service did not close after the handoff:', error));

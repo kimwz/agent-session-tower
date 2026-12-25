@@ -71,6 +71,8 @@ export class RetentionService {
   private lastColdInspection = Number.NEGATIVE_INFINITY;
   coldInspectionIssues(): string[] { return [...this.coldIssues]; }
   private operations: Promise<unknown> = Promise.resolve();
+  /** How many of `operations` are not over yet. */
+  private underWay = 0;
   constructor(private readonly options: RetentionServiceOptions) {}
   async start(): Promise<void> {
     await this.options.store.start(); await this.options.archive.start(); await this.options.log?.start();
@@ -226,6 +228,8 @@ export class RetentionService {
     return this.serial(work).finally(() => { for (const id of ids) if (this.intents.get(id)?.seq === seq) this.intents.delete(id); });
   }
   stop(): void { this.stopped = true; if (this.timer) clearTimeout(this.timer); this.timer = undefined; }
+  /** What `quiesce` waits for: passes, and conversations moved on request, read and move files for up to minutes. */
+  inFlight(): boolean { return this.underWay > 0 || this.inspecting !== undefined; }
   async quiesce(): Promise<void> {
     this.stop();
     // Queued errors are already reported by serial/cycle; maintenance failures must not strand the worker lock.
@@ -571,7 +575,8 @@ export class RetentionService {
   }
   private report(error: unknown): void { if (this.options.onError) this.options.onError(error); else console.error('Retention operation failed:', error); }
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.operations.then(work); this.operations = next.catch(error => this.report(error)); return next;
+    this.underWay++;
+    const next = this.operations.then(work); this.operations = next.catch(error => this.report(error)).finally(() => { this.underWay--; }); return next;
   }
   private async observe(): Promise<RetentionObservation> {
     let observation: RetentionObservation;

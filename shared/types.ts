@@ -582,6 +582,8 @@ export interface ComponentVersions {
   /** The terminal host runs what this Tower needs of it, whatever release it came with; it need not restart. */
   terminalHostCurrent?: boolean;
   master?: string | null;
+  /** Holds the processes of Claude turns while workers are replaced; null when none runs. Sizes are in bytes, `memory` its own alone. */
+  turnHost?: { version: string; turns: number; memory: number; journals: number } | null;
 }
 
 export interface Snapshot {
@@ -618,6 +620,10 @@ export interface Snapshot {
   runnerUpdate?: 'automatic' | 'manual';
   /** The owner asked to update now: running turns are wrapping up until `deadline`, then the worker switches. */
   updateDrain?: { startedAt: string; deadline: string; running: number };
+  /** How many running turns that worker waits for before it hands over; absent of one that waits for all of them. */
+  runnerTurns?: number;
+  /** Whether that worker's replacement waits for something, turns or anything else; absent of one that does not say. */
+  runnerHeldUp?: boolean;
   /** The attached worker can switch on request ("update now"). */
   runnerForceUpdate?: boolean;
   /** Names of the other Towers controlling this computer right now. */

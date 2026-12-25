@@ -96,7 +96,7 @@ async function lockedStateWorker() {
     sessions: () => [], runs: () => runs.list(), history: async () => [], model: async () => ({}), advise: false });
   await skills.start();
   const busy = () => triggers.inFlight() || skills.inFlight() || tasks.inFlight();
-  const host = await startRunnerHost({ stateDir, sessions, runs, triggers, skills, sessionTasks: tasks, handoffNonce, inFlight: busy, transient: busy, scheduleChecks,
+  const host = await startRunnerHost({ stateDir, sessions, runs, triggers, skills, sessionTasks: tasks, handoffNonce, busy, scheduleChecks,
     quiesce: async () => {
       triggers.pause(); skills.pause(); tasks.pause();
       await Promise.all([tasks.flush(), triggers.flush(), skills.flush(), runs.flushState()]);

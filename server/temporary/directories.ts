@@ -71,6 +71,8 @@ export class TemporaryCollector {
   constructor(private readonly options: { protection: () => Promise<TemporaryProtection>; roots?: string[]; now?: () => number; dryRun?: boolean; resolvePath?: (path: string) => Promise<string>; inspectCandidate?: (path: string) => Promise<{ complete: boolean; open: boolean }> }) {}
   overview(): TemporaryOverview { return structuredClone(this.latest); }
   start(): void { if (this.closed || this.timer) return; this.timer = setTimeout(() => { this.timer = undefined; void this.cycle().catch(error => console.error('Temporary collection failed:', error)).finally(() => this.start()); }, 5 * 60_000); this.timer.unref(); }
+  /** A pass under way: it reads and removes folders, for up to minutes. */
+  inFlight(): boolean { return this.running !== undefined; }
   async quiesce(): Promise<void> { this.paused = true; if (this.timer) clearTimeout(this.timer); this.timer = undefined; await this.running; }
   resume(): void { if (!this.closed) { this.paused = false; this.start(); } }
   async close(): Promise<void> { this.closed = true; await this.quiesce(); }

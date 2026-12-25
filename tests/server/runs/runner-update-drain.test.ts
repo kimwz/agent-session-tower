@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { RunManager, fixtureDocuments } from './sql-fixture.js';
+import { UpdateDrain } from '../../../server/runs/update-drain.js';
+import type { LiveTurns } from '../../../server/runs/live-turns.js';
+import type { RunTable } from '../../../server/runs/run-table.js';
 import { restoreRuns } from '../../../server/runs/run-history.js';
 import { SteeringError } from '../../../server/runs/steering.js';
 import { continuedRun, continuedRunById } from '../../../server/runs/continuations.js';
@@ -460,4 +463,35 @@ test('a wrap-up request is never saved as keepQueued', async t => {
   assert.ok(wrapUps.some(run => run.status === 'queued'), 'a save saw the wrap-up while it was still queued');
   assert.ok(wrapUps.every(run => run.keepQueued === undefined));
   assert.ok(saved.some(run => run.id === waiting.id && run.keepQueued === true), 'a message accepted during the switch is kept queued');
+});
+
+/** The drain alone, over one turn that ends with this worker, one that goes on without it, and a process each left of a run that has ended. */
+function twoKinds() {
+  const calls: string[] = [];
+  const runs = new Map((['mine', 'hosted', 'mine-ended', 'hosted-ended'] as const).map(id => [id as string, { id, sessionId: id, status: id.endsWith('ended') ? 'completed' : 'running', origin: owner } as Run]));
+  const table = { runs, stopping: false, changed: () => {}, all: () => [...runs.values()], remove: (id: string) => runs.delete(id) } as unknown as RunTable;
+  const live = { submitted: () => [], entries: () => [...runs.keys()].map(id => [id, { stop: async () => { calls.push(`stop ${id}`); } }]) } as unknown as LiveTurns;
+  const drain = new UpdateDrain(table, live, { mergePermission: () => false, outlives: id => id.startsWith('hosted'),
+    steer: async (_id, { targetRunId }) => { calls.push(`ask ${targetRunId}`); return { ...runs.get('mine')! }; }, cancel: async id => { calls.push(`cancel ${id}`); } });
+  return { drain, calls };
+}
+
+test('a turn that goes on without the worker is neither asked, stopped nor waited for by an update', () => {
+  const { drain, calls } = twoKinds(), deadline = Date.now() + 60_000;
+  drain.begin(deadline, () => false);
+  drain.track();
+  assert.equal(drain.status()?.running, 1);
+  drain.drive(deadline - 1);
+  drain.drive(deadline);
+  assert.deepEqual(calls, ['ask mine', 'cancel mine', 'stop mine-ended']);
+});
+
+test('"update now" said while the worker is about to leave has its own deadline', () => {
+  const { drain, calls } = twoKinds(), deadline = Date.now() + 60_000;
+  drain.begin(Date.now(), () => false);
+  drain.track();
+  drain.begin(deadline, () => false);
+  assert.equal(drain.status()?.deadline, new Date(deadline).toISOString());
+  drain.drive(deadline - 1);
+  assert.deepEqual(calls, ['ask mine']);
 });
