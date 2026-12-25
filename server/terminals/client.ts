@@ -13,19 +13,15 @@ import type { StreamSink } from '../streams/sink.js';
 
 interface Options {
   stateDir: string;
-  /** Shells an older execution worker still owns. They stay reachable until the owner closes them. */
-  legacy?: WorkspaceTerminalBackend;
   hostEntry?: string;
   startupTimeoutMs?: number;
 }
 const failure = (message: string, kind: ErrorKind, hostAbsent = false) => hostAbsent ? Object.assign(new TowerError(kind, message), { hostAbsent }) : new TowerError(kind, message);
+const gone = () => failure('터미널을 찾을 수 없습니다. 새 터미널을 여세요.', 'not-found');
 /** A status the terminal host or its socket answered, kept as it came. */
 const relayed = (message: string, status: unknown) => fromStatus(status, message);
 
-/**
- * The web side of the terminal host. New shells always start in the host; IDs the host does not know
- * are passed to the legacy worker so shells opened before this release keep working.
- */
+/** The web side of the terminal host. */
 export class TerminalHostClient implements WorkspaceTerminalBackend {
   private paths?: Awaited<ReturnType<typeof terminalHostPaths>>;
   private starting?: Promise<void>;
@@ -47,32 +43,19 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
       throw error;
     }
   }
-  async input(id: string, data: unknown): Promise<void> { await this.route(id, () => this.call('input', [id, data]), legacy => legacy.input(id, data)); }
-  async resize(id: string, cols: unknown, rows: unknown): Promise<void> { await this.route(id, () => this.call('resize', [id, cols, rows]), legacy => legacy.resize(id, cols, rows)); }
-  async close(id: string): Promise<void> { await this.route(id, () => this.call('close', [id]), legacy => legacy.close(id)); }
-  async attach(id: string, sink: StreamSink, cursor?: string): Promise<void> {
-    try { await this.pipe(id, sink, cursor); }
-    catch (error) {
-      if (!this.options.legacy || statusOf(error) !== 404 || sink.opened) throw error;
-      await this.options.legacy.attach(id, sink, cursor);
-    }
-  }
+  async input(id: string, data: unknown): Promise<void> { await this.shell('input', [id, data]); }
+  async resize(id: string, cols: unknown, rows: unknown): Promise<void> { await this.shell('resize', [id, cols, rows]); }
+  async close(id: string): Promise<void> { await this.shell('close', [id]); }
   dispose(): void {
     this.closed = true;
     for (const stream of this.streams) stream.destroy();
     this.streams.clear();
-    this.options.legacy?.dispose();
   }
 
-  private async route(id: string, host: () => Promise<unknown>, legacy: (backend: WorkspaceTerminalBackend) => unknown): Promise<void> {
-    try { await host(); }
-    catch (error) {
-      // An unknown ID, or no running host at all, means the shell can only belong to the older worker.
-      // A timeout is different: the host may have acted, so the request is not sent anywhere else.
-      const value = error as { hostAbsent?: boolean };
-      if (!this.options.legacy || (statusOf(error) !== 404 && !value.hostAbsent)) throw error;
-      await legacy(this.options.legacy);
-    }
+  /** A host that is not running took its shells with it: such a shell is gone, as one the host does not know is. */
+  private async shell(method: string, args: unknown[]): Promise<void> {
+    try { await this.call(method, args); }
+    catch (error) { throw (error as { hostAbsent?: boolean }).hostAbsent ? gone() : error; }
   }
 
   /** A host that exited while idle is started again only when a new shell is requested. */
@@ -189,9 +172,9 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
     return reply;
   }
 
-  private async pipe(id: string, sink: StreamSink, cursor?: string): Promise<void> {
+  async attach(id: string, sink: StreamSink, cursor?: string): Promise<void> {
     const response = sink.body;
-    const token = await this.credential().catch(error => { throw statusOf(error) === 503 ? failure('터미널을 찾을 수 없습니다. 새 터미널을 여세요.', 'not-found') : error; });
+    const token = await this.credential().catch(error => { throw statusOf(error) === 503 ? gone() : error; });
     const paths = await this.hostPaths();
     if (response.destroyed || response.writableEnded) return;
     await new Promise<void>((resolve, reject) => {
@@ -207,7 +190,7 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
       req.once('close', () => this.streams.delete(req));
       response.once('close', () => req.destroy());
       // A host that is not running cannot own this terminal.
-      req.once('error', error => { if (!sink.opened) reject((error as NodeJS.ErrnoException).code === 'ECONNREFUSED' || (error as NodeJS.ErrnoException).code === 'ENOENT' ? failure('터미널을 찾을 수 없습니다. 새 터미널을 여세요.', 'not-found') : error); else response.destroy(); });
+      req.once('error', error => { if (!sink.opened) reject((error as NodeJS.ErrnoException).code === 'ECONNREFUSED' || (error as NodeJS.ErrnoException).code === 'ENOENT' ? gone() : error); else response.destroy(); });
       req.end();
     });
   }

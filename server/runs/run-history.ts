@@ -16,13 +16,11 @@ export const MAX_RUNS = 100;
 const MAX_RETAINED = 50;
 /** A retained finished run keeps what its result notice uses. */
 const RETAINED_OUTPUT = 20_000;
-/** What builds before 1.86.0 read at most. */
-const LEGACY_SAVED_BYTES = 11_500_000;
-/** Marks, in runs.json, a turn still to run whose instructions (kept only in memory) it cannot go without. */
+/** Marks, in a saved run, a turn still to run whose instructions (kept only in memory) it cannot go without. */
 const NEEDS_INSTRUCTIONS = 'needsInstructions';
-/** Marks, in runs.json, a queued turn accepted while Tower switched workers: a restart keeps it queued. */
+/** Marks, in a saved run, a queued turn accepted while Tower switched workers: a restart keeps it queued. */
 const KEEP_QUEUED = 'keepQueued';
-/** Marks, in runs.json, a finished run an automation still has to report. */
+/** Marks, in a saved run, a finished run an automation still has to report. */
 const RETAIN = 'retain';
 /** A scheduled continuation Tower was not running for is still delivered this long after its time. */
 const SCHEDULE_GRACE_MS = 60 * 60 * 1000;
@@ -278,25 +276,12 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
   return { runs, restoredRetained, carried };
 }
 
-/**
- * runs.json's text: live-only fields left out, the markers a restore reads added. Older builds refuse a history over
- * 12 MB, so a rollback could not start: long finished output is shortened first.
- */
-/** SQL row projection; historical size limiting is exclusively the export codec below. */
-export function savedRun(run: Run, marks: { required: boolean; carried: boolean; retained: boolean }, finishedOutput?: number): Record<string, unknown> {
+/** A run as its row keeps it: live-only fields left out, the markers a restore reads added. */
+export function savedRun(run: Run, marks: { required: boolean; carried: boolean; retained: boolean }): Record<string, unknown> {
   const { approvals: _approvals, canSteer: _canSteer, steerBlocked: _steerBlocked, instructions: _instructions, ...saved } = run;
   const value: Record<string, unknown> = { ...saved };
-  if (finishedOutput !== undefined && FINISHED.has(run.status)) value.output = run.output.slice(-finishedOutput);
   if (marks.required && !FINISHED.has(run.status)) value[NEEDS_INSTRUCTIONS] = true;
   if (marks.carried) value[KEEP_QUEUED] = true;
   if (marks.retained && FINISHED.has(run.status)) { value[RETAIN] = true; value.output = run.output.slice(-RETAINED_OUTPUT); }
   return value;
-}
-
-export function serializeRuns(listed: readonly Run[], marks: { required(id: string): boolean; carried: ReadonlySet<string>; retained: ReadonlySet<string> }): string {
-  const serialize = (finishedOutput?: number) => JSON.stringify(listed.map(run => savedRun(run, {
-    required: marks.required(run.id), carried: marks.carried.has(run.id), retained: marks.retained.has(run.id),
-  }, finishedOutput)));
-  const data = serialize();
-  return Buffer.byteLength(data) > LEGACY_SAVED_BYTES ? serialize(2_000) : data;
 }

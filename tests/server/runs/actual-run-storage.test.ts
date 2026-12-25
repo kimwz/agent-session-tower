@@ -87,13 +87,12 @@ for (const fault of ['before','after-native-hold','runs-refuse-compensation-loss
   const pending = manager.pendingAdmission()!;
   assert.ok(pending.commandId); assert.equal(manager.list().length,1); assert.equal(manager.sessionList([]).length,1); assert.equal(starts,0);
   const runId = manager.list()[0].id, attachmentId = manager.list()[0].attachments![0].id;
-  assert.ok((await manager.attachment(attachmentId)).content);
-  const held = await manager.attachment(attachmentId);
+  const held = await new AttachmentStore(f.stateDir).read(attachmentId);
   await assert.rejects(manager.flushState(),(error: { disposition?: string }) => error.disposition === 'uncertain');
   await client.reopen(); await client.prepare({ allowMigration: false });
   await assert.rejects(ledger.once('controllerfixture','create',requestId,{},execute,value => ({ kind: 'run',runId: value.run.id }),() => undefined),/확실하지/);
   assert.equal(attempts,1); assert.equal(starts,0);
-  assert.deepEqual(await manager.attachment(attachmentId),held,'unknown keeps prepared attachment files');
+  assert.deepEqual(await new AttachmentStore(f.stateDir).read(attachmentId),held,'unknown keeps prepared attachment files');
   manager.releaseStorage();
   assert.deepEqual(manager.pendingAdmission(),pending,'SDK prepare/release does not settle the original identity');
   assert.equal(starts,0);
@@ -103,7 +102,7 @@ for (const fault of ['before','after-native-hold','runs-refuse-compensation-loss
   assert.equal(manager.list().length,fault === 'before' ? 0 : 1);
   assert.equal(starts,0,'resolution does not execute a provider');
   if (fault === 'runs-refuse-compensation-loss') {
-    assert.ok((await manager.attachment(attachmentId)).content);
+    assert.ok((await new AttachmentStore(f.stateDir).read(attachmentId)).content);
     assert.equal(manager.sessionList([]).length,1);
     await assert.rejects(ledger.once('controllerfixture','create',requestId,{},execute,value => ({ kind: 'run',runId: value.run.id }),() => undefined),/확실하지/);
     assert.equal(attempts,1);

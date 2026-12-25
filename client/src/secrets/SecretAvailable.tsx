@@ -54,18 +54,17 @@ export function SecretAvailable({ view, busy, change, onPaste, onSharing }: {
   const available = new Set(view.available.map(secret => secret.id));
   const unconnected = view.connectable.filter(secret => !available.has(secret.id));
   const candidates = unconnected.filter(secret => secretMatches(secret, query));
-  // During a worker handoff the vault can still be unlocked here.
-  const vaultClosed = view.error === 'locked' || view.error === 'uninitialized' || (view.error === 'worker-update-pending' && view.status.initialized && view.status.locked);
+  const vaultClosed = view.error === 'locked' || view.error === 'uninitialized';
   const disconnected = view.disconnected ?? [];
   // A joined computer's session does not say; its reviewed uses do.
   const reviewed = view.subject ? view.subject === 'reviewed' : view.usage.some(use => use.review !== 'exempt');
   return <div className="secret-available">
     <SecretSessionState error={view.error} />
-    {vaultClosed && (view.status.initialized || view.error !== 'worker-update-pending') && <SecretAccess status={view.status} busy={busy} change={change} />}
+    {vaultClosed && <SecretAccess status={view.status} busy={busy} change={change} />}
     {!!view.unavailableSources.length && view.error !== 'source-unavailable' && <p role="status" className="secret-source-notice">{t('원본 컴퓨터 {0}곳에 연결하지 못해 그곳의 시크릿은 빠져 있습니다.', { 0: view.unavailableSources.length })}</p>}
     {/* Answering sources on an older build: not a connection failure, and they appear once they update. */}
     {!!view.updatePendingSources.length && <p role="status" className="secret-source-notice">{t('원본 컴퓨터 {0}곳이 업데이트를 기다리고 있어 그 시크릿은 아직 표시하지 않습니다.', { 0: view.updatePendingSources.length })}</p>}
-    {/* During a worker handoff only the vault's status is known; nothing here can change yet. */}
+    {/* The session's joined computer waits for its update: nothing here can change yet. */}
     {!vaultClosed && view.error !== 'worker-update-pending' && <>
       {reviewed && <p className="secret-hint secret-review-note">{t('이 세션은 시크릿을 쓸 때마다 명백한 악용인지만 검토합니다.')}</p>}
       <div className="secret-actions secret-available-actions">

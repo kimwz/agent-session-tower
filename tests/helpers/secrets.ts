@@ -10,6 +10,7 @@ import type { Capability } from '../../server/api/mcp.js';
 import type { SessionOrigin } from '../../server/runs/origin.js';
 import { DEFAULT_SECRET_USE_OPERATIONS, type SecretDevice, type SecretGroup, type SecretMetadata, type SecretProject, type SecretRule } from '../../shared/secrets.js';
 import type { Run, Session } from '../../shared/types.js';
+import { TowerError } from '../../shared/errors.js';
 
 /** A started service on stateDir, initialized with password; without one it stays as a restarted worker finds it. */
 export async function secretService(stateDir: string, options: { password?: string; now?: () => number } = {}): Promise<SecretService> {
@@ -115,3 +116,6 @@ export function legacyRecord(vaultId: string, input: { name: string; groupId: st
 export function legacyRule(input: Pick<SecretRule, 'groupId' | 'secretIds' | 'hostId'> & Partial<SecretRule>): SecretRule {
   return { id: randomUUID(), activation: 'manual', operations: [...DEFAULT_SECRET_USE_OPERATIONS], enabled: true, revision: 1, ...input };
 }
+
+/** How the web refuses what an older execution worker is not asked (`OLD_WORKER_OPERATIONS`), for a fake worker behind the web's routes. */
+export const workerUpdatePending = () => Object.assign(new TowerError('unavailable', '실행 워커를 새 버전으로 바꾸는 중입니다.', { disposition: 'not-admitted' }), { code: 'worker-update-pending' });

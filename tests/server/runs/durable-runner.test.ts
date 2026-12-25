@@ -6,9 +6,8 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { summarizeSlackStatus, type SlackPublicStatus } from '../../../shared/slack.js';
@@ -16,16 +15,14 @@ import { tagged } from '../../../server/slack/reads.js';
 import { test } from 'node:test';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { TowerError } from '../../../shared/errors.js';
-import { RunManager, fixtureDocuments, importFixtureRetention, importFixtureTriggers, fixtureTriggerText, stopFixtureWriter, fixtureCommandError } from './sql-fixture.js';
+import { RunManager, fixtureDocuments, importFixtureRetention, importFixtureTriggers, stopFixtureWriter, fixtureCommandError } from './sql-fixture.js';
 import { SessionService } from '../../../server/sessions/service.js';
 import { startRunnerHost as startWorker, type RunnerHostOptions } from '../../../server/runs/worker.js';
 import type { SlackService } from '../../../server/slack/service.js';
-import { RUNNER_PROTOCOL, runnerPaths } from '../../../server/runs/runner-protocol.js';
+import { MIN_WORKER_VERSION, RUNNER_PROTOCOL, runnerPaths } from '../../../server/runs/runner-protocol.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import type { Session } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';
-import { nativeHistory } from '../../../server/sessions/native-history.js';
-import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { startLegacyRunner } from './fixtures/legacy-runner.ts';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { handoffHeld, updatePaths } from '../../../server/link/update.js';
@@ -245,7 +242,7 @@ test('snapshot polling alone publishes closure recovery after its initial reload
   assert.equal(f.starts(), 0, 'no run, cancellation or other mutation is needed to invalidate the snapshot');
 });
 
-test('unsupported closure and retention operations fail before writing or dispatching', async t => {
+test('a worker without closure and retention owners says so and refuses their operations before writing', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const client = await f.connect();
   assert.equal(client.supports('workerClosed'), false);
@@ -631,10 +628,10 @@ test('a page follows Slack through summaries and single conversations, during a 
   await until(() => handedOff);
 });
 
-test('behind an older worker the web process makes the summary and finds the single conversation itself', async t => {
+test('behind a worker from before Slack summaries the web process makes the summary and finds the single conversation itself', async t => {
   const directory = await temporaryFixture('tower-legacy-slack-');
   const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, { slackOverview: slackStatus, slackMutate: slackStatus });
+  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, { slackOverview: slackStatus, slackMutate: slackStatus }, MIN_WORKER_VERSION);
   const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
   t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
   await client.start();
@@ -647,7 +644,7 @@ test('behind an older worker the web process makes the summary and finds the sin
   assert.deepEqual(await client.slackWorkflow('mention', open.etag), { etag: open.etag });
   await assert.rejects(client.slackWorkflow('missing'), { kind: 'not-found' });
   assert.equal(await client.slackChange('settings', { language: 'ko' }), undefined, 'its whole answer goes no further');
-  assert.deepEqual([...new Set(legacy.methods.filter(method => method !== 'snapshot'))], ['slackOverview', 'slackMutate']);
+  assert.deepEqual([...new Set(legacy.methods.filter(method => method !== 'snapshot'))], ['requestHandoff', 'slackOverview', 'slackMutate']);
 });
 
 test('only the owner’s own message can approve a Slack send; agent work and correlation IDs never can', async t => {
@@ -707,10 +704,7 @@ test('the worker serves native conversation pages without the native file path o
     return { session: { ...f.session, filePath: '/private/native.jsonl' }, messages, hasMore: true, nextBefore: 42, skipped: 2 };
   };
   const client = await f.connect();
-  assert.equal(client.supports('sessionHistory'), true);
-  const history = nativeHistory(client, () => { throw new Error('A current worker must not need a web-side index.'); });
-  assert.equal(history.indexing, false);
-  assert.deepEqual(await history.read(f.session.nativeId, 100, 50), { messages, hasMore: true, nextBefore: 42, skipped: 2 });
+  assert.deepEqual(await client.sessionHistory(f.session.nativeId, 100, 50), { messages, hasMore: true, nextBefore: 42, skipped: 2 });
   assert.deepEqual(calls, [[f.session.nativeId, 100, 50]]);
   await assert.rejects(client.sessionHistory(''), { kind: 'invalid' });
   const token = await readFile(f.paths.token, 'utf8');
@@ -719,86 +713,6 @@ test('the worker serves native conversation pages without the native file path o
   assert.equal(reply.snapshot, undefined, 'reading history does not resend engine state');
   assert.doesNotMatch(JSON.stringify(reply), /private\/native/);
   assert.deepEqual(calls.at(-1), [f.session.nativeId, undefined, undefined], 'invalid page values fall back to defaults');
-});
-
-test('a web process attached to a 1.12 worker reads conversations from its own index and never sends the missing operation', async t => {
-  const directory = await temporaryFixture('tower-legacy-worker-');
-  const stateDir = join(directory, 'state');
-  const session: Session = { id: 'codex:legacy', nativeId: 'legacy', provider: 'codex', title: 'Legacy', cwd: directory, project: 'fixture', status: 'idle',
-    statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [session], nativeIds: { [session.id]: session.nativeId }, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  assert.equal(client.runnerVersion(), '1.12.3');
-  assert.equal(client.supports('sessionHistory'), false);
-  const messages = [{ id: 'm1', role: 'user' as const, text: 'Indexed by the web process', timestamp: new Date().toISOString() }];
-  let indexes = 0, started = 0, stopped = 0;
-  const index = { detail: async () => ({ session: { ...session, filePath: '/private/legacy.jsonl' }, messages, hasMore: false, skipped: 3 }),
-    start: async () => { started++; }, stop: () => { stopped++; } } as unknown as SessionService;
-  const history = nativeHistory(client, () => { indexes++; return index; });
-  assert.equal(indexes, 1);
-  assert.equal(history.indexing, true);
-  await history.start();
-  assert.equal(started, 1);
-  assert.equal(history.indexing, false);
-  assert.deepEqual(await history.read(session.nativeId, undefined, 60), { messages, hasMore: false, skipped: 3 });
-  history.stop();
-  assert.equal(stopped, 1);
-  assert.ok(!legacy.methods.includes('sessionHistory'), `sent: ${legacy.methods.join(', ')}`);
-  // Why the capability check exists: the old worker rejects the operation outright.
-  await assert.rejects(client.sessionHistory(session.nativeId), { kind: 'invalid', message: 'Unknown runner operation.' });
-});
-
-test('an outdated worker is only given the owner’s own requests, never work on anyone else’s behalf', async t => {
-  const directory = await temporaryFixture('tower-legacy-origin-');
-  const stateDir = join(directory, 'state');
-  const session: Session = { id: 'codex:legacy', nativeId: 'legacy', provider: 'codex', title: 'Legacy', cwd: directory, project: 'fixture', status: 'idle',
-    statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [session], nativeIds: { [session.id]: session.nativeId }, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  assert.equal(client.supports('origins'), false);
-  const agent = { kind: 'agent' as const, runId: '12345678-1234-4234-8234-123456789abc' };
-  await assert.rejects(client.enqueue(session.id, '1번 보내주세요', {}, { origin: agent }), { kind: 'conflict', message: /outdated/ });
-  await assert.rejects(client.create({ provider: 'codex', cwd: directory, prompt: 'Agent task' }, { origin: agent }), /outdated/);
-  await assert.rejects(client.submitAutoPrompt({ requestId: '12345678-1234-4234-8234-123456789abd', provider: 'codex', prompt: 'Agent task' }, { origin: agent }), /outdated/);
-  const caller = { callerCapability: 'a'.repeat(64) };
-  await assert.rejects(client.enqueue(session.id, 'Tracked work', {}, caller), /cannot yet track/);
-  await assert.rejects(client.create({ provider: 'codex', cwd: directory, prompt: 'Tracked work' }, caller), /cannot yet track/);
-  await assert.rejects(client.submitAutoPrompt({ requestId: '12345678-1234-4234-8234-123456789abe', provider: 'codex', prompt: 'Tracked work' }, caller), /cannot yet track/);
-  await assert.rejects(client.api('autoPrompt.submit', {}, caller), /not updated/);
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
-  await client.enqueue(session.id, 'Owner message', {}, { origin: { kind: 'owner' } });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), ['enqueue']);
-});
-
-test('an older worker reuses bounded saved chat references and refuses new originals before RPC', async t => {
-  const directory = await temporaryFixture('tower-legacy-attachments-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  assert.equal(client.supports('attachmentReferences'), false);
-  const attachmentIds = ['12345678-1234-4234-8234-123456789abc'];
-  const input = { provider: 'codex' as const, cwd: directory, prompt: '', attachmentIds };
-  await assert.rejects(client.create(input), { kind: 'unavailable', disposition: 'not-admitted' });
-  await assert.rejects(client.enqueue('codex:legacy', '', { attachmentIds }), { kind: 'unavailable', disposition: 'not-admitted' });
-  await assert.rejects(client.submitAutoPrompt({ ...input, requestId: '12345678-1234-4234-8234-123456789abd' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
-  const store = new AttachmentStore(stateDir); await store.start();
-  const saved = await store.upload('codex:legacy', 'saved.txt', 'text/plain', (async function* () { yield Buffer.from('saved'); })());
-  await client.enqueue('codex:legacy', '', { attachmentIds: [saved.id] });
-  const large = await store.upload('codex:legacy', 'large.bin', 'application/octet-stream', (async function* () { for (let index = 0; index < 11; index++) yield Buffer.alloc(1024 * 1024); })());
-  await assert.rejects(client.enqueue('codex:legacy', '', { attachmentIds: [large.id] }), { kind: 'unavailable', disposition: 'not-admitted' });
-  const parts = [];
-  for (let number = 0; number < 3; number++) parts.push(await store.upload('codex:legacy', `part-${number}.bin`, 'application/octet-stream', (async function* () { for (let index = 0; index < 8; index++) yield Buffer.alloc(1024 * 1024); })()));
-  await assert.rejects(client.enqueue('codex:legacy', '', { attachmentIds: parts.map(part => part.id) }), { kind: 'unavailable', disposition: 'not-admitted' });
-  await assert.rejects(client.enqueue('codex:legacy', '', { attachmentIds: [saved.id] }, { autoPromptId: '12345678-1234-4234-8234-123456789abc' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  await client.enqueue('codex:legacy', '', { attachments: [{ name: 'a.txt', mimeType: 'text/plain', data: 'YQ==' }] });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), ['enqueue', 'enqueue']);
 });
 
 test('a web Auto Prompt is admitted as the owner’s request but never read as Slack send approval', async t => {
@@ -1113,8 +1027,8 @@ test('requests that arrive while the worker hands off are refused, never half-ac
   await until(() => entered);
   await assert.rejects(client.enqueue(f.session.id, 'Arrives mid-handoff'), { kind: 'unavailable', disposition: 'handoff' });
   const token = await readFile(f.paths.token, 'utf8');
-  const tool = JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method: 'slackTool', args: ['workflow', 'slack_send', { text: 'hi' }] })).body);
-  assert.equal(tool.error.disposition, 'handoff', 'coordinator tool calls are refused too');
+  const change = JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method: 'slackMutate', args: ['settings', {}] })).body);
+  assert.equal(change.error.disposition, 'handoff', 'a change that names no worker is refused too');
   assert.equal(f.runs.list().length, 0);
   release();
   await until(() => handedOff);
@@ -1560,75 +1474,10 @@ test('trigger operations run in the worker as the owner and their state reaches 
   assert.equal(client.supports('triggers'), true);
 });
 
-test('with an outdated worker, trigger operations explain the pending update instead of failing oddly', async t => {
-  const directory = await temporaryFixture('tower-legacy-triggers-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  await assert.rejects(client.api('triggers.list', {}), { kind: 'unavailable', message: /not updated yet/ });
-  assert.equal(client.triggerOverview(), undefined);
-  assert.ok(!legacy.methods.includes('api'));
-});
-
-test('an outdated worker is never given a request that names its place, since it would route it elsewhere', async t => {
-  const directory = await temporaryFixture('tower-legacy-target-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  assert.equal(client.supports('autoPromptTargets'), false);
-  const base = { provider: 'codex' as const, prompt: 'Continue', cwd: directory };
-  await assert.rejects(client.submitAutoPrompt({ ...base, requestId: '12345678-1234-4234-8234-123456789abd', targetSessionId: 'codex:legacy' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  await assert.rejects(client.submitAutoPrompt({ ...base, requestId: '12345678-1234-4234-8234-123456789abe', sessionMode: 'new' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
-});
-
 test('the current worker says it takes requests that name their place', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const client = await f.connect();
   assert.equal(client.supports('autoPromptTargets'), true);
-});
-
-test('an outdated worker is never asked to insert into a chosen turn, since it would insert into any', async t => {
-  const directory = await temporaryFixture('tower-legacy-steer-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  assert.equal(client.supports('steerTargets'), false);
-  await assert.rejects(client.steer('queued-run', { targetRunId: 'turn' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
-});
-
-test('an outdated worker is never given the master, which it would run on whatever sign-in its CLI has', async t => {
-  const directory = await temporaryFixture('tower-legacy-master-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  assert.equal(client.supports('subscriptionOnly'), false);
-  const master = join(stateDir, 'master-session');
-  await assert.rejects(client.create({ provider: 'claude', prompt: 'hello', cwd: master }), { kind: 'unavailable', disposition: 'not-admitted' });
-  await assert.rejects(client.submitAutoPrompt({ provider: 'claude', prompt: 'hello', cwd: master, requestId: '12345678-1234-4234-8234-123456789abf' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
-});
-
-test('while an outdated worker has a master session, it is not asked to route work by itself, since it would not keep it out of the master', async t => {
-  const directory = await temporaryFixture('tower-legacy-master-route-');
-  const stateDir = join(directory, 'state');
-  const master: Session = { id: 'claude:master', nativeId: 'm', provider: 'claude', title: '마스터', cwd: join(stateDir, 'master-session'), project: 'master-session', status: 'idle', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [master], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  await assert.rejects(client.submitAutoPrompt({ provider: 'claude', prompt: 'somewhere', requestId: '12345678-1234-4234-8234-123456789ac0' }), { kind: 'unavailable', disposition: 'not-admitted' });
-  await assert.rejects(client.enqueue('claude:master', 'hello'), { kind: 'unavailable', disposition: 'not-admitted' });
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
 });
 
 test('the current worker says it keeps the master to a subscription sign-in', async t => {
@@ -1669,22 +1518,6 @@ test('worker records a verified calling turn without treating its message as own
   const saved = JSON.stringify((await fixtureDocuments(f.runs)).runs);
   assert.equal(saved.includes(token), false, 'credentials never enter persisted run history');
   assert.ok(saved.includes(parent.id));
-});
-
-
-test('an old worker cannot silently ignore master.worker on direct, Auto Prompt, or v1 submissions', async t => {
-  const directory = await temporaryFixture('tower-legacy-worker-role-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/must-not-spawn.js', startupTimeoutMs: 1000 });
-  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
-  await client.start();
-  const input = { provider: 'codex' as const, prompt: 'work', cwd: directory, modelRole: 'master.worker' as const };
-  const expected = { kind: 'unavailable', disposition: 'not-admitted' };
-  await assert.rejects(client.create(input), expected);
-  await assert.rejects(client.submitAutoPrompt({ ...input, requestId: '12345678-1234-4234-8234-123456789abd' }), expected);
-  await assert.rejects(client.api('autoPrompt.submit', { ...input, requestId: '12345678-1234-4234-8234-123456789abe' }), expected);
-  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
 });
 
 
@@ -2150,36 +1983,29 @@ class StorageFixturePty implements WorkspacePty {
   onExit(listener: (event: { exitCode: number }) => void) { this.exits.add(listener); return { dispose: () => { this.exits.delete(listener); } }; }
 }
 
-test('storage patient handoff keeps legacy PTY RPC pending until owner closes it; the independent terminal host survives web disconnect and DB close', async t => {
+test('the terminal host and its shells survive a storage patient handoff, a web disconnect and the DB close', async t => {
   const f = await fixture();
-  const legacyPty = new StorageFixturePty(); const independentPty = new StorageFixturePty();
-  const legacy = new WorkspaceTerminals({ spawnPty: () => legacyPty, keepAliveOnDisconnect: true });
+  const independentPty = new StorageFixturePty();
   const independent = new WorkspaceTerminals({ spawnPty: () => independentPty, keepAliveOnDisconnect: true });
   const terminalHost = await startTerminalHost({ stateDir: f.stateDir, terminals: independent });
   const database = f.runs.sqlFixture();
   const shells: TerminalHostClient[] = [];
-  t.after(async () => { for (const shell of shells) shell.dispose(); await terminalHost.close(); independent.dispose(); legacy.dispose(); await f.cleanup(); });
+  t.after(async () => { for (const shell of shells) shell.dispose(); await terminalHost.close(); independent.dispose(); await f.cleanup(); });
   const terminal = new TerminalHostClient({ stateDir: f.stateDir, hostEntry: '/fixture/must-not-spawn.mjs' }); shells.push(terminal);
   const hosted = await terminal.create(f.directory, 80, 24);
-  const old = await legacy.create(f.directory, 80, 24);
   let handed = false;
   f.runs.holdStorage();
-  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, terminals: legacy,
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs,
     storage: () => ({ state: 'unavailable', code: 'held', reason: 'fixture', admissionOpen: false, sessionsAvailable: true, healthStatus: 503 }),
     closeStorage: async () => { await stopFixtureWriter(f.runs); await database.close(); }, startSuccessor: () => { handed = true; } });
   const client = await f.connect();
-  await client.requestHandoff(true, { patient: true });
-  await client.terminals.input(old.id, 'legacy still attached');
-  assert.deepEqual(legacyPty.writes, ['legacy still attached']);
-  await checks();
-  assert.equal(handed, false); assert.equal(legacyPty.killed, 0); assert.equal(independentPty.killed, 0);
   terminal.dispose(); // A web disconnect does not close the independent host's shell.
   const reconnected = new TerminalHostClient({ stateDir: f.stateDir, hostEntry: '/fixture/must-not-spawn.mjs' }); shells.push(reconnected);
   await reconnected.input(hosted.id, 'after reconnect');
   assert.deepEqual(independentPty.writes, ['after reconnect']);
-  await client.terminals.close(old.id); // Only this explicit owner action ends the legacy shell.
+  await client.requestHandoff(true, { patient: true });
   await until(() => handed, 5000);
-  assert.equal(legacyPty.killed, 1); assert.equal(independentPty.killed, 0);
+  assert.equal(independentPty.killed, 0);
   await reconnected.input(hosted.id, 'after worker handoff');
   assert.deepEqual(independentPty.writes, ['after reconnect', 'after worker handoff']);
   await reconnected.close(hosted.id);
@@ -2203,12 +2029,14 @@ test('held typed API permits verified reads and rejects invalid, write and unava
 });
 
 
-test('the owner proof a web passes on for older workers reaches this worker and is ignored', async t => {
+test('what an older web, left here by an undone update, still adds to a request is ignored', async t => {
   const f = await fixture(); t.after(f.cleanup);
-  const client = await f.connect();
-  const run = await client.enqueue(f.session.id, 'Owner follow-up', {}, { brokerOwnerAuthorized: true });
-  assert.equal('brokerOwnerAuthorized' in run, false);
-  assert.equal('brokerOwnerAuthorized' in f.runs.list().find(item => item.id === run.id)!, false, 'nothing keeps or grants by it');
+  await f.connect();
+  const token = await readFile(f.paths.token, 'utf8');
+  const { result } = JSON.parse((await rpc(f.host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'enqueue', instance: f.host.instance,
+    args: [f.session.id, 'Owner follow-up', {}, { origin: { kind: 'owner' }, brokerOwnerAuthorized: true, authored: true }] })).body) as { result: { id: string } };
+  const run = f.runs.list().find(item => item.id === result.id)!;
+  for (const added of ['brokerOwnerAuthorized', 'authored']) assert.equal(added in run, false, 'nothing keeps or grants by it');
   await f.runs.cancel(run.id);
 });
 

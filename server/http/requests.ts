@@ -151,7 +151,7 @@ export const uploadProgressPath = (path: string) => /^\/api\/(?:(?:nodes\/[a-f0-
 export const uploadAppendPath = (path: string) => /^\/api\/(?:(?:nodes\/[a-f0-9]{32}\/)?attachment-uploads|todos\/uploads)\/[a-f0-9-]{36}$/.test(path);
 const running = new WeakMap<AttachmentUploads, number>();
 export async function attachmentUploadRoute(req: Request, res: ServerResponse, url: URL, uploads: AttachmentUploads | undefined, owner: string,
-  authorize: (target: Target) => Promise<Target>, available: () => boolean, mutation: () => void = () => {}): Promise<boolean> {
+  authorize: (target: Target) => Promise<Target>, mutation: () => void = () => {}): Promise<boolean> {
   const path = decodeURIComponent(url.pathname);
   const start = path.match(/^\/api\/(sessions|auto-prompts)\/([^/]+)\/attachment-uploads$/);
   const item = path.match(/^\/api\/attachment-uploads\/([a-f0-9-]{36})(?:\/(complete|cancel))?$/);
@@ -160,7 +160,6 @@ export async function attachmentUploadRoute(req: Request, res: ServerResponse, u
   const json = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
   if (start && req.method === 'POST') {
     mutation();
-    if (!available()) throw Object.assign(httpError(503, '실행 작업자가 원본 첨부 지원 업데이트를 기다리고 있습니다. 잠시 후 다시 시도하세요.'), { disposition: 'not-admitted' });
     if (!req.headers['content-type']?.startsWith('application/json')) throw httpError(415, 'JSON 요청이 필요합니다.');
     const target = await authorize({ kind: start[1] === 'sessions' ? 'chat' : 'auto', sessionId: start[2] });
     if (target.kind === 'auto') {

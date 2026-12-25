@@ -80,8 +80,6 @@ export interface BackupOverview {
   settings: Omit<BackupSettingsInput, 'passphrase' | 'remote'> & { remote: Omit<BackupRemoteInput, 'secretAccessKey'> & { secretSet: boolean }; passphraseSet: boolean };
   status: BackupStatus;
   restore?: RestoreReport;
-  /** The execution worker cannot export skills yet (an older build), so no backup can be made until it is replaced. */
-  unavailable?: string;
 }
 
 export interface RemoteBackup { key: string; size: number; modifiedAt: string }

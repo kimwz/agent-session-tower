@@ -25,7 +25,7 @@ test('append is the only raw-body exception while all progress posts share four 
   const call = (suffix: string) => {
     const req = Readable.from([Buffer.from('{}')]) as IncomingMessage; req.method = 'POST'; req.headers = { 'content-type': 'application/json' };
     const res = { writeHead() { return this; }, end() {} } as unknown as ServerResponse;
-    return attachmentUploadRoute(req, res, new URL(`http://fixture/api/attachment-uploads/${id}${suffix}`), uploads, 'local', async target => target, () => true, () => { mutations++; });
+    return attachmentUploadRoute(req, res, new URL(`http://fixture/api/attachment-uploads/${id}${suffix}`), uploads, 'local', async target => target, () => { mutations++; });
   };
   const first = [call('/complete'), call('/cancel'), call('/complete'), call('/cancel')];
   await ready;

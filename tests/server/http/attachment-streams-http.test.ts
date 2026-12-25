@@ -23,7 +23,6 @@ test('original binary uploads send references, stream downloads, and preserve au
   const runs: Run[] = [];
   let autoInput: AutoPromptInput | undefined;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: root, auth, remote: { origins }, attachmentStores: { chat: attachments, auto: staging }, attachmentUploads: uploads, backend: {
-    attachmentReferences: () => true,
     snapshot: () => ({ sessions: [session], runs, providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: '' }),
     detail: async () => undefined, subscribe: () => () => {}, cancel: async () => {},
     enqueue: async (id, prompt, input) => {

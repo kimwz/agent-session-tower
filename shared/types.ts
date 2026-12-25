@@ -523,7 +523,7 @@ export interface Snapshot {
   /** Changes with every change to the owner's todos; the Todo page reloads them when it moves. */
   todoRevision?: number;
   autoPrompts?: AutoPromptJob[];
-  /** Absent while the execution worker predates triggers. */
+  /** Absent until the execution worker has opened its storage. */
   triggers?: TriggerOverview;
   /** This computer's execution worker compacts conversations (absent while an older one awaits replacement). */
   compaction?: true;

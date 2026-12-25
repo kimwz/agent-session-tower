@@ -16,7 +16,7 @@ import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { createRemoteAuthFixture } from '../../helpers/auth.js';
 import { ownerSecretControl } from '../../../server/link/secret-routes.js';
 import { CALLER_CAPABILITY_HEADER } from '../../../server/runs/session-mcp.js';
-import { FixtureRuns, editPayload, legacyRecord, legacyRule, secretService, stored, storedTask, vaultTemplate } from '../../helpers/secrets.js';
+import { FixtureRuns, editPayload, legacyRecord, legacyRule, secretService, stored, storedTask, vaultTemplate, workerUpdatePending } from '../../helpers/secrets.js';
 import { fastVaultKdf } from '../../helpers/fast-kdf.js';
 import { fastScrypt } from '../../helpers/fast-scrypt.js';
 import { settle } from '../../helpers/until.js';
@@ -275,15 +275,14 @@ test('owner HTTP secret API requires sign-in and page token; generic remote rout
   const stateDir = join(root, 'state'), project = join(root, 'project'), link = join(root, 'project-link'); await mkdir(stateDir); await mkdir(project); await symlink(project, link);
   const service = await secretService(stateDir); const runs = new FixtureRuns(); runs.session('codex:http-session', link);
   const runtime = new SecretRuntime({ stateDir, service, runs }); t.after(() => runtime.close());
-  const auth = await createRemoteAuthFixture(stateDir); const masterSecret = 'a'.repeat(64); let secretCalls = 0; let sharing = true;
-  // The web's owner control in front of this worker, as server/index.ts wires it; `sharing` says whether the worker serves per-secret sharing.
-  const worker = { supports: () => sharing, secretCall: async (operation: string, args: unknown[] = []) => {
+  const auth = await createRemoteAuthFixture(stateDir); const masterSecret = 'a'.repeat(64); let secretCalls = 0; let olderWorker = false;
+  // The web's owner control in front of this worker, as server/index.ts wires it. An older worker is asked for no secret at all (`OLD_WORKER_OPERATIONS`).
+  const worker = { secretCall: async (operation: string, args: unknown[] = []) => {
+    if (olderWorker) throw workerUpdatePending();
     secretCalls++;
     if (operation === 'peers') return runtime.peers();
     if (operation === 'device') return runtime.device();
     assert.equal(operation, 'control');
-    // An older worker answers its `overview`, of which the web reads only the status.
-    if (!sharing && args[0] === 'overview') return { status: (await runtime.control('settings', {}) as SecretSettingsView).status, projects: [], groups: [], rules: [], secrets: [{ id: 'old' }] };
     return runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]);
   } };
   const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, cancel: async () => {}, subscribe: () => () => {}, secrets: (action, input) => ownerSecretControl(undefined, worker, action, input) };
@@ -322,13 +321,12 @@ test('owner HTTP secret API requires sign-in and page token; generic remote rout
   for (const removed of ['overview', 'rule', 'project', 'attach', 'connect', 'revoke', 'end-task']) assert.equal((await post(removed, {})).status, 404);
   assert.equal((await post('settings', {})).status, 404, 'views are read with GET'); assert.equal((await post('session', {})).status, 404);
   assert.equal(secretCalls, 0);
-  // An older worker is asked only for the vault's status; the page learns that a new one is pending.
-  sharing = false;
+  // The page learns that a new worker is pending.
+  olderWorker = true;
   const pending = await secureFetch('/api/secrets/settings', { headers: { cookie: auth.cookie } });
-  assert.equal(pending.status, 200); assert.deepEqual(await pending.json(), { status: { initialized: false, locked: true, pendingImports: 0, pendingImportIds: [] }, peers: [], secrets: [], workerUpdatePending: true, valueView: false });
-  assert.equal(secretCalls, 1);
-  assert.equal((await post('initialize', { password: PASSWORD })).status, 503); assert.equal(secretCalls, 1);
-  sharing = true;
+  assert.equal(pending.status, 503); assert.equal((await pending.json() as { code?: string }).code, 'worker-update-pending');
+  assert.equal((await post('initialize', { password: PASSWORD })).status, 503); assert.equal(secretCalls, 0);
+  olderWorker = false;
   assert.equal((await post('initialize', { password: PASSWORD })).status, 200);
   // Allowing a key again reaches the worker, which names an unknown session instead of the route being missing.
   const callsBefore = secretCalls; const reallow = await post('session-reallow', { sessionId: 'codex:unknown-session', secretIds: ['x'] });
@@ -388,7 +386,7 @@ test('a folder identity the page sends back is accepted only where that key alre
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-secret-kept-folders-'))); t.after(() => rm(root, { recursive: true, force: true }));
   const stateDir = join(root, 'state'), project = join(root, 'project'); await mkdir(stateDir); await mkdir(project);
   const service = await secretService(stateDir, { password: PASSWORD }); const runtime = new SecretRuntime({ stateDir, service, runs: new FixtureRuns() }); t.after(() => runtime.close());
-  const worker = { supports: () => true, secretCall: async (operation: string, args: unknown[] = []) => operation === 'peers' ? runtime.peers() : operation === 'device' ? runtime.device() : runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]) };
+  const worker = { secretCall: async (operation: string, args: unknown[] = []) => operation === 'peers' ? runtime.peers() : operation === 'device' ? runtime.device() : runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]) };
   const control = (action: string, input: Record<string, unknown>) => ownerSecretControl(undefined, worker, action, input) as Promise<SecretSettingsView>;
   const host = service.device().id, gone = randomUUID();
   // Kept from when that computer was trusted for secrets.

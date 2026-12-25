@@ -1,4 +1,3 @@
-import { temporaryFixture, removeTemporaryFixture } from '../../helpers/temporary.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable, Writable } from 'node:stream';
@@ -30,22 +29,14 @@ test('MCP reports uncertain tool failures without automatic retry', async () => 
   assert.equal(calls,1);assert.equal(JSON.parse(text).result.isError,true);assert.match(text,/Delivery uncertain/);
 });
 
-test('a Slack tool server started without a capability serves only a worker from before capabilities', async t => {
-  const { mkdtemp, rm } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
-  const { startLegacyRunner } = await import('../runs/fixtures/legacy-runner.ts');
-  const directory = await temporaryFixture('tower-slack-legacy-');
-  const stateDir = join(directory, 'state');
-  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
-  t.after(async () => { await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+test('a Slack tool server started without a capability serves nothing', async () => {
   const previous = process.env.TOWER_MCP_CAPABILITY;
   delete process.env.TOWER_MCP_CAPABILITY;
   let text = '';
   try {
     const frame = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slack_thread', arguments: {} } };
-    await startSlackMcp(stateDir, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', Readable.from([JSON.stringify(frame) + '\n']), new Writable({ write(chunk, _encoding, done) { text += chunk; done(); } }));
+    await startSlackMcp('/tmp/fixture', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', Readable.from([JSON.stringify(frame) + '\n']), new Writable({ write(chunk, _encoding, done) { text += chunk; done(); } }));
   } finally { if (previous !== undefined) process.env.TOWER_MCP_CAPABILITY = previous; }
-  assert.equal(JSON.parse(text).result.isError, undefined);
-  assert.deepEqual(legacy.methods, ['snapshot', 'slackTool']);
+  assert.equal(JSON.parse(text).result.isError, true);
+  assert.match(text, /without a Tower capability/);
 });

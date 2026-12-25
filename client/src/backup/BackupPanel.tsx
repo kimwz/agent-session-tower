@@ -111,14 +111,13 @@ export function BackupPanel({ token }: { token: string }) {
     <p className="auth-hint">{t('트리거, 권한 규칙, Slack, 공개 에이전트, 스킬과 지침, 빠른 판단, 폴더 그룹, 마스터 음성 설정을 한 파일에 담습니다. 세션과 대화 기록, 원격 컴퓨터 연결, 알림 기기, 원격 로그인 계정은 담지 않습니다. 파일에는 토큰과 API 키가 들어 있어 항상 암호화합니다.')}</p>
     {error && <p className="auth-error" role="alert">{translateMessage(error)}</p>}
     {notice && <p className="notification-notice" role="status">{notice}</p>}
-    {overview?.unavailable && <p className="auth-hint" role="status">{translateMessage(overview.unavailable)}</p>}
     {!overview ? !error && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
       <section><h3>{t('내보내기')}</h3>
         <form className="backup-form" onSubmit={exportBackup}>
           <label>{t('암호')}<input type="password" autoComplete="new-password" value={exportPass[0]} disabled={Boolean(busy)} onChange={event => setExportPass([event.target.value, exportPass[1]])} /></label>
           <label>{t('암호 확인')}<input type="password" autoComplete="new-password" value={exportPass[1]} disabled={Boolean(busy)} onChange={event => setExportPass([exportPass[0], event.target.value])} /></label>
           <small>{exportPass[0] && exportPass[0].length < MIN_BACKUP_PASSPHRASE ? t('암호는 {0}자 이상이어야 합니다.', { 0: MIN_BACKUP_PASSPHRASE }) : exportPass[1] && exportPass[0] !== exportPass[1] ? t('두 암호가 다릅니다.') : t('이 암호가 없으면 복원할 수 없습니다.')}</small>
-          <button className="primary-button" type="submit" disabled={Boolean(busy) || !exportReady || Boolean(overview.unavailable)}>{spin('export') ?? <Download size={14} />}{t('백업 파일 내려받기')}</button>
+          <button className="primary-button" type="submit" disabled={Boolean(busy) || !exportReady}>{spin('export') ?? <Download size={14} />}{t('백업 파일 내려받기')}</button>
         </form>
       </section>
       <section><h3>{t('복원')}</h3>
@@ -153,7 +152,7 @@ export function BackupPanel({ token }: { token: string }) {
           <div className="backup-actions">
             <button className="primary-button" type="submit" disabled={Boolean(busy)}>{spin('save')}{t('저장')}</button>
             <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet} onClick={() => void act('test', () => post('/api/backup/test', token), t('저장소에 쓰고 지울 수 있습니다.'))}>{spin('test')}{t('연결 테스트')}</button>
-            <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet || !overview.settings.passphraseSet || Boolean(overview.unavailable)}
+            <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet || !overview.settings.passphraseSet}
               onClick={() => void act('run', async () => { await post('/api/backup/run', token); await load(); }, t('백업을 올렸습니다.'))}>{spin('run') ?? <CloudUpload size={14} />}{t('지금 백업')}</button>
           </div>
         </form>

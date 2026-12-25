@@ -177,15 +177,6 @@ export class SlackService extends EventEmitter {
     if (!this.options.effectGate) throw new Error('Slack service requires the worker effect gate.');
     await this.options.effectGate(); await this.options.repository!.gate();
   }
-  /** Connection credentials remain owned by their existing secret file; SQL unfinished work guards replacement. */
-  restoreConnection(incoming: unknown): Promise<void> { return this.withOwnerTurnAdmission(() => this.performRestoreConnection(incoming)); }
-  private async performRestoreConnection(incoming: unknown): Promise<void> {
-    if (!validSlackConnection(incoming)) throw invalid('Invalid Slack connection settings.');
-    if (`${incoming.account?.teamId ?? ''}:${incoming.account?.userId ?? ''}` !== `${this.settings.account?.teamId ?? ''}:${this.settings.account?.userId ?? ''}` && await this.automation.hasUnfinished()) throw invalid('진행 중이거나 전송 결과가 불확실한 Slack 작업이 있어 계정을 변경할 수 없습니다.');
-    await this.options.repository!.assertAccountTeam('slack', incoming.account?.teamId ?? '');
-    if (await this.automation.hasUnfinished()) throw invalid('진행 중이거나 전송 결과가 불확실한 Slack 작업이 있어 복원할 수 없습니다.');
-    await writePrivateJson(this.path, JSON.stringify(incoming)); this.settings = incoming;
-  }
   private startTicking() {
     if (this.timer) clearInterval(this.timer);
     const timer = setInterval(() => { if (this.settings.userToken) void this.poll(timer); }, 1000);

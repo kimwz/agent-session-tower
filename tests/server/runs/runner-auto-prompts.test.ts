@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { RunManager, fixtureDocuments } from './sql-fixture.js';
 import type { Session } from '../../../shared/types.js';
+import { AttachmentStore } from '../../../server/stores/attachments.js';
 
 async function fixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'tower-auto-runner-'));
@@ -27,7 +28,7 @@ test('new sessions retain blank attachment prompts and persist Auto Prompt corre
   assert.equal(run.prompt, ''); assert.equal(run.autoPromptId, autoPromptId); assert.equal(run.status, 'queued');
   assert.equal(session.title, '첨부 파일 확인');
   assert.equal(run.attachments?.length, 1);
-  const stored = await f.manager.attachment(run.attachments![0].id);
+  const stored = await new AttachmentStore(f.directory).read(run.attachments![0].id);
   assert.equal(stored.content.toString(), 'Original bytes');
   const persisted = JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs));
   assert.equal(persisted[0].autoPromptId, autoPromptId);

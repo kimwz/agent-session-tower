@@ -204,7 +204,7 @@ test('attachment uploads and downloads retain authentication, size limits, safe 
   const runs: Run[] = [];
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(directory);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: directory,
-    auth, remote: { origins },
+    auth, remote: { origins }, attachmentStores: { chat: store, auto: store },
     backend: {
       snapshot: () => ({ sessions: [session], runs, providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
       detail: async () => undefined,
@@ -213,7 +213,6 @@ test('attachment uploads and downloads retain authentication, size limits, safe 
         const accepted = { ...run, id: `run-${runs.length}`, sessionId: id, prompt, attachments: prepared.attachments };
         runs.push(accepted); return accepted;
       },
-      attachment: async id => { const { metadata, content } = await store.read(id); return { metadata, content }; },
       cancel: async () => {}, subscribe: () => () => {},
     },
   });

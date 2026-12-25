@@ -16,12 +16,10 @@ type Editor = { type: 'add' | AdvancedEditor } | { type: 'sharing'; id: string }
 export type SecretReveal = (secretId: string, expectedVersion: number) => Promise<SecretValue | undefined>;
 
 /** Settings › Secrets: one list of the saved secrets with their sharing, and the vault's rarer controls folded below. */
-export function SecretSettingsWorkspace({ view, canvas, computers = [], busy, change, reveal, focus, reload }: {
+export function SecretSettingsWorkspace({ view, canvas, computers = [], busy, change, reveal, focus }: {
   view: SecretSettingsView; canvas: SecretCanvas; computers?: SecretComputer[]; busy: boolean; change: SecretChange;
   /** Reads a value for the owner's view; without it values stay masked. */
   reveal?: SecretReveal;
-  /** Reads the view again, offered while the worker handoff is pending. */
-  reload?: () => void;
   /** A secret to open the sharing editor of, asked from a chat. */
   focus?: string;
 }) {
@@ -67,7 +65,6 @@ export function SecretSettingsWorkspace({ view, canvas, computers = [], busy, ch
     if (remove) { setRemove(undefined); return true; }
     return false;
   } });
-  if (view.workerUpdatePending) return <SecretWorkerPending view={view} busy={busy} change={change} reload={reload} />;
   if (!unlocked) return <SecretAccess status={view.status} busy={busy} change={change} />;
   const item = editor && 'id' in editor ? view.secrets.find(secret => secret.id === editor.id) : undefined;
   if (editor?.type === 'add') return <SecretAddForm view={view} canvas={canvas} busy={busy} change={change} onClose={closeEditor} />;
@@ -95,16 +92,6 @@ export function SecretSettingsWorkspace({ view, canvas, computers = [], busy, ch
       onSharing={() => openEditor({ type: 'sharing', id: secret.id })} onRemove={() => setRemove(secret.id)} />)}</ul>
       : <p className="secret-empty">{t(view.secrets.length ? '검색 결과가 없습니다.' : '등록한 시크릿이 없습니다.')}</p>}
     <SecretAdvanced view={view} hosts={canvas.hosts} busy={busy} change={change} open={advanced} onToggle={setAdvanced} onEdit={type => openEditor({ type })} />
-  </div>;
-}
-
-/** While the attached worker predates per-secret sharing: the notice, and the vault's lock or unlock that it still serves. */
-function SecretWorkerPending({ view, busy, change, reload }: { view: SecretSettingsView; busy: boolean; change: SecretChange; reload?: () => void }) {
-  const { t } = useI18n(); const { status } = view;
-  return <div className="secret-workspace">
-    <p role="status" className="secret-source-notice">{t('새 실행 워커 적용 대기 중입니다. 진행 중인 작업이 끝나 실행 워커가 바뀌면 시크릿을 관리할 수 있습니다. 그동안은 잠금과 잠금 해제만 할 수 있습니다.')}{reload && <button type="button" disabled={busy} onClick={reload}>{t('다시 시도')}</button>}</p>
-    {status.initialized && (status.locked ? <SecretAccess status={status} busy={busy} change={change} />
-      : <span className="secret-lock-state"><span className="secret-badge">{t('잠금 해제됨')}</span><button type="button" disabled={busy} onClick={() => void change('lock', {})}><LockKeyhole size={14} aria-hidden="true" />{t('잠그기')}</button></span>)}
   </div>;
 }
 

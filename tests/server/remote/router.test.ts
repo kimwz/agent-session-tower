@@ -10,6 +10,7 @@ import type { RequestContext } from '../../../server/http/request-context.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { createRemoteRouter } from '../../../server/remote/router.js';
 import { RemoteAudit } from '../../../server/remote/audit.js';
+import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { failure as triggerFailure } from '../../../server/triggers/errors.js';
 
 const CONTROLLER = 'controllera1b2c3d4e5f6';
@@ -66,7 +67,6 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     getAutoPrompt: id => jobs.find(job => job.id === id),
     cancelAutoPrompt: async id => { await options.beforeCancel?.(); return { ...jobs.find(job => job.id === id)!, status: 'cancelled' }; },
     setGroup: async patch => { calls.push({ method: 'setGroup', args: [patch] }); return { cwd: patch.cwd, title: patch.title ?? '', pinned: true, hidden: true }; },
-    attachment: async id => ({ metadata: { id, name: 'shot.png', mimeType: 'image/png', size: 4 }, content: Buffer.from('png!'), sessionId: id === '11111111-1111-4111-8111-111111111111' ? 'codex:open' : sessions[1].id }),
     cancel: async id => { calls.push({ method: 'cancel', args: [id] }); },
     compaction: async (action, id, context) => {
       calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
@@ -94,7 +94,10 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
   await audit.start();
   // What is recorded, oldest first, without the time.
   const changes = () => audit.list().reverse().map(({ at: _, ...change }) => change);
-  const router = createRemoteRouter({ backend, exclusions, audit });
+  const attachments = new AttachmentStore(join(root, 'state'));
+  await attachments.start();
+  const attach = async (sessionId: string) => (await attachments.upload(sessionId, 'notes.txt', 'text/plain', (async function* () { yield Buffer.from('notes'); })())).id;
+  const router = createRemoteRouter({ backend, exclusions, audit, attachmentStores: { chat: attachments, auto: attachments } });
   const server = createServer((req, res) => { void router.handle(req, res, { controllerId: CONTROLLER }); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -106,7 +109,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     let json: any; try { json = JSON.parse(text); } catch { json = undefined; }
     return { status: response.status, json, text, headers: response.headers };
   };
-  return { root, open, secret, runs, exclusions, calls, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
+  return { root, open, secret, runs, exclusions, attach, calls, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
 }
 
 test('a remote controller reads sessions, conversations and attachments only outside excluded folders', async t => {
@@ -124,10 +127,10 @@ test('a remote controller reads sessions, conversations and attachments only out
   assert.equal((await f.call(`/api/sessions/codex:${f.secretSession.nativeId}`)).status, 404, 'the native ID alias is judged as the same session');
   assert.equal((await f.call('/api/sessions/codex:deep')).status, 404, 'subfolders are excluded too');
   assert.equal((await f.call('/api/sessions/codex:coordinator')).status, 404, 'coordinator conversations stay on this machine');
-  const image = await f.call('/api/attachments/11111111-1111-4111-8111-111111111111');
-  assert.equal(image.status, 200);
-  assert.match(image.headers.get('content-security-policy') ?? '', /sandbox/);
-  assert.equal((await f.call('/api/attachments/22222222-2222-4222-8222-222222222222')).status, 404);
+  const file = await f.call(`/api/attachments/${await f.attach('codex:open')}`);
+  assert.deepEqual([file.status, file.text], [200, 'notes']);
+  assert.match(file.headers.get('content-security-policy') ?? '', /sandbox/);
+  assert.equal((await f.call(`/api/attachments/${await f.attach(f.secretSession.id)}`)).status, 404);
 });
 
 test('a remote controller cannot start or continue work in an excluded folder', async t => {

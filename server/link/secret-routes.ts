@@ -2,19 +2,18 @@ import type { IncomingMessage } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import { isAbsolute } from 'node:path';
 import { readJson, errorStatus } from '../http/requests.js';
-import type { SecretPeer, SecretSessionView, SecretSettingsItem, SecretSettingsView, SecretTarget, VaultStatus } from '../../shared/secrets.js';
+import type { SecretPeer, SecretTarget } from '../../shared/secrets.js';
 import { REMOTE_SECRET_MAX_RESPONSE_BYTES } from '../secrets/remote.js';
 import { canonicalFolders, realFolder, SECRET_EXCLUSIONS_FEATURE, SECRET_SHARING_FEATURE, type FolderSources } from '../secrets/folders.js';
 import { ownerConnection, ownerCreate, ownerInput, ownerSession } from '../secrets/owner-input.js';
 import type { SecretReceipt } from '../secrets/runtime.js';
-import type { RunnerCapability } from '../runs/runner-protocol.js';
 import type { RemoteNodes } from './nodes.js';
 import type { NodeLink } from './secret-follow.js';
 import { linkRequest } from './transport.js';
 import { z } from 'zod';
 import { TowerError, type ErrorKind } from '../../shared/errors.js';
 
-interface Worker { secretCall(operation: string, args?: unknown[]): Promise<unknown>; supports(capability: RunnerCapability): boolean }
+interface Worker { secretCall(operation: string, args?: unknown[]): Promise<unknown> }
 const fail = (message: string, kind: ErrorKind = 'forbidden') => new TowerError(kind, message);
 /** Sent by a controller's relay on its poll: the remote operations its worker serves (`available`). */
 export const SECRET_FEATURES_HEADER = 'x-tower-secret-features';
@@ -33,7 +32,7 @@ export async function handleSecretLink(req: Http2ServerRequest, res: Http2Server
   const reply = (status: number, body: unknown) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
   try {
     if (url.pathname === '/secret-align') {
-      if (req.method !== 'POST' || !worker.supports('secretMachines') || !await options.follows?.(controllerId)) throw fail('이 컴퓨터는 그 Tower의 설정을 따르지 않습니다.');
+      if (req.method !== 'POST' || !await options.follows?.(controllerId)) throw fail('이 컴퓨터는 그 Tower의 설정을 따르지 않습니다.');
       const body = await readJson(req as unknown as IncomingMessage, 32 * 1024) as { device?: unknown };
       reply(200, await worker.secretCall('align', [{ routeId: controllerId, direction: 'controller', ...(body.device !== undefined ? { device: body.device } : {}) }]));
       return true;
@@ -61,7 +60,6 @@ export async function handleSecretLink(req: Http2ServerRequest, res: Http2Server
       else reply(200, { root: await realFolder(path) });
     }
     else if (url.pathname === '/secret-session' && req.method === 'GET' && url.searchParams.get('sessionId')) {
-      if (!worker.supports('secretSharing')) throw fail('실행 워커가 아직 새 버전으로 바뀌지 않았습니다.', 'unavailable');
       // `exclusions=1`: the controller reads them; an older one refuses a subject with fields it does not know.
       reply(200, await worker.secretCall('session-subject', [url.searchParams.get('sessionId'), url.searchParams.get('exclusions') === '1']));
     }
@@ -126,9 +124,8 @@ async function remoteSessionSubject(nodes: RemoteNodes | undefined, worker: Work
   const node = nodes.list().find(item => item.id === input.nodeId && item.status === 'connected'); const link = nodes.session(input.nodeId);
   if (!node || !link) return { error: 'source-unavailable' };
   if (!node.features.includes(SECRET_SHARING_FEATURE)) return { error: 'worker-update-pending' };
-  const exclusions = worker.supports('secretExclusions') ? '&exclusions=1' : '';
   // best-effort: a computer that does not answer is shown as unavailable, and the page asks again.
-  const response = await linkRequest(link, 'GET', `/secret-session?sessionId=${encodeURIComponent(input.sessionId)}${exclusions}`, undefined, 8000, { maxBytes: 1024 * 1024 }).catch(() => undefined);
+  const response = await linkRequest(link, 'GET', `/secret-session?sessionId=${encodeURIComponent(input.sessionId)}&exclusions=1`, undefined, 8000, { maxBytes: 1024 * 1024 }).catch(() => undefined);
   const subject = response?.json as { hostId?: unknown; error?: unknown } | undefined;
   if (response?.status === 404) return { error: 'session-closed' };
   if (response?.status !== 200 || !subject || typeof subject !== 'object') return { error: 'source-unavailable' };
@@ -137,11 +134,6 @@ async function remoteSessionSubject(nodes: RemoteNodes | undefined, worker: Work
 
 /** Owner changes of one session; for a joined computer's session they start its task there and are viewed from it. */
 const SESSION_CHANGES = ['create', 'session-connect', 'session-disconnect'];
-/** Value viewing and the Tower password's wrappers of the vault key, which a worker with `secretValueView` serves. */
-const VALUE_VIEW_ACTIONS = ['view-unlock', 'value', 'value-update', 'tower-status', 'tower-wrap', 'tower-prune'];
-export const WORKER_UPDATE_PENDING = 'worker-update-pending';
-/** The attached worker predates per-secret sharing (`secretSharing`): nothing new is sent to it. */
-const workerUpdatePending = () => Object.assign(new TowerError('unavailable', '새 실행 워커 적용 대기: 진행 중인 작업이 끝나 실행 워커가 바뀌면 시크릿을 관리할 수 있습니다.'), { code: WORKER_UPDATE_PENDING });
 
 /**
  * The page's folder keys as canonical folders, in `sharing` and in a created secret's `sharing`. A folder sent back as
@@ -158,52 +150,10 @@ async function canonicalInput(nodes: RemoteNodes | undefined, worker: Worker, ac
 }
 
 /**
- * The page's sharing for a worker before machine sharing (`secretMachines`), which saves "all machines" as GLOBAL and
- * cannot share with single computers yet.
- */
-function olderSharing(sharing: Record<string, unknown>): Record<string, unknown> {
-  const { allMachines, machines, ...rest } = sharing;
-  if (Array.isArray(machines) && machines.length) throw workerUpdatePending();
-  return { ...rest, global: allMachines };
-}
-/** Such a worker's settings as the page reads them: its GLOBAL is "all machines". */
-function machineView(answer: unknown): unknown {
-  const view = answer as Partial<SecretSettingsView> | undefined;
-  if (!view || typeof view !== 'object' || !Array.isArray(view.secrets)) return answer;
-  return { ...view, secrets: view.secrets.map((item: SecretSettingsItem) => {
-    const sharing = item.sharing as (SecretSettingsItem['sharing'] & { global?: boolean }) | undefined;
-    if (!sharing || typeof sharing.global !== 'boolean') return item;
-    const { global, ...rest } = sharing;
-    return { ...item, sharing: { ...rest, allMachines: global, machines: [] } };
-  }) };
-}
-
-/**
- * The owner page's secret actions, sent to the worker only when it serves them. A joined computer's session (`nodeId`)
- * is verified over its link here; a connection made there is announced to it with a fixed notice before the view is read.
+ * The owner page's secret actions, sent to the worker. A joined computer's session (`nodeId`) is verified over its link
+ * here; a connection made there is announced to it with a fixed notice before the view is read.
  */
 export async function ownerSecretControl(nodes: RemoteNodes | undefined, worker: Worker, action: string, input: Record<string, unknown>): Promise<unknown> {
-  if (!worker.supports('secretSharing') || worker.supports('secretMachines')) return secretControl(nodes, worker, action, input);
-  // Checked and validated in the page's form; only what goes to the worker is turned into its older form.
-  const older = (value: Record<string, unknown>) => action === 'sharing' ? olderSharing(value) : action === 'create' && value.sharing && typeof value.sharing === 'object' ? { ...value, sharing: olderSharing(value.sharing as Record<string, unknown>) } : value;
-  older(input); // Sharing with single computers is refused before anything is asked of a joined computer.
-  return machineView(await secretControl(nodes, worker, action, input, older));
-}
-async function secretControl(nodes: RemoteNodes | undefined, worker: Worker, action: string, input: Record<string, unknown>, toWorker: (value: Record<string, unknown>) => Record<string, unknown> = value => value): Promise<unknown> {
-  if (VALUE_VIEW_ACTIONS.includes(action) && !worker.supports('secretValueView')) throw workerUpdatePending();
-  if (!worker.supports('secretSharing')) {
-    // Locking and unlocking stay possible during a handoff, so the settings and the session read the vault's status from
-    // the older worker's `overview` (which every build before 1.131 serves) to offer them; nothing else is sent to it.
-    if (action === 'settings' || action === 'session') {
-      const answer = await worker.secretCall('control', ['overview', {}]).catch(() => { throw workerUpdatePending(); }) as { status?: VaultStatus };
-      const status = answer.status ?? { initialized: true, locked: true };
-      if (action === 'settings') return { status, peers: [], secrets: [], workerUpdatePending: true } satisfies SecretSettingsView;
-      return { status, available: [], connectable: [], usage: [], unavailableSources: [], updatePendingSources: [], error: WORKER_UPDATE_PENDING, permanent: false } satisfies SecretSessionView;
-    }
-    if (action !== 'lock' && action !== 'unlock') throw workerUpdatePending();
-    const answer = await worker.secretCall('control', [action, action === 'unlock' ? { password: input.password } : {}]) as { status?: VaultStatus };
-    return { status: answer.status ?? { initialized: true, locked: true }, peers: [], secrets: [], workerUpdatePending: true } satisfies SecretSettingsView;
-  }
   const { target: _target, hostId: _host, taskId: _task, projectRoot: _root, ...page } = input;
   const remote = page.nodeId !== undefined;
   if (action === 'session') {
@@ -211,11 +161,11 @@ async function secretControl(nodes: RemoteNodes | undefined, worker: Worker, act
     return worker.secretCall('control', ['session', session, ...(remote ? [await remoteSessionSubject(nodes, worker, session)] : [])]);
   }
   const safe = await canonicalInput(nodes, worker, action, page);
-  if (!remote || !SESSION_CHANGES.includes(action)) return worker.secretCall('control', [action, toWorker(safe)]);
+  if (!remote || !SESSION_CHANGES.includes(action)) return worker.secretCall('control', [action, safe]);
   // Validated before the joined computer starts a task for it.
   const { sessionId, nodeId } = ownerInput(action === 'create' ? ownerCreate : ownerConnection, safe) as { sessionId: string; nodeId: string };
   const target = await ownerRemoteTarget(nodes, worker, safe);
-  const connected = (await worker.secretCall('control', [action, toWorker(safe), target]) as Partial<SecretReceipt>).connectedTarget;
+  const connected = (await worker.secretCall('control', [action, safe, target]) as Partial<SecretReceipt>).connectedTarget;
   if (!connected || connected.hostId !== target.hostId || connected.sessionId !== target.sessionId || connected.taskId !== target.taskId) throw fail('연결한 원격 작업의 완료 기록을 확인할 수 없습니다.', 'unavailable');
   if (action !== 'session-disconnect') {
     // An uncertain insert is never sent a second time, and cannot undo the committed connection. A computer that reports

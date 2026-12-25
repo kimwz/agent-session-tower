@@ -508,7 +508,8 @@ test('a value read or saved against a moved version reloads and says so; a view 
   failure = new ApiError('잠김', 403, undefined, 'view-locked');
   assert.equal(await workspace().reveal('folder_key', 1), undefined);
   assert.equal(workspace().view.valueView, false); assert.match(line('status'), /Tower 비밀번호를 다시 입력하세요/);
-  workspace().reload(); panel.render(); await tick();
+  failure = new ApiError('버전이 바뀌었습니다.', 409, undefined, 'conflict');
+  await workspace().change('value-update', { secretId: 'folder_key', expectedVersion: 1, value: 'FAKE' }); panel.render(); await tick();
   assert.equal(reads, 4); assert.equal(workspace().view.valueView, true);
   failure = new ApiError('Login required', 401, undefined, 'login-required');
   assert.equal(await workspace().change('value-update', { secretId: 'folder_key', expectedVersion: 1, value: 'FAKE' }), false);
