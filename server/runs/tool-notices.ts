@@ -31,6 +31,9 @@ export class ToolNotices {
     if (tools.servers?.tower_secrets) this.brokers.add(run.id); else this.brokers.delete(run.id);
   }
 
+  /** A turn an earlier worker composed goes on with the secret broker it was given. */
+  restored(runId: string): void { this.brokers.add(runId); }
+
   /** Being sent now: a handoff waits for an uncertain hidden send to settle. */
   get sending(): number { return this.sendingIds.size; }
 
@@ -38,7 +41,8 @@ export class ToolNotices {
 
   /** An explicit owner connection targets one session; never creates or resumes a provider turn. */
   notify(instructions: string, sessionId: string): void {
-    if (!sessionId || this.table.stopping || this.updating()) return;
+    // While Tower switches workers it waits like every start, and goes out if this worker stays after all (see `flush`).
+    if (!sessionId || this.table.stopping) return;
     for (const run of this.table.runs.values()) {
       if (run.status !== 'running' || run.steering || run.sessionId !== sessionId) continue;
       if (this.eligible(run)) this.pending.set(run.id, instructions);

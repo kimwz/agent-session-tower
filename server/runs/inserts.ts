@@ -131,8 +131,7 @@ export class Inserts {
       if (!turn.confirms) {
         // The provider takes it later, so the answer is that it was handed over and the run records how it ends.
         this.table.admitting.delete(run.id);
-        // best-effort: what could not be saved of its end is saved with the next change.
-        void delivery.then(() => this.settle(run, target.id), error => this.settle(run, target.id, error)).catch(() => {});
+        this.settles(run, target.id, delivery);
         return;
       }
       // Codex takes one insert at a time: other queued instructions show they wait for this one. Its outcome is
@@ -151,7 +150,7 @@ export class Inserts {
   }
 
   /**
-   * Sends `run` into `target`'s idle Claude process as a turn of its own (see claudeProcess `adopt`): from here the
+   * Sends `run` into `target`'s idle Claude process as a turn of its own (see ClaudeTurn `adopt`): from here the
    * process is held under `run`, which gets its own output, approvals and outcome, and its tools' credentials serve
    * `run` (see LiveTurns.served). `into` already requires the same origin and calling turn, so the authority is the same.
    */
@@ -180,12 +179,31 @@ export class Inserts {
     this.live.handOver(target.id, run.id);
     this.table.admitting.delete(run.id);
     this.table.changed(run);
+    this.adopted(run, target.id, turn, delivery);
+  }
+  private adopted(run: Run, previousId: string, turn: LiveTurn, delivery: Promise<unknown>): void {
     void delivery.catch(error => {
       // Claude never took it: the process goes back to being kept for its background work, under the run it served.
-      if (this.live.get(run.id) === turn && turn.disown?.(run, target)) this.live.giveBack(target.id, run.id);
+      if (this.live.get(run.id) === turn && turn.disown?.(run)) this.live.giveBack(previousId, run.id);
       if (FINISHED.has(run.status)) return;
       if (error instanceof SteeringError && error.disposition === 'rejected') { run.output = ''; this.requeue(run); } else this.unconfirmed(run, error);
     }).catch(error => console.error('Recording an undelivered request failed:', error));
+  }
+
+  /** What an earlier worker sent into a turn that goes on here: whether Claude takes it (`delivery`) decides the same as there. */
+  resume(run: Run | undefined, turn: LiveTurn, delivery: Promise<unknown>, previousId = ''): void {
+    if (run?.status === 'running' && run.steering?.state === 'sending') this.settles(run, run.steering.targetRunId, delivery);
+    else if (run?.status === 'running' && !run.steering) this.adopted(run, previousId, turn, delivery);
+    // No run, or one that ended already: only the turn may still wait for it, to close its input (see settle).
+    // best-effort: whether it was taken is told to nobody any more.
+    else void delivery.catch(() => {}).then(() => turn.finishInput?.());
+  }
+
+  /** The outcome of one that was handed over. Whoever sent Tower's own words to a turn follows them no more by then: those end here, and start no turn of their own. */
+  private settles(run: Run, targetRunId: string, delivery: Promise<unknown>): void {
+    const outcome = insertedAs(run).notice ? delivery.catch(error => { throw new SteeringError(errorMessage(error), 'uncertain'); }) : delivery;
+    // best-effort: what could not be saved of its end is saved with the next change.
+    void outcome.then(() => this.settle(run, targetRunId), error => this.settle(run, targetRunId, error)).catch(() => {});
   }
 
   /** Records how an instruction for a running turn ended, then lets that turn close if it has nothing left. */

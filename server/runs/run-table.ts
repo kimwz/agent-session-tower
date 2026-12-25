@@ -5,8 +5,8 @@ import type { StorageClient } from '../storage/client.js';
 import { continuedForLimit } from './limit-resume.js';
 import { noteHanded } from './own-requests.js';
 import { retainedReceipts } from './permission-continuation.js';
-import { MAX_RUNS, RunHistory } from './run-history.js';
-import { admissionUncertain, errorMessage, FINISHED, finishedTime, MAX_OUTPUT, RunError } from './run-records.js';
+import { MAX_RUNS, RunHistory, type RestoredAs } from './run-history.js';
+import { addOutput, admissionUncertain, errorMessage, FINISHED, finishedTime, RunError } from './run-records.js';
 import { CreatedSessionRegistry } from './session-registry.js';
 
 /** What the table asks of, and tells, the parts around it. */
@@ -23,6 +23,15 @@ export interface RunTableHooks {
   live(runId: string): boolean;
   /** Whether a run accepted now is started by the worker that takes over (see RunHistory.carried). */
   carried(run: Run): boolean;
+  /** What has to be over before a save, if anything (see HostedTurns.recorded). */
+  recorded?(): Promise<unknown> | undefined;
+}
+
+/** The turns that outlived the worker before this one (see HostedTurns). */
+export interface Outlived {
+  restoredAs(rows: readonly Run[]): ReadonlyMap<string, RestoredAs>;
+  /** Goes on with them, once the runs are back and before anything is saved or dropped. */
+  takeOver(): void;
 }
 
 /** What undoes an admission nobody knows the outcome of, or the turn an instruction was held back from. */
@@ -55,7 +64,7 @@ export class RunTable {
   storageHeld = false;
 
   constructor(private readonly options: { stateDir: string; storage?: StorageClient; outputPersistMs?: number }, private readonly hooks: RunTableHooks) {
-    this.history = new RunHistory(options.stateDir, options.storage);
+    this.history = new RunHistory(options.stateDir, options.storage, hooks.recorded);
     this.attachments = new AttachmentStore(options.stateDir);
     this.registry = new CreatedSessionRegistry({ native: hooks.native, persist: () => this.persist() });
   }
@@ -68,20 +77,19 @@ export class RunTable {
   }
 
   /** `keepRestored`: the automations that know which finished runs they still report are loaded later. */
-  async start(keepRestored: boolean): Promise<void> {
+  async start(keepRestored: boolean, outlived?: Outlived): Promise<void> {
     await mkdir(this.options.stateDir, { recursive: true, mode: 0o700 });
     await this.attachments.start();
     const saved = await this.history.readCreated();
     if (saved !== undefined) this.registry.load(saved);
-    for (const run of await this.history.restore()) {
-      this.runs.set(run.id, run);
-      // No transport from the predecessor remains for an already terminal history item.
-      // Unread results and approvals have their own retention protection; native activity is checked separately.
-      if (FINISHED.has(run.status) && !run.approvals?.length && !run.backgroundWait) this.settled.add(run.id);
-    }
+    for (const run of await this.history.restore(outlived && (rows => outlived.restoredAs(rows)))) this.runs.set(run.id, run);
     this.touch(...this.history.storedRunIds(), ...this.runs.keys());
     this.started = true;
     if (!keepRestored) this.history.restoredRetained.clear();
+    outlived?.takeOver();
+    // No transport from the predecessor remains for an already terminal history item but those.
+    // Unread results and approvals have their own retention protection; native activity is checked separately.
+    for (const run of this.runs.values()) if (FINISHED.has(run.status) && !this.hooks.live(run.id)) this.settled.add(run.id);
     this.changed();
     await this.flush();
   }
@@ -112,7 +120,7 @@ export class RunTable {
   waits(run: Run, reason: string): void { if (run.output !== reason) { run.output = reason; this.changed(run); } }
 
   append(run: Run, value: string): void {
-    run.output = (run.output + value).slice(-MAX_OUTPUT);
+    addOutput(run, value);
     this.notifyOutput(run);
   }
 
@@ -162,11 +170,19 @@ export class RunTable {
     for (const run of finished.slice(0, Math.max(0, finished.length - MAX_RUNS))) { this.remove(run.id); this.settled.delete(run.id); }
   }
 
+  /** Saves everything `change` does at once: a run's end must not be on disk without what carries its work on, nor the other way round. */
+  atOnce(change: () => void): void {
+    this.together = true;
+    try { change(); } finally { this.together = false; this.persist(); }
+  }
+  private together = false;
+
   /** Queues every touched row for saving, in the state it has now. */
   persist(retained = this.retainedIds()): void {
+    if (this.together) return;
     // This save includes any streamed output that was waiting for its slower cadence.
     this.cancelOutputPersist();
-    for (const run of this.runs.values()) if (run.status === 'queued' && !run.scheduled && !this.history.carried.has(run.id) && this.hooks.carried(run)) { this.history.carried.add(run.id); this.touch(run.id); }
+    for (const run of this.runs.values()) if (run.status === 'queued' && !this.history.carried.has(run.id) && this.hooks.carried(run)) { this.history.carried.add(run.id); this.touch(run.id); }
     // Marker changes are explicit set operations, independent of run-state observation.
     this.touch(...[...retained].filter(id => !this.retained.has(id)), ...[...this.retained].filter(id => !retained.has(id)));
     this.retained = new Set(retained);
@@ -183,6 +199,12 @@ export class RunTable {
     });
   }
 
+  /** Once no other worker is to take over, a scheduled continuation keeps to its time again: marked, it would start however late (see restoreRuns). */
+  uncarry(): void {
+    const again = this.all().filter(run => run.scheduled && !this.hooks.carried(run) && this.history.carried.delete(run.id));
+    if (again.length) this.changed(...again);
+  }
+
   /** Waits for every change so far to reach disk; one that did not refuses. */
   flush(): Promise<void> { return this.history.flush(); }
 
@@ -197,7 +219,7 @@ export class RunTable {
   pendingAdmission(): { commandId: string; sha256: string } | undefined { return this.history.pendingAdmission(); }
   /** Whether nothing may start: storage is held, or a save's outcome is not known. */
   held(): boolean { return this.storageHeld || Boolean(this.pendingAdmission()); }
-  releaseStorage(): void { if (this.pendingAdmission()) return; this.storageHeld = false; this.wake(); }
+  releaseStorage(): void { if (this.pendingAdmission()) return; this.storageHeld = false; this.uncarry(); this.wake(); }
 
   uncertain(runId: string): boolean { return this.unsaved.has(runId); }
   /** The save of this run has no receipt: what was prepared for it is kept until `resolveAdmission` knows. */

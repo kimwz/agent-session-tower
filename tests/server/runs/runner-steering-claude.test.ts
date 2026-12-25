@@ -136,6 +136,8 @@ test('Claude process loss preserves uncertain delivery and never automatically r
   const f = await fixture(); t.after(f.cleanup);
   await f.manager.steer(f.followup.id);
   await until(() => f.received.some(frame => frame.uuid === f.followup.id));
+  // The pipe says that the line has left right after the write; a process cannot end before that.
+  await new Promise(resolve => setImmediate(resolve));
   f.exit(1);
   await until(() => f.run(f.followup.id).steering?.state === 'uncertain');
   assert.equal(f.run(f.followup.id).status, 'error');

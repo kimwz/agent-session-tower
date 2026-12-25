@@ -18,7 +18,7 @@ function fixture(...events: object[]) {
   const claude = { answer: { kind: 'answered', response: {} } as ControlAnswer, during: (): void => {}, after: (): void => {} };
   const observe = (...list: object[]) => list.map(event => tasks.observe(event));
   observe(...events);
-  const live = new ClaudeTasks(tasks, { request: async (request, limitMs, heard) => { asked.push({ ...request, limitMs }); await Promise.resolve(); claude.during(); heard?.(claude.answer); claude.after(); return claude.answer; } }, () => over);
+  const live: ClaudeTasks = new ClaudeTasks(tasks, { request: async (request, limitMs, heard) => { asked.push({ ...request, limitMs }); await Promise.resolve(); claude.during(); heard?.(claude.answer); claude.after(); return claude.answer; } }, () => over, request => live.send(request));
   return { tasks, live, claude, asked, observe, listed: () => live.shown().backgroundTasks?.map(task => task.id) ?? [], exits: () => { over = true; }, later: (ms: number) => { now += ms; } };
 }
 

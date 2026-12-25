@@ -30,7 +30,7 @@ export interface SkillServiceOptions {
   origin?: (sessionId: string) => { kind: string; controllerId?: string; untrustedInput?: boolean } | undefined;
   /** Project folders the owner set up (named or pinned) beside those sessions work in. */
   projects?: () => string[];
-  /** Whether the advisor reads finished sessions by itself; off for Towers on another state folder, such as tests. */
+  /** Whether the advisor reads finished sessions unasked; off for Towers on another state folder, such as tests. */
   advise?: boolean;
   history: (session: Session, limit: number) => Promise<ChatMessage[] | undefined>;
   model: (request: AutoPromptModelRequest, options?: { timeoutMs?: number }) => Promise<unknown>;
@@ -89,7 +89,7 @@ export class SkillService {
     await this.ready().catch(error => console.error(`Skills did not start: ${error instanceof Error ? error.message : String(error)}`));
     this.recordRuns();
     if (this.options.seed) void this.exclusive(() => this.seed()).catch(error => console.error(`Default skills were not made: ${error instanceof Error ? error.message : String(error)}`));
-    if (this.options.advise !== false) this.advisor.start();
+    this.advisor.start(this.options.advise !== false);
   }
 
   /**

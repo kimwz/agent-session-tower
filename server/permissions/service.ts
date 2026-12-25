@@ -15,7 +15,7 @@ import { mergePermissions, permissionsBackupOf } from './backup.js';
 import { exportHostPermissions, HostPermissionFile, keepHostPermissions, matchingPrecedent, parseHostPermissions, type HostApproval, type HostPermissions, type HostPrecedent, type KeptHostPermissions } from './managed.js';
 import { followedHostOrigin } from '../runs/origin.js';
 import { remoteUrlOf } from '../repositories/remote-url.js';
-import { TowerError, type ErrorKind } from '../../shared/errors.js';
+import { handingOver, TowerError, type ErrorKind } from '../../shared/errors.js';
 
 /** Lossless permission import/export DTO; SQL rows are authoritative at runtime. */
 export interface PermissionState {
@@ -133,6 +133,7 @@ export class PermissionService {
   private queue: Promise<unknown> = Promise.resolve();
   private errors = new Map<string, string>();
   private closed = false;
+  private commandsHeld = false;
   private storagePaused = false;
   /** What the followed host keeps here: its rules for every project and its precedents (see managed.ts). */
   private host?: KeptHostPermissions;
@@ -182,6 +183,9 @@ export class PermissionService {
   /** A known storage hold refuses admission before any permission write. */
   pauseForStorage(): void { if (!this.closed) { this.storagePaused = true; this.closed = true; } }
   resume(): void { this.storagePaused = false; this.closed = false; }
+  /** A handover has waited long for commands to end: a new one is refused. Those asked for before are still answered about. */
+  holdCommands(): void { this.commandsHeld = true; }
+  releaseCommands(): void { this.commandsHeld = false; }
 
   /** Same worker retry: drain queued writes and bind the current SQL snapshot while effects remain closed. */
   async bindAfterStorageRetry(): Promise<void> {
@@ -527,6 +531,7 @@ export class PermissionService {
         if (same.rule.value !== command) throw failure('같은 key로 다른 명령을 요청했습니다. 다른 명령에는 새 key를 쓰세요.', 'conflict');
         return { request: runView(same), note: same.status === 'approved' ? RUN_SAME_NOTE : RUN_NOTE };
       }
+      if (this.commandsHeld) throw handingOver();
       if (this.pending() >= MAX_PENDING) throw failure('기다리는 권한 요청이 너무 많습니다. 소유자가 Tower에서 먼저 정리해야 합니다.', 'rate-limited');
       const request: PermissionRequest = { id: randomUUID(), status: 'pending', rule, reason: input.reason.trim(), sessionId: caller.sessionId, ...(caller.runId ? { runId: caller.runId } : {}),
         cwd: session.cwd, provider, createdAt: this.now(), key, ...(explicit ? { keyExplicit: true } : {}), timeoutSeconds: Math.min(input.timeoutSeconds ?? MAX_RUN_SECONDS, MAX_RUN_SECONDS) };

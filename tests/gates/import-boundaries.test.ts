@@ -10,13 +10,13 @@ import { parse, sourceFiles } from '../helpers/source-scan.js';
  * way round. Slack and GitHub conversations share server/coordinator, which knows neither of them, and GitHub does not
  * go through Slack. Exceptions are listed one by one, so the lists can only shrink: a new offender and a stale entry both fail.
  */
-const BACKUP_COORDINATORS = new Set(['server/index.ts', 'server/runs/worker.ts', 'server/runs/worker-host.ts', 'server/runs/durable-runner.ts']);
+const BACKUP_COORDINATORS = new Set(['server/web.ts', 'server/runs/worker.ts', 'server/runs/worker-host.ts', 'server/runs/durable-runner.ts']);
 
 /** The rule an import from `from` to `to` (repo paths without extension) breaks, if any. */
 export function boundaryViolation(from: string, to: string): string | undefined {
   if (from.startsWith('shared/') && (to.startsWith('server/') || to.startsWith('client/'))) return 'R1 shared code imports only shared code';
   if (from.startsWith('client/') && to.startsWith('server/')) return 'R2 the page does not import the server';
-  if (from.startsWith('server/') && to.startsWith('server/http/') && !from.startsWith('server/http/') && from !== 'server/index' && !EDGE.has(`${from}.ts`)) return 'R3 only the HTTP layer and its edge import server/http';
+  if (from.startsWith('server/') && to.startsWith('server/http/') && !from.startsWith('server/http/') && from !== 'server/web' && !EDGE.has(`${from}.ts`)) return 'R3 only the HTTP layer and its edge import server/http';
   if (from.startsWith('server/') && to.startsWith('server/backup/') && !from.startsWith('server/backup/') && !BACKUP_COORDINATORS.has(`${from}.ts`)) return 'R4 domains do not import backup';
   if (from.startsWith('server/coordinator/') && (to.startsWith('server/slack/') || to.startsWith('server/triggers/'))) return 'R6 the coordinator knows no channel';
   if (from.startsWith('server/triggers/') && to.startsWith('server/slack/')) return 'R6 GitHub conversations do not go through Slack';
@@ -49,7 +49,7 @@ const ALLOWED: ReadonlyArray<readonly [edge: string, reason: string]> = [];
  * domain (R5). A file here that no longer does any of it, or is gone, fails, so the set only shrinks.
  */
 export const EDGE: ReadonlyMap<string, string> = new Map([
-  ['server/index.ts', 'composition: mounts the routes and answers the update request with its status'],
+  ['server/web.ts', 'composition: mounts the routes and answers the update request with its status'],
   ['server/http/actions.ts', 'web server: reads and answers what a page asks of one conversation or run'], ['server/http/auth.ts', 'web server'], ['server/http/chat-images.ts', 'web server'], ['server/http/compression.ts', 'web server'], ['server/http/link-reopen.ts', 'web server'],
   ['server/http/requests.ts', 'web server: reads requests, answers errors with their status'], ['server/http/server.ts', 'web server'],
   ['server/http/sinks.ts', 'web server: the heads of audio and event streams'],
@@ -70,6 +70,7 @@ export const EDGE: ReadonlyMap<string, string> = new Map([
   ['server/terminals/client.ts', 'web side of the terminal host wire'], ['server/terminals/host.ts', 'terminal host listener and wire'],
   ['server/tower-tools/live-state.ts', 'client of Tower over HTTP'], ['server/tower-tools/tower-client.ts', 'client of Tower over HTTP'],
   ['server/triggers/http.ts', 'HTTP trigger requests'],
+  ['server/turns/client.ts', 'worker side of the turn host wire'], ['server/turns/host.ts', 'turn host listener and wire'],
 ]);
 const HTTP_NAMES = new Set(['ServerResponse', 'IncomingMessage', 'Http2ServerRequest', 'Http2ServerResponse', 'Http2Server', 'Http2SecureServer', 'ClientHttp2Session', 'ClientHttp2Stream', 'ServerHttp2Stream']);
 const STATUS_API = new Set(['STATUS', 'statusOf', 'fromStatus']);
@@ -175,8 +176,8 @@ test('boundary rules: allowed and forbidden cases', () => {
     ['server/triggers/service', 'server/http/requests', 'R3'],
     ['server/http/server', 'server/triggers/service', undefined],
     ['server/http/server', 'server/http/requests', undefined],
-    ['server/index', 'server/http/server', undefined],
-    ['server/index', 'server/backup/service', undefined],
+    ['server/web', 'server/http/server', undefined],
+    ['server/web', 'server/backup/service', undefined],
     ['server/runs/worker', 'server/backup/restore-files', undefined],
     ['server/runs/durable-runner', 'server/backup/service', undefined],
     ['server/backup/service', 'server/triggers/service', undefined],

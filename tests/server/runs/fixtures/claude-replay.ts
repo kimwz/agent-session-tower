@@ -1,5 +1,4 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,12 +6,13 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { PassThrough, Writable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
-import type { StorageClient } from '../../../../server/storage/client.js';
-import { StorageCommandError, type ReceiptLookup } from '../../../../server/storage/contract.js';
+import { StorageCommandError } from '../../../../server/storage/contract.js';
 import type { Run, Session } from '../../../../shared/types.js';
-import { savedRows } from '../../../helpers/row-writes.js';
+import type { savedRows } from '../../../helpers/row-writes.js';
 import { until } from '../../../helpers/until.js';
+import { directPipe, type OpenPipe } from '../../../../server/turns/pipe.js';
 import { OpenRunManager as RunManager } from '../sql-fixture.js';
+import { MemoryStorage } from './memory-storage.js';
 
 // ---- What a case is made of: plain data, so another driver can play the same lists -----------------------------------
 
@@ -87,40 +87,6 @@ const NATIVE = '40000000-0000-4000-8000-000000000001', SESSION = `claude:${NATIV
 const NOW = Date.UTC(2026, 11, 1);
 /** The manager's own: telling the page about output, saving output, the notes every turn waits for, and a refused rule's receipt. */
 const OTHER_TIMERS = new Set([200, 2000, 6000, 30_000]);
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
-
-type StoredRow = { kind: string; id: string; ordinal: number; json: string };
-/** The runs' rows in memory, behind the commands RunsRepository sends; every write goes through `save` first. */
-class MemoryStorage {
-  readonly rows: StoredRow[] = [];
-  private readonly receipts = new Map<string, ReceiptLookup>();
-  private revision = 1;
-  save: (rows: ReturnType<typeof savedRows>, write: () => unknown) => Promise<unknown> = async (_rows, write) => write();
-  readonly client = {
-    gate: async () => ({ open: true, reasons: [] }),
-    receipt: async (id: string) => this.receipts.get(id) ?? { found: false },
-    read: async (_scope: string, query: string, at: { kind: string; after: number; ordinal: number; field: 'id' | 'json'; offset: number }) => {
-      if (query === 'head') return { storageId: 'replay', authority: { authority: 'database', generation: 1 }, revision: this.revision };
-      const rows = this.rows.filter(row => row.kind === at.kind);
-      if (query === 'keys') return rows.filter(row => row.ordinal >= at.after).map(row => ({ ordinal: row.ordinal, idBytes: Buffer.byteLength(row.id), bytes: Buffer.byteLength(row.json) }));
-      return Buffer.from(rows.find(row => row.ordinal === at.ordinal)![at.field]).subarray(at.offset, at.offset + 192 * 1024).toString('base64');
-    },
-    write: (scope: string, command: string, payload: { sha256: string }, commandId: string) => {
-      const rows = savedRows([scope, command, payload]);
-      return this.save(rows, () => {
-        for (const row of rows) {
-          const index = this.rows.findIndex(item => item.kind === row.kind && item.id === row.id);
-          if (row.remove) { this.rows.splice(index, 1); continue; }
-          const json = JSON.stringify(row.value);
-          if (index >= 0) this.rows[index].json = json; else this.rows.push({ kind: row.kind, id: row.id, json, ordinal: this.rows.length ? this.rows.at(-1)!.ordinal + 1 : 1 });
-        }
-        this.revision++;
-        this.receipts.set(commandId, { found: true, receipt: { commandId, scope, command, payloadSha256: sha256(JSON.stringify(payload)), ownerEpoch: 1, committedAt: new Date().toISOString(),
-          result: { state: 'included', value: { intentSha256: payload.sha256, requestSha256: '', generation: 1, revision: this.revision } } } });
-      });
-    },
-  } as unknown as StorageClient;
-}
 const failedSave = (disposition: 'not-committed' | 'unknown') => new StorageCommandError({ phase: 'command', code: disposition === 'unknown' ? 'deadline-exceeded' : 'sqlite-error',
   message: disposition === 'unknown' ? 'answer lost' : 'database or disk is full', disposition, retryable: false });
 
@@ -163,7 +129,8 @@ export class Replay {
   private readonly published = new Map<string, Run>();
   private closing = false;
 
-  static async open(t: TestContext): Promise<Replay> {
+  /** `through`: what every process's pipe goes through. */
+  static async open(t: TestContext, through: (open: OpenPipe) => OpenPipe = open => open): Promise<Replay> {
     const replay = new Replay();
     replay.directory = await realpath(await mkdtemp(join(tmpdir(), 'tower-claude-replay-')));
     replay.time = clock(t);
@@ -172,7 +139,7 @@ export class Replay {
       createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString(), lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
     replay.storage.save = (rows, write) => replay.saved(rows, write);
     replay.manager = new RunManager({ stateDir: replay.directory, storage: replay.storage.client, getSession: id => id === SESSION ? session : undefined, refreshSessions: async () => {},
-      findExecutable: async () => '/fixture/claude', env: {}, spawnProcess: () => replay.spawn() });
+      findExecutable: async () => '/fixture/claude', env: {}, openPipe: through(directPipe(() => replay.spawn())) });
     replay.manager.on('change', () => { for (const run of replay.manager.list()) replay.published.set(run.id, run); });
     await replay.manager.start();
     return replay;
@@ -218,7 +185,7 @@ export class Replay {
     else if ('raw' in on) this.process!.child.stdout.push(on.raw);
     else if ('err' in on) this.process!.child.stderr.push(on.err);
     else if ('wait' in on) await this.wait(on.wait);
-    else if ('gone' in on) Object.assign(this.process!.child, typeof on.gone === 'number' ? { exitCode: on.gone } : { signalCode: on.gone });
+    else if ('gone' in on) this.leave(on.gone);
     else if ('exit' in on) this.exit(on.exit);
     else if ('pipe' in on) this.pipe(on.pipe);
     else if ('send' in on) {
@@ -277,11 +244,17 @@ export class Replay {
     return made.child;
   }
 
+  private leave(how: number | NodeJS.Signals): [code: number | null, signal: NodeJS.Signals | null] {
+    const code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
+    Object.assign(this.process!.child, { exitCode: code, signalCode: signal });
+    // As Node does: nothing can be written to a process that has ended.
+    this.process!.child.stdin.destroy();
+    this.process!.child.emit('exit', code, signal);
+    return [code, signal];
+  }
   private exit(how: number | NodeJS.Signals): void {
-    const { child } = this.process!, code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
-    Object.assign(child, { exitCode: code, signalCode: signal });
-    child.stdin.destroy();
-    child.emit('close', code, signal);
+    const { child } = this.process!, end = this.leave(how);
+    child.emit('close', ...end);
   }
 
   /** What Tower wrote to Claude, in a few words. */
@@ -372,9 +345,14 @@ export class Replay {
   private told(action: Promise<string>): void { action.then(what => { this.log.told.push(what); }, error => { this.log.refusedAction.push((error as Error).message); }); }
   private refused(action: Promise<unknown>): void { const { log } = this; action.catch(error => { log.refusedAction.push((error as Error).message); }); }
 
-  private async close(): Promise<void> {
+  /** Also at the test's end, if it was not closed before. */
+  async close(): Promise<void> {
+    if (this.closing) return;
     this.closing = true; this.held = false;
     this.waiting?.end('ok');
+    // One that left has no signal to end by.
+    const child = this.process?.child;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) child.emit('close', child.exitCode, child.signalCode);
     try { await this.manager.close(); } finally { this.time.restore(); await rm(this.directory, { recursive: true, force: true }); }
   }
 }

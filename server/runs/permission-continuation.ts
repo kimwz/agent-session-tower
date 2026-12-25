@@ -30,6 +30,10 @@ export class PermissionContinuations {
   private readonly deliveries = new Map<string, Promise<Run>>();
   constructor(private readonly table: Pick<RunTable, 'all' | 'runs' | 'touch' | 'changed' | 'flush' | 'supersede' | 'wake' | 'admitting' | 'stopping'>, private readonly host: PermissionHost) {}
 
+  /** Decisions being recorded, or whose notice still has to reach its turn: only this worker would tell the owner that it did not. */
+  get deciding(): number { return this.deliveries.size + this.following; }
+  private following = 0;
+
   /** The requesting turn's own native task outcome says its goal is done, inside that exact provider turn. */
   private goalFinished(target: Run | undefined): boolean {
     if (!target || target.status !== 'completed' || !target.finishedAt) return false;
@@ -141,14 +145,15 @@ export class PermissionContinuations {
 
   /** A notice still on its way: if it ends without Claude taking it, its receipt fails and `undelivered` runs. */
   private lateFailure(notice: Run, continuation: Run, undelivered?: () => void): void {
+    this.following++;
     const check = () => {
       if (notice.steering?.state === 'sending') return;
       this.host.events.off('change', check);
-      if (notice.steering?.state === 'delivered') return;
+      if (notice.steering?.state === 'delivered') { this.following--; return; }
       continuation.error = 'Permission decision notice could not be delivered to its requesting turn.';
       this.table.changed(continuation);
       // The owner is asked even if the failed receipt could not be saved.
-      void this.table.flush().catch(error => console.error(`Permission notice receipt could not be saved: ${error instanceof Error ? error.message : String(error)}`)).then(() => undelivered?.());
+      void this.table.flush().catch(error => console.error(`Permission notice receipt could not be saved: ${error instanceof Error ? error.message : String(error)}`)).then(() => undelivered?.()).finally(() => { this.following--; });
     };
     this.host.events.on('change', check);
     check();

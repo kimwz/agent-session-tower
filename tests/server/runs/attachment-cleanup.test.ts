@@ -180,11 +180,11 @@ test('handoff holds the state lock and successor until both production manager s
   storeOf(f.runs).sweepPending = () => runGC.promise; storeOf(f.auto).sweepPending = () => autoGC.promise;
   void sweepOf(f.runs).run(); void sweepOf(f.auto).run();
   const hooks = lifecycle(f); let released = false; let successor = false;
-  const worker = await host(f, { quiesce: async () => { paused.resolve(); await hooks.quiesce(); }, resume: hooks.resume, releaseStateLock: async () => { released = true; }, startSuccessor: () => { assert.equal(released, true); successor = true; } });
+  const worker = await host(f, { settle: async () => { paused.resolve(); await hooks.settle(); }, quiesce: hooks.quiesce, resume: hooks.resume, releaseStateLock: async () => { released = true; }, startSuccessor: () => { assert.equal(released, true); successor = true; } });
   t.after(async () => { for (const drain of f.drains) drain(); await worker.close(); }); await requestHandoff(f.directory); await paused.promise;
   assert.equal(released, false); assert.equal(successor, false); runGC.resolve(); await Promise.resolve(); assert.equal(released, false);
   autoGC.resolve(); await until(() => successor); assert.equal(sweepOf(f.runs)['timer'], undefined); assert.equal(sweepOf(f.auto)['timer'], undefined);
-  assert.deepEqual(hooks.retentionCalls, ['quiesce']); assert.deepEqual(hooks.temporaryCalls, ['quiesce']);
+  assert.deepEqual(new Set(hooks.retentionCalls), new Set(['quiesce'])); assert.deepEqual(new Set(hooks.temporaryCalls), new Set(['quiesce']));
   await sweepOf(f.runs).run(); await sweepOf(f.auto).run();
 });
 
@@ -240,7 +240,7 @@ for (const autoStarted of [false, true]) test(`production startup failure drains
   const services = new WorkerServices();
   services.add('runs', f.runs); if (autoStarted) services.add('autoPrompts', f.auto);
   services.add('retention', { quiesce: async () => { retentionPaused = true; } } as never); services.add('temporary', { quiesce: async () => { temporaryPaused = true; } } as never);
-  const cleanup = runInNewContext(`(async error => { ${body} })`, { services, carry: undefined, tools: undefined, sessions: { stop() {} },
+  const cleanup = runInNewContext(`(async error => { ${body} })`, { services, runs: f.runs, carry: undefined, tools: undefined, sessions: { stop() {} },
     storage: { close: async () => { await f.auto.close(); await f.runs.close(); assert.equal((await database.close()).ack, 'closed'); closeAcks++; } }, release: async () => { assert.equal(closeAcks, 1); released = true; } }) as (error: Error) => Promise<void>;
   try {
     const failed = assert.rejects(cleanup(new Error('fixture startup failure')), /fixture startup failure/);

@@ -23,7 +23,8 @@ import type { SlackService } from '../../../server/slack/service.js';
 import { MIN_WORKER_VERSION, RUNNER_PROTOCOL, runnerPaths } from '../../../server/runs/runner-protocol.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import type { Session } from '../../../shared/types.js';
-import { until } from '../../helpers/until.ts';
+import { realDelay, until } from '../../helpers/until.ts';
+import { callWorkerTools } from '../../../server/mcp/stdio.js';
 import { startLegacyRunner } from './fixtures/legacy-runner.ts';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
@@ -640,7 +641,7 @@ test('a Claude Code or Codex update in flight keeps the execution worker alive w
   let updating = true;
   let idle = false;
   let checks = 0;
-  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, idleMs: 0, inFlight: () => { checks++; return updating; }, onIdle: () => { idle = true; } });
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, idleMs: 0, busy: () => { checks++; return updating; }, onIdle: () => { idle = true; } });
   t.after(() => host.close());
   await until(() => checks >= 2);
   assert.equal(idle, false, 'the worker keeps its lock, and a new web its way back in, until the update ends');
@@ -691,8 +692,8 @@ test('a page follows Slack through summaries and single conversations, during a 
   }
   // The regular poll brings engine state when Slack changed, now that following Slack no longer does.
   const poll = async (revision?: number) => (JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [], instance, revision })).body) as { snapshot?: { revision: number } }).snapshot;
-  const { revision } = (await poll())!;
-  assert.equal(await poll(revision), undefined);
+  // What this worker's own start still changes comes first.
+  const revision = await until(async () => { const { revision } = (await poll())!; return await poll(revision) === undefined && revision; });
   events.emit('change');
   assert.ok((await poll(revision))!.revision > revision);
   assert.deepEqual(await client.slackOverview(), slackStatus, 'a page from before the update still gets everything');
@@ -702,7 +703,8 @@ test('a page follows Slack through summaries and single conversations, during a 
   await client.requestHandoff(true);
   await until(() => entered);
   await followed();
-  await assert.rejects(client.slackChange('settings', { enabled: true }), { kind: 'unavailable', disposition: 'handoff' });
+  const refused = JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'slackMutate', args: ['settings', { enabled: true }], instance })).body);
+  assert.equal(refused.error.disposition, 'handoff');
   release();
   await until(() => handedOff);
 });
@@ -941,11 +943,11 @@ test('a worker started without a test schedule hands off once, on its own once-a
   await f.host.close();
   // Only intervals created from here on are fake: the worker's two check timers among them, the fixture's own stay real.
   t.mock.timers.enable({ apis: ['setInterval'] });
-  let handoffs = 0, successors = 0;
+  let looks = 0, handoffs = 0, successors = 0;
   let successor: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
   // No `scheduleChecks`: the worker falls back to production's `everySecond`, as every real worker does.
   const first = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, scheduleChecks: undefined,
-    quiesce: async () => { handoffs++; },
+    busy: () => { looks++; return false; }, quiesce: async () => { handoffs++; },
     startSuccessor: (_command, nonce) => {
       successors++;
       void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce: nonce }).then(host => { successor = host; });
@@ -954,8 +956,8 @@ test('a worker started without a test schedule hands off once, on its own once-a
   const client = await f.connect(60_000);
   assert.equal(await client.requestHandoff(true), true);
   t.mock.timers.tick(999);
-  // A check that ran would have entered quiesce synchronously, before its first await.
-  assert.deepEqual([handoffs, successors], [0, 0], 'no check before the first second');
+  // A check that ran would have asked the services synchronously, before its first await.
+  assert.deepEqual([looks, handoffs, successors], [0, 0, 0], 'no check before the first second');
   t.mock.timers.tick(1);
   await until(() => successor);
   assert.deepEqual([handoffs, successors], [1, 1], 'the first check hands off');
@@ -1157,13 +1159,263 @@ test('requests that arrive while the worker hands off are refused, never half-ac
   const client = await f.connect();
   await client.requestHandoff(true);
   await until(() => entered);
-  await assert.rejects(client.enqueue(f.session.id, 'Arrives mid-handoff'), { kind: 'unavailable', disposition: 'handoff' });
+  // As it leaves the worker: the web process sends it again (below).
   const token = await readFile(f.paths.token, 'utf8');
-  const change = JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method: 'slackMutate', args: ['settings', {}] })).body);
-  assert.equal(change.error.disposition, 'handoff', 'a change that names no worker is refused too');
+  for (const [method, args] of [['enqueue', [f.session.id, 'Arrives mid-handoff']], ['slackMutate', ['settings', {}]]] as const) {
+    const change = JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method, args })).body);
+    assert.equal(change.error.disposition, 'handoff', `${method}: one that names no worker is refused too`);
+  }
   assert.equal(f.runs.list().length, 0);
   release();
   await until(() => handedOff);
+});
+
+/** A worker that stops in the middle of its handover until `release`, and then has `next` started in its place. */
+async function changeover(t: TestContext, f: Awaited<ReturnType<typeof fixture>>, next: (nonce: string) => void) {
+  let release!: () => void, entered = false;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await f.host.close();
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, quiesce: async () => { entered = true; await gate; }, startSuccessor: (_command, nonce) => next(nonce) });
+  t.after(() => { release(); return host.close(); });
+  return { release, entered: () => entered };
+}
+
+test('what the owner does while the worker is replaced reaches the next one, once: the answer to an approval, and a message', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const answered: unknown[][] = [];
+  t.mock.method(f.runs, 'respondToApproval', async (...args: unknown[]) => { answered.push(args); return { id: args[0] }; });
+  let start!: () => void;
+  const worker = await changeover(t, f, nonce => { start = () => { void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce: nonce }); }; });
+  const client = await f.connect();
+  const before = (client as unknown as { snapshot: { instance: string } }).snapshot.instance;
+  await client.requestHandoff(true);
+  await until(worker.entered);
+  const answer = client.respondToApproval('run', 'approval', 'allow');
+  await checks();
+  assert.deepEqual(answered, [], 'the worker that leaves takes none');
+  worker.release();
+  await until(() => start);
+  // Nobody listens now: one said in this moment waits for the next worker as well.
+  const message = client.enqueue(f.session.id, 'Sent between two workers');
+  start();
+  assert.deepEqual(await answer, { id: 'run' });
+  assert.equal((await message).status, 'queued');
+  assert.deepEqual(answered, [['run', 'approval', 'allow']]);
+  assert.equal(f.runs.list().length, 1);
+  assert.notEqual((client as unknown as { snapshot: { instance: string } }).snapshot.instance, before);
+});
+
+/** The turn of this fixture as a turn host would hold it: it goes on without the worker, and the host is told where its tools are. */
+function hosted(f: Awaited<ReturnType<typeof fixture>>) {
+  const calls: string[] = [];
+  Object.assign(f.runs, { ownsWork: () => false, outlives: () => true, pauseTurns: async () => { calls.push('paused'); }, resumeTurns: () => { calls.push('resumed'); },
+    serveTools: async (port: number | null) => { calls.push(port === null ? 'tools held' : 'tools served'); } } satisfies Pick<RunManager, 'ownsWork' | 'outlives' | 'pauseTurns' | 'resumeTurns' | 'serveTools'>);
+  return calls;
+}
+
+test('a turn’s tool call that waits for another Tower is answered before the worker leaves, though that answer comes as a request of its own', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  await f.host.close();
+  const calls = hosted(f);
+  let resolver!: Parameters<RunManager['setRunToolResolver']>[0];
+  const set = f.runs.setRunToolResolver.bind(f.runs);
+  t.mock.method(f.runs, 'setRunToolResolver', (next: typeof resolver) => { resolver = next; set(next); });
+  const driver = new CheckDriver();
+  driver.held = true;
+  let successors = 0;
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, quiesce: async () => { calls.push('saved'); }, startSuccessor: () => { successors++; } }, driver);
+  t.after(() => host.close());
+  const client = await f.connect();
+  const run = await f.runs.enqueue(f.session.id, 'Work for a todo of another Tower', {}, { origin: { kind: 'owner', controllerId: 'other-tower' }, hostTodo: { assignment: '20000000-0000-4000-8000-000000000001', todo: 'todo' } });
+  await until(() => f.starts() === 1);
+  const server = resolver(f.runs.get(run.id)!, f.session).servers!.tower_host_todo as HttpMcpServer;
+  const read = callTool(server, 'host_todo_read');
+  const [request] = await until(async () => { const { requests } = await client.hostTodoCall('poll', ['other-tower']) as { requests: { id: string }[] }; return requests.length ? requests : undefined; });
+  await client.requestHandoff(true);
+  driver.held = false;
+  await until(() => calls.includes('tools held'));
+  assert.deepEqual(calls, ['tools held'], 'the turn goes on until its call is over');
+  await client.hostTodoCall('answer', ['other-tower', request!.id, { result: { title: 'The todo' } }]);
+  assert.deepEqual(await read, { value: { title: 'The todo' } });
+  await until(() => successors === 1);
+  assert.deepEqual(calls, ['tools held', 'paused', 'saved']);
+  assert.equal(f.runs.get(run.id)?.status, 'running', 'nothing stopped the turn');
+  assert.equal(f.cancels(), 0);
+});
+
+test('a change of workers is told once, with how long nobody answered and how the running turns fared', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  hosted(f);
+  await f.host.close();
+  const said = t.mock.method(console, 'log', () => {});
+  const start = (options: Partial<RunnerHostOptions>) => startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, ...options });
+  let next: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
+  const host = await start({ startSuccessor: (_command, handoffNonce) => { void start({ handoffNonce, restoring: true }).then(value => { next = value; }); } });
+  t.after(() => host.close());
+  const client = await f.connect();
+  const { id } = await client.enqueue(f.session.id, 'Goes on without the worker');
+  await until(() => client.list().find(run => run.id === id)?.status === 'running');
+  assert.equal(client.endingTurns(), 0, 'the update waits for no turn');
+  await client.requestHandoff(true);
+  await until(() => next && !client.sessionsKnown());
+  await checks();
+  assert.equal(said.mock.callCount(), 0, 'not before the next worker knows its runs');
+  next!.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs });
+  await until(() => said.mock.callCount());
+  await checks();
+  assert.equal(said.mock.callCount(), 1);
+  assert.match(String(said.mock.calls[0]!.arguments[0]), /answered \d+ ms after the last one recorded that it leaves\. Running turns left to it: 1, of which it could not go on with 0\./);
+});
+
+test('the turns told of a change of workers are those the last one left running, not those the web saw last', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  hosted(f);
+  await f.host.close();
+  const said = t.mock.method(console, 'log', () => {});
+  let next: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, startSuccessor: (_command, handoffNonce) => {
+    void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce }).then(value => { next = value; });
+  } });
+  t.after(() => host.close());
+  const client = await f.connect(60_000);
+  const look = () => (client as unknown as { call(method: string): Promise<unknown> }).call('snapshot');
+  const { id } = await client.enqueue(f.session.id, 'Over before the worker leaves');
+  await until(() => f.starts() === 1);
+  await look();
+  assert.equal(client.list()[0]?.status, 'running');
+  f.finish();
+  await until(() => f.runs.get(id)?.status === 'completed');
+  await rpc(f.paths.socket, await readFile(f.paths.token, 'utf8'), { protocol: RUNNER_PROTOCOL, method: 'requestHandoff', args: [{ execPath: process.execPath, args: ['/fixture/tower.mjs', '--runner-worker', f.paths.stateDir] }] });
+  await until(() => next);
+  await assert.rejects(look(), { disposition: 'not-admitted' });
+  assert.match(String(said.mock.calls[0]?.arguments[0]), /Running turns left to it: 0,/);
+});
+
+test('answers of the next worker that come together tell of the change once', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const said = t.mock.method(console, 'log', () => {});
+  let next: unknown;
+  const worker = await changeover(t, f, nonce => { void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce: nonce }).then(value => { next = value; }); });
+  const client = await f.connect(60_000);
+  const internals = client as unknown as { call(method: string): Promise<unknown>; handoffFrom(instance: string): Promise<unknown> };
+  await client.requestHandoff(true);
+  worker.release();
+  await until(() => next);
+  // Both read what the last worker recorded before either takes the next one for it.
+  const read = internals.handoffFrom.bind(internals);
+  let reads = 0, open!: () => void;
+  const both = new Promise<void>(resolve => { open = resolve; });
+  t.mock.method(internals, 'handoffFrom', async (instance: string) => { const record = await read(instance); if (++reads === 2) open(); await both; return record; });
+  await Promise.allSettled([internals.call('snapshot'), internals.call('snapshot')]);
+  assert.deepEqual([reads, said.mock.callCount()], [2, 1]);
+  await internals.call('snapshot');
+});
+
+test('a request meant for the last worker is sent to the next one also when the web met that one before the refusal came', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  let next: unknown;
+  const worker = await changeover(t, f, nonce => { void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce: nonce }).then(value => { next = value; }); });
+  const client = await f.connect(60_000);
+  const internals = client as unknown as { call(method: string): Promise<unknown>; host: { post(token: string, body: { method: string }): Promise<{ instance: string; error?: unknown }> } };
+  await client.requestHandoff(true);
+  worker.release();
+  await until(() => next);
+  let refused = 0;
+  const post = internals.host.post.bind(internals.host);
+  t.mock.method(internals.host, 'post', async (token: string, body: { method: string }) => {
+    const reply = await post(token, body);
+    // The look of the web that finds the next worker is answered first.
+    if (body.method === 'enqueue' && reply.error && !refused++) await assert.rejects(internals.call('snapshot'), { disposition: 'not-admitted' });
+    return reply;
+  });
+  assert.equal((await client.enqueue(f.session.id, 'Sent to the worker that left')).status, 'queued');
+  assert.equal(refused, 1);
+  assert.equal(f.runs.list().length, 1);
+});
+
+test('a tool server’s call that meets a worker leaving is answered by the next one', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const capabilities = new CapabilityRegistry();
+  let release!: () => void, entered = false;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await f.host.close();
+  const start = (options: Partial<RunnerHostOptions>) => startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, capabilities, ...options });
+  const host = await start({ quiesce: async () => { entered = true; await gate; }, startSuccessor: (_command, nonce) => { void start({ handoffNonce: nonce }); } });
+  t.after(() => { release(); return host.close(); });
+  await (await f.connect()).requestHandoff(true);
+  await until(() => entered);
+  const refused = await new Promise<number>((resolve, reject) => {
+    request({ socketPath: f.paths.socket, method: 'POST', path: '/mcp', headers: { authorization: `Capability ${'a'.repeat(64)}` } }, res => { res.resume(); resolve(res.statusCode!); }).once('error', reject).end('{}');
+  });
+  assert.equal(refused, 503);
+  let waits = 0;
+  const token = capabilities.issue({ kind: 'session-tools', runId: 'run', sessionId: 'session' });
+  const listed = await callWorkerTools(f.stateDir, token, { method: 'tools/list' }, { now: () => 0, wait: async () => { waits++; release(); await realDelay(20); } });
+  assert.ok((listed as { tools: unknown[] }).tools.length);
+  assert.ok(waits > 0, 'the leaving worker did not take it');
+});
+
+test('a request that finds no next worker in time says that it was not submitted', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  let left = false;
+  const worker = await changeover(t, f, () => { left = true; });
+  const client = new DurableRunManager({ stateDir: f.stateDir, pollMs: 10, resendMs: 300 });
+  t.after(() => client.close());
+  await client.start();
+  await client.requestHandoff(true);
+  await until(worker.entered);
+  await assert.rejects(client.enqueue(f.session.id, 'Refused'), { kind: 'unavailable', disposition: 'handoff' });
+  worker.release();
+  await until(() => left);
+  await assert.rejects(client.enqueue(f.session.id, 'Nobody there'), { kind: 'unavailable', disposition: 'not-admitted' });
+  assert.equal(f.runs.list().length, 0);
+});
+
+test('a request waits for a worker that has answered and is about to take requests', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const status: WorkerStorageStatus = { state: 'ready', code: 'ready', reason: 'Storage is ready.', admissionOpen: false, sessionsAvailable: true, healthStatus: 200 };
+  let asked = 0;
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, storage: () => { asked++; return status; } });
+  const client = await f.connect(60_000);
+  const before = asked;
+  const run = client.enqueue(f.session.id, 'Sent as the worker finishes its start');
+  await until(() => asked >= before + 3);
+  assert.equal(f.runs.list().length, 0);
+  status.admissionOpen = true;
+  assert.equal((await run).status, 'queued');
+});
+
+test('what the owner says to a turn waits for a worker that does not know its runs yet; one it knows is reached at once', async t => {
+  const f = await fixture(false, false, undefined, undefined, async () => ({ restoring: true })); t.after(f.cleanup);
+  const runs = new Map([['known', { id: 'known' }]]);
+  let looks = 0;
+  t.mock.method(f.runs, 'get', (id: string) => { if (id === 'waits') looks++; return runs.get(id); });
+  const reached: unknown[][] = [];
+  for (const method of ['respondToApproval', 'cancel', 'stopTask', 'taskOutput'] as const) t.mock.method(f.runs, method, async (...args: unknown[]) => { reached.push([method, ...args]); return { id: args[0] }; });
+  const token = await readFile(f.paths.token, 'utf8');
+  for (const method of ['respondToApproval', 'cancel', 'stopTask', 'taskOutput']) {
+    const { error } = JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method, args: ['unknown', 'x', 'allow'] })).body);
+    assert.deepEqual([error.statusCode, error.disposition], [503, 'handoff'], `${method}: not that there is no such task`);
+    assert.equal(JSON.parse((await rpc(f.paths.socket, token, { protocol: RUNNER_PROTOCOL, method, args: ['known', 'x'] })).body).error, undefined, method);
+  }
+  assert.equal(reached.splice(0).length, 4);
+  const client = await f.connect();
+  const answer = client.respondToApproval('waits', 'approval', 'allow');
+  await until(() => looks >= 2);
+  runs.set('waits', { id: 'waits' });
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs });
+  assert.deepEqual(await answer, { id: 'waits' });
+  assert.deepEqual(reached, [['respondToApproval', 'waits', 'approval', 'allow']], 'once');
+});
+
+test('a tool server started by an earlier worker waits while the next one restores its runs', async t => {
+  const f = await fixture(false, false, undefined, undefined, async () => ({ restoring: true })); t.after(f.cleanup);
+  const ask = () => new Promise<number>((resolve, reject) => {
+    request({ socketPath: f.paths.socket, method: 'POST', path: '/mcp', headers: { authorization: `Capability ${'a'.repeat(64)}`, 'content-type': 'application/json' } }, res => { res.resume(); resolve(res.statusCode!); }).once('error', reject).end('{}');
+  });
+  assert.equal(await ask(), 503, 'a credential not known yet is not refused');
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs });
+  assert.equal(await ask(), 200);
 });
 
 test('a stale handoff record never lets some other worker take over', async t => {
@@ -1262,7 +1514,7 @@ test('a handoff that waits too long only holds new automatic work; running turns
   await f.host.close();
   let holds = 0;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffHoldMs: 0,
-    holdIntake: () => { holds++; }, quiesce: async () => {}, startSuccessor: () => { handedOff = true; } });
+    hold: reason => { if (reason === 'intake') holds++; }, quiesce: async () => {}, startSuccessor: () => { handedOff = true; } });
   let handedOff = false;
   t.after(() => host.close());
   const client = await f.connect();
@@ -1282,7 +1534,7 @@ test('a handoff asked only so a new worker reads settings again (a restore) neve
   let holds = 0;
   let handedOff = false;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffHoldMs: 0,
-    holdIntake: () => { holds++; }, quiesce: async () => {}, startSuccessor: () => { handedOff = true; } });
+    hold: reason => { if (reason === 'intake') holds++; }, quiesce: async () => {}, startSuccessor: () => { handedOff = true; } });
   t.after(() => host.close());
   const client = await f.connect();
   await client.enqueue(f.session.id, 'Long turn');
@@ -1304,7 +1556,7 @@ test('an ordinary handoff asked after a patient one waits its own long hold from
   await f.host.close();
   let holds = 0;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffHoldMs: 1500,
-    holdIntake: () => { holds++; }, quiesce: async () => {}, startSuccessor: () => {} });
+    hold: reason => { if (reason === 'intake') holds++; }, quiesce: async () => {}, startSuccessor: () => {} });
   t.after(() => host.close());
   const client = await f.connect();
   await client.enqueue(f.session.id, 'Long turn');
@@ -1328,8 +1580,8 @@ test('a turn that is still closing its provider keeps the old worker, whatever i
   const f = await fixture(); t.after(f.cleanup);
   await f.host.close();
   let closing = true;
-  const busy = f.runs.busy.bind(f.runs);
-  f.runs.busy = () => closing || busy();
+  const ownsWork = f.runs.ownsWork.bind(f.runs);
+  f.runs.ownsWork = () => closing || ownsWork();
   let started = 0;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, quiesce: async () => {}, startSuccessor: () => { started++; } });
   t.after(() => host.close());
@@ -1430,8 +1682,8 @@ test('an idle shutdown that started first is never joined by a handoff', { timeo
   const f = await fixture(); t.after(f.cleanup);
   // Quiet is false (a provider is still closing) while the idle conditions hold, so the idle tick comes first.
   let closingProvider = true;
-  const busy = f.runs.busy.bind(f.runs);
-  f.runs.busy = () => closingProvider || busy();
+  const ownsWork = f.runs.ownsWork.bind(f.runs);
+  f.runs.ownsWork = () => closingProvider || ownsWork();
   let open!: () => void;
   const gate = new Promise<void>(resolve => { open = resolve; });
   const w = await idleWorker(f, {
@@ -1849,7 +2101,7 @@ async function triggerHandoff(t: test.TestContext) {
     const engineA = first;
     try {
       firstHost.value = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, triggers: engineA,
-        inFlight: () => engineA.inFlight(), transient: () => engineA.inFlight(),
+        busy: () => engineA.inFlight(),
         quiesce: async () => { events.push('quiesce'); engineA.pause(); await engineA.flush(); },
         resume: () => { events.push('resume'); engineA.resume(); },
         onHandedOff: () => { events.push('onHandedOff'); engineA.close(); },
@@ -2043,7 +2295,7 @@ test('storage-held queued work and paused workflow references hand off patiently
   f.runs.holdStorage();
   const storageStatus: WorkerStorageStatus = { state: 'unavailable', code: 'thread-exited', reason: 'held', admissionOpen: false, sessionsAvailable: true, healthStatus: 503 };
   f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, storage: () => storageStatus,
-    inFlight: () => true, transient: () => false,
+    busy: exit => exit === 'ordinary',
     quiesce: async () => { await f.sessions.quiesce(); await f.runs.flushState(); order.push('durable-flush'); },
     closeStorage: async () => { await stopFixtureWriter(f.runs); const result = await database.close(); assert.ok(['closed', 'already-closed'].includes(result.ack)); order.push('db-close-ack'); },
     startSuccessor: () => { order.push('successor'); handed = true; } });

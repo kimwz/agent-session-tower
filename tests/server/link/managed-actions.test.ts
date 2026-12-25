@@ -17,7 +17,7 @@ import type { GitRunner } from '../../../server/repositories/git.js';
 import { localRemotes } from '../../helpers/git-remotes.js';
 import { until } from '../../helpers/until.ts';
 
-/** A Tower with both link ends and the managed-settings ends, the clone action registered as server/index.ts does. */
+/** A Tower with both link ends and the managed-settings ends, the clone action registered as server/web.ts does. */
 async function computer(t: TestContext, name: string, clone?: { workspace: string; git: GitRunner; registered: string[] }, applied?: unknown[]) {
   const stateDir = await mkdtemp(join(tmpdir(), `tower-managed-actions-${name}-`));
   const identity = await loadLinkIdentity(stateDir);

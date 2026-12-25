@@ -129,6 +129,11 @@ export const turnUnderWay = ({ phase }: TurnState): boolean => phase.at === 'wor
 export const dueTimes = ({ phase, ended }: TurnState): Due => !ended && 'due' in phase ? phase.due : {};
 /** Why the run fails, unless something changes. */
 export const turnError = ({ failure, fault }: Pick<TurnState, 'failure' | 'fault'>): TurnError | undefined => fault === undefined ? failure : { text: fault, limit: failure?.limit };
+/** The same turn on other objects of its runs. */
+export const withRuns = (state: TurnState, other: (run: Run) => Run): TurnState => {
+  const { phase, last } = state;
+  return { ...state, last: other(last), phase: 'served' in phase && phase.served ? { ...phase, served: { ...phase.served, run: other(phase.served.run) } } as Phase : phase };
+};
 /** Whether the process may take the conversation's next run now; one that broke never does, its message would be lost. */
 export const takesNextRun = (state: TurnState, gone: boolean): boolean => state.phase.at === 'kept' && state.fault === undefined && !state.ended && !gone;
 /** Whether the turn under way only takes the notices an earlier process left: what it reports is not the run's. */

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
@@ -12,6 +12,7 @@ import { sessionDetails } from '../../../server/runs/session-detail.js';
 import { RetentionStore } from '../../../server/sessions/retention/store.js';
 import { currentStorage } from '../../helpers/current-storage.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
+import { endTurnHost } from '../../helpers/turn-host.ts';
 import { until } from '../../helpers/until.ts';
 
 /** The product worker with nothing of it replaced, in a home of its own where `claude` only fails. */
@@ -21,7 +22,6 @@ const at = '2026-11-01T00:00:00.000Z';
 
 test('a worker takes up what an earlier build left in conflict: storage found whole, a message that opens one again, and why one cannot', { timeout: 2 * LIMIT }, async t => {
   const directory = await realpath(await temporaryFixture('tower-retention-worker-')), stateDir = join(directory, 'state');
-  t.after(() => removeTemporaryFixture(directory));
   const claudeHome = join(directory, 'claude'), projects = join(claudeHome, 'projects/-work-app'), bin = join(directory, 'bin');
   for (const folder of [projects, bin, join(directory, 'codex/sessions'), join(directory, 'home')]) await mkdir(folder, { recursive: true });
   await writeFile(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
@@ -43,11 +43,19 @@ test('a worker takes up what an earlier build left in conflict: storage found wh
   const changed = await archived('10000000-0000-4000-8000-000000000002', 'b'.repeat(64), 1);
   await storage.close();
 
+  const workers: ChildProcess[] = [];
   const client = new DurableRunManager({ stateDir, workerEntry: WORKER, pollMs: 10, startupTimeoutMs: LIMIT, spawn: command => {
     const child = spawn(command.execPath, command.args, { stdio: 'ignore', env: { ...process.env, HOME: join(directory, 'home'), CODEX_HOME: join(directory, 'codex'), CLAUDE_CONFIG_DIR: claudeHome,
       PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(delimiter) } });
-    t.after(async () => { client.close(); if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await once(child, 'close'); } });
+    workers.push(child);
   } });
+  t.after(async () => {
+    // Those that would write into the folder go before it: the worker, then the turn host that it started.
+    client.close();
+    for (const worker of workers) if (worker.exitCode === null && worker.signalCode === null) { worker.kill('SIGKILL'); await once(worker, 'close'); }
+    await endTurnHost(stateDir);
+    await removeTemporaryFixture(directory);
+  });
   await client.start();
   // Its conversations are listed a moment before the last steps of its start: until those are done it admits nothing.
   await until(() => client.sessionsKnown() && client.storageStatus()?.admissionOpen, LIMIT);
@@ -63,6 +71,8 @@ test('a worker takes up what an earlier build left in conflict: storage found wh
   await settled(() => client.enqueue(changed.id, 'go on'));
   assert.match(await readFile(changed.originalPath, 'utf8'), /archived words/);
   await until(() => client.getSession(changed.id), LIMIT);
+  // The made-up `claude` failed, so the turn host its turn needed runs by now, and the end of this test finds it.
+  await until(() => client.list().some(run => run.sessionId === changed.id && run.status === 'error'), LIMIT);
 
   const detail = sessionDetails(client, { apply: session => session }, stateDir);
   assert.equal(await detail(whole.id), undefined, 'nobody asked for it yet');

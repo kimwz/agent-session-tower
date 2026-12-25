@@ -258,6 +258,30 @@ test('one conversation’s runs go one after another, and nothing starts while a
   assert.ok(Number(a) < Number(b), 'the second started after the first ended');
 });
 
+test('while a handover waits for commands, a new one is refused, one under way ends, and an approved one is left to the next worker', async t => {
+  const f = await fixture(t);
+  const ask = (command: string) => f.service.requestRun({ command, reason: 'r' }, agent('claude:one'));
+  const run = (id: string) => f.service.overview().requests.find(item => item.id === id)!.run!;
+  // The first ends only when the test says so; the second waits behind it.
+  const under = (await ask('until [ -e go ]; do sleep 0.02; done; echo done')).request.id!, waiting = (await ask('echo second')).request.id!;
+  await f.service.decide(under, true);
+  await f.service.decide(waiting, true);
+  await until(() => run(under).status === 'running');
+  f.service.holdCommands(); f.runner.holdCommands();
+  await assert.rejects(ask('echo new'), { kind: 'unavailable', message: 'Tower가 교체 중입니다. 1분 뒤 다시 하세요' });
+  assert.equal((await ask('echo second')).request.id, waiting, 'one asked for before is not a new one');
+  assert.ok(f.runner.inFlight(), 'the handover waits for what runs');
+  await writeFile(join(f.project, 'go'), '');
+  assert.equal((await f.service.runResult({ id: under, waitSeconds: 10 }, agent('claude:one'))).output!.stdout, 'done\n');
+  await f.runner.flush();
+  assert.deepEqual([f.runner.inFlight(), run(waiting).status], [false, 'waiting'], 'and for nothing else');
+  assert.deepEqual(f.service.unfinishedRuns().start.map(item => item.id), [waiting], 'which the next worker starts');
+  // The handover was given up.
+  f.service.releaseCommands(); f.runner.releaseCommands();
+  assert.equal((await f.service.runResult({ id: waiting, waitSeconds: 10 }, agent('claude:one'))).output!.stdout, 'second\n');
+  assert.equal((await ask('echo new')).request.status, 'pending');
+});
+
 test('a run saved as started but with no process recorded is never started again', async t => {
   const f = await fixture(t);
   const asked = await f.service.requestRun({ command: 'echo x', reason: 'r' }, agent('claude:one'));

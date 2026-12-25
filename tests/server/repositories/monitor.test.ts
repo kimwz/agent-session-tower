@@ -6,10 +6,10 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RepositoryMonitor, watchedRepositoryPaths } from '../../../server/repositories/monitor.js';
+import { RepositoryMonitor, repositoryInUse, watchedRepositoryPaths } from '../../../server/repositories/monitor.js';
 import { gitRunner, parseStatus } from '../../../server/repositories/git.js';
 import type { RepositoryStatus } from '../../../shared/repositories.js';
-import type { ProjectGroup, Session } from '../../../shared/types.js';
+import type { ProjectGroup, Run, Session } from '../../../shared/types.js';
 import { statusOf } from '../../../shared/errors.js';
 
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
@@ -36,6 +36,21 @@ function monitor(work: string, options: { busy?: boolean } = {}) {
   const repositories = new RepositoryMonitor({ watched: () => [work], busy: () => options.busy ?? false, onChange: () => { changes++; }, git: gitRunner(env) });
   return { repositories, changes: () => changes };
 }
+
+test('a repository is in use while an agent works in it or is about to, and while nobody can tell', () => {
+  const status = { cwd: '/work/app', root: '/work/app' } as RepositoryStatus, now = Date.now();
+  const runs = (run: object | undefined, working = false, known = true): Parameters<typeof repositoryInUse>[1] => ({ sessionsKnown: () => known,
+    sessionList: () => [{ id: 's', cwd: '/work/app/web', status: working ? 'working' : 'completed' } as Session], getSession: () => ({ cwd: '/work/app/web' } as Session), list: () => run ? [{ sessionId: 's', ...run } as Run] : [] });
+  const at = (ms: number) => ({ scheduled: { at: new Date(now + ms).toISOString() } });
+  assert.equal(repositoryInUse(status, runs(undefined), now), false);
+  assert.equal(repositoryInUse(status, runs(undefined, true), now), true);
+  assert.equal(repositoryInUse(status, runs({ status: 'running' }), now), true);
+  assert.equal(repositoryInUse(status, runs({ status: 'queued', ...at(-1) }), now), true);
+  assert.equal(repositoryInUse(status, runs({ status: 'queued', ...at(60_000) }), now), false);
+  assert.equal(repositoryInUse(status, runs({ status: 'completed' }), now), false);
+  // A worker that has just taken over lists nothing until it has restored its runs, while their turns go on.
+  assert.equal(repositoryInUse(status, runs(undefined, false, false), now), true);
+});
 
 test('git status output yields branch, upstream, ahead/behind and tracked changes only', () => {
   assert.deepEqual(parseStatus('# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -5\n1 .M N... 100644 100644 100644 a b file\nu UU N... x\n? new.txt\n'),
