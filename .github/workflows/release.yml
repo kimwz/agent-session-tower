@@ -16,7 +16,8 @@ permissions:
   actions: read
 jobs:
   release:
-    runs-on: macos-latest
+    # Publishing only builds and packs files that are the same everywhere, so it does not wait for a scarce macOS runner.
+    runs-on: ${{ github.event_name == 'push' && 'ubuntu-latest' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
       - name: Resolve the existing release tag

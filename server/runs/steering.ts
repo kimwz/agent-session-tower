@@ -12,10 +12,11 @@ export interface SteeringInput {
 }
 
 /**
- * Whether inserting `run` moves the turn's foreground work aside so the turn takes it at once (see ClaudeControl.steer):
- * yes for a message someone sent, no for Tower's own notices (update wrap-up, permission decisions), which wait for the
- * step underway.
+ * How Claude is given an inserted run (see ClaudeControl.steer). A message someone sent moves the turn's foreground work
+ * aside, so the turn takes it at once, and is answered as the run's own. Tower's words (update wrap-up, permission
+ * decisions) wait for the step underway, and answering them makes no failed turn a success.
  */
-export function movesForegroundAside(run: { updateWrapUp?: true; permissionNotice?: unknown }): boolean {
-  return !run.updateWrapUp && !run.permissionNotice;
+export function insertedAs(run: { updateWrapUp?: true; permissionNotice?: unknown }): { background: boolean; notice: boolean } {
+  const notice = Boolean(run.updateWrapUp || run.permissionNotice);
+  return { background: !notice, notice };
 }

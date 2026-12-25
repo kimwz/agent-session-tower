@@ -159,6 +159,20 @@ test('an unacknowledged private notice releases completed input after delivery s
   assert.equal((await f.entries()).at(-1)?.end, true);
 });
 
+test('a failed turn stays failed when all Claude then answers is a private notice of Tower', async t => {
+  const f = await fixture({ first: [says('Working.')], noResult: true, onMessage: [{ ...result, is_error: true, errors: ['Model overloaded'] }], reply: [says('Noted.')] }, {
+    resolveRunTools: () => ({ required: true, towerTools: 'attached', instructions: SECRET_USE_INSTRUCTIONS, servers: { tower_secrets: { command: '/fixture/secret-tool', args: [] } } }),
+  });
+  t.after(f.cleanup);
+  const run = await f.manager.enqueue(SESSION, 'Use a fixture key', {}, { origin: { kind: 'owner' } });
+  await until(() => find(f.manager, run.id).output.includes('Working.'));
+  f.manager.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, SESSION);
+  const done = await settled(f.manager, run.id);
+  assert.match(done.output, /Noted\./);
+  assert.equal(done.status, 'error');
+  assert.match(done.error ?? '', /Model overloaded/);
+});
+
 test('a turn stays open while its background task runs and ends after Claude takes the result', async t => {
   // The notice and Claude's turn for it come as two writes, in that order.
   const { manager, entries, release, cleanup } = await fixture({ first: [started('bash-1'), says('I will report when the reviews finish.')],
@@ -447,6 +461,8 @@ test('requests asked for a run whose message Claude never took are refused with 
   t.after(cleanup);
   const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
   await settled(manager, first.id);
+  // A save under way would keep its real timer: the fake clock cannot clear it, and the process lives on for two minutes.
+  await (manager as unknown as { flush(): Promise<void> }).flush();
   fakeClock(t);
   const next = await manager.enqueue(SESSION, 'Try again', {}, { origin: { kind: 'owner' } });
   await until(() => find(manager, next.id).approvals?.length === 8);

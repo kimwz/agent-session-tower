@@ -7,12 +7,15 @@
 // agent as completed ("waiting on its own background work"), and registers it again under the same task id once that
 // work reports. The work it started is followed like the main conversation's own; its notice goes to the agent.
 
+import type { BackgroundTask } from '../../shared/types.js';
+
 type Message = Record<string, any>;
 export interface FinishedTask { status: string; summary?: string; outputFile?: string }
 
 /** Longer than a model request takes to start answering. */
 const UNSURE_MS = 15_000;
-const TERMINAL = new Set(['completed', 'failed', 'killed', 'stopped']);
+const STOPPED = new Set(['killed', 'stopped']);
+const TERMINAL = new Set(['completed', 'failed', ...STOPPED]);
 /** Teammates idle between assignments and never finish on their own. */
 const OPEN_ENDED_TYPES = new Set(['in_process_teammate']);
 /**
@@ -21,9 +24,13 @@ const OPEN_ENDED_TYPES = new Set(['in_process_teammate']);
  * monitors (bounded by their timeout) and any other command, such as an agent CLI, a build or tests.
  */
 type Kind = 'service' | 'work';
-/** Bash calls kept per conversation (main, subagents) to classify the tasks they start; the most recent ones are enough. */
+/** A task as it is followed, with what the owner sees of it. */
+type Task = { kind: Kind; shown: BackgroundTask };
+/** Bash and Monitor calls kept per conversation (main, subagents) to classify the tasks they start; the most recent ones are enough. */
 const MAX_COMMANDS = 200;
 const AGENT_CLI = /(?:^|[\s;&|(`/])(?:codex|claude|gemini|opencode|aider)(?=\s|$)/;
+/** What a page shows of what a task is called. */
+const MAX_LABEL = 200;
 /** Longer commands (a heredoc prompt, a script) are not a service started on its own: work. */
 const MAX_SERVICE_COMMAND = 2000;
 /** A service is what a command runs last: its program first, after prefixes like `nohup` or `VAR=1`. */
@@ -83,21 +90,23 @@ export function messageText(event: Message): string {
 
 export class BackgroundTaskTracker {
   /** Started in the background (or moved there) by the main conversation. */
-  private readonly running = new Map<string, Kind>();
+  private readonly running = new Map<string, Task>();
   /** Started in the foreground; followed only in case they move to the background. */
-  private readonly foreground = new Map<string, Kind>();
+  private readonly foreground = new Map<string, Task>();
   /** Still running, but no run waits for them any more (see detach). */
-  private readonly detached = new Map<string, Kind>();
+  private readonly detached = new Map<string, Task>();
+  /** What the owner asked to stop, and who is told how it ended (see `stopping`). */
+  private readonly ownerStops = new Map<string, (stopped: boolean) => void>();
   /**
    * Ended, but Claude has not yet taken the notice. `reply` numbers the model reply under way when it ended (or when
    * that reply was found too close to tell); `unsure` marks a notice only such a close reply may have taken.
    */
   private readonly unread = new Map<string, { task: FinishedTask; endedAt: number; reply: number; unsure?: true; detached?: true }>();
   /**
-   * What each Bash call runs, by tool use id, classified from its whole command: the main conversation's calls, and
-   * subagents' calls apart, so that each decides only what a task of its own conversation is.
+   * What each Bash or Monitor call runs, by tool use id, a Bash call classified from its whole command: the main
+   * conversation's calls, and subagents' calls apart, so that each decides only what a task of its own conversation is.
    */
-  private readonly commands = { main: new Map<string, Kind>(), subagent: new Map<string, Kind>() };
+  private readonly commands = { main: new Map<string, { kind: Kind; monitor?: true }>(), subagent: new Map<string, { kind: Kind; monitor?: true }>() };
   /**
    * Started by a subagent: Claude hands their notice to that subagent, never to the main conversation, so no notice
    * follows their end for Tower to wait for or hand over.
@@ -110,22 +119,24 @@ export class BackgroundTaskTracker {
 
   constructor(options: { now?: () => number } = {}) { this.now = options.now ?? Date.now; }
 
-  private kindOf(event: Message): Kind {
-    if (event.task_type !== 'local_bash') return 'work';
-    const commands = event.owned_by_subagent === true ? this.commands.subagent : this.commands.main;
-    return (validId(event.tool_use_id) && commands.get(event.tool_use_id)) || 'work';
+  /** A command and a monitor start the same type of task: only the call says which it was. */
+  private taskOf(event: Message): Task {
+    const commands = event.owned_by_subagent === true ? this.commands.subagent : this.commands.main, shell = event.task_type === 'local_bash';
+    const call = shell && validId(event.tool_use_id) ? commands.get(event.tool_use_id) : undefined;
+    return { kind: call?.kind ?? 'work', shown: { id: event.task_id, label: text(event.description, MAX_LABEL) ?? event.task_id,
+      kind: shell ? call?.monitor ? 'monitor' : 'command' : event.task_type === 'local_agent' ? 'agent' : 'other', startedAt: new Date(this.now()).toISOString() } };
   }
 
-  /** A Bash call, the main conversation's or a subagent's, names the command its task runs: a task starts after its tool use. */
+  /** A Bash or Monitor call, the main conversation's or a subagent's, says what its task runs: a task starts after its tool use. */
   private observeToolUses(event: Message): void {
     const commands = event.parent_tool_use_id == null ? this.commands.main : this.commands.subagent;
     for (const block of Array.isArray(event.message?.content) ? event.message.content : []) {
       if (block?.type !== 'tool_use' || !validId(block.id)) continue;
-      // A monitor ends at its timeout unless it was made persistent.
-      const kind: Kind | undefined = block.name === 'Bash' && typeof block.input?.command === 'string' ? longLivedService(block.input.command) ? 'service' : 'work'
-        : block.name === 'Monitor' && block.input?.persistent === true ? 'service' : undefined;
-      if (!kind) continue;
-      commands.delete(block.id); commands.set(block.id, kind);
+      const command = block.name === 'Bash' && typeof block.input?.command === 'string' ? { kind: longLivedService(block.input.command) ? 'service' as const : 'work' as const }
+        // A monitor ends at its timeout unless it was made persistent.
+        : block.name === 'Monitor' ? { kind: block.input?.persistent === true ? 'service' as const : 'work' as const, monitor: true as const } : undefined;
+      if (!command) continue;
+      commands.delete(block.id); commands.set(block.id, command);
       if (commands.size > MAX_COMMANDS) commands.delete(commands.keys().next().value!);
     }
   }
@@ -140,19 +151,24 @@ export class BackgroundTaskTracker {
       if (event.ambient === true || event.skip_transcript === true || OPEN_ENDED_TYPES.has(event.task_type)
         || this.running.has(id) || this.foreground.has(id) || this.detached.has(id)) return undefined;
       if (event.owned_by_subagent === true) this.subagentOwned.add(id); else this.subagentOwned.delete(id);
-      if (event.is_backgrounded === false) { this.foreground.set(id, this.kindOf(event)); return undefined; }
-      this.running.set(id, this.kindOf(event));
+      if (event.is_backgrounded === false) { this.foreground.set(id, this.taskOf(event)); return undefined; }
+      this.running.set(id, this.taskOf(event));
       return 'started';
     }
     let moved = false;
-    const kind = this.foreground.get(id);
-    if (event.subtype === 'task_updated' && event.patch?.is_backgrounded === true && kind) { this.foreground.delete(id); this.running.set(id, kind); moved = true; }
+    const aside = this.foreground.get(id);
+    if (event.subtype === 'task_updated' && event.patch?.is_backgrounded === true && aside) { this.foreground.delete(id); this.running.set(id, aside); moved = true; }
     const status = event.subtype === 'task_notification' ? event.status : event.subtype === 'task_updated' ? event.patch?.status : undefined;
     if (!TERMINAL.has(status)) return moved ? 'started' : undefined;
     this.foreground.delete(id);
+    const tell = this.ownerStops.get(id), stopped = STOPPED.has(status);
+    if (tell) { this.ownerStops.delete(id); tell(stopped); }
+    // Claude starts no turn for a command or monitor the owner stopped, so nobody waits for its notice: Tower handing it
+    // over would bring the stopped work back. Only a stopped agent's does Claude take at once, in a turn of its own.
+    const quiet = tell && stopped && (this.running.get(id) ?? this.detached.get(id))?.shown.kind !== 'agent';
     // Its notice goes to the subagent that started it, which Claude then resumes as a task of its own. A notification
     // after its status update finds it gone and changes nothing.
-    if (this.subagentOwned.delete(id)) return this.running.delete(id) || this.detached.delete(id) ? 'ended' : undefined;
+    if (this.subagentOwned.delete(id) || quiet) return this.running.delete(id) || this.detached.delete(id) ? 'ended' : undefined;
     const summary = text(event.summary, 300), outputFile = text(event.output_file, 1000);
     const finished: FinishedTask = { status, ...(summary ? { summary } : {}), ...(outputFile ? { outputFile } : {}) };
     // Nobody waits for it: Claude takes its notice by itself, which only keeps its process a moment longer.
@@ -196,9 +212,19 @@ export class BackgroundTaskTracker {
     for (const id of this.unread.keys()) if (new RegExp(`<task-id>\\s*${escape(id)}\\s*</task-id>`).test(replayed)) this.unread.delete(id);
   }
 
+  /** What runs in the background now, waited for or not, oldest first. */
+  list(): BackgroundTask[] {
+    return [...this.running.values(), ...this.detached.values()].map(task => ({ ...task.shown })).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
+  /** The owner stops this task: `ended` is told, once, whether it was stopped or had ended by itself. */
+  stopping(id: string, ended: (stopped: boolean) => void): void { this.ownerStops.set(id, ended); }
+  /** Claude refused to: whoever stops it later, it is not the owner. */
+  notStopping(id: string): void { this.ownerStops.delete(id); }
+
   get runningCount(): number { return this.running.size; }
   /** Running tasks a run waits for: its work, and services too when `services` (see Kind). */
-  holding(services: boolean): number { return services ? this.running.size : [...this.running.values()].filter(kind => kind === 'work').length; }
+  holding(services: boolean): number { return services ? this.running.size : [...this.running.values()].filter(task => task.kind === 'work').length; }
   /** Tasks still running, or ended without Claude having taken the notice, that a run waits for. */
   get outstanding(): number { return this.running.size + this.unreadCount; }
   get unreadCount(): number { return [...this.unread.values()].filter(entry => !entry.detached).length; }
@@ -207,11 +233,11 @@ export class BackgroundTaskTracker {
   /** Detached tasks that ended and whose notice Claude has not taken yet. */
   get detachedUnreadCount(): number { return this.unread.size - this.unreadCount; }
   /** Detached tasks still running that are work, not a service: an agent still busy, though no run waits for it. */
-  get detachedWorkCount(): number { return [...this.detached.values()].filter(kind => kind === 'work').length; }
+  get detachedWorkCount(): number { return [...this.detached.values()].filter(task => task.kind === 'work').length; }
 
   /** No run waits for what runs now: it only keeps the process (a run that ends before its background work). */
   detach(): void {
-    for (const [id, kind] of this.running) this.detached.set(id, kind);
+    for (const [id, task] of this.running) this.detached.set(id, task);
     this.running.clear();
     for (const [id, entry] of this.unread) this.unread.set(id, { ...entry, detached: true });
   }

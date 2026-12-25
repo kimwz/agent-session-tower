@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import '../../helpers/skip-fsync.js';
 import { fastScrypt } from '../../helpers/fast-scrypt.js';
 import { request } from 'node:http';
+import { connect, type AddressInfo } from 'node:net';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -429,4 +430,23 @@ test('a tunnel serving a public URL reaches the login page, never the local owne
   assert.equal((await get('/api/snapshot', { ...tunnel, Host: 'other.example.com' })).status, 403);
   assert.equal((await get('/api/snapshot', { ...tunnel, Origin: 'http://tower.example.com' })).status, 403);
   assert.equal((await get('/api/snapshot', { Host: `localhost:${port}` })).status, 200);
+});
+
+test('a connection closed for sending nothing in time is told so, and a broken request that it is broken', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-http-idle-'));
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
+    snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
+    detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {},
+  } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { dispose(); await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); });
+  const answer = (sent = '') => new Promise<string>((resolve, reject) => {
+    let heard = '';
+    const socket = connect((server.address() as AddressInfo).port, '127.0.0.1', () => { if (sent) socket.write(sent); });
+    socket.setEncoding('utf8').on('data', chunk => { heard += chunk; }).on('close', () => resolve(heard.split('\r\n')[0]!)).on('error', reject);
+  });
+  assert.equal(await answer('not http\r\n\r\n'), 'HTTP/1.1 400 Bad Request');
+  // What Node raises on a connection past the header limit. A browser opens spare ones: on 408 it sends again what crossed it.
+  server.once('connection', socket => { socket.emit('error', Object.assign(new Error('Request timeout'), { code: 'ERR_HTTP_REQUEST_TIMEOUT' })); });
+  assert.equal(await answer(), 'HTTP/1.1 408 Request Timeout');
 });

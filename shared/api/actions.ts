@@ -1,11 +1,11 @@
 import { TowerError } from '../errors.js';
 import type { RemoteAction } from '../link.js';
 import { normalizeSessionTitle } from '../session-title.js';
-import type { Run, RunApprovalResponse, Session, SessionCompaction } from '../types.js';
+import type { Run, RunApprovalResponse, Session, SessionCompaction, TaskOutput } from '../types.js';
 
 type Body = Record<string, unknown>;
 /** What an action's answer holds, under the name of its kind. */
-export interface ActionAnswers { session: Session; run: Run; compaction: SessionCompaction | null; ok: true }
+export interface ActionAnswers { session: Session; run: Run; compaction: SessionCompaction | null; log: TaskOutput; ok: true }
 
 interface Action<Input, Kind extends keyof ActionAnswers> {
   /** After `/api/`; the first `:part` is the conversation or run it is about. Always a POST. */
@@ -27,8 +27,8 @@ interface Action<Input, Kind extends keyof ActionAnswers> {
   refused?: string;
   /** What is said while this Tower cannot do it. */
   unavailable: string;
-  /** How a joined computer records it, and which way it went; never what was in it. */
-  note: RemoteAction;
+  /** How a joined computer records it, and which way it went; never what was in it. None for what only reads (see `readsOnly`). */
+  note?: RemoteAction;
   noteDetail?(input: Input): string;
   /** Starts work, so a joined computer asks for a request ID, and that the conversation's folder is still shared. */
   startsWork?: true;
@@ -70,6 +70,8 @@ function steerTarget(body: Body): { targetRunId: string } | undefined {
 const CLOSING = { body: ignored, answer: 'session', unavailable: '세션 표시 상태를 저장할 수 없습니다.' } as const;
 const COMPACTING = { body: empty('압축 요청의 본문은 비워 두세요.'), answer: 'compaction', who: 'owner', refused: '세션 압축은 소유자만 할 수 있습니다.', unavailable: '세션을 압축할 수 없습니다.' } as const;
 const DECIDING = { raw: true, answer: 'run', unavailable: '이 실행기의 승인 요청을 처리할 수 없습니다.', note: 'approval' } as const;
+/** The provider's own name for a task, and its log may show what a command printed: for the owner's own page alone. */
+const TASK = { raw: true, body: ignored, who: 'owner-page', refused: '백그라운드 작업은 소유자의 화면에서만 다룰 수 있습니다.', unavailable: '이 실행기는 백그라운드 작업을 하나씩 다룰 수 없습니다.' } as const;
 
 /**
  * What a page does to one conversation or run, on this computer or a joined one. The routes of both computers, who may,
@@ -96,10 +98,16 @@ export const ACTIONS = {
     text: '{decision:"allow"|"deny"} or {answers:{[question]:{answers:[...]}}} or {action:"accept"|"decline"|"cancel", content} — the approval id as the run gives it, URL-encoded.' }),
   // The provider's reviewer said no: only the owner overrules it, never the master, an agent or a program on this computer.
   'runs.retryDenied': action({ path: 'runs/:runId/denials/:denialId/approve', ...DECIDING, body: empty('재시도 승인 요청의 본문은 비워 두세요.'), who: 'owner-page', refused: '거부된 동작의 재시도는 소유자의 화면에서만 승인할 수 있습니다.', noteDetail: () => 'retry' }),
+  'runs.stopTask': action({ path: 'runs/:runId/tasks/:taskId/stop', ...TASK, answer: 'ok', note: 'task-stop' }),
+  // It changes nothing, but a page's GET names no origin, and only a page that does can be told to be the owner's.
+  'runs.taskOutput': action({ path: 'runs/:runId/tasks/:taskId/output', ...TASK, answer: 'log' }),
 };
 export type ActionName = keyof typeof ACTIONS;
 export type ActionInput<Name extends ActionName> = ReturnType<typeof ACTIONS[Name]['body']>;
 export type ActionKind<Name extends ActionName> = typeof ACTIONS[Name]['answer'];
+
+/** Whether it changes nothing: it is recorded nowhere, and uses up nobody's changes a minute. */
+export const readsOnly = (name: ActionName): boolean => !ACTIONS[name].note;
 
 const ROUTES = (Object.keys(ACTIONS) as ActionName[]).map(name => ({ name, raw: ACTIONS[name].raw, pattern: new RegExp(`^/api/${ACTIONS[name].path.replace(/:\w+/g, '([^/]+)')}$`) }));
 /** The action a POST to this path asks for, and what it names. `pathname` is the path as sent, still encoded. */

@@ -45,7 +45,7 @@ async function serve(t: test.TestContext) {
   port = (server.address() as { port: number }).port;
   const secure = `ast.test:${port}`, plain = `plain.test:${port}`;
   origins.add(`https://${secure}`); origins.add(`http://${plain}`);
-  t.after(async () => { tools.close(); localMcp.close(); dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { tools.close(); localMcp.close(); dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await Promise.all([auth.flush(), keys.flush()]); await rm(dir, { recursive: true, force: true }); });
 
   /** One request as it arrives: from the tunnel (a public Host and a forwarded address) or from this computer. */
   const send = (method: string, path: string, options: { host?: string; headers?: Record<string, string>; body?: unknown; remote?: boolean } = {}) => new Promise<Reply>((resolve, reject) => {

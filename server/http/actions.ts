@@ -6,7 +6,7 @@ import { readJson } from './requests.js';
 import type { RequestContext } from './request-context.js';
 
 /** What this computer's code gives back; a conversation can be gone by then. */
-interface Done { session: ActionAnswers['session'] | undefined; run: ActionAnswers['run']; compaction: ActionAnswers['compaction']; ok: void }
+interface Done { session: ActionAnswers['session'] | undefined; run: ActionAnswers['run']; compaction: ActionAnswers['compaction']; log: ActionAnswers['log']; ok: void }
 /** What each action does on this computer. `ids` as its path names them, `context` only with a controller's request. */
 export type ActionHandlers = { [Name in ActionName]?: (ids: string[], input: ActionInput<Name>, context?: RequestContext) => Promise<Done[ActionKind<Name>]> };
 

@@ -60,6 +60,13 @@ test('a failed judgment or a refused insert leaves the message waiting, and says
   assert.deepEqual([refused.records[0].result, refused.records[0].detail], ['waiting', 'The active turn changed before delivery.']);
 });
 
+test('a turn that asks the owner for permission still gets the correction that belongs to its work', async () => {
+  const asking: Run = { ...running, approvals: [{ id: 'ask-1', toolName: 'Bash', input: { command: 'git push' } }] };
+  const { dependencies, steered } = harness({ now: 0.97, runs: [asking] });
+  assert.equal(await insertIfItBelongs(dependencies, queued()), 'inserted');
+  assert.equal(steered.length, 1);
+});
+
 test('a delivery that could not be confirmed is reported as such and never sent again', async () => {
   let calls = 0;
   const unsure = harness({ now: 0.95, steer: async () => { calls++; throw Object.assign(new Error('Runner response timed out.'), { disposition: 'uncertain' }); } });

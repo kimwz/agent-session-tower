@@ -60,14 +60,27 @@
   line-height:1.6;
   padding-left:3px
 }
+/* Keys that do not fit beside the pickers wrap, together, onto a line that is not shown, instead of lying over them. */
+.composer-hint:has(>.composer-keys) {
+  flex-wrap:wrap;
+  height:16px;
+  overflow:hidden
+}
+.composer-hint:has(>.composer-keys)::before {
+  content:'';
+  height:100%
+}
+.composer-keys {
+  display:inline-flex;
+  align-items:center;
+  gap:3px;
+  white-space:nowrap
+}
 .composer-hint kbd {
   font-size:8px;
   border-color:#354f72;
   color:#7899c2;
   padding:1px 3px
-}
-.composer-hint>span {
-  margin-left:2px
 }
 .attachment-file-input {
   display:none
@@ -281,7 +294,7 @@
 }
 @media (max-width:680px), (max-height:560px) and (pointer:coarse) {
   /* A phone has no such keys; the place still keeps the buttons apart. */
-  .composer-hint:has(>kbd)>* {
+  .composer-keys {
     display:none
   }
 }

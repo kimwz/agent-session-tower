@@ -34,6 +34,8 @@ export async function livePage() {
     /** Starts a clock and a server that answers with `reply`: a value, `refused`, or a promise the test settles. */
     serve(t: TestContext, reply: (asked: Asked) => unknown) {
       t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      // The page goes while its own clock runs: a timer of it cleared on the next test's clock breaks that clock's queue.
+      t.after(() => page.render(null));
       Object.assign(document, { hidden: false });
       const asked: Asked[] = [];
       t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit = {}) => {
