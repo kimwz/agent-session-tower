@@ -37,7 +37,7 @@ async function sameAtEveryEntry(recording: Recording, order: readonly Entry[]): 
   };
   for (let count = 1; count <= steps(order).length; count++) {
     const last = order.indexOf(steps(order)[count - 1]), journal = copies(order).values();
-    const turn = await foldClaudeTurn((async function* () { yield* journal; })(), count, {});
+    const turn = (await foldClaudeTurn((async function* () { yield* journal; })(), count, {}))!;
     same(turn, order[last]);
     for (const entry of order.slice(last + 1)) { if ('step' in entry) break; turn.take(structuredClone(entry)); same(turn, entry); }
   }
@@ -82,7 +82,7 @@ function savedRuns(turn: ClaudeTurn, all: boolean, late: boolean): Map<string, R
 async function goesOnAfter(t: TestContext, count: number, recording: Recording, order: readonly Entry[], onlySure = false): Promise<void> {
   const all = leaves(steps(order));
   const cut = order.indexOf(steps(order)[count - 1]), done = order.slice(0, cut + 1), journal = copies(order).values();
-  const turn = await foldClaudeTurn((async function* () { yield* journal; })(), count, {});
+  const turn = (await foldClaudeTurn((async function* () { yield* journal; })(), count, {}))!;
   const next = order.slice(cut + 1);
   // Its end is told with what came after it was told here; and of two timers of the same time either may be first.
   if (onlySure && order[cut].n > recording.over) return;

@@ -343,8 +343,8 @@ export class RunManager extends EventEmitter {
     return this.live.entries().some(([, turn]) => !turn.outlives?.() || !turn.prompted) || this.live.preparing.size + this.table.admitting.size + this.notices.sending + this.permissions.deciding > 0
       || this.queue.busy || Boolean(this.table.pendingAdmission());
   }
-  /** From here the turns that outlive this worker change nothing here and send nothing, until `resumeTurns`; rejects when the end of one could not be told. */
-  pauseTurns(): Promise<void> { return this.hosted.pause(); }
+  /** From here the turns that outlive this worker change nothing here and send nothing, until `resumeTurns`; rejects when the end of one could not be told, or the host does not answer within `ms`. */
+  pauseTurns(ms?: number): Promise<void> { return this.hosted.pause(ms); }
   resumeTurns(): void { this.hosted.resume(); }
   /** Where the tool calls of those turns go; null holds them for the next worker. */
   serveTools(port: number | null): Promise<void> { return this.hosted.serveTools(port); }

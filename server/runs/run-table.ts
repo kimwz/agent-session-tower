@@ -199,8 +199,11 @@ export class RunTable {
     });
   }
 
-  /** No other worker takes over now, so a scheduled continuation keeps to its time again: marked, it would start however late (see restoreRuns). */
-  uncarry(): void { for (const run of this.runs.values()) if (run.scheduled && this.history.carried.delete(run.id)) this.touch(run.id); }
+  /** Once no other worker is to take over, a scheduled continuation keeps to its time again: marked, it would start however late (see restoreRuns). */
+  uncarry(): void {
+    const again = this.all().filter(run => run.scheduled && !this.hooks.carried(run) && this.history.carried.delete(run.id));
+    if (again.length) this.changed(...again);
+  }
 
   /** Waits for every change so far to reach disk; one that did not refuses. */
   flush(): Promise<void> { return this.history.flush(); }
@@ -216,7 +219,7 @@ export class RunTable {
   pendingAdmission(): { commandId: string; sha256: string } | undefined { return this.history.pendingAdmission(); }
   /** Whether nothing may start: storage is held, or a save's outcome is not known. */
   held(): boolean { return this.storageHeld || Boolean(this.pendingAdmission()); }
-  releaseStorage(): void { if (this.pendingAdmission()) return; this.storageHeld = false; this.wake(); }
+  releaseStorage(): void { if (this.pendingAdmission()) return; this.storageHeld = false; this.uncarry(); this.wake(); }
 
   uncertain(runId: string): boolean { return this.unsaved.has(runId); }
   /** The save of this run has no receipt: what was prepared for it is kept until `resolveAdmission` knows. */

@@ -25,5 +25,9 @@ export async function privateMcpConfig(servers: SessionMcpServers, master: boole
   } catch (error) { await remove(); throw error; }
 }
 
-/** For a turn an earlier worker started; that worker's record of the folder goes with the next collection (see TemporaryCollector). */
-export const removeMcpConfig = (path: string): Promise<void> => rm(dirname(path), { recursive: true, force: true });
+/**
+ * For a turn an earlier worker started; that worker's record of the folder goes with the next collection (see
+ * TemporaryCollector), as does a folder that cannot be removed now: how the turn ended is told all the same.
+ */
+export const removeMcpConfig = (path: string): Promise<void> => rm(dirname(path), { recursive: true, force: true })
+  .catch(error => { console.error('The private tool configuration of a turn could not be removed:', error); });

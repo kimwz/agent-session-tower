@@ -111,6 +111,27 @@ test('a scheduled continuation and a message that wait for a conversation go on 
   assert.deepEqual(next.messages(), ['And this']);
 });
 
+test('a scheduled continuation keeps to its time again once the worker that took it over takes work itself', async t => {
+  const world = await World.open(t), AFTER = randomUUID();
+  await world.worker();
+  world.put({ id: 'later', sessionId: SESSION, createdAt: new Date().toISOString(), prompt: 'Look again', output: '', status: 'queued', origin: { kind: 'owner' }, scheduled: { at: new Date(Date.now() + 3_600_000).toISOString(), afterRunId: AFTER } });
+  world.now.kill();
+  const kept = () => (world.saved('later') as unknown as { keepQueued?: boolean }).keepQueued;
+  const { manager } = world.add();
+  // As a worker starts: until its storage is released, another one may still have to take its place.
+  manager.holdStorage();
+  await world.now.start();
+  assert.equal(kept(), true);
+  manager.releaseStorage();
+  await manager.flushState();
+  assert.equal(kept(), undefined);
+  world.now.kill();
+  // This computer was off for hours meanwhile.
+  world.put({ ...world.saved('later')!, scheduled: { at: new Date(Date.now() - 5 * 3_600_000).toISOString(), afterRunId: AFTER } });
+  await world.worker();
+  assert.equal(world.manager.get('later')!.status, 'cancelled');
+});
+
 test('a picture goes to Claude and is not in the journal, from which the next worker goes on all the same', async t => {
   const world = await World.open(t);
   await world.worker();
@@ -191,6 +212,24 @@ test('a request that never left waits again also when the worker that found that
   next.kill();
   await started;
   assert.deepEqual(forgotten, []);
+  await world.worker();
+  await (await world.claude(2)).open();
+  assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status], [[[], ['Do the work']], 'running']);
+});
+
+test('a process whose start was not noted yet is taken for never asked by every later worker, also when the one that stops it dies at once', async t => {
+  const world = await World.open(t), { client } = await world.worker();
+  // The first worker dies between the start of the process and its first step.
+  client.record = async () => new Promise(() => {});
+  const run = await world.manager.enqueue(SESSION, 'Do the work', {}, OWNER), first = await world.claude();
+  await until(async () => (await world.held()).length);
+  world.now.kill();
+  const next = world.add();
+  next.saves = false;
+  const started = next.start();
+  await until(() => first.gone);
+  next.kill();
+  await started;
   await world.worker();
   await (await world.claude(2)).open();
   assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status], [[[], ['Do the work']], 'running']);
@@ -504,8 +543,12 @@ test('a pause that gets no answer from the host is refused in time, and the turn
   const answered = world.manager.respondToApproval(run.id, 'ask-1', 'allow');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let refused: Error | undefined;
-  void world.manager.pauseTurns().catch(error => { refused = error; });
-  await tickUntil(t, () => refused, 1000);
+  void world.manager.pauseTurns(3000).catch(error => { refused = error; });
+  t.mock.timers.tick(2999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(refused, undefined);
+  t.mock.timers.tick(1);
+  await until(() => refused);
   t.mock.timers.reset();
   world.manager.resumeTurns();
   take();

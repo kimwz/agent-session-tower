@@ -633,17 +633,17 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
  * Rebuilds a running turn from its journal, up to and including the last of its `steps`, on copies of its runs. Nothing
  * is written, saved, told or timed: that was done, or is once the turn lives again (`goOn`). `journal` is in the order
  * its worker handled it (see `asHandled`); what is left in it is for the living turn, as nothing that came of it was sent.
+ * There is no turn when its worker died before it noted the start: whatever steps there are only let go of the process.
  */
-export async function foldClaudeTurn(journal: AsyncIterator<JournalEntry>, steps: number, options: TurnOptions): Promise<ClaudeTurn> {
+export async function foldClaudeTurn(journal: AsyncIterator<JournalEntry>, steps: number, options: TurnOptions): Promise<ClaudeTurn | undefined> {
   let turn: ClaudeTurn | undefined;
   while (steps) {
     const { value: entry, done } = await journal.next();
     if (done) throw new Error('A turn journal ends before its last step.');
-    if ('step' in entry) steps--;
+    if ('step' in entry) { steps--; if (!turn && !entry.step.some(part => 'note' in part)) continue; }
     turn ??= new ClaudeTurn(startOf(entry), options);
     turn.take(entry);
   }
-  if (!turn) throw new Error('A turn journal has no start.');
   return turn;
 }
 function startOf(entry: JournalEntry): Started {

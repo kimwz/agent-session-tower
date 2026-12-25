@@ -26,7 +26,7 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
   const reports = t.mock.method(console, 'error', () => {});
   const calls: string[] = [];
   /** `fail`: the step that fails; `during`: what happens while a step runs; `settled`: whether the tool calls under way end in time. */
-  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, settleMs: 0, routing: false, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
+  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, settleMs: 0, pauseMs: 0, routing: false, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
     dueSoon: false, storage: true, fail: undefined as string | undefined, during: {} as Record<string, () => unknown> };
   const step = async (name: string) => {
     calls.push(name);
@@ -43,7 +43,7 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
     endUpdateDrain: () => { calls.push('starts again'); },
     driveUpdateDrain: () => {},
     serveTools: async (port: number | null) => { if (port === null) await step('hold tools'); else calls.push(`tools at ${port}`); },
-    pauseTurns: () => step('pause turns'),
+    pauseTurns: (ms: number) => { state.pauseMs = ms; return step('pause turns'); },
     resumeTurns: () => { calls.push('turns again'); },
     pauseAttachmentCleanup: async () => {},
   };
@@ -236,6 +236,16 @@ test('a handover that gives up kept the turns without tools for ten seconds at m
   clock += 1000;
   await leaving;
   assert.deepEqual(f.taken(), [...STEPS.slice(0, 4), ...WITHOUT_TOOLS]);
+});
+
+test('the turns may take only what the tools left of those ten seconds', async t => {
+  const f = await fixture(t);
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock);
+  f.ask();
+  f.state.during['tools settled'] = () => { clock += 8000; };
+  await f.handover.attempt();
+  assert.deepEqual([f.state.pauseMs, f.successors()], [2000, 1]);
 });
 
 test('a review or cleanup that began while the last tool calls ended is not waited for with the turns paused', async t => {

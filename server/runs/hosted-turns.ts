@@ -211,10 +211,9 @@ export class HostedTurns {
     let then!: () => void;
     const caughtUp = new Promise<void>(resolve => { then = resolve; });
     const rest = handling(asHandled(this.journal(id), seen), entries, then), found = { held, identity: await processIdentity(pid), rest, caughtUp };
-    if (!seen.length) return { ...found, unasked: true };
     try {
       const turn = await foldClaudeTurn(rest, seen.length, this.parts.options);
-      return { ...found, turn, unasked: !turn.prompted };
+      return { ...found, turn, unasked: !turn?.prompted };
     } catch (error) {
       if (hostAbsent(error) || isKind(error, 'gone')) throw error;
       console.error(`The turn in process ${pid} cannot be taken over; its input is closed, so it ends once it has nothing left to do:`, error);
@@ -310,13 +309,12 @@ export class HostedTurns {
 
   /**
    * Once this has settled, no turn of the host changes a run any more, and every step is in its journal: the next worker
-   * goes on from there. Rejects when the host does not say so in time: then the turns stay with this one, after `resume`.
+   * goes on from there. Rejects when the host does not say so within `ms`: then the turns stay with this one, after `resume`.
    */
-  async pause(): Promise<void> {
+  async pause(ms = PAUSE_MS): Promise<void> {
     if (!this.gate) { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); this.gate = { open, opened }; }
-    await Promise.all(this.turns().map(turn => turn.pause!()));
-    const late = pause(PAUSE_MS).then(() => { throw new Error('The turn host does not answer, so its turns stay with this worker for now.'); });
-    await Promise.race([this.recorded(), late]);
+    const late = pause(ms).then(() => { throw new Error('The turn host does not answer, so its turns stay with this worker for now.'); });
+    await Promise.race([Promise.all(this.turns().map(turn => turn.pause!())).then(() => this.recorded()), late]);
   }
   resume(): void {
     const { gate } = this;
