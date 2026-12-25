@@ -94,6 +94,7 @@ test('installs are recognised by where their command leads', () => {
   assert.deepEqual(classifyInstall('claude', '/Users/me/.local/share/claude/versions/bundles/2.1.355@ade3ec381d7f.5a4ea25b/claude.app/Contents/MacOS/claude'), { method: 'native' });
   assert.deepEqual(classifyInstall('claude', '/opt/claude/bin/claude'), { method: 'unsupported' });
   assert.deepEqual(classifyInstall('claude', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js'), { method: 'npm', prefix: '/usr' });
+  assert.deepEqual(classifyInstall('claude', '/opt/claude/versions/node/v26.7.0/lib/node_modules/@anthropic-ai/claude-code/cli.js'), { method: 'npm', prefix: '/opt/claude/versions/node/v26.7.0' });
   assert.deepEqual(classifyInstall('codex', '/Users/me/.local/lib/node_modules/@openai/codex/bin/codex.js'), { method: 'npm', prefix: '/Users/me/.local' });
   assert.deepEqual(classifyInstall('codex', '/opt/homebrew/Caskroom/codex/0.156.1/codex'), { method: 'unsupported' });
   assert.deepEqual(classifyInstall('codex', '/Users/me/.local/share/claude/versions/2.1.280'), { method: 'unsupported' });

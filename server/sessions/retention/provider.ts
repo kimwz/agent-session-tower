@@ -1,4 +1,4 @@
-import { lstat, realpath, rename, link, unlink, open, mkdir } from 'node:fs/promises';
+import { lstat, realpath, rename, link, unlink, open, mkdir, utimes } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { channel } from 'node:diagnostics_channel';
@@ -341,6 +341,10 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
                 else if (!sameFile(await safeFile(file.originalPath, roots.claude), await safeFile(file.coldPath, [options!.coldRoot]))) throw new Error(RESTORE_REFUSED.occupied);
                 await sync(dirname(file.originalPath)); await unlink(file.coldPath); await sync(dirname(file.coldPath));
               }
+              // Claude Code removes, as it starts, every record not written for 30 days (`cleanupPeriodDays`): one brought back
+              // counts from now. Last, once nothing of it is cold: until then its recorded time is what a retry knows it by.
+              const now = new Date();
+              for (const file of files) await utimes(file.originalPath, now, now);
             }
             const restored = await coldInspection([{ ...member, state: 'intent' }]); if (!restored.complete || restored.members[0]!.state !== 'restored') throw new Error('Native restoration not confirmed.'); member.state = 'restored'; delete member.error;
           } catch (error) { member.state = 'conflict'; member.error = error instanceof Error ? error.message : 'Native restore failed.'; }
