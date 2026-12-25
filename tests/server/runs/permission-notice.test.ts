@@ -15,14 +15,14 @@ function fixture(t: TestContext) {
   const turn: Run = { id: 'turn', sessionId: 'claude:one', prompt: 'Release', status: 'running', createdAt: new Date().toISOString(), output: '', origin: { kind: 'owner' } };
   runs.set(turn.id, turn);
   let notice: Run | undefined;
-  const host: PermissionHost = { runs, events, getSession: () => undefined, supersede: () => {},
+  const host: PermissionHost = { events, getSession: () => undefined, latestUserMessage: async () => undefined,
     steer: async id => {
       notice = runs.get(id)!; notice.status = 'running';
       notice.steering = { targetRunId: turn.id, state: 'sending', requestedAt: new Date().toISOString() };
       return notice;
     },
-    changed: () => { events.emit('change'); }, touch: () => {}, flush: async () => {}, pump: () => {}, stopping: () => false,
-    admit: () => {}, unadmit: () => {}, latestUserMessage: async () => undefined, shown: run => run };
+  };
+  const table = { runs, all: () => [...runs.values()], admitting: new Set<string>(), stopping: false, changed: () => { events.emit('change'); }, touch: () => {}, flush: async () => {}, wake: () => {}, supersede: () => {} };
   const request = (status: PermissionRequest['status'], decidedAt = new Date().toISOString()): PermissionRequest => ({ id: 'request-1', sessionId: turn.sessionId, runId: turn.id, status,
     rule: { kind: 'command', value: 'gh api', providers: ['claude'], scope: 'project', cwd: '/fixture' }, reason: 'Fixture', cwd: '/fixture', createdAt: new Date().toISOString(), decidedAt });
   // How the run manager settles a sent notice: taken by Claude, or ended without it.
@@ -30,7 +30,7 @@ function fixture(t: TestContext) {
     notice!.steering!.state = state; if (state === 'uncertain') notice!.status = 'error';
     events.emit('change');
   };
-  return { continuations: new PermissionContinuations(host), runs, events, turn, request, end };
+  return { continuations: new PermissionContinuations(table, host), runs, events, turn, request, end };
 }
 
 test('a refusal notice Claude takes after more than 30 s counts as told, not as undelivered', async t => {

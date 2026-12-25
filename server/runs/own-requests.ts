@@ -1,7 +1,7 @@
 import type { Run } from '../../shared/types.js';
 import { TowerError } from '../../shared/errors.js';
 import { requestFingerprint } from '../remote/request-ledger.js';
-import type { RunAdmission } from './manager.js';
+import type { RunAdmission } from './admission.js';
 import { FINISHED } from './run-records.js';
 
 /** Kept with every change of a run that has not ended: whether what was asked may have reached the provider by now. */

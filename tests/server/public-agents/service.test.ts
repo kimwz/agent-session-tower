@@ -8,7 +8,7 @@ import test, { type TestContext } from 'node:test';
 import { PublicAgentService } from '../../../server/public-agents/service.js';
 import { PUBLIC_TRIGGER_PREFIX } from '../../../server/runs/origin.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import type { PublicAgentInput } from '../../../shared/public-agents.js';
 import type { CreateSessionRequest, Run, Session } from '../../../shared/types.js';
 import { until } from '../../helpers/until.js';

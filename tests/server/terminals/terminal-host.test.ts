@@ -236,7 +236,7 @@ test('a terminal host says its revision, and one with this revision needs no res
 test('the worker credential cannot reach shells and the terminal credential cannot reach the worker', async t => {
   const f = await fixture(t);
   const { RunManager } = await import('../runs/sql-fixture.js');
-  const { startRunnerHost } = await import('../../../server/runs/worker.js');
+  const { startRunnerHost } = await import('../../../server/runs/worker-host.js');
   const { EventEmitter } = await import('node:events');
   const runs = new RunManager({ stateDir: f.stateDir, getSession: () => undefined, refreshSessions: async () => {}, pollMs: 60_000, findExecutable: async () => undefined });
   await runs.start();

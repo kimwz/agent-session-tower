@@ -204,6 +204,40 @@ test('a held worker never hands off while an owned permission command runs, and 
   }
 });
 
+test('storage that closes during the last steps of a start waits there; the owner’s retry ends the start, and the worker hands over', { timeout: 90000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tw-effects-')));
+  const state = join(root, 'state'); const paths = await runnerPaths(state);
+  const worker = await launchDiagnostic(t, root, state, paths, undefined, { TOWER_FIXTURE_STORAGE_STARTUP: 'closed-in-effects', TOWER_FIXTURE_CHECKS: '1' });
+  const held = await poll(worker, 'the step held', async () => {
+    const reply = await worker.call('snapshot').catch(() => undefined);
+    return reply?.snapshot?.storage?.state === 'unavailable' ? reply : undefined;
+  });
+  assert.equal((await worker.call('create')).error?.disposition, 'not-admitted');
+  assert.equal(((await worker.call('storageRetry')).result as { state: string }).state, 'ready', worker.diagnosis());
+  const serving = await waitForStorage(worker, true, 'ready');
+  assert.equal(serving.instance, held.instance);
+  assert.deepEqual((await worker.call('requestHandoff', [{ execPath: '/bin/sh', args: ['-c', 'exit 0', '--runner-worker', paths.stateDir] }])).result, { accepted: true });
+  await worker.closed;
+  assert.equal((await readHandoff(paths.runtime))?.previous, held.instance, worker.diagnosis());
+});
+
+test('a start that fails for another reason ends the worker, and leaves a waiting restore to the next one', { timeout: 90000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tw-failed-')));
+  const state = join(root, 'state'); const paths = await runnerPaths(state);
+  await mkdir(join(state, 'restore'), { recursive: true, mode: 0o700 });
+  const restore = { id: '00000000-0000-4000-8000-000000000001', files: {} };
+  await writeFile(join(state, 'restore', 'pending-worker.json'), JSON.stringify(restore), { mode: 0o600 });
+  const worker = await launchDiagnostic(t, root, state, paths, undefined, { TOWER_FIXTURE_STORAGE_STARTUP: 'failed-effects' });
+  while (worker.alive()) {
+    const reply = await worker.call('snapshot').catch(() => undefined);
+    assert.notEqual(reply?.snapshot?.storage?.state, 'unavailable', `it stays with its diagnosis: ${worker.diagnosis()}`);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  await worker.closed;
+  assert.match(worker.diagnosis(), /exit=1.*belongs to another account/s);
+  assert.equal(JSON.parse(await readFile(join(state, 'restore', 'applying-worker.json'), 'utf8')).id, restore.id);
+});
+
 test('a serving worker removes receipts older than a week, none while a permission outcome is unresolved, and still hands off', { timeout: 90000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tw-receipts-')));
   const state = join(root, 'state'); const paths = await runnerPaths(state);
@@ -232,8 +266,8 @@ test('a serving worker removes receipts older than a week, none while a permissi
 
   const steps = async () => (await readFile(join(state, 'fixture-receipt-steps'), 'utf8').catch(() => '')).length;
   const stepsMore = async (count: number) => { const from = await steps(); await poll(worker, `${count} more clean-up steps`, async () => await steps() >= from + count || undefined); };
-  // What the permission store keeps while it does not know how its commit ended. One step may already be past the check.
-  const intent = join(state, 'storage-permissions-pending.json');
+  // The permission store does not know how a commit of its ended. One step may already be past the check.
+  const intent = join(state, 'fixture-permission-held');
   await writeFile(intent, '{}', { mode: 0o600 });
   await stepsMore(2);
   age(50);

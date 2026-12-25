@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { everySecond, WORKER_CHECK_MS } from '../../../server/runs/worker.js';
+import { everySecond, WORKER_CHECK_MS } from '../../../server/runs/worker-host.js';
 
 /** Tests run the worker's checks every few milliseconds through `scheduleChecks`; without it they run once a second. */
 test('without a test schedule the worker checks for a handoff and for idleness once a second, each on its own timer', async t => {

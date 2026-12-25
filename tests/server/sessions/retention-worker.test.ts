@@ -49,7 +49,8 @@ test('a worker takes up what an earlier build left in conflict: storage found wh
     t.after(async () => { client.close(); if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await once(child, 'close'); } });
   } });
   await client.start();
-  await until(() => client.sessionsKnown(), LIMIT);
+  // Its conversations are listed a moment before the last steps of its start: until those are done it admits nothing.
+  await until(() => client.sessionsKnown() && client.storageStatus()?.admissionOpen, LIMIT);
   /** Again while the computer's processes come and go too fast to be read; every other refusal counts. */
   const settled = <T>(ask: () => Promise<T>) => until(async () => { try { return { value: await ask() }; } catch (error) { if (/not fully read yet/.test(String(error))) return false; throw error; } }, LIMIT);
 

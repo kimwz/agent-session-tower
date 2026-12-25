@@ -7,12 +7,12 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { PassThrough, Writable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
-import { RunManager } from '../../../../server/runs/manager.js';
 import type { StorageClient } from '../../../../server/storage/client.js';
 import { StorageCommandError, type ReceiptLookup } from '../../../../server/storage/contract.js';
 import type { Run, Session } from '../../../../shared/types.js';
 import { savedRows } from '../../../helpers/row-writes.js';
 import { until } from '../../../helpers/until.js';
+import { OpenRunManager as RunManager } from '../sql-fixture.js';
 
 // ---- What a case is made of: plain data, so another driver can play the same lists -----------------------------------
 
@@ -241,8 +241,8 @@ export class Replay {
   private async quiet(): Promise<void> {
     const turns = async () => { for (let turn = 0; turn < 25; turn++) await new Promise(resolve => setImmediate(resolve)); };
     await turns();
-    const inside = this.manager as unknown as { pumping: boolean; steeringAdmissions: Map<string, unknown> };
-    if (!this.held && !this.manager.pendingAdmission()) { await until(() => !inside.pumping && !inside.steeringAdmissions.size); await turns(); }
+    const { queue, inserts } = this.manager;
+    if (!this.held && !this.manager.pendingAdmission()) { await until(() => !queue.busy && !inserts['deliveries'].size); await turns(); }
   }
 
   private async wait(ms: number): Promise<void> {

@@ -8,7 +8,7 @@ import { RunManager } from './sql-fixture.js';
 import { MASTER_FOLDER, MASTER_HEARTBEAT_MARK } from '../../../shared/master.js';
 import type { Run, Session } from '../../../shared/types.js';
 import { SessionService } from '../../../server/sessions/service.js';
-import { startRunnerHost } from '../../../server/runs/worker.js';
+import { startRunnerHost } from '../../../server/runs/worker-host.js';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import type { TowerApi } from '../../../server/api/tower-api.js';
@@ -54,8 +54,8 @@ test('local target stop, native approval or disappearance during preparation blo
     const h = await fixture(t, true); h.guard.sessionIds.push(h.target.id);
     const pending = h.manager.enqueue(h.native.id, h.prompt, {}, { origin: { kind: 'agent' }, heartbeat: h.guard });
     await h.preparing;
-    const original = h.manager.list.bind(h.manager);
-    if (protection === 'stop' || protection === 'approval') h.manager.list = id => [...original(id), ...[{
+    const original = h.manager.view.list.bind(h.manager.view);
+    if (protection === 'stop' || protection === 'approval') h.manager.view.list = id => [...original(id), ...[{
       id: 'target-run', sessionId: h.target.id, createdAt: new Date().toISOString(), prompt: 'target work', output: '',
       status: protection === 'stop' ? 'cancelled' : 'running',
       ...(protection === 'stop' ? { ownerStopped: true as const } : { approvals: [{ id: 'approval', toolName: 'native approval', input: {} }] }),
@@ -84,13 +84,13 @@ test('actual worker RPC rechecks a corrective target watermark after async prepa
     sessions.get = id => sessions.list().find(item => item.id === id);
     const parent: Run = { id: 'heartbeat-root', sessionId: h.native.id, prompt: h.prompt, output: '', status: 'running', createdAt: new Date().toISOString(),
       origin: { kind: 'agent' }, heartbeatRootRunId: 'heartbeat-root', heartbeat: { ...h.guard, targets: [{ taskId: 'task', sessionId: h.target.id }] } };
-    const actual = h.manager.list.bind(h.manager);
+    const actual = h.manager.view.list.bind(h.manager.view);
     const original: Run = { id: 'target-original', sessionId: h.target.id, prompt: 'target work', output: '', createdAt: new Date(Date.now() - 2000).toISOString(), status: 'cancelled' };
     const continuation: Run = { ...original, id: 'target-continuation', createdAt: new Date(Date.now() - 1000).toISOString(), scheduled: { at: original.createdAt, afterRunId: original.id, resume: 'permission' } };
     const exposed = [parent, ...(change === 'ancestor stop' ? [original, continuation] : [])];
     if (change === 'ancestor stop') parent.heartbeat!.targets![0].latestRunId = continuation.id;
-    h.manager.list = sessionId => [...actual(), ...exposed].filter(run => sessionId === undefined || run.sessionId === sessionId);
-    h.manager.get = id => h.manager.list().find(run => run.id === id);
+    h.manager.view.list = sessionId => [...actual(), ...exposed].filter(run => sessionId === undefined || run.sessionId === sessionId);
+    h.manager.view.get = id => h.manager.list().find(run => run.id === id);
     const capabilities = new CapabilityRegistry();
     const host = await startRunnerHost({ stateDir: h.native.cwd, sessions, runs: h.manager, capabilities, api: { heartbeatBlocked: () => false } as unknown as TowerApi });
     const client = new DurableRunManager({ stateDir: h.native.cwd });
@@ -112,7 +112,7 @@ test('master heartbeat admission rejects a cancelled continuation hiding its sto
   const h = await fixture(t);
   const original: Run = { id: 'master-original', sessionId: h.native.id, prompt: 'owner work', output: '', createdAt: h.native.createdAt, status: 'cancelled', ownerStopped: true };
   const continuation: Run = { ...original, id: 'master-resume', ownerStopped: undefined, createdAt: new Date(Date.parse(original.createdAt) + 1000).toISOString(), scheduled: { at: original.createdAt, afterRunId: original.id, resume: 'permission' } };
-  const actual = h.manager.list.bind(h.manager); h.manager.list = () => [...actual(), original, continuation];
+  const actual = h.manager.view.list.bind(h.manager.view); h.manager.view.list = () => [...actual(), original, continuation];
   await assert.rejects(h.manager.enqueue(h.native.id, h.prompt, {}, { origin: { kind: 'agent' }, heartbeat: { ...h.guard, latestRunId: continuation.id } }), /preconditions changed/);
   assert.equal(actual().length, 0);
 });
