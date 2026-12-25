@@ -44,6 +44,12 @@ A native feature check that needs persistent sessions records its exact test ses
 
 If a check has already created personal history, use **Close session** in Tower to hide the specific test conversation. This preserves its native history and allows reopening it from **Closed sessions**. Do not hide all temporary paths: users may intentionally work in them.
 
+### Check the newest Claude Code and Codex
+
+Tower updates both CLIs by itself, so `.github/workflows/cli-contract.yml` runs Tower's own provider code against their newest npm versions every day, and on pull requests that change that code. `npx tsx scripts/cli-contract.ts` does the same with the programs on `PATH` (`--codex <path>` and `--claude <path>` name others) in about ten seconds. The CLIs talk to a fake model on 127.0.0.1 (`scripts/cli-contract/fake-model.ts`) with a temporary home, so it needs no sign-in and leaves no conversations. It covers the judge (`runAutoPromptModel`), turns with approvals, resume and background work through `RunManager`, and the names of the Codex app server's methods. It is not part of the `validation-gate`; a failed daily run opens the issue `CLI contract check failed`, or comments on the open one.
+
+When it fails, install the versions the report names into a folder of your own (`npm install --prefix <folder> @openai/codex@<version> @anthropic-ai/claude-code@<version>`) and run the script with them: the lines under a broken check are the last ones the CLI printed. Change how Tower reads them and add that output to the provider code's own tests. If Codex can send a request it did not before, see how a turn answers it (`server/runs/codex-stdio.ts`), then record it in `scripts/cli-contract/codex-protocol.json`; new notifications are only listed. Close the issue once the check passes.
+
 ### Session retention: current support and safety limits
 
 The managed instructions in `server/agent-guidance/guidance.ts` make separate one-shot review/investigation CLI runs nonpersistent by default. This is guidance for agents, not a guarantee that every external invocation or native Agent/spawn descendant is nonpersistent. Keep the final result in the persistent parent/task record; native tools without a supported nonpersistent option leave records for the retention policy to observe.
