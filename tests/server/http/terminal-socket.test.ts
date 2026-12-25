@@ -14,6 +14,7 @@ import { localRelay, nodeRelay, serveTerminalSocket, SseReader, type TerminalRel
 import { WebSocketServer } from 'ws';
 import { openTerminalSocket, openTerminalStream, type TerminalConnection, type TerminalConnectionHandlers } from '../../../client/src/workspace/terminal-connection.js';
 import { TypedInput } from '../../../client/src/workspace/terminal-input.js';
+import { TerminalRequests } from '../../../client/src/workspace/terminal-requests.js';
 import { unavailable } from '../../../shared/errors.js';
 import { createRemoteAuthFixture } from '../../helpers/auth.js';
 import { until } from '../../helpers/until.ts';
@@ -230,14 +231,16 @@ test('server-sent events are read whatever chunks they arrive in', () => {
 type Take = (data: string) => Promise<void>;
 /** The event stream a browser opens, without one. */
 class Source extends EventTarget {
+  static OPEN = 1;
   static CLOSED = 2;
-  readyState = 1;
+  readyState = Source.OPEN;
   onopen?: () => void;
   onerror?: () => void;
   constructor() { super(); setImmediate(() => this.onopen?.()); }
   close() { this.readyState = Source.CLOSED; }
   drop() { this.readyState = Source.CLOSED; this.onerror?.(); }
 }
+Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Source });
 const stream = (take: Take, handlers: TerminalConnectionHandlers, source = new Source()) => openTerminalStream('', (action, body) => action === 'input' ? take((body as { data: string }).data) : Promise.resolve(),
   handlers, () => source as unknown as EventSource);
 /** Every way a page's keys take to a shell, which `take` stands for. */
@@ -305,8 +308,6 @@ for (const [way, reach] of Object.entries(WAYS)) test(`what is typed behind a ke
 });
 
 test('a dropped connection says whether everything typed on it was taken', async t => {
-  Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Source });
-  t.after(() => Reflect.deleteProperty(globalThis, 'EventSource'));
   const taken: string[] = [];
   const take = (data: string) => { taken.push(data); return data === 'held' ? new Promise<void>(() => {}) : Promise.resolve(); };
   let body: Writable | undefined;
@@ -324,13 +325,13 @@ test('a dropped connection says whether everything typed on it was taken', async
     await until(() => heard.lost.length === 1);
     assert.deepEqual(heard.undelivered, [undelivered], `the socket: ${data}`);
 
-    const lost: boolean[] = [];
+    const lost: unknown[] = [];
     const source = new Source();
-    const streamed = stream(take, { ready() {}, output() {}, exit() {}, gone() {}, refused() {}, lost: (_opened, value) => { lost.push(value); } }, source);
+    const streamed = stream(take, { ready() {}, output() {}, exit() {}, gone() {}, refused() {}, lost: (_opened, value, streaming) => { lost.push(value, streaming); } }, source);
     streamed.input(data);
     await until(() => taken.filter(item => item === data).length === 2);
     source.drop();
-    assert.deepEqual(lost, [undelivered], `the event stream: ${data}`);
+    assert.deepEqual(lost, [undelivered, undefined], `the event stream: ${data}`);
   }
 });
 
@@ -344,4 +345,114 @@ test('a size the shell refuses does not end the connection', async t => {
   await until(() => taken.length === 1);
   await until(() => heard.refused.length === 1);
   assert.deepEqual(heard.lost, []);
+});
+
+test('a key that fails tells whether the event stream it was typed on still ran', async () => {
+  for (const running of [true, false]) {
+    const source = new Source();
+    const lost: unknown[] = [];
+    const streamed = stream(async () => { throw unavailable('out of reach'); }, { ready() {}, output() {}, exit() {}, gone() {}, refused() {}, lost: (_opened, undelivered, streaming) => { lost.push(undelivered, streaming); } }, source);
+    // 0: the browser is opening it again by itself.
+    if (!running) source.readyState = 0;
+    streamed.input('x');
+    await until(() => lost.length > 0);
+    assert.deepEqual(lost, [true, running]);
+  }
+});
+
+const answer = (status: number, body: object) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+test('a key refused for an old page token is not sent again once the new token is there', async t => {
+  const id = '00000000-0000-4000-8000-000000000001', node = 'b'.repeat(32);
+  const keys: Array<{ token: string | null; data: string }> = [];
+  let asked = false, restarted = () => {};
+  const restart = new Promise<void>(resolve => { restarted = resolve; });
+  t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
+    if (path === '/api/bootstrap') { asked = true; await restart; return answer(200, { token: 'new' }); }
+    const token = new Headers(init?.headers).get('X-Agent-Monitor-Token');
+    if (path === `/api/nodes/${node}/workspace/terminals/${id}/input`) keys.push({ token, data: (JSON.parse(String(init!.body)) as { data: string }).data });
+    return token === 'new' ? answer(200, { ok: true }) : answer(403, { error: 'refused' });
+  });
+  const requests = new TerminalRequests(node, 'old');
+  const lost: boolean[] = [];
+  const open = (source: Source, onReady = () => {}) => openTerminalStream('', (action, body) => requests.shell(id, action, body),
+    { ready: onReady, output() {}, exit() {}, gone() {}, refused() {}, lost: (_opened, undelivered) => { lost.push(undelivered); } }, () => source as unknown as EventSource);
+
+  const source = new Source();
+  open(source).input('\r');
+  // The computer's link is not back yet when the browser opens the stream again.
+  await until(() => asked || lost.length > 0);
+  source.drop();
+  assert.deepEqual(lost, [true], 'the page says that it did not arrive');
+  // The reconnect asks for the shell first, which brings the new token.
+  const resized = requests.shell(id, 'resize', { cols: 80, rows: 24 });
+  await until(() => asked);
+  restarted();
+  await resized;
+  let ready = false;
+  const next = open(new Source(), () => { ready = true; });
+  await until(() => ready);
+  next.input('ls');
+  await until(() => keys.some(key => key.data === 'ls'));
+  assert.deepEqual(keys, [{ token: 'old', data: '\r' }, { token: 'new', data: 'ls' }]);
+});
+
+for (const way of ['socket', 'stream']) test(`after the web server restarted, a tab reconnects with the new page token: ${way}`, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-terminal-restart-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pty = new Pty();
+  const shells = new WorkspaceTerminals({ keepAliveOnDisconnect: true, spawnPty: () => pty });
+  t.after(() => shells.dispose());
+  const { id } = await shells.create(dir, 80, 24);
+  // As the terminal host does, the shells outlive the web server.
+  const workspaceTerminals = Object.create(shells, { dispose: { value: () => {} } }) as WorkspaceTerminals;
+  const snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: new Date().toISOString(), groups: [] } as unknown as Snapshot;
+  const start = async () => {
+    const { server, dispose, token } = createMonitorServer({ port: 0, clientDir: dir, workspaceTerminals,
+      backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const stop = async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => { server.close(() => resolve()); }); };
+    return { host: `127.0.0.1:${(server.address() as { port: number }).port}`, token, stop };
+  };
+  let web = await start();
+  t.after(() => web.stop());
+  const real = globalThis.fetch;
+  const refusals: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
+    const response = await real(`http://${web.host}${path}`, init);
+    if (response.status === 403) refusals.push(path.split('/').at(-1)!);
+    return response;
+  });
+
+  const requests = new TerminalRequests(undefined, web.token);
+  const typed = new TypedInput();
+  let ready = 0;
+  const lost: boolean[] = [];
+  const connect = () => {
+    const handlers: TerminalConnectionHandlers = { ready: () => { ready++; typed.listening(connection); }, output() {}, exit() {}, gone: () => assert.fail('the shell runs on'), refused() {},
+      lost: (_opened, undelivered) => { lost.push(undelivered); typed.lost(undelivered); } };
+    const connection: TerminalConnection = way === 'stream' ? openTerminalStream('', (action, body) => requests.shell(id, action, body), handlers, () => new Source() as unknown as EventSource)
+      : openTerminalSocket(`ws://${web.host}/api/workspace/terminals/${id}/socket`, requests.token, undefined, handlers, { create: url => new WebSocket(url, { headers: { Origin: `http://${web.host}` } }) as unknown as globalThis.WebSocket });
+  };
+  connect();
+  await until(() => ready === 1);
+  typed.type('before');
+  await until(() => pty.written.length === 1);
+  await web.stop();
+  web = await start();
+  assert.notEqual(requests.token, web.token);
+  // The stream meets the restart with a key; the socket was cut off by it.
+  if (way === 'stream') typed.type('\r');
+  await until(() => lost.length === 1);
+  assert.deepEqual(lost, [way === 'stream']);
+  await requests.shell(id, 'resize', { cols: 100, rows: 30 });
+  assert.equal(requests.token, web.token);
+  connect();
+  await until(() => ready === 2);
+  typed.type('after');
+  await until(() => pty.written.length === 2);
+  assert.deepEqual(pty.written, ['before', 'after']);
+  assert.deepEqual(pty.sizes, [[100, 30]]);
+  assert.deepEqual(refusals, way === 'stream' ? ['input', 'resize'] : ['resize'], 'one refusal each, and none after the new token');
+  assert.equal(lost.length, 1);
 });

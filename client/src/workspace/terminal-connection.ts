@@ -12,8 +12,9 @@ export interface TerminalConnectionHandlers {
   /**
    * The connection ended; `opened` says whether it ever reached the server, `undelivered` whether something typed on it
    * did not reach the shell, or may not have. It takes nothing after that. The tab decides when to try again.
+   * `streaming`: the event stream itself still ran, and only a key failed.
    */
-  lost(opened: boolean, undelivered: boolean): void;
+  lost(opened: boolean, undelivered: boolean, streaming?: boolean): void;
   /** The connection is being re-established by the browser on its own; the tab may say so. */
   interrupted?(): void;
   /** What it sent was refused; the shell may still be there. A connection that a key was refused on is lost next. */
@@ -104,8 +105,9 @@ export function openTerminalStream(url: string, post: (action: 'input' | 'resize
       if (!gone) handlers.refused(status, error instanceof Error ? error.message : String(error));
       if (!gone && action === 'resize') return;
       ended = true;
+      const streaming = source.readyState === EventSource.OPEN;
       source.close();
-      if (gone) handlers.gone(); else handlers.lost(opened, true);
+      if (gone) handlers.gone(); else handlers.lost(opened, true, streaming);
     });
   };
   source.addEventListener('output', event => { if (!ended) handlers.output(JSON.parse((event as MessageEvent).data).data, (event as MessageEvent).lastEventId || undefined); });
