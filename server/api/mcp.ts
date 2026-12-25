@@ -68,7 +68,7 @@ export function delegationOf(run: Run, chain?: PublicChain): RunDelegation {
 }
 
 export function callerDelegation(registry: CapabilityRegistry, find: (id: string) => Run | undefined, token: string, chain?: PublicChain): RunDelegation {
-  const capability = registry.resolve(token);
+  const capability = registry.usable(token);
   const run = capability?.kind === 'caller-run' ? find(capability.runId) : undefined;
   if (!run || capability?.kind !== 'caller-run' || run.sessionId !== capability.sessionId || run.status !== 'running' || run.origin?.controllerId) {
     throw new TowerError('forbidden', 'The calling turn is no longer running here, or its reporting credential is invalid. Nothing was submitted.', { disposition: 'not-admitted' });
@@ -163,7 +163,7 @@ export async function handleMcpRequest(context: McpContext, token: string, body:
   const controllerId = run.origin.controllerId;
   const validate = () => {
     const current = context.run(capability.runId);
-    if (context.capabilities.resolve(token) !== capability || !current || current.sessionId !== capability.sessionId
+    if (context.capabilities.usable(token) !== capability || !current || current.sessionId !== capability.sessionId
       || current.status !== 'running' || current.origin?.kind !== 'owner' || current.towerTools !== 'attached'
       || current.origin.controllerId !== controllerId) {
       throw new TowerError('forbidden', 'The calling turn lost its Tower authority before admission. Nothing was submitted.', { disposition: 'not-admitted' });
