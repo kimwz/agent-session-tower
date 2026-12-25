@@ -71,7 +71,6 @@
   .header-actions .connection-state { display: none; }
   .brand-local { display: none; }
   .new-session-button { font-size: 10px; padding: 6px 8px; }
-  .sidebar-scrim, .has-chat .sidebar-scrim { inset-block-start: 56px; }
   .chat-header { padding: 10px 15px 8px; }
   .chat-panel .close-chat { right: 10px; top: 10px; }
   .chat-heading-line { padding-right: 28px; gap: 6px; }
@@ -116,3 +115,20 @@
 .workspace-actions { position:relative; flex-shrink:0; }
 .workspace-action-buttons { display:flex; gap:1px; }
 .project-group-bottom>span { overflow:hidden; text-overflow:ellipsis; }
+
+@media (max-width: 680px), (pointer: coarse) {
+  .sidebar-status-filters button, .closed-sessions-toggle { min-height: 40px; }
+  .sidebar-time-status select { height: 40px; font-size: 16px; }
+  .sidebar-heading .new-session-button { min-height: 40px; padding: 0 12px; font-size: 13px; }
+  .canvas-zoom-controls > button { width: 40px; height: 40px; }
+  .canvas-quick-controls .canvas-new-session { min-width: 40px; }
+  /* The model and effort take a line of their own above the buttons: together they would not fit at a finger's size. */
+  .composer-bottom { flex-wrap: wrap; }
+  .composer-bottom .model-picker { order: -1; flex: 1 1 55%; max-width: none; height: 40px; font-size: 16px; }
+  .composer-bottom .effort-picker { flex-basis: calc(45% - 12px); }
+  /* Safari zooms the page into a field with smaller text. */
+  .chat-panel .composer textarea { font-size: max(16px, var(--chat-font-size, 14px)); line-height: 1.5; }
+}
+@media (max-width: 680px) {
+  .provider-filters button, .sidebar-status-filters button, .closed-sessions-toggle { font-size: 12px; }
+}

@@ -552,3 +552,26 @@
   color:#52657e;
   margin-top:17px
 }
+@media (max-width:680px), (pointer:coarse) {
+  .search-wrap,.search-wrap input {
+    height:40px
+  }
+  .search-wrap input,.sidebar-selects select {
+    font-size:16px
+  }
+  .provider-filters button,.text-search-start {
+    min-height:40px
+  }
+  .sidebar-selects select {
+    height:40px
+  }
+  .refresh-button {
+    width:40px;
+    height:40px
+  }
+  .session-list-label button {
+    width:40px;
+    height:40px;
+    margin:-11px
+  }
+}

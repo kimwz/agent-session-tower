@@ -9,10 +9,19 @@
 .sidebar-closed .page-switch { margin-left:0; background:#142030ed; }
 .canvas-only .page-switch { pointer-events:auto; }
 /* A crowded header drops the words: beside an open conversation, the full header (drawer open) below 900px and the compact
-   one below 760px; on a phone, the full header. */
+   one below 760px; on a phone, the full header when an update badge is in it. The badge then gives up its own width, the
+   notice before the button: the list starts with this header, and the page switch must stay free. */
 @media (max-width: 900px) { .has-chat:not(.sidebar-closed) .page-switch span { display:none; } .has-chat:not(.sidebar-closed) .page-switch button { padding:0 8px; } }
 @media (max-width: 760px) { .has-chat .page-switch span { display:none; } .has-chat .page-switch button { padding:0 8px; } }
-@media (max-width: 680px) { .app:not(.sidebar-closed) .page-switch span { display:none; } }
+@media (max-width: 680px) {
+  .app:not(.sidebar-closed) .app-header:has(.runner-outdated) .page-switch span { display:none; }
+  .app-header:has(.runner-outdated) .brand { flex:1 0 auto; }
+  .app-header:has(.runner-outdated) .header-actions { flex-shrink:1; min-width:0; }
+  .header-actions .runner-outdated { display:block; flex-shrink:9999; min-width:0; line-height:34px; overflow:hidden; text-overflow:ellipsis; }
+  .header-actions .runner-outdated svg { margin-right:5px; vertical-align:middle; }
+  .header-actions .tower-update { flex-shrink:1; }
+  .header-actions > :not(.runner-outdated) { flex-shrink:0; }
+}
 
 .todo-workspace { overflow:hidden; }
 .workspace[hidden] { display:none; }
@@ -818,3 +827,6 @@ a.todo-chip.github.error { color:#e58a8a; }
 .todo-github-dialog button.secondary { background:transparent; }
 .todo-github-dialog button.danger { color:#e58a8a; border-color:#5a3434; }
 .todo-github-dialog button:disabled { opacity:.5; cursor:default; }
+@media (max-width:680px), (pointer:coarse) {
+  .page-switch button { min-width:40px; height:40px; justify-content:center; }
+}

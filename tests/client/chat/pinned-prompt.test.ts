@@ -8,12 +8,13 @@ import { ChatTranscript } from '../../../client/src/chat/ChatTranscript.js';
 import { getLanguage, setLanguage } from '../../../client/src/i18n/i18n.js';
 import type { ChatMessage } from '../../../shared/types.js';
 
-/** A chat whose messages sit at given offsets below its top while it is scrolled by `scroll`. */
-function chat(messages: Array<{ id: string; top: number; height: number }>, scroll: number) {
+/** A chat whose messages, and buttons to load more, sit at given offsets below its top while it is scrolled by `scroll`. */
+function chat(messages: Array<{ id: string; top: number; height: number }>, scroll: number, buttons: Array<{ top: number; height: number }> = []) {
   const box = (top: number, height: number) => ({ top: top - scroll, bottom: top - scroll + height });
   return {
     getBoundingClientRect: () => box(scroll, 600),
-    querySelectorAll: () => messages.map(message => ({ dataset: { userMessage: message.id }, getBoundingClientRect: () => box(message.top, message.height) })),
+    querySelectorAll: (selector: string) => selector === '.load-older' ? buttons.map(button => ({ getBoundingClientRect: () => box(button.top, button.height) }))
+      : messages.map(message => ({ dataset: { userMessage: message.id }, getBoundingClientRect: () => box(message.top, message.height) })),
   } as unknown as HTMLElement;
 }
 
@@ -36,6 +37,15 @@ test('what the loaded page starts with is pinned to your message from before the
   assert.equal(pinnedMessageId(chat([], 500), true), BEFORE_PAGE, 'a page of work alone still has its message');
   assert.equal(pinnedMessageId(chat(messages, 2990), true), undefined, 'not over a message of yours on the page');
   assert.equal(pinnedMessageId(chat(messages, 500), false), undefined, 'nothing when the page starts the conversation');
+});
+
+test('on a phone the bar gives way while the button that loads more of the conversation is under it', () => {
+  const messages = [{ id: 'later', top: 3000, height: 80 }], older = [{ top: 48, height: 40 }, { top: 5000, height: 40 }];
+  assert.equal(pinnedMessageId(chat(messages, 0, older), true, true), BEFORE_PAGE, 'at the very top the button starts below the bar');
+  for (const scroll of [5, 30, 87]) assert.equal(pinnedMessageId(chat(messages, scroll, older), true, true), undefined, `scrolled by ${scroll}`);
+  assert.equal(pinnedMessageId(chat(messages, 88, older), true, true), BEFORE_PAGE, 'back once the button is out of sight');
+  assert.equal(pinnedMessageId(chat(messages, 4000, older), true, true), 'later', 'one further down covers nothing');
+  assert.equal(pinnedMessageId(chat(messages, 30, older), true), BEFORE_PAGE, 'a wider page keeps its bar');
 });
 
 test('your messages are marked for pinning, and a background task notice is labelled as one', () => {

@@ -268,4 +268,20 @@
 .sidebar-scrim {
   display:none
 }
-
+@media (max-width:680px), (pointer:coarse) {
+  .attach-button {
+    width:44px;
+    height:44px
+  }
+  .send-button,.auto-prompt-composer .send-button {
+    min-width:44px;
+    min-height:44px;
+    font-size:13px
+  }
+}
+@media (max-width:680px) {
+  /* A phone has no such keys; the place still keeps the buttons apart. */
+  .composer-hint:has(>kbd)>* {
+    display:none
+  }
+}

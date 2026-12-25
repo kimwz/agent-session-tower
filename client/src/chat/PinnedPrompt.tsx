@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowUp, ChevronDown } from 'lucide-react';
 import type { ChatMessage } from '../../../shared/types';
 import { cleanPreview } from '../common/lib';
+import { useMediaQuery } from '../common/use-media-query';
 import { translate as t, useI18n } from '../i18n/i18n';
 import { Markdown } from './Markdown';
 import type { ChatRunMatch } from './chat-runs';
@@ -14,10 +15,15 @@ export const BEFORE_PAGE = ':before-page';
 /**
  * Your message that what is at the top of the view answers: the last one that starts above the pinned strip. None while
  * a message of yours is in the strip, or when nothing of yours is above; `BEFORE_PAGE` when the view shows what an
- * earlier, unloaded message led to.
+ * earlier, unloaded message led to. On a phone none either while a button that loads more of the conversation is in the
+ * strip: the bar would lie over what a thumb is to press.
  */
-export function pinnedMessageId(scroller: HTMLElement, earlier = false): string | undefined {
-  const top = scroller.getBoundingClientRect().top + PINNED_PX;
+export function pinnedMessageId(scroller: HTMLElement, earlier = false, phone = false): string | undefined {
+  const edge = scroller.getBoundingClientRect().top, top = edge + PINNED_PX;
+  if (phone) for (const button of scroller.querySelectorAll('.load-older')) {
+    const box = button.getBoundingClientRect();
+    if (box.top < top && box.bottom > edge) return undefined;
+  }
   let found: HTMLElement | undefined;
   for (const element of scroller.querySelectorAll<HTMLElement>('[data-user-message]')) {
     if (element.getBoundingClientRect().top >= top) break;
@@ -40,12 +46,13 @@ export function PinnedPrompt({ scroller, messages, previousUser, runMatches }: {
   // The opened message never reaches past the chat, however short it gets.
   const [height, setHeight] = useState<number>();
   const line = useRef<HTMLButtonElement>(null);
+  const phone = useMediaQuery('(max-width: 680px)');
   const update = useCallback(() => {
     const element = scroller.current;
     if (!element) return;
-    setPinned(pinnedMessageId(element, Boolean(previousUser)));
+    setPinned(pinnedMessageId(element, Boolean(previousUser), phone));
     setHeight(Math.max(120, Math.floor(element.clientHeight * 0.6)));
-  }, [scroller, previousUser]);
+  }, [scroller, previousUser, phone]);
   // Looked at again when the view scrolls, and when anything in it changes size (width, text size, a message opened)
   // without a scroll. Attached before the first paint, so the chat's own first scroll to the latest is seen too.
   useLayoutEffect(() => {

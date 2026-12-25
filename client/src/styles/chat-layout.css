@@ -42,12 +42,6 @@
   .chat-panel .chat-context-row { gap: 6px; }
   .chat-context-row .session-family-nav { max-width: 46%; }
 }
-/* Archive sits next to close; give touch screens larger targets with a clear gap between them. */
-@media (max-width: 680px), (pointer: coarse) {
-  .chat-header-actions { gap: 12px; }
-  .chat-panel .chat-header-actions .icon-button { width: 36px; height: 36px; }
-  .chat-panel .chat-header-actions .icon-button svg { width: 20px; height: 20px; }
-}
 /* The judged outcome in the header; one waiting on the owner is a button that marks it looked at. */
 .chat-context-row > .chat-outcome { flex-shrink: 0; gap: 4px; padding: 3px 6px; border-radius: 4px; font-size: 10px; line-height: 1; }
 .chat-context-row > .chat-outcome > i { width: 5px; height: 5px; box-shadow: none; }
@@ -55,3 +49,12 @@
 .chat-outcome.acknowledge:hover:not(:disabled) { background: color-mix(in srgb, var(--outcome) 22%, transparent); }
 .chat-outcome.acknowledge:disabled { cursor: default; opacity: .6; }
 .chat-outcome-action { display: inline-flex; align-items: center; gap: 3px; margin-left: 2px; padding-left: 5px; border-left: 1px solid color-mix(in srgb, var(--outcome) 38%, transparent); font-weight: 500; }
+/* A finger's size for the header's buttons. Archive sits next to close, so a clear gap stays between them. */
+@media (max-width: 680px), (pointer: coarse) {
+  .chat-header-actions { gap: 8px; }
+  .chat-panel .chat-header-actions .icon-button, .chat-panel .title-edit-button { width: 40px; height: 40px; }
+  .chat-panel .chat-header-actions .icon-button svg { width: 20px; height: 20px; }
+  .chat-panel .chat-project, .chat-context-row > .chat-outcome.acknowledge { min-height: 40px; }
+  .chat-context-row .project-group-action { width: 40px; height: 40px; }
+  .chat-context-row .session-family-nav select { height: 40px; font-size: 16px; }
+}
