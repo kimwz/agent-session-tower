@@ -34,7 +34,7 @@ test('every sample is looked at', () => assert.deepEqual(readdirSync(FOLDER).sor
 for (const [name, expected] of Object.entries(SAMPLES)) test(`this build goes on with ${name}`, async () => {
   const journal = readFileSync(new URL(name, FOLDER), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as JournalEntry);
   const seen = journal.flatMap(entry => 'step' in entry ? [entry.seen] : []), entries = asHandled(journal, seen);
-  const turn = await foldTurn(entries, seen.length, {});
+  const turn = (await foldTurn(entries, seen.length, {}))!;
   // A Codex turn has one run, which its journal begins with.
   const runs = turn instanceof ClaudeTurn ? runsOf(turn) : [(journal[0] as unknown as { step: [{ note: { options: { turn: { run: Run } } } }] }).step[0].note.options.turn.run];
   const told: unknown[] = [], sent: Step[] = [], rows = new Map(runs.map(run => [run.id, structuredClone(run)]));

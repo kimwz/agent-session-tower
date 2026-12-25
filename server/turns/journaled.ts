@@ -179,14 +179,15 @@ export function proceed<T>(work: Procedure<T>, done: (result: T) => void, failed
 /**
  * Rebuilds a running turn from its journal, up to and including the last of its `steps`. `begin` makes it, not living,
  * from the note its journal begins with, if it knows that. `journal` is in the order its worker handled it (see `asHandled`); what is left
- * in it is for the living turn, as nothing that came of it was sent.
+ * in it is for the living turn, as nothing that came of it was sent. There is no turn when its worker died before it
+ * noted the start: whatever steps there are only let go of the process.
  */
-export async function foldJournal<T extends Pick<PipeReader, 'take'>>(journal: AsyncIterator<JournalEntry>, steps: number, begin: (note: unknown) => T | undefined): Promise<T> {
+export async function foldJournal<T extends Pick<PipeReader, 'take'>>(journal: AsyncIterator<JournalEntry>, steps: number, begin: (note: unknown) => T | undefined): Promise<T | undefined> {
   let turn: T | undefined;
   while (steps) {
     const { value: entry, done } = await journal.next();
     if (done) throw new Error('A turn journal ends before its last step.');
-    if ('step' in entry) steps--;
+    if ('step' in entry) { steps--; if (!turn && !entry.step.some(part => 'note' in part)) continue; }
     if (!turn) {
       const first = 'step' in entry ? entry.step[0] : undefined;
       turn = first && 'note' in first ? begin(first.note) : undefined;
@@ -194,6 +195,5 @@ export async function foldJournal<T extends Pick<PipeReader, 'take'>>(journal: A
     }
     turn.take(entry);
   }
-  if (!turn) throw new Error('A turn journal has no start.');
   return turn;
 }

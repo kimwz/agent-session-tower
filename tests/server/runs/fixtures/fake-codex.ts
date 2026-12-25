@@ -127,7 +127,7 @@ async function sameRun(t: TestContext, { setup, session, run, exits, journal }: 
     const step = steps(order)[count - 1], next = order.slice(order.indexOf(step) + 1), where = `after ${JSON.stringify(step).slice(0, 300)}`;
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: step.at });
     try {
-      const turn = await foldTurn(again(order), count, {}), then = JSON.parse(journal.pictures.get(step.n)!.split('\n')[2]) as [string, unknown][];
+      const turn = (await foldTurn(again(order), count, {}))!, then = JSON.parse(journal.pictures.get(step.n)!.split('\n')[2]) as [string, unknown][];
       if (!turn.prompted) continue;
       const row = { id: run.id, sessionId: run.sessionId, prompt: 'Do the work', createdAt: '', status: then[0][1], output: 'What was saved', asked: [{ id: 'old', askedAt: '', questions: [] }], repliesTrimmed: true } as Run;
       const answers = answering(t, next), told: TurnExit[] = [];

@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { privateMcpConfig } from '../../../server/runs/claude-mcp.js';
+import { privateMcpConfig, removeMcpConfig } from '../../../server/runs/claude-mcp.js';
 import { codexMcpServers } from '../../../server/runs/codex-mcp.js';
 import { awaitToolServers } from '../../../server/runs/session-mcp.js';
 
@@ -43,4 +43,16 @@ test('Claude Code and Codex give a server the same time for a call: long, but fo
     assert.deepEqual(Object.fromEntries(Object.entries(claude).map(([name, { timeout }]) => [name, timeout / 1000])), expected);
     assert.deepEqual(Object.fromEntries(Object.entries(codex).map(([name, { tool_timeout_sec }]) => [name, tool_timeout_sec])), expected);
   }
+});
+
+test('a private configuration that cannot be removed is reported, and holds up nothing', async t => {
+  const reports = t.mock.method(console, 'error', () => {}), parent = await folder(t), path = join(parent, 'mcp', 'config.json');
+  await mkdir(join(parent, 'mcp'));
+  await writeFile(path, '{}');
+  await chmod(parent, 0o500);
+  await removeMcpConfig(path);
+  await chmod(parent, 0o700);
+  assert.deepEqual([existsSync(join(parent, 'mcp')), reports.mock.callCount()], [true, 1]);
+  await removeMcpConfig(path);
+  assert.deepEqual([existsSync(join(parent, 'mcp')), reports.mock.callCount()], [false, 1]);
 });

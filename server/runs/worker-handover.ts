@@ -183,7 +183,7 @@ export class WorkerHandover {
       await this.options.settle?.();
       if (!this.free()) throw new NotNow();
       again.push(() => { void this.options.runs.serveTools(this.host.toolPort()).catch(error => { console.error('The turn host was not told that this worker serves the tools again:', error); }); });
-      // One limit for both waits: so long the turns go without their tools for a handover that does not happen.
+      // One limit for every wait on the host and the requests: so long the turns go without their tools for a handover that does not happen.
       const until = performance.now() + SETTLE_MS;
       await this.options.runs.serveTools(null);
       // Requests are still taken: a tool call may need one for its own answer.
@@ -197,7 +197,7 @@ export class WorkerHandover {
       // A review or a cleanup begun meanwhile takes minutes, which the services would wait for with the turns paused.
       if (!this.quiet()) throw new NotNow();
       again.push(() => this.options.runs.resumeTurns());
-      await this.options.runs.pauseTurns();
+      await this.options.runs.pauseTurns(Math.max(0, until - performance.now()));
       await this.options.quiesce?.();
       if (!this.quiet()) throw new NotNow();
       await writeHandoff(this.host.runtime, { previous: this.host.instance, successor: nonce, version: APP_VERSION, clean: true, at: new Date().toISOString(), turns: this.running().map(run => run.id), ...(this.storageHeld() ? { storageTransition: true } : {}) });

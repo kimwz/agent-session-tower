@@ -48,7 +48,7 @@ function lively(turn = new Toy('toy'), journal: JournalEntry[] = []) {
   const open = () => ({ start: async () => undefined, step: ({ seen, key, step }: StepRequest) => { add({ seen, key, step }); } });
   return { turn, journal, open, line: (out: string) => turn.take(add({ out })), lines: () => journal.flatMap(entry => 'step' in entry ? [entry.step.flatMap(part => 'in' in part ? [part.in] : [])] : []) };
 }
-const fold = (journal: JournalEntry[], steps?: number): Promise<Toy> => {
+const fold = (journal: JournalEntry[], steps?: number): Promise<Toy | undefined> => {
   const seen = journal.flatMap(entry => 'step' in entry ? [entry.seen] : []);
   return foldJournal(asHandled((async function* () { yield* journal; })(), seen), steps ?? seen.length, note => new Toy((note as { name: string }).name));
 };
@@ -63,7 +63,7 @@ test('its journal alone makes a turn again, with the times and the names it had,
   t.mock.timers.tick(1000);
   assert.deepEqual(turn.story, ['hello at 5000', 'missed', 'ask at 5010', 'wait at 5010', 'time at 6010']);
   t.mock.timers.tick(1000);
-  const folded = await fold(journal);
+  const folded = (await fold(journal))!;
   assert.deepEqual([folded.name, folded.story, folded.attended], ['toy', turn.story, 0]);
 });
 
@@ -122,7 +122,11 @@ test('a journal without its beginning or its end is refused', async () => {
   turn.start(open); line('hello'); void turn.say('step');
   await assert.rejects(fold(journal.slice(1)), /does not begin with its start/);
   await assert.rejects(fold(journal.slice(0, -1), 2), /ends before its last step/);
-  await assert.rejects(fold([]), /has no start/);
+});
+
+test('a process whose worker died before it noted the start has no turn, also once a later one let go of it', async () => {
+  const said: JournalEntry[] = [{ n: 1, at: 0, out: 'ready' }], letGo: JournalEntry = { n: 2, at: 0, seen: 0, key: 'let-go-stop', step: [{ stop: true }] };
+  assert.deepEqual([await fold(said), await fold([...said, letGo, { n: 3, at: 0, exit: { code: null, signal: 'SIGTERM', stderr: '' } }])], [undefined, undefined]);
 });
 
 test('work that waits goes on in the very moment its answer comes, and fails as a function does', async () => {

@@ -41,6 +41,28 @@ test('a turn counts as this worker\'s work until its request left; one that neve
   assert.deepEqual([world.manager.outlives(run.id), first.asked('turn/start'), second.gone, [...world.ends]], [false, false, true, [[run.id, 1]]]);
 });
 
+test('a process whose start was not noted yet is taken for never asked by every later worker, also when the one that stops it dies at once', async t => {
+  const world = await opened(t), { client } = world.now;
+  // The first worker dies between the start of the process and its first step.
+  client.record = async () => new Promise(() => {});
+  const run = await world.manager.enqueue(SESSION, 'Do the work', {}, OWNER), first = await codexOf(world);
+  await until(async () => (await world.held()).length);
+  world.now.kill();
+  const next = world.add();
+  next.saves = false;
+  const started = next.start();
+  await until(() => first.gone);
+  next.kill();
+  await started;
+  await world.worker();
+  const second = await codexOf(world, 2);
+  await second.open();
+  await world.reached(manager => manager.get(run.id)?.status === 'running');
+  second.say(completes());
+  await world.reached(manager => manager.get(run.id)?.status === 'completed');
+  assert.deepEqual([world.claudes.length, first.lines, second.lines.filter(line => line.method === 'turn/start').length, world.ends.get(run.id)], [2, [], 1, 1]);
+});
+
 test('a turn stopped before its request left is over, whoever hears that its process ended', async t => {
   const world = await opened(t), run = await world.manager.enqueue(SESSION, 'Do the work', {}, OWNER), codex = await codexOf(world);
   await codex.got(line => line.method === 'initialize');

@@ -92,10 +92,10 @@ export function recordedCodex(options: CodexStdioOptions, also: () => string = (
   } };
 }
 
-const rebuilt = (order: readonly Entry[], count: number, events: CodexStdioEvents) => foldJournal(again(order), count, note => codexStdioRunOf(note, (turn?: { run: { status: string } }) => {
+const rebuilt = async (order: readonly Entry[], count: number, events: CodexStdioEvents) => (await foldJournal(again(order), count, note => codexStdioRunOf(note, (turn?: { run: { status: string } }) => {
   let status = turn?.run.status;
   return { ...events, ...(status === undefined ? {} : { status: () => status!, onStatus: now => { status = now; } }) };
-}));
+})))!;
 /** A journal as a reader gets it. */
 export const again = (order: readonly Entry[]): AsyncIterator<Entry> => structuredClone(order as Entry[]).values() as unknown as AsyncIterator<Entry>;
 
