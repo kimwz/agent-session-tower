@@ -110,8 +110,8 @@ export class DurableRunManager extends EventEmitter {
   }
 
   /**
-   * Asks an outdated worker to start this build's worker at its next quiet moment. Running turns,
-   * approvals and shells are never interrupted; the worker waits for them to finish on its own.
+   * Asks an outdated worker to start this build's worker at its next quiet moment. Running turns and
+   * approvals are never interrupted; the worker waits for them to finish on its own.
    */
   async requestHandoff(force = false, options: { patient?: boolean } = {}): Promise<boolean> {
     const own = this.options.version ?? APP_VERSION;
@@ -125,7 +125,7 @@ export class DurableRunManager extends EventEmitter {
 
   /**
    * Asks the worker to hand over to a new worker of this build at its next quiet moment, whatever version it runs, so
-   * the new worker reads again what it keeps in memory (a restore). Running turns, approvals and shells are never
+   * the new worker reads again what it keeps in memory (a restore). Running turns and approvals are never
    * interrupted. False when the worker cannot hand over.
    */
   async restartWorker(): Promise<boolean> {

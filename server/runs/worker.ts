@@ -963,6 +963,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       return await reconcileRecovery(stateDir, { barrierId: input.barrierId as string, scopes: input.scopes as string[], by: input.by as string, evidence: input.evidence as string, context: build });
     } finally { recoveryBusy = false; }
   };
+  // Every host has it, the diagnostic ones too: pages know what the owner closed only from the worker.
+  const closedSessions = new ClosedSessionStore(stateDir);
   let ready = await attempt();
   let retryNormal: (() => Promise<WorkerStorageStatus>) | undefined;
   let retryRuntime: (() => Promise<WorkerStorageStatus>) | undefined;
@@ -976,7 +978,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       try { ready = await attempt(Boolean(database)); if (ready) wake?.(); return storageStatus; }
       finally { trying = false; }
     };
-    diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, releaseStateLock: release, handoffNonce,
+    diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
       storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: retry, storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(),
       onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
     // Only the owner's explicit retry starts the storage again: a refused or failed storage never retries itself.
@@ -1039,7 +1041,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         finally { retrying = false; }
       };
     });
-    if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
+    if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
       storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()),
       quiesce: async () => { await maintenanceHeld; await sessions.quiesce(); await runs.flushState(); }, resume: () => { if (storageStatus.sessionsAvailable) sessions.resume(); }, onHandedOff: () => { sessions.stop(); setTimeout(() => process.exit(0), 100); } });
     republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume();
@@ -1127,7 +1129,6 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     issues: [...inspected.issues, ...(sessions.scanning ? ['session-scan-in-progress'] : [])], openedPaths: inspected.openedPaths, paths: [...inspected.paths, ...temporaryReferences(), stateDir, paths.directory,
       ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || runs.list().some(run => run.sessionId === session.id && ['queued', 'running'].includes(run.status))).map(session => session.cwd)] }; } });
   try {
-    const closedSessions = new ClosedSessionStore(stateDir);
     await closedSessions.start();
     try {
       await startRetention();
@@ -1156,7 +1157,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         storageStatus = { ...storageStatus, state: 'unavailable', code: 'cold-journal-unavailable', reason: String(error), healthStatus: 503, admissionOpen: false, sessionsAvailable: false };
       };
       holdColdJournal(retentionBootstrapError);
-      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, releaseStateLock: release, handoffNonce, storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(), onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
+      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce, storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(), onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
       await new Promise<void>(resolve => {
         retryNormal = async () => {
           try {
@@ -1700,7 +1701,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // A startup failure is not permission to terminate accepted work or hand its lock to a second writer.
       unavailable(); storageStatus.reason = error instanceof Error ? error.message : String(error);
       republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume();
-      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, releaseStateLock: release, handoffNonce,
+      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
         storage: () => storageStatus, storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
         storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()),
         retryStorage: async () => storageStatus,

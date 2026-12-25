@@ -48,6 +48,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   useI18n();
   // Changes to a joined computer's conversation need that computer reachable, not only this Tower.
   const reachable = connected && (!host || host.canWork);
+  // What an older worker still does while it waits for its update, a joined computer's too: stopping work, answering an
+  // approval, and following or cancelling a compaction under way.
+  const attached = connected && (!host || host.live);
   const appearance = useChatAppearance(widthProperty);
   const [detail, setDetail] = useState<ChatHistory | null>(null);
   const [loading, setLoading] = useState(true);
@@ -165,7 +168,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const runProjection = useMemo(() => matchChatRuns(detail?.messages || emptyMessages, currentRuns, sessionId), [detail?.messages, currentRuns, sessionId]);
   const contextDescription = useId();
   const compactionSupported = host ? !!host.compaction : compactionReady;
-  const compaction = useSessionCompaction(sessionId, token, reachable, compactionSupported, onNavigate);
+  const compaction = useSessionCompaction(sessionId, token, attached, onNavigate);
   const compactBlocked = compactBlock(current, currentRuns, { reachable, token, supported: compactionSupported });
   const scrollToBottom = useCallback(() => { followRef.current = true; setFollowing(true); scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' }); }, []);
 
@@ -218,12 +221,12 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   }
 
   const cancelRun = useCallback(async (id: string) => {
-    if (!token || !reachable) return;
+    if (!token || !attached) return;
     setCancelling(id); setSendError('');
     try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/cancel`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); onSnapshotRefresh(); }
     catch (error) { setSendError(error instanceof Error ? error.message : t("작업을 중지하지 못했습니다.")); }
     finally { setCancelling(''); }
-  }, [reachable, onSnapshotRefresh, setSendError, token]);
+  }, [attached, onSnapshotRefresh, setSendError, token]);
   const steerRun = useCallback(async (id: string) => {
     if (!token || !reachable) return;
     const requestedSession = sessionRef.current;
@@ -306,7 +309,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       {current?.resumable === false && current.parentId && <button className="parent-session-link" onClick={() => onNavigate(current.parentId!)}><GitBranch size={14} /><span>{t("부모 세션에서 이어가기")}</span><ArrowUp size={13} /></button>}
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
-      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!reachable || !token || !!cancelling || !!dismissing || !!steering} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}
       <form className={`composer ${disabled ? 'disabled' : ''} ${dragging ? 'composer-dragging' : ''}`} onSubmit={event => { event.preventDefault(); void sendPrompt(); }}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = disabled || sending ? 'none' : 'copy'; if (!disabled && !sending) setDragging(true); } }}

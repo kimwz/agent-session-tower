@@ -107,7 +107,7 @@ import { SessionOutcomes } from './sessions/outcomes.js';
 import { autoPromptSuggestionResponse } from './auto-prompt/suggestion.js';
 import { insertInBackground } from './runs/steer-timing.js';
 import { APP_TITLE, APP_VERSION, STATE_DIR_NAME } from '../shared/app-identity.js';
-import { TowerError, statusOf } from '../shared/errors.js';
+import { TowerError, isUpdatePending, statusOf } from '../shared/errors.js';
 
 /** Every request this web server admits comes from the owner's browser session. */
 const OWNER = { kind: 'owner' } as const;
@@ -760,11 +760,12 @@ async function main() {
     followingSecrets = new FollowingSecrets({ controller: controllerLinks, worker: runs, link: nodeSecretLink(nodes), canonical: (node, path) => folderSources(nodes, runs).ask(node, path), folders: id => managedSync?.folders(id) ?? [] });
     followingSecrets.on('change', changed);
     // Folders of a following computer, reported on connect, after a clone and every few minutes.
-    managedSync?.on('folders', (id: string, folders: ManagedFolder[]) => { void followingSecrets?.shareFolders(id, folders).catch(error => console.warn(`Secrets were not shared with a following computer's folders: ${error instanceof Error ? error.message : String(error)}`)); });
+    managedSync?.on('folders', (id: string, folders: ManagedFolder[]) => { void followingSecrets?.shareFolders(id, folders).catch(error => { if (!isUpdatePending(error)) console.warn(`Secrets were not shared with a following computer's folders: ${error instanceof Error ? error.message : String(error)}`); }); });
     followerName = id => controllerLinks.list().find(node => node.id === id)?.name;
   }
-  // While following a host, this computer's vault opens by itself; the worker checks again as the switch changes.
-  followedHost.on('change', () => { void runs.secretCall('machine-vault').catch(() => console.warn('This computer\'s vault did not open by itself; the owner can open it once.')); });
+  // While following a host, this computer's vault opens by itself; the worker checks again as the switch changes, and
+  // one that waits for its update leaves that to its successor's start.
+  followedHost.on('change', () => { void runs.secretCall('machine-vault').catch(error => { if (!isUpdatePending(error)) console.warn('This computer\'s vault did not open by itself; the owner can open it once.'); }); });
   // The master agent runs in its own process; this web only starts it, tells it how to reach this API, and relays.
   let webCredentials: WebCredentials | undefined;
   const localMcp = ownerMcpOverHttp(stateDir, () => webCredentials?.port);

@@ -166,7 +166,7 @@ test('value viewing belongs to one sign-in: idle expiry, a web restart, sign-out
   assert.equal(f.vault.grants.has(sessionKey(third.token)), false);
 });
 
-test('a change while the vault is locked asks for the recovery password once; without a vault or with an older worker the vault is untouched', async t => {
+test('a change while the vault is locked asks for the recovery password once, and without a vault there is nothing to wrap', async t => {
   const locked = await fixture(t, { vault: 'locked' });
   const old = locked.store.currentCredentialId()!;
   assert.equal(await locked.vault.changeCredentials(USER, password(1)), 'locked');
@@ -180,15 +180,21 @@ test('a change while the vault is locked asks for the recovery password once; wi
   const none = await fixture(t, { vault: 'none' });
   assert.equal(await none.vault.changeCredentials(USER, password(1)), 'unavailable');
   assert.equal(none.service.status().initialized, false);
+});
 
+test('while the worker waits for its update the login is not changed: the vault could not be opened with the new password', async t => {
   const older = await fixture(t, { olderWorker: true });
   const before = older.store.currentCredentialId()!; older.actions.length = 0;
-  assert.equal(await older.vault.changeCredentials(USER, password(1)), 'unavailable');
-  assert.notEqual(older.store.currentCredentialId(), before, 'the login changes anyway');
+  const signedIn = await older.signIn(password(0));
+  await assert.rejects(older.vault.changeCredentials(USER, password(1)), refused('unavailable', 'worker-update-pending'));
+  assert.equal(older.store.currentCredentialId(), before);
+  assert.deepEqual([older.store.session(signedIn.token, IP), (await older.store.login(IP, USER, password(1))).sessionId], [true, undefined], 'nobody is signed out, and only the old password signs in');
   assert.deepEqual(older.actions, [], 'nothing reaches an older worker');
-  assert.equal(older.service.vault.hasTower(before), true, 'its wrapper stays for an update undone');
-  const signedIn = await older.signIn(password(1));
-  await assert.rejects(older.vault.viewUnlock(signedIn, { password: password(1) }, () => {}), refused('unavailable', 'worker-update-pending'));
+  assert.equal(older.service.vault.hasTower(before), true);
+  const fresh = await fixture(t, { olderWorker: true, account: false });
+  await assert.rejects(fresh.vault.changeCredentials(USER, password(1)), refused('unavailable', 'worker-update-pending'));
+  assert.equal(fresh.store.configured(), false, 'no first account either: this web cannot tell whether there is a vault');
+  await assert.rejects(older.vault.viewUnlock(signedIn, { password: password(0) }, () => {}), refused('unavailable', 'worker-update-pending'));
   assert.equal((await older.vault.view({ status: { initialized: true, locked: true }, peers: [], secrets: [] }, signedIn) as SecretSettingsView).status.towerPassword, undefined);
 });
 

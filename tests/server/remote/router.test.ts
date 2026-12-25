@@ -12,6 +12,7 @@ import { createRemoteRouter } from '../../../server/remote/router.js';
 import { RemoteAudit } from '../../../server/remote/audit.js';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { failure as triggerFailure } from '../../../server/triggers/errors.js';
+import { workerUpdatePending } from '../../helpers/secrets.js';
 
 const CONTROLLER = 'controllera1b2c3d4e5f6';
 const REQUEST_ID = '0199a2b3-c4d5-7123-8abc-0123456789ab';
@@ -82,6 +83,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
       if (operation === 'triggers.delete') throw triggerFailure('Only on that computer.', 'forbidden');
       if (operation === 'triggers.revert') throw Object.assign(triggerFailure('Maybe changed.', 'unavailable'), { disposition: 'uncertain' });
       if (operation === 'triggers.restore') throw triggerFailure('Hidden failure.', 'internal');
+      if (operation === 'triggers.update') throw workerUpdatePending();
       return { answered: operation };
     },
     ...(options.repositories ? { repositoryAction: async (cwd: string, action: string) => {
@@ -376,6 +378,7 @@ test('a domain refusal reaches a controlling computer as before: 403 as a confli
   assert.deepEqual(await answer('triggers.delete'), [409, { error: 'Only on that computer.' }]);
   assert.deepEqual(await answer('triggers.revert'), [503, { error: 'Maybe changed.', disposition: 'uncertain' }]);
   assert.deepEqual(await answer('triggers.restore'), [500, { error: '요청을 처리하지 못했습니다.' }], 'a 500 is not described');
+  assert.deepEqual(await answer('triggers.update'), [503, { error: workerUpdatePending().message, disposition: 'not-admitted', code: 'worker-update-pending' }]);
 });
 
 test('a controller compacts only a shared conversation, with its request ID, and each start or cancel is recorded', async t => {

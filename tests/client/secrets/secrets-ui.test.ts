@@ -291,7 +291,7 @@ test('keys this session stopped that no connection offers again are listed to al
 });
 
 test('a session of a joined computer that waits for its update offers nothing to change', () => {
-  const chat = renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView({ error: 'worker-update-pending', available: [], connectable: [] }), busy: false, change, onPaste: noop, onSharing: noop }));
+  const chat = renderToStaticMarkup(createElement(SecretAvailable, { view: sessionView({ status: { initialized: true, locked: true }, error: 'worker-update-pending', available: [], connectable: [] }), busy: false, change, onPaste: noop, onSharing: noop }));
   assert.match(chat, /새 실행 워커 적용 대기/); assert.doesNotMatch(chat, /type="password"|기존 시크릿 연결|새 시크릿 추가/);
 });
 

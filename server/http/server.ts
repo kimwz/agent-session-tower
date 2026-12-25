@@ -14,7 +14,7 @@ import { readWebAsset } from './web-assets.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
 import { CLAUDE_ACCOUNTS_CHECKED } from '../../shared/link.js';
-import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, errorDisposition, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
+import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
 import { MAX_SKILL_BUNDLE_BYTES } from '../../shared/skills.js';
 import type { RequestContext } from './request-context.js';
@@ -565,7 +565,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         } catch (error) {
           // A refusal the page acts on (an older worker, value viewing) carries its code; an older worker was not asked.
           const code = (error as { code?: unknown }).code;
-          if (typeof code === 'string' && SECRET_CODES.has(code)) return json(res, errorStatus(error), { error: (error as Error).message, code });
+          if (typeof code === 'string' && SECRET_CODES.has(code)) return json(res, errorStatus(error), { ...errorAnswer(error, (error as Error).message), code });
           throw error;
         }
       }
@@ -1130,8 +1130,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch (error) {
       const message = error instanceof Error ? error.message : '요청을 처리하지 못했습니다.';
-      const disposition = errorDisposition(error);
-      if (!res.headersSent) json(res, errorStatus(error), { error: message, ...(disposition ? { disposition } : {}), ...((error as { commitDisposition?: string }).commitDisposition ? { commitDisposition: (error as { commitDisposition?: string }).commitDisposition } : {}), ...((error as { admission?: unknown; identity?: unknown }).admission || (error as { identity?: unknown }).identity ? { admission: (error as { admission?: unknown }).admission ?? (error as { identity?: unknown }).identity } : {}) });
+      if (!res.headersSent) json(res, errorStatus(error), errorAnswer(error, message));
       else res.end();
     }
   });

@@ -324,7 +324,7 @@ test('owner HTTP secret API requires sign-in and page token; generic remote rout
   // The page learns that a new worker is pending.
   olderWorker = true;
   const pending = await secureFetch('/api/secrets/settings', { headers: { cookie: auth.cookie } });
-  assert.equal(pending.status, 503); assert.equal((await pending.json() as { code?: string }).code, 'worker-update-pending');
+  assert.equal(pending.status, 503); const { code, disposition } = await pending.json() as { code?: string; disposition?: string }; assert.deepEqual([code, disposition], ['worker-update-pending', 'not-admitted']);
   assert.equal((await post('initialize', { password: PASSWORD })).status, 503); assert.equal(secretCalls, 0);
   olderWorker = false;
   assert.equal((await post('initialize', { password: PASSWORD })).status, 200);
