@@ -50,6 +50,8 @@ export interface CodexStdioOptions {
   onOutput(text: string): void;
   /** The agent's words by message, as they stream (`done` once the message is complete). */
   onReply?(id: string, text: string, done: boolean): void;
+  /** A completed message asks the owner something while the turn goes on; `questions` is as Codex sent it. */
+  onQuestions?(id: string, questions: unknown): void;
   onApproval(approval: RunApproval): void;
   onApprovalCancelled?(id: string): void;
   /** Codex's own reviewer refused an action; the turn goes on without it. */
@@ -504,6 +506,7 @@ class StdioRun implements CodexStdioRun {
       // Words it did not stream are added; a message whose text differs from what streamed keeps what was sent.
       this.options.onReply?.(`${item.id}:0`, item.text.startsWith(streamed) ? item.text.slice(streamed.length) : '', true);
       this.streamedText.delete(key);
+      if (item.questions) this.options.onQuestions?.(item.id, item.questions);
     } else if (item.type === 'commandExecution') this.options.onOutput(`$ ${String(item.command || '')}\n${String(item.aggregatedOutput || '').slice(-4000)}\n`);
     else if (item.type === 'fileChange') this.options.onOutput(`Updated ${Array.isArray(item.changes) ? item.changes.map((change: RecordValue) => String(change.path || '')).join(', ') : 'workspace files'}\n`);
   }

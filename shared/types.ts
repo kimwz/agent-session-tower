@@ -115,7 +115,11 @@ export interface ChatMessage {
   isError?: boolean;
   /** Claude's narration: the server's summary of what the agent said between tool calls (server/sessions/claude-narration.ts). */
   summary?: true;
+  /** What the message asks while the agent goes on working (shared/questions.ts); `text` says the same in words. */
+  questions?: AgentQuestion[];
 }
+/** `options` is absent when the answer is free text. */
+export interface AgentQuestion { title: string; options?: string[] }
 export interface SessionDetail {
   session: Session;
   messages: ChatMessage[];
@@ -341,7 +345,10 @@ export interface Run {
   replies?: RunReply[];
   /** Replies were dropped or cut to stay small: they no longer hold every word of the turn. */
   repliesTrimmed?: true;
+  /** The latest questions the turn asked while it went on, by the ID of the message the history records them in. */
+  asked?: AskedQuestions[];
 }
+export interface AskedQuestions { id: string; askedAt: string; questions: AgentQuestion[] }
 /**
  * One text block the agent wrote, in order. `id` is the message's id and the block's place in it (`message:block`), so
  * blocks of one message share the part before the colon. Its text only grows; `done` once the block is complete, `cut`

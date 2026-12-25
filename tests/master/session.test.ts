@@ -195,6 +195,24 @@ test('work the master handed out through Tower\'s tools is followed and reported
   assert.deepEqual(h.session.delegatedTable().rows.map(row => [row[1], row[2]]), [['fix the login bug', 'completed']]);
 });
 
+test('a question asked on the way is never reported as the answer of handed-out work', async t => {
+  const h = await harness(t, { bound: true });
+  h.runs.push({ id: 'r1', sessionId: MASTER, prompt: 'x', status: 'running', createdAt: h.tick(), output: '' });
+  await h.session.follow();
+  const work = (id: string, prompt: string): Run => ({ id, sessionId: `codex:${id}`, prompt, status: 'running', createdAt: h.tick(), output: '', origin: { kind: 'agent', runId: 'r1' } });
+  const said = work('w1', 'paint the shop'), silent = work('w2', 'paint the door');
+  h.runs.push(said, silent);
+  await h.session.follow();
+  const ask = (run: Run) => h.history(run.sessionId).messages.push({ id: `call_${run.id}`, role: 'assistant', text: 'Which colour?\n- Red', timestamp: h.tick(), questions: [{ title: 'Which colour?', options: ['Red'] }] });
+  h.finish(said, 'The walls are done.', 'error'); ask(said);
+  h.finish(silent, '', 'error'); ask(silent); silent.error = 'The usage limit was reached.';
+  await h.session.follow();
+  const reports = h.reports().map(report => String(report.body.prompt)).join('\n');
+  assert.match(reports, /"paint the shop" — error \(session codex:w1\)\n  Its answer:\n    The walls are done\./);
+  assert.match(reports, /"paint the door" — error \(session codex:w2\)\n  Its answer:\n    Error: The usage limit was reached\./);
+  assert.doesNotMatch(reports, /Which colour/);
+});
+
 test('an Auto Prompt that fails before any run is reported as such, and a report Tower refused is sent again later', async t => {
   const h = await harness(t, { bound: true });
   h.runs.push({ id: 'r1', sessionId: MASTER, prompt: 'x', status: 'running', createdAt: h.tick(), output: '' });

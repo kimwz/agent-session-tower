@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import type { Run, RunDelegation, Session } from '../../shared/types.js';
+import type { AskedQuestions, Run, RunDelegation, Session } from '../../shared/types.js';
 import { attachmentMetadata } from '../stores/attachments.js';
 import { validEffort, validModelId } from '../providers/models.js';
 import { PROVIDERS } from '../providers/discovery.js';
@@ -26,6 +26,13 @@ export interface CreatedSession {
   origin?: SessionOrigin;
 }
 
+/** Looks at the shape alone: the bounds of the Tower that saved it may have been others. */
+function isSavedAsked(value: unknown): value is AskedQuestions[] {
+  return Array.isArray(value) && value.every(asked => typeof asked?.id === 'string' && typeof asked.askedAt === 'string' && Number.isFinite(Date.parse(asked.askedAt))
+    && Array.isArray(asked.questions) && asked.questions.every((question: Partial<AskedQuestions['questions'][number]> | null) => typeof question?.title === 'string'
+      && (question.options === undefined || Array.isArray(question.options) && question.options.every(option => typeof option === 'string'))));
+}
+
 export function isSavedRun(value: unknown): value is Run {
   if (!value || typeof value !== 'object') return false;
   const run = value as Partial<Run>;
@@ -44,6 +51,7 @@ export function isSavedRun(value: unknown): value is Run {
     && (run.permissionRequestIds === undefined || (Array.isArray(run.permissionRequestIds) && run.permissionRequestIds.every(id => typeof id === 'string' && UUID.test(id))))
     && (run.permissionNotice === undefined || (typeof run.permissionNotice === 'object' && run.permissionNotice !== null && typeof run.permissionNotice.targetRunId === 'string' && UUID.test(run.permissionNotice.targetRunId)))
     && (run.scheduled === undefined || isSavedSchedule(run.scheduled, run))
+    && (run.asked === undefined || isSavedAsked(run.asked))
     && (run.attachments === undefined || (Array.isArray(run.attachments) && run.attachments.length <= 10 && run.attachments.every(item => attachmentMetadata(item))))
     && ['queued', 'running', 'completed', 'error', 'cancelled'].includes(run.status ?? '');
 }

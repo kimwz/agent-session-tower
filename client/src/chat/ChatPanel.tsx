@@ -27,6 +27,8 @@ import { MAX_ATTACHMENTS } from '../../../shared/attachments';
 import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
 import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
+import { withAsked } from './chat-questions';
+import { QuestionAnswers } from './QuestionCard';
 import { EffortPicker, ModelPicker, supportedEffort } from './ModelPicker';
 import { useChatAppearance } from './chat-appearance';
 import { PanelResizeHandle } from '../common/panel-resize';
@@ -201,6 +203,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
   const refused = useMemo(() => refusedTurn(currentRuns), [currentRuns]);
   const runProjection = useMemo(() => matchChatRuns(detail?.messages || emptyMessages, currentRuns, sessionId), [detail?.messages, currentRuns, sessionId]);
+  // A page held in the middle of the conversation ends before what was asked since.
+  const atEnd = detail?.nextAfter === undefined;
+  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, atEnd ? currentRuns : [], runProjection.matchedRunIds), [detail?.messages, atEnd, currentRuns, runProjection]);
   const contextDescription = useId();
   const compactionSupported = host ? !!host.compaction : compactionReady;
   const compaction = useSessionCompaction(sessionId, token, attached, onNavigate);
@@ -353,9 +358,11 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
         {detail?.hasMore && <button className="load-older" onClick={() => { void loadOlder(); }} disabled={loadingOlder}>{loadingOlder ? <LoaderCircle className="spin" size={13} /> : <ArrowUp size={13} />}{loadingOlder ? t("불러오는 중…") : t("이전 대화 불러오기")}</button>}
         {detail?.resetToLatest && <p className="muted" role="status">{t("대화가 갱신되어 최근 내용부터 표시합니다.")}{detail.hasMore && t(" 앞선 내용은 ‘이전 대화 불러오기’에서 확인할 수 있습니다.")}</p>}
         {detail && !detail.hasMore && detail.messages.length > 0 && <div className="conversation-start"><span>{t("세션 시작")}</span><time>{absoluteTime(detail.session.createdAt)}</time></div>}
-        {detail && <div className="chat-transcript"><ChatTranscript key={sessionId} messages={detail.messages} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} /></div>}
+        {detail && <div className="chat-transcript"><QuestionAnswers key={sessionId} sessionId={sessionId} token={token} disabled={disabled} messages={transcript} runs={currentRuns} delivered={runProjection.matchedRunIds} onError={setSendError} onSent={onSnapshotRefresh}>
+          <ChatTranscript messages={transcript} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} />
+        </QuestionAnswers></div>}
         {detail?.nextAfter !== undefined && <button className="load-older" onClick={() => { void loadNewer(); }} disabled={loadingNewer}>{loadingNewer ? <LoaderCircle className="spin" size={13} /> : <ArrowDown size={13} />}{loadingNewer ? t("불러오는 중…") : t("이후 대화 불러오기")}</button>}
-        {refused && detail?.nextAfter === undefined && <DeniedActions key={refused.id} runId={refused.id} denied={refused.denied!} token={token} disabled={!reachable} onSnapshotRefresh={onSnapshotRefresh} />}
+        {refused && atEnd && <DeniedActions key={refused.id} runId={refused.id} denied={refused.denied!} token={token} disabled={!reachable} onSnapshotRefresh={onSnapshotRefresh} />}
         {detail?.worktrees && <WorktreeCleanupNote items={detail.worktrees} />}
         {detail && detail.messages.length === 0 && !loadError && <div className="empty-chat"><MessageSquare size={27} /><h3>{t("대화가 시작될 자리")}</h3><p>{t("이 세션에 첫 요청을 보내거나")}<br />{t("에이전트의 활동을 기다리세요.")}</p></div>}
       </>}

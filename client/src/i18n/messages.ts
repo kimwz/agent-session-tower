@@ -3205,4 +3205,9 @@ export const english: Record<string, string> = {
   "이후 대화 불러오기": "Load later messages",
   "{0}개는 기록이 너무 커서 앞부분만 찾았습니다": "{0} were too large to search beyond their first part",
   "이후 대화를 불러오지 못했습니다.": "Could not load later messages.",
+  "에이전트의 질문": "Question from the agent",
+  "답을 쓰세요": "Write your answer",
+  "답을 보내는 중…": "Sending your answer…",
+  "답을 보냈습니다.": "Your answer was sent.",
+  "내 답: {0}": "Your answer: {0}",
 };

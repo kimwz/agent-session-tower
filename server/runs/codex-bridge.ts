@@ -10,7 +10,7 @@ import type { RunDenial } from '../../shared/types.js';
 
 /** `withdrawn`: the submission left the app's queue before its turn started, so it can be sent again later. */
 type Result = { status: 'completed' | 'error' | 'cancelled'; error?: string; withdrawn?: boolean };
-type Item = { id: string; type: string; clientId?: string | null; text?: string; command?: string; aggregatedOutput?: string; changes?: { path: string }[] };
+type Item = { id: string; type: string; clientId?: string | null; text?: string; questions?: unknown; command?: string; aggregatedOutput?: string; changes?: { path: string }[] };
 type Turn = { id: string; status: 'completed' | 'interrupted' | 'failed' | 'inProgress'; items?: Item[]; error?: { message?: string } | null };
 type Params = { threadId?: string; turnId?: string; itemId?: string; delta?: string; item?: Item; turn?: Turn };
 type Page<T> = { data: T[]; nextCursor?: string | null };
@@ -31,6 +31,8 @@ export interface CodexBridgeOptions {
   onOutput(text: string): void;
   /** Codex's own reviewer refused an action. No retry is offered here: the app owns the turn. */
   onDenied?(denial: RunDenial): void;
+  /** A completed message asks the owner something while the turn goes on; `questions` is as Codex sent it. */
+  onQuestions?(id: string, questions: unknown): void;
   onFinished(result: Result): void;
 }
 export interface CodexBridgeRun {
@@ -400,6 +402,7 @@ class BridgeRun implements CodexBridgeRun {
       const streamed = this.output.get(item.id) || '';
       this.options.onOutput((item.text.startsWith(streamed) ? item.text.slice(streamed.length) : `\n${item.text}`) + '\n\n');
       this.output.delete(item.id);
+      if (item.questions) this.options.onQuestions?.(item.id, item.questions);
     } else if (item.type === 'commandExecution') this.options.onOutput(`$ ${item.command || ''}\n${(item.aggregatedOutput || '').slice(-4000)}\n`);
     else if (item.type === 'fileChange') this.options.onOutput(`Updated ${(item.changes || []).map(change => change.path).join(', ') || 'workspace files'}\n`);
   }

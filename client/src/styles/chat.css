@@ -1092,3 +1092,136 @@
   color:#6f87a7;
   font-size:10px
 }
+/* What the agent asks while it goes on working: a card in the conversation, answered with one tap. */
+.agent-question {
+  padding:13px 15px 14px;
+  border:1px solid #4a5f80;
+  border-left:3px solid #94b5f6;
+  border-radius:8px;
+  background:#172437;
+  color:#d5e1f2
+}
+.agent-question + .agent-question {
+  margin-top:9px
+}
+.agent-question.answered {
+  border-color:#2c3b50;
+  border-left-color:#4f6b8c;
+  background:#131d2b;
+  color:#a9b9cf
+}
+.agent-question-title {
+  overflow-wrap:anywhere
+}
+.agent-question-title .markdown {
+  color:inherit
+}
+.agent-question-options {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin-top:11px
+}
+.agent-question .agent-question-button {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-height:36px;
+  padding:7px 13px;
+  border:1px solid #5278a9;
+  border-radius:7px;
+  background:#213753;
+  color:#dce9fb;
+  font-size:calc(var(--chat-font-size, 14px) - 1px);
+  line-height:1.4;
+  text-align:left
+}
+.agent-question .agent-question-button>span {
+  min-width:0;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere
+}
+.agent-question .agent-question-button>svg {
+  flex-shrink:0
+}
+.agent-question .agent-question-button:hover:enabled {
+  border-color:#94b5f6;
+  background:#2c486c
+}
+.agent-question .agent-question-button:focus-visible,.agent-question-reply input:focus-visible {
+  outline:2px solid #94b5f6;
+  outline-offset:2px
+}
+.agent-question .agent-question-button:disabled {
+  border-color:#31435b;
+  background:transparent;
+  color:#7f92ac;
+  cursor:default
+}
+.agent-question .agent-question-button.chosen:disabled {
+  border-color:#5f8b80;
+  background:#1b332f;
+  color:#bfe6da;
+  opacity:1
+}
+.agent-question .agent-question-write {
+  min-height:30px;
+  margin:6px 0 -6px;
+  padding:4px 2px;
+  border-color:transparent;
+  background:transparent;
+  color:#94b5f6;
+  font-size:calc(var(--chat-font-size, 14px) - 2px)
+}
+.agent-question .agent-question-write:hover:enabled {
+  background:transparent;
+  text-decoration:underline
+}
+.agent-question-reply {
+  display:flex;
+  gap:8px;
+  margin-top:11px
+}
+.agent-question-reply input {
+  flex:1;
+  min-width:0;
+  min-height:36px;
+  padding:7px 11px;
+  border:1px solid #3b5270;
+  border-radius:7px;
+  background:#0f1826;
+  color:#d8e0ec;
+  font-size:calc(var(--chat-font-size, 14px) - 1px)
+}
+.agent-question-reply .agent-question-button {
+  flex-shrink:0
+}
+.agent-question-state {
+  display:flex;
+  align-items:center;
+  gap:5px;
+  margin:10px 0 0;
+  color:#8fb9ac;
+  font-size:11px;
+  line-height:1.5;
+  overflow-wrap:anywhere
+}
+.agent-question-state>svg {
+  flex-shrink:0
+}
+/* One option a line, each large enough for a thumb. */
+@media (max-width: 680px), (pointer: coarse) {
+  .agent-question-options {
+    flex-direction:column
+  }
+  .agent-question .agent-question-button {
+    min-height:44px
+  }
+  .agent-question .agent-question-write {
+    min-height:40px
+  }
+  .agent-question-reply input {
+    min-height:44px;
+    font-size:16px
+  }
+}

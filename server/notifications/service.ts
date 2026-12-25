@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
+import type { AskedQuestions, Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
+import { takeAnswered, unsentAnswer } from '../../shared/questions.js';
 import { DEFAULT_NOTIFICATION_EVENTS, type NotificationDevice, type NotificationEvents, type NotificationLanguage, type NotificationOverview, type NotificationPayload } from '../../shared/notifications.js';
 import { TowerError } from '../../shared/errors.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
@@ -11,9 +12,9 @@ import type { SecretBlockNotice } from '../runs/runner-protocol.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
 
 export type NotificationKind = keyof NotificationEvents;
-export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval }
+export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval; asked?: AskedQuestions }
 /** What a notification says happened; the page's words for it depend on the device language. */
-export type NotificationVariant = 'done' | 'failed' | 'needsOwner' | 'blocked' | 'question' | 'approval' | 'started';
+export type NotificationVariant = 'done' | 'failed' | 'needsOwner' | 'blocked' | 'question' | 'asked' | 'approval' | 'started';
 /** How the web process describes the work a notification is about. */
 export interface NotificationContext {
   runs(): readonly Run[];
@@ -71,6 +72,7 @@ const merged = (run: Run) => run.steering?.state === 'delivered';
  * What to announce: turns you started that finished, each trigger event's first run as it starts, and every
  * approval or question a conversation waits on. Agent-started, Slack and trigger turns finishing are not announced;
  * cancelled turns were stopped by someone. A message inserted into a running turn is announced with that turn.
+ * A question an agent asked while it goes on is announced by its message, so once however many runs report it.
  */
 export function pendingEvents(runs: readonly Run[], cutoff: number, handled: ReadonlySet<string>, now = Date.now()): NotificationEvent[] {
   const events: NotificationEvent[] = [];
@@ -82,6 +84,8 @@ export function pendingEvents(runs: readonly Run[], cutoff: number, handled: Rea
     }
     // Whoever started it, only the owner can answer; approvals carry no time of their own, so they count as new now.
     if (run.status === 'running') for (const approval of run.approvals ?? []) events.push({ key: `wait:${run.id}:${approval.id}`, kind: 'runWaiting', at: now, run, approval });
+    // Runs keep their questions for as long as they are listed, which can outlast the marks of what was announced.
+    for (const asked of run.asked ?? []) if (Date.parse(asked.askedAt) > now - CATCH_UP_MS) events.push({ key: `asked:${run.sessionId}:${asked.id}`, kind: 'runWaiting', at: Date.parse(asked.askedAt), run, asked });
   }
   const seen = new Set(handled);
   return events.filter(event => event.at > cutoff).sort((a, b) => a.at - b.at)
@@ -166,13 +170,13 @@ export function announced(run: Run, context: Pick<NotificationContext, 'followin
 }
 
 const clip = (value: string, length: number) => {
-  const text = value.replace(/<[^>]*>/g, ' ').replace(/[#*`>_\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const text = value.replace(/<[^>]*>/g, ' ').replace(/\[([^\]]+)\]\([^)\s]*\)/g, '$1').replace(/[#*`>_\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 };
 
 const TITLES: Record<NotificationVariant, [string, string]> = {
   done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], needsOwner: ['확인 필요', 'Needs you'],
-  blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
+  blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], asked: ['답을 기다리는 질문', 'Question waiting for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
 };
 /** The line under the conversation's name. */
 const DETAIL_CHARS = 160;
@@ -202,9 +206,9 @@ export function notificationMessage(event: NotificationEvent, context: Notificat
     const name = context.trigger(run.origin!.triggerId!) || (ko ? '트리거' : 'Trigger');
     return { title: `${status} · ${name}`, body: [project, clip(run.prompt, 140)].filter(Boolean).join(' — '), url, tag: event.key };
   }
-  const detail = event.approval ? waitingDetail(event.approval) : clip(run.status === 'error' ? run.error || '' : run.output, DETAIL_CHARS);
+  const detail = event.approval ? waitingDetail(event.approval) : clip(event.asked ? event.asked.questions.map(question => question.title).join(' / ') : run.status === 'error' ? run.error || '' : run.output, DETAIL_CHARS);
   // A push with a tag already showing replaces it silently: what waits on the owner keeps a tag of its own, so it is heard.
-  return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval ? event.key : `session:${session?.id ?? run.sessionId}` };
+  return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval || event.asked ? event.key : `session:${session?.id ?? run.sessionId}` };
 }
 /** A master did not settle an approval, or could not be told of it; the owner is told it still waits. */
 export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; reason?: string; question?: boolean }
@@ -246,6 +250,7 @@ export function secretShareMessage(notice: SecretShareNotice, language: Notifica
 }
 function defaultVariant(event: NotificationEvent): NotificationVariant {
   if (event.kind === 'triggerStarted') return 'started';
+  if (event.asked) return 'asked';
   if (event.approval) return event.approval.interaction?.type === 'questions' ? 'question' : 'approval';
   return event.run.status === 'error' ? 'failed' : 'done';
 }
@@ -396,8 +401,8 @@ export class NotificationService {
 
   /** Decides whether an event still deserves a push, then sends it to the devices that chose its kind. */
   private async handle(event: NotificationEvent): Promise<void> {
-    // The master's answers come in its own chat and voice: its turns ending are not announced.
-    if (event.kind === 'runCompleted' && this.context.session(event.run.sessionId)?.master) return;
+    // The master's words come in its own chat and voice: neither its turns ending nor its questions are announced.
+    if ((event.kind === 'runCompleted' || event.asked) && this.context.session(event.run.sessionId)?.master) return;
     const variant = await this.variant(event);
     if (variant && !this.stopped) await this.deliver(event, variant);
   }
@@ -411,6 +416,16 @@ export class NotificationService {
       return now?.status === 'running' && now.approvals?.some(item => item.id === approval.id) ? defaultVariant(event) : undefined;
     }
     const { run } = event;
+    if (event.asked) {
+      const runs = this.context.runs().filter(other => other.sessionId === run.sessionId);
+      const asked = new Map([event.asked, ...runs.flatMap(other => other.asked ?? [])].map(item => [item.id, item]));
+      let open = [...asked.values()].sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt)).flatMap(({ id, askedAt, questions }) => questions.map(question => ({ id, askedAt, question })));
+      for (const answer of runs.filter(other => !unsentAnswer(other)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
+        const taken = new Set(takeAnswered(open.filter(item => item.askedAt <= answer.createdAt), answer.prompt).map(({ item }) => item));
+        open = open.filter(item => !taken.has(item));
+      }
+      return current()?.status !== 'cancelled' && open.some(item => item.id === event.asked!.id) ? 'asked' : undefined;
+    }
     // A failure is always news, even when another message already waits.
     if (run.status === 'error') return 'failed';
     if (followedUp(run, this.context.runs())) return undefined;

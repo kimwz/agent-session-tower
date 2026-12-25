@@ -5,6 +5,7 @@ import { codexReviewer } from './approval-policy.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
 import { recordDenial } from './denials.js';
+import { addAsked } from './questions.js';
 import { ReplyLog } from './replies.js';
 import { FINISHED, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
@@ -83,6 +84,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
     },
     onOutput: text => { if (!FINISHED.has(run.status)) host.append(run, text); },
     ...(codexReplies ? { onReply: (id: string, text: string, done: boolean) => { if (!FINISHED.has(run.status) && codexReplies.add(id, text, done)) host.notifyOutput(run); } } : {}),
+    onQuestions: (id, questions) => { if (!FINISHED.has(run.status) && addAsked(run, id, questions)) host.changed(run); },
     onApproval: approval => { if (run.status === 'running') { run.approvals = [...(run.approvals || []), approval]; host.changed(run); } },
     onApprovalCancelled: id => {
       if (!run.approvals?.some(approval => approval.id === id)) return;
