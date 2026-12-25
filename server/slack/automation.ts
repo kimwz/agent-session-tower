@@ -246,7 +246,7 @@ export class SlackAutomationManager extends EventEmitter {
    * Nothing goes on for this workflow until a usage limit resets. That can take days, all of it is saved, and the next
    * worker follows it, so it does not keep this one.
    */
-  private atLimit(item: SlackWorkflow): boolean {
+  atLimit(item: SlackWorkflow): boolean {
     if (item.status !== 'running') return false;
     const soon = Date.now() + 5 * 60_000;
     const waits = (run: Run | undefined) => waitsForLimit(run, soon);

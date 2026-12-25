@@ -407,6 +407,20 @@ test('a turn the usage limit ended asks the app once when it resets, however oft
   assert.equal(fake.requests.filter(request => request.method === 'account/rateLimits/read').length, 1);
 });
 
+test('a turn stopped while the app is asked when the limit resets ends as the limit ended it', async t => {
+  let asked = false;
+  const fake = await fixture(t, request => { if (request.method === 'account/rateLimits/read') return asked = true; });
+  const { bridge, finished } = await open(fake);
+  await bridge.start();
+  const turn = fake.turns[0];
+  Object.assign(turn, { status: 'failed', error: { message: 'fixture limit', codexErrorInfo: 'usageLimitExceeded' } }); fake.active = false;
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  await until(() => asked);
+  await bridge.cancel();
+  assert.deepEqual(finished, [{ status: 'error', error: 'fixture limit' }]);
+  assert.equal(fake.requests.some(request => request.method === 'turn/interrupt'), false, 'there is no turn left to stop');
+});
+
 test('a thread unloaded after opening is not resumed by start and no prompt is submitted', async t => {
   const fake = await fixture(t);
   const { bridge, finished } = await open(fake);

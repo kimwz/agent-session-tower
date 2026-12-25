@@ -6,7 +6,7 @@ import { validateApprovalResponse } from '../../shared/approval-interactions.js'
 import type { CodexApprovalsReviewer, RunApproval, RunApprovalResponse } from '../../shared/types.js';
 import { RequestRefused, stdioClient, type AppServerClient, type RequestId, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
-import { codexUsageLimit, readCodexLimit, type LimitStop } from './limit-resume.js';
+import { CODEX_NOT_WORK, codexProgressed, codexUsageLimit, readCodexLimit, type LimitStop } from './limit-resume.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_NAME, APP_TITLE, APP_VERSION } from '../../shared/app-identity.js';
 import type { CodexMcpServers } from './codex-mcp.js';
@@ -83,7 +83,6 @@ const GOAL_FOLLOW_MS = 5000;
 /** Codex keeps an active goal going even when a turn only talks: this many such turns in a row end the run. */
 const GOAL_IDLE_TURNS = 3;
 const GOAL_MAX_TURNS = 100;
-const NOT_WORK = new Set(['agentMessage', 'reasoning', 'userMessage', 'plan', 'contextCompaction']);
 const RESUMABLE_GOAL = new Set(['blocked', 'paused']);
 const LIMITED_GOAL = 'usageLimited';
 const THREADS_KEPT = 256;
@@ -354,7 +353,7 @@ class StdioRun implements CodexStdioRun {
       // Cache exact identities even when a descendant's metadata has not arrived yet.
       if (this.items.size >= 256 && !this.items.has(key)) throw new Error('Codex sent too many unfinished items.');
       this.items.set(key, params.item);
-      if (threadId === this.threadId && !NOT_WORK.has(String(params.item.type))) this.turnWorked = this.progressed = true;
+      if (threadId === this.threadId && !CODEX_NOT_WORK.has(String(params.item.type))) this.turnWorked = this.progressed = true;
     } else if (threadId === this.threadId && value.method === 'item/agentMessage/delta' && typeof params.itemId === 'string' && typeof params.delta === 'string') {
       const streamed = (this.streamedText.get(key) || '') + params.delta;
       if (streamed.length > MAX_FRAME || this.streamedText.size >= 256 && !this.streamedText.has(key)) throw new Error('Codex sent too much unfinished message output.');
@@ -492,7 +491,7 @@ class StdioRun implements CodexStdioRun {
     const key = scoped(this.threadId!, this.turnId!, item.id);
     if (typeof item.id !== 'string' || this.completedItems.has(key)) return;
     this.completedItems.add(key); this.items.delete(key);
-    this.progressed ||= item.type === 'agentMessage' ? Boolean(String(item.text ?? '').trim()) : !NOT_WORK.has(String(item.type));
+    this.progressed ||= codexProgressed(item);
     if (item.type === 'agentMessage' && typeof item.text === 'string') {
       const streamed = this.streamedText.get(key) || '';
       this.options.onOutput((item.text.startsWith(streamed) ? item.text.slice(streamed.length) : `\n${item.text}`) + '\n\n');

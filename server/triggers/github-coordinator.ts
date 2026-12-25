@@ -13,6 +13,7 @@ import { SlackAutomationManager, type CoordinatorChannel } from '../slack/automa
 import { SLACK_SESSION_TOOLS } from '../slack/mcp-bridge.js';
 import { OWNER_REPLY_INTENT_PROMPT, OWNER_REPLY_INTENT_SCHEMA } from '../slack/owner-consent.js';
 import { GitHubError, type GitHubFetch, type GitHubIssue } from './github.js';
+import type { Coordination } from './handover.js';
 
 /** The reactions GitHub accepts on an issue. */
 export const GITHUB_REACTIONS = ['+1', '-1', 'laugh', 'confused', 'heart', 'hooray', 'rocket', 'eyes'];
@@ -250,11 +251,12 @@ export class GitHubCoordinator extends EventEmitter {
     void this.automation.tick().catch(() => {});
     return { workflowId: workflow.id };
   }
-  coordination(workflowId: string): { status: 'running' | 'completed' | 'error' | 'uncertain'; sessionId?: string; runId?: string; error?: string } | undefined {
+  coordination(workflowId: string): Coordination | undefined {
     const workflow = this.automation.list().find(item => item.id === workflowId);
     if (!workflow) return undefined;
     const status = workflow.status === 'admission-uncertain' ? 'uncertain' : workflow.status === 'completed' || workflow.status === 'ignored' ? 'completed' : workflow.status === 'error' || workflow.status === 'reply-uncertain' ? 'error' : 'running';
-    return { status, ...(workflow.sessionId ? { sessionId: workflow.sessionId } : {}), ...(workflow.runId ? { runId: workflow.runId } : {}), ...(workflow.error ? { error: workflow.error } : {}) };
+    return { status, ...(workflow.sessionId ? { sessionId: workflow.sessionId } : {}), ...(workflow.runId ? { runId: workflow.runId } : {}), ...(workflow.error ? { error: workflow.error } : {}),
+      ...(this.automation.atLimit(workflow) ? { atLimit: true } : {}) };
   }
   /** Every coordinator conversation, including those still waiting for their first session. */
   coordinatorSessionIds(): string[] {

@@ -40,10 +40,16 @@ export const RunControl = memo(function RunControl({ run, onCancel, onRetry, can
 /** Tower's own lines in a turn's error are in the reader's language; the provider's stay as written. */
 const errorText = (error: string) => { const whole = translateMessage(error); return whole === error ? error.split('\n').map(translateMessage).join('\n') : whole; };
 
-/** Without the failures a usage limit caused whose work goes on in a continuation: that one says how it stands. */
+/**
+ * Without the failures a usage limit caused whose work goes on in a continuation, which says how it stands: the limited
+ * turn and what was inserted into it. Background work such a turn left running is still shown, to be stopped.
+ */
 export function withoutResumed(runs: readonly Run[]): Run[] {
   const resumed = new Set(runs.flatMap(run => run.scheduled?.resume === 'limit' && run.status !== 'cancelled' ? [run.scheduled.afterRunId] : []));
-  return runs.filter(run => run.status !== 'error' || !resumed.has(run.id));
+  return runs.flatMap(run => {
+    if (run.status !== 'error' || !(resumed.has(run.id) || (run.steering?.state === 'delivered' && resumed.has(run.steering.targetRunId)))) return [run];
+    return run.backgroundWait ? [{ ...run, status: 'completed' as const, error: undefined }] : [];
+  });
 }
 
 /** A message already inserted into the running turn: it has nothing left to act on, only to be read. */

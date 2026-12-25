@@ -43,7 +43,7 @@ export function isSavedRun(value: unknown): value is Run {
     && (run.permissionRequestIds === undefined || (Array.isArray(run.permissionRequestIds) && run.permissionRequestIds.every(id => typeof id === 'string' && UUID.test(id))))
     && (run.permissionNotice === undefined || (typeof run.permissionNotice === 'object' && run.permissionNotice !== null && typeof run.permissionNotice.targetRunId === 'string' && UUID.test(run.permissionNotice.targetRunId)))
     && (run.scheduled === undefined || isSavedSchedule(run.scheduled, run))
-    && (run.attachments === undefined || (Array.isArray(run.attachments) && run.attachments.length <= 10 && run.attachments.every(item => attachmentMetadata(item))))
+    && isSavedAttachments(run.attachments)
     && ['queued', 'running', 'completed', 'error', 'cancelled'].includes(run.status ?? '');
 }
 
@@ -58,16 +58,41 @@ export function isSavedSteering(value: unknown, run: Partial<Run>): boolean {
     && run.status !== 'queued';
 }
 
+/**
+ * A continuation after a usage limit as its row keeps it. A version from before it refuses to load any run when one has a
+ * `resume` or files it does not expect; after an undone update it reads this as an agent's own wakeup instead.
+ */
+type SavedSchedule = Omit<NonNullable<Run['scheduled']>, 'limits'> & { usageLimit?: { limits?: number; attachments?: Run['attachments'] } };
+
+export function savedLimit<T extends Pick<Run, 'scheduled' | 'attachments'>>(run: T): T {
+  if (run.scheduled?.resume !== 'limit') return run;
+  const { attachments, ...rest } = run, { resume: _resume, limits, ...scheduled } = run.scheduled;
+  return { ...rest, scheduled: { ...scheduled, usageLimit: { ...(limits ? { limits } : {}), ...(attachments?.length ? { attachments } : {}) } } as SavedSchedule } as T;
+}
+
+export function unsavedLimit(run: Run): Run {
+  const { usageLimit, ...scheduled } = (run.scheduled ?? {}) as SavedSchedule;
+  if (!usageLimit) return run;
+  return { ...run, ...(usageLimit.attachments ? { attachments: usageLimit.attachments } : {}), scheduled: { ...scheduled, resume: 'limit', ...(usageLimit.limits ? { limits: usageLimit.limits } : {}) } };
+}
+
+function isSavedLimit(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { limits, attachments } = value as NonNullable<SavedSchedule['usageLimit']>;
+  return (limits === undefined || (Number.isInteger(limits) && limits >= 1 && limits < MAX_LIMITS)) && isSavedAttachments(attachments);
+}
+
+const isSavedAttachments = (value: unknown): boolean => value === undefined || (Array.isArray(value) && value.length <= 10 && value.every(item => attachmentMetadata(item)));
+
 export function isSavedSchedule(value: unknown, run: Partial<Run>): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const scheduled = value as Partial<NonNullable<Run['scheduled']>>;
+  const scheduled = value as Partial<SavedSchedule>;
   return typeof scheduled.at === 'string' && Number.isFinite(Date.parse(scheduled.at))
     && typeof scheduled.afterRunId === 'string' && UUID.test(scheduled.afterRunId) && scheduled.afterRunId !== run.id
     && (scheduled.backgroundRecoveryAttempt === undefined || (Number.isInteger(scheduled.backgroundRecoveryAttempt) && scheduled.backgroundRecoveryAttempt >= 1 && scheduled.backgroundRecoveryAttempt <= 3))
-    && (scheduled.resume === undefined || scheduled.resume === 'update' || scheduled.resume === 'permission' || scheduled.resume === 'limit')
-    && (scheduled.limits === undefined || (scheduled.resume === 'limit' && Number.isInteger(scheduled.limits) && scheduled.limits >= 1 && scheduled.limits < MAX_LIMITS))
-    // Only a request sent again as it was, after a usage limit, brings its files.
-    && run.steering === undefined && (scheduled.resume === 'limit' || !run.attachments?.length);
+    && (scheduled.resume === undefined || scheduled.resume === 'update' || scheduled.resume === 'permission')
+    && (scheduled.usageLimit === undefined || (scheduled.resume === undefined && isSavedLimit(scheduled.usageLimit)))
+    && run.steering === undefined && !run.attachments?.length;
 }
 
 export function isCreatedSession(value: unknown): value is CreatedSession {

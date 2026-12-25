@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { MASTER_HEARTBEAT_MARK, MASTER_MESSAGE_MARK } from '../../shared/master.js';
-import { REPORT_MARK, TOWER_NOTICE } from '../../shared/task-notification.js';
+import { TOWER_NOTICE } from '../../shared/task-notification.js';
 import type { Run } from '../../shared/types.js';
 import { carriesOn, inheritedRunFields } from './continuations.js';
+import { ownerMessage } from './run-records.js';
 
 /** A turn the provider's usage limit ended, as its adapter read it from the provider's own structured events. */
 export interface LimitStop {
@@ -20,8 +20,6 @@ const SPREAD_MS = 120_000;
 const MAX_WAIT_MS = 8 * 24 * 60 * 60 * 1000;
 /** This many turns in a row that the limit ended before they got anywhere: Tower stops trying by itself. */
 export const MAX_LIMITS = 5;
-/** Conversations waiting for a limit at most, as many as an agent's own wakeups may wait. */
-const MAX_WAITING = 32;
 /** Codex answers at once or is not worth waiting for: the turn has already ended. */
 const CODEX_LIMITS_TIMEOUT_MS = 5000;
 
@@ -48,10 +46,9 @@ export class ClaudeLimitWatch {
   observe(event: Record<string, any>): void {
     if (event.type === 'rate_limit_event') {
       const info = record(event.rate_limit_info) ? event.rate_limit_info : {};
-      if (info.status === 'allowed' || info.status === 'allowed_warning') this.refused = undefined;
       // Extra usage that covers the plan's limit goes on; extra usage that ran out is money, which waiting does not bring.
-      else if (info.status === 'rejected' && info.rateLimitType !== 'overage' && info.overageStatus !== 'allowed' && info.overageStatus !== 'allowed_warning') this.refused = { resetsAt: resetTime(info.resetsAt) };
-      else this.refused = undefined;
+      this.refused = info.status === 'rejected' && info.rateLimitType !== 'overage' && info.overageStatus !== 'allowed' && info.overageStatus !== 'allowed_warning'
+        ? { resetsAt: resetTime(info.resetsAt) } : undefined;
     } else if (event.type === 'assistant' && !String(event.message?.model ?? '').includes('synthetic') && Array.isArray(event.message?.content)) {
       this.progressed ||= event.message.content.some((block: any) => block?.type === 'tool_use' || (block?.type === 'text' && String(block.text ?? '').trim()));
     }
@@ -66,6 +63,11 @@ export class ClaudeLimitWatch {
   }
 }
 
+/** Codex items that are no work of their own: what was asked, and what the model says and thinks about it. */
+export const CODEX_NOT_WORK = new Set(['agentMessage', 'reasoning', 'userMessage', 'plan', 'contextCompaction']);
+/** Whether a finished Codex item got the request anywhere: something was answered or done. */
+export const codexProgressed = (item: { type?: unknown; text?: unknown }): boolean => item.type === 'agentMessage' ? Boolean(String(item.text ?? '').trim()) : !CODEX_NOT_WORK.has(String(item.type));
+
 /** Codex ended a turn at the plan's usage limit. Spend limits and plain rate limiting have names of their own. */
 export function codexUsageLimit(turn: unknown): boolean {
   return record(turn) && turn.status === 'failed' && record(turn.error) && turn.error.codexErrorInfo === 'usageLimitExceeded';
@@ -77,23 +79,26 @@ export function codexUsageLimit(turn: unknown): boolean {
  */
 export function codexResetTime(answer: unknown): number | undefined {
   if (!record(answer)) return undefined;
+  const models = record(answer.rateLimitsByLimitId) ? Object.values(answer.rateLimitsByLimitId) : [];
+  // A spend or workspace limit that was reached: no window's reset lifts it, whichever snapshot says so.
+  if ([answer.rateLimits, ...models].some(snapshot => record(snapshot) && (snapshot.spendControlReached === true || String(snapshot.rateLimitReachedType ?? '').startsWith('workspace_')))) return undefined;
   const of = (snapshot: unknown): number | undefined => {
-    if (!record(snapshot) || snapshot.spendControlReached === true || String(snapshot.rateLimitReachedType ?? '').startsWith('workspace_')) return undefined;
+    if (!record(snapshot)) return undefined;
     const resets = [snapshot.primary, snapshot.secondary].flatMap(window => record(window) && typeof window.usedPercent === 'number' && window.usedPercent >= 100 ? [resetTime(window.resetsAt) ?? NaN] : []);
     // A used-up window without a time may be the later one.
     return resets.length && resets.every(Number.isFinite) ? Math.max(...resets) : undefined;
   };
   // The account's own limits first; a model with limits of its own is listed only among the others.
   const known = of(answer.rateLimits);
-  if (known !== undefined || !record(answer.rateLimitsByLimitId)) return known;
-  const others = Object.values(answer.rateLimitsByLimitId).map(of).filter((at): at is number => at !== undefined);
+  if (known !== undefined) return known;
+  const others = models.map(of).filter((at): at is number => at !== undefined);
   return others.length ? Math.max(...others) : undefined;
 }
 
 /** Asks the app server a turn just ended in, once, before it closes; no answer in time leaves the time unknown. */
 export async function readCodexLimit(request: () => Promise<unknown>, progressed: boolean, timeoutMs = CODEX_LIMITS_TIMEOUT_MS): Promise<LimitStop> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeoutMs); timer.unref(); });
+  const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeoutMs); });
   try {
     const resetsAt = codexResetTime(await Promise.race([request(), timeout]));
     return { ...(resetsAt !== undefined ? { resetsAt } : {}), progressed };
@@ -104,24 +109,30 @@ export async function readCodexLimit(request: () => Promise<unknown>, progressed
 /** A run that only waits for a limit to reset. */
 export const waitsForLimit = (run: Run | undefined, now = Date.now()): boolean => run?.status === 'queued' && run.scheduled?.resume === 'limit' && Date.parse(run.scheduled.at) > now;
 
-/** The runs an unfinished limit continuation goes on for: kept meanwhile, as their watchers know the work by them. */
+/**
+ * The runs an unfinished limit continuation goes on for: kept meanwhile, as their watchers know the work by them. So is
+ * the last turn of its conversation, which shows that the latest request there was Tower's own (`continuedOutside`).
+ */
 export function continuedForLimit(runs: ReadonlyMap<string, Run>): string[] {
   const ids = new Set<string>();
   for (const run of runs.values()) {
     if ((run.status !== 'queued' && run.status !== 'running') || run.scheduled?.resume !== 'limit') continue;
+    let last: Run | undefined;
+    for (const other of runs.values()) if (other.sessionId === run.sessionId && other.startedAt && (!last || Date.parse(other.startedAt) >= Date.parse(last.startedAt!))) last = other;
+    if (last) ids.add(last.id);
     for (let next: Run | undefined = run; next && carriesOn(next.scheduled) && !ids.has(next.scheduled.afterRunId); next = runs.get(next.scheduled.afterRunId)) ids.add(next.scheduled.afterRunId);
   }
   return [...ids];
 }
 
-/** The failed turns a limit continuation goes on for, latest first. */
+/** The failed turns a limit continuation goes on for, latest first, each with what was inserted into it and failed with it. */
 export function limitedBefore(runs: readonly Run[], run: Run | undefined): Run[] {
   const before: Run[] = [];
   while (run?.scheduled?.resume === 'limit') {
     const id = run.scheduled.afterRunId;
     run = runs.find(item => item.id === id);
     if (run?.status !== 'error' || before.includes(run)) break;
-    before.push(run);
+    before.push(run, ...runs.filter(item => item.status === 'error' && item.steering?.state === 'delivered' && item.steering.targetRunId === id));
   }
   return before;
 }
@@ -145,11 +156,10 @@ export class LimitContinuations {
    * Returns what the run's error says when Tower does not try again.
    */
   schedule(run: Run, limit: LimitStop | undefined, now = Date.now()): string | undefined {
-    if (!limit || run.ownerStopped || run.steering) return undefined;
+    if (!limit) return undefined;
     const limits = limit.progressed ? 0 : (run.scheduled?.resume === 'limit' ? run.scheduled.limits ?? 0 : 0) + 1;
     if (limits >= MAX_LIMITS) return GAVE_UP;
     if (limit.resetsAt === undefined || limit.resetsAt - now > MAX_WAIT_MS) return undefined;
-    if ([...this.host.runs.values()].filter(other => waitsForLimit(other, now)).length >= MAX_WAITING) return undefined;
     // By conversation, not by run: two requests of one conversation keep their order.
     const spread = createHash('sha256').update(run.sessionId).digest().readUInt32BE(0) % SPREAD_MS;
     const scheduled: NonNullable<Run['scheduled']> = { at: new Date(Math.max(limit.resetsAt, now) + RESET_MARGIN_MS + spread).toISOString(), afterRunId: run.id, resume: 'limit', ...(limits ? { limits } : {}) };
@@ -165,12 +175,11 @@ export class LimitContinuations {
   }
 
   /**
-   * Whether an accepted message takes the place of a waiting continuation: the owner's own words do. Work that came by
-   * itself (Slack, a trigger, another agent, Tower's reports) runs beside it, as neither is said to replace the other.
+   * The continuations an accepted message takes the place of: the owner's own words do. Work that came by itself (Slack,
+   * a trigger, another agent, Tower's reports) runs beside them, as neither is said to replace the other.
    */
-  replacedBy(message: Run): boolean {
-    return message.origin?.kind === 'owner' && !message.heartbeat && !message.delegation && !message.senderMaster
-      && ![TOWER_NOTICE, REPORT_MARK, MASTER_MESSAGE_MARK, MASTER_HEARTBEAT_MARK].some(mark => message.prompt.startsWith(mark));
+  replacedBy(message: Run): Run[] {
+    return ownerMessage(message) ? [...this.host.runs.values()].filter(run => run.sessionId === message.sessionId && run.status === 'queued' && run.scheduled?.resume === 'limit') : [];
   }
 
   /** Starts waiting continuations now, counted from the start again; returns how many. */

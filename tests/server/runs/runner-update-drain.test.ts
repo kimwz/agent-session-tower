@@ -289,7 +289,7 @@ test('after the switch the interrupted turn resumes before a message queued behi
 test('watchers follow a turn into the continuation that carries it on', () => {
   const now = new Date().toISOString();
   const first: Run = { id: 'a', sessionId: 's', prompt: '', output: '', createdAt: now, status: 'cancelled' };
-  const second: Run = { id: 'b', sessionId: 's', prompt: '', output: '', createdAt: now, status: 'cancelled', scheduled: { at: now, afterRunId: 'a', resume: 'update' } };
+  const second: Run = { id: 'b', sessionId: 's', prompt: '', output: '', createdAt: now, startedAt: now, status: 'cancelled', scheduled: { at: now, afterRunId: 'a', resume: 'update' } };
   const third: Run = { id: 'c', sessionId: 's', prompt: '', output: '', createdAt: now, status: 'running', scheduled: { at: now, afterRunId: 'b', resume: 'update' } };
   const wakeup: Run = { id: 'd', sessionId: 's', prompt: '', output: '', createdAt: now, status: 'queued', scheduled: { at: now, afterRunId: 'c' } };
   assert.equal(continuedRun([first, second, third, wakeup], first)?.id, 'c');

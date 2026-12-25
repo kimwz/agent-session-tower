@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { fixtureDocuments, fixtureReplaceRuns, RunManager } from './sql-fixture.js';
-import { carriesOn, continuedRun, continuedRunById, followedRun, heartbeatRunLineage } from '../../../server/runs/continuations.js';
+import { carriesOn, continuedRun, continuedRunById, followedRun, heartbeatRunLineage, noticeTiming } from '../../../server/runs/continuations.js';
 import { ClaudeLimitWatch, codexResetTime, codexUsageLimit, LimitContinuations, limitedBefore, MAX_LIMITS, readCodexLimit, waitsForLimit } from '../../../server/runs/limit-resume.js';
 import { restoreRuns, savedRun } from '../../../server/runs/run-history.js';
 import { isSavedRun } from '../../../server/runs/saved-state.js';
@@ -72,6 +72,11 @@ test('Codex: only its named usage limit counts, and the latest used-up window sa
   assert.equal(codexResetTime({ rateLimits: { primary: window(20, 1000) }, rateLimitsByLimitId: { codex: { primary: window(20, 1000) }, model: { primary: window(100, 7000) } } }), 7_000_000, 'a model with limits of its own');
   assert.equal(codexResetTime({ rateLimits: { primary: window(100, 1000), spendControlReached: true } }), undefined);
   assert.equal(codexResetTime({ rateLimits: { primary: window(100, 1000), rateLimitReachedType: 'workspace_owner_credits_depleted' } }), undefined);
+  const others = { codex: { primary: window(100, 1000) }, model: { primary: window(100, 7000) } };
+  for (const money of [{ spendControlReached: true }, { rateLimitReachedType: 'workspace_owner_credits_depleted' }, { rateLimitReachedType: 'workspace_member_usage_limit_reached' }]) {
+    assert.equal(codexResetTime({ rateLimits: { primary: window(100, 1000), ...money }, rateLimitsByLimitId: others }), undefined, `no other window lifts it: ${JSON.stringify(money)}`);
+    assert.equal(codexResetTime({ rateLimits: null, rateLimitsByLimitId: { ...others, codex: { primary: window(100, 1000), ...money } } }), undefined);
+  }
   assert.equal(codexResetTime({ rateLimits: { primary: window(100, 1000), rateLimitReachedType: 'rate_limit_reached' } }), 1_000_000);
   for (const answer of [undefined, null, 'x', {}, { rateLimits: null }]) assert.equal(codexResetTime(answer), undefined);
 });
@@ -122,14 +127,18 @@ test('a request the provider never got to is sent again as it was, with its file
   assert.match(joined.added()[0].prompt, /Continue the unfinished work/, 'repeating it alone would leave the inserted instruction out');
 });
 
-test('nothing is scheduled without a time, for one too far away, or once the owner stopped the run', () => {
+test('nothing is scheduled without a time, or for one too far away', () => {
   const run = record();
   for (const limit of [undefined, { progressed: true }, { resetsAt: NOW + 9 * 24 * HOUR, progressed: true }]) {
     const f = limits(run); assert.equal(f.continuations.schedule(run, limit, NOW), undefined); assert.deepEqual(f.added(), []);
   }
-  const stopped = record({ ownerStopped: true }), f = limits(stopped);
-  f.continuations.schedule(stopped, { resetsAt: NOW + HOUR, progressed: true }, NOW);
-  assert.deepEqual(f.added(), []);
+});
+
+test('every conversation a limit stopped gets its continuation, however many there are', () => {
+  const waiting = Array.from({ length: 40 }, (_, index) => record({ id: `31000000-0000-4000-8000-${String(index).padStart(12, '0')}`, sessionId: `claude:${index}`, status: 'queued', scheduled: { at: new Date(NOW + HOUR).toISOString(), afterRunId: LAST, resume: 'limit' } }));
+  const run = record(), f = limits(run, ...waiting);
+  f.continuations.schedule(run, { resetsAt: NOW + HOUR, progressed: true }, NOW);
+  assert.equal(f.added().length, 1);
 });
 
 test('the fifth limit in a row without any progress stops, and says so; any progress starts the count again', () => {
@@ -138,7 +147,7 @@ test('the fifth limit in a row without any progress stops, and says so; any prog
     const f = limits(run); last = f.continuations.schedule(run, { resetsAt: NOW + HOUR, progressed: false }, NOW);
     const [next] = f.added(); if (!next) break;
     continued++; run = next;
-    assert.equal(isSavedRun(next), true);
+    assert.equal(isSavedRun(savedRun(next, { required: false, carried: false, retained: false })), true);
   }
   assert.equal(continued, MAX_LIMITS - 1); assert.match(last!, /5 times in a row without any progress/);
   const f = limits(run); assert.equal(f.continuations.schedule(run, { resetsAt: NOW + HOUR, progressed: true }, NOW), undefined);
@@ -165,22 +174,56 @@ test('every follower goes on into the continuation, as after a forced update', (
   for (const [resume, expected] of [['update', true], ['permission', true], ['limit', true], [undefined, false]] as const) assert.equal(carriesOn({ at: '', afterRunId: RUN, ...(resume ? { resume } : {}) }), expected);
   assert.equal(carriesOn(undefined), false);
   assert.equal(continuedRun([first, next], first)?.id, NEXT);
-  assert.equal(continuedRunById([next, last], RUN)?.id, LAST, 'the first record may have left the history');
+  const over: Run = { ...next, status: 'error', error: 'limit' };
+  assert.equal(continuedRunById([over, last], RUN)?.id, LAST, 'the first record may have left the history');
   assert.deepEqual(heartbeatRunLineage([first, next], next)?.map(run => run.id), [NEXT, RUN]);
   const waiting = followedRun([first, next], RUN)!;
   assert.deepEqual([waiting.id, waiting.status, waiting.error, waiting.autoPromptId], [RUN, 'queued', undefined, LAST], 'the work is not over, under the identity it was started with');
-  const done = followedRun([first, next, last], RUN)!;
+  const done = followedRun([first, over, last], RUN)!;
   assert.deepEqual([done.id, done.status, done.error, done.output, done.autoPromptId], [RUN, 'completed', undefined, 'all done', LAST]);
   assert.equal(followedRun([first], RUN), first);
   assert.equal(followedRun([first], NEXT), undefined);
+});
+
+test('a continuation is followed once the run before it is over, and not when it was taken back before it started', () => {
+  const after = (extra: Partial<Run>) => record({ id: NEXT, status: 'queued', output: '', scheduled: { at: new Date(NOW).toISOString(), afterRunId: RUN, resume: 'permission' }, ...extra });
+  const outcome = (...runs: Run[]) => { const run = followedRun(runs, RUN)!; return [run.id, run.status, run.output]; };
+  const running = record({ output: 'half way' }), failed = record({ status: 'error', error: 'real error', output: 'half done' });
+  assert.deepEqual(outcome(running, after({})), [RUN, 'running', 'half way'], 'its approval waits for it to end');
+  const takenBack = after({ status: 'cancelled' });
+  assert.deepEqual(outcome(running, takenBack), [RUN, 'running', 'half way'], 'a newer message took its place while the turn goes on');
+  assert.deepEqual(outcome(failed, takenBack), [RUN, 'error', 'half done']);
+  assert.equal(followedRun([failed, takenBack], RUN)?.error, 'real error', 'what the turn itself ended with is told');
+  assert.deepEqual(outcome(record({ status: 'completed', output: 'done' }), takenBack), [RUN, 'completed', 'done'], 'nothing was left to continue');
+  const limited = record({ id: LAST, status: 'queued', output: 'waits', scheduled: { at: new Date(NOW).toISOString(), afterRunId: RUN, resume: 'limit' } });
+  assert.deepEqual(outcome(failed, takenBack, limited), [RUN, 'queued', 'waits'], 'the one that stands, whichever came first');
+  assert.deepEqual(outcome(failed, after({ status: 'cancelled', startedAt: new Date(NOW).toISOString(), output: 'stopped' })), [RUN, 'cancelled', 'stopped'], 'one that ran and was stopped is the outcome');
+  assert.equal(continuedRunById([takenBack], RUN)?.id, NEXT, 'with the run itself gone it is all that is known');
+  const inserted = record({ id: LAST, prompt: 'also this', steering: { targetRunId: RUN, state: 'delivered', requestedAt: new Date(NOW).toISOString(), deliveredAt: new Date(NOW).toISOString() } });
+  assert.equal(continuedRun([running, inserted, after({})], inserted)?.id, LAST, 'an inserted instruction follows its turn the same way');
+  assert.equal(continuedRun([failed, inserted, after({})], inserted)?.id, NEXT);
+});
+
+test('a notice with a result waits for the continuation as for a running turn; only an agent\'s own wakeup reads it by itself', () => {
+  const queued = (resume?: 'limit') => record({ status: 'queued', scheduled: { at: new Date(NOW).toISOString(), afterRunId: NEXT, ...(resume ? { resume } : {}) } });
+  assert.equal(noticeTiming([]), 'now');
+  assert.equal(noticeTiming([record({ status: 'error' })]), 'now');
+  assert.equal(noticeTiming([record()]), 'later'); assert.equal(noticeTiming([record({ status: 'queued' })]), 'later');
+  assert.equal(noticeTiming([queued()]), 'unneeded');
+  assert.equal(noticeTiming([queued('limit')]), 'later', 'the limit would end the notice\'s turn, and nothing else tells of the result');
 });
 
 test('a saved continuation keeps its files and count, and waits however long this computer was off', () => {
   const waiting = record({ status: 'queued', attachments: [FILE], scheduled: { at: new Date(NOW - 72 * HOUR).toISOString(), afterRunId: NEXT, resume: 'limit', limits: 2 } });
   const saved = savedRun(waiting, { required: false, carried: false, retained: false });
   assert.equal(isSavedRun(saved), true);
-  for (const wrong of [{ limits: 0 }, { limits: MAX_LIMITS }, { limits: 1.5 }, { resume: 'update' as const, limits: 1 }]) assert.equal(isSavedRun({ ...saved, attachments: undefined, scheduled: { ...waiting.scheduled, ...wrong } }), false, JSON.stringify(wrong));
-  assert.equal(isSavedRun({ ...saved, scheduled: { at: waiting.scheduled!.at, afterRunId: NEXT } }), false, 'an agent\'s own wakeup brings no files');
+  // An earlier version refuses every saved run over one `resume` or file it does not expect; it reads this as an agent's wakeup.
+  assert.deepEqual([saved.attachments, (saved.scheduled as Run['scheduled'])?.resume], [undefined, undefined]);
+  const schedule = (usageLimit: unknown, extra = {}) => ({ ...saved, scheduled: { at: waiting.scheduled!.at, afterRunId: NEXT, ...extra, usageLimit } });
+  assert.equal(isSavedRun(schedule({})), true);
+  for (const wrong of [null, 1, [], { limits: 0 }, { limits: MAX_LIMITS }, { limits: 1.5 }, { attachments: {} }, { attachments: [{ id: 'x' }] }, { attachments: Array(11).fill(FILE) }]) assert.equal(isSavedRun(schedule(wrong)), false, JSON.stringify(wrong));
+  assert.equal(isSavedRun(schedule({}, { resume: 'update' })), false);
+  assert.equal(isSavedRun({ ...schedule(undefined), attachments: [FILE] }), false, 'an agent\'s own wakeup brings no files');
   const [back] = restoreRuns([saved], new Map(), NOW).runs;
   assert.equal(back.status, 'queued'); assert.deepEqual(back.scheduled, waiting.scheduled); assert.deepEqual(back.attachments, [FILE]);
 });
@@ -206,18 +249,18 @@ const server: Frames = [{ type: 'assistant', parent_tool_use_id: null, message: 
   { type: 'system', subtype: 'task_started', task_id: 'server', task_type: 'local_bash', tool_use_id: 'tool-1', description: 'serve' }];
 
 /** One Claude conversation; `answers` are the frames each request in turn is answered with, across processes. */
-async function fixture(t: TestContext, answers: Frames[], options: { directory?: string; session?: Partial<Session> } = {}) {
-  const directory = options.directory ?? await mkdtemp(join(tmpdir(), 'tower-limit-'));
+async function fixture(t: TestContext, answers: (Frames | undefined)[], options: { after?: { directory: string; managers: RunManager[] }; session?: Partial<Session> } = {}) {
+  const directory = options.after?.directory ?? await mkdtemp(join(tmpdir(), 'tower-limit-')), managers = options.after?.managers ?? [];
   const session: Session = { id: SESSION, nativeId: NATIVE, provider: 'claude', title: 'Fixture', cwd: directory, project: 'fixture', status: 'completed', statusReason: '',
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 1, isSubagent: false, resumable: true, ...options.session };
   const asked: { text: string; launch: number }[] = [];
-  let launches = 0;
+  let launches = 0, say: (frames: Frames) => void = () => {};
   const spawnProcess = () => {
     const launch = ++launches;
     const child = new EventEmitter() as ChildProcessWithoutNullStreams;
     const emit = (frames: Frames) => { child.stdout.push(frames.map(frame => JSON.stringify({ session_id: NATIVE, ...frame }) + '\n').join('')); };
     const exit = (code = 0) => { if (child.exitCode !== null) return; Object.assign(child, { exitCode: code }); child.emit('close', code, null); };
-    let first = true;
+    let first = true; say = emit;
     Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, pid: undefined, kill: () => { exit(1); return true; } });
     Object.assign(child, { stdin: new Writable({ write(chunk, _encoding, done) {
       const input = JSON.parse(String(chunk));
@@ -236,11 +279,13 @@ async function fixture(t: TestContext, answers: Frames[], options: { directory?:
   };
   const manager = new RunManager({ stateDir: directory, getSession: id => id === SESSION ? session : undefined, refreshSessions: async () => {}, findExecutable: async () => '/fixture/claude',
     pollMs: 10, claudeFinishRecheckMs: 1, spawnProcess });
+  managers.push(manager);
+  // The folder goes once every manager that used it has closed.
+  if (!options.after) t.after(async () => { for (const item of managers) await item.close(); await rm(directory, { recursive: true, force: true }); });
   await manager.start();
   const run = (id: string) => manager.list().find(item => item.id === id);
   const waiting = () => manager.list().filter(item => item.status === 'queued' && item.scheduled?.resume === 'limit');
-  t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
-  return { directory, session, manager, asked, run, waiting, launches: () => launches };
+  return { directory, managers, session, manager, asked, run, waiting, launches: () => launches, /** More from the process started last. */ say: (frames: Frames) => say(frames) };
 }
 
 test('a turn the limit ends is an error whose continuation waits, and no watcher sees one without the other', async t => {
@@ -274,7 +319,7 @@ test('the files of a repeated request reach the provider after the wait, through
   assert.equal(runs.length, 2);
   runs.find(run => run.id === next.id)!.scheduled!.at = new Date(Date.now() - 48 * HOUR).toISOString();
   await fixtureReplaceRuns(f.manager, runs);
-  const later = await fixture(t, [finished], { directory: f.directory });
+  const later = await fixture(t, [finished], { after: f });
   const store = (later.manager as unknown as { attachments: AttachmentStore; cleanupAttachments(): Promise<void> });
   await store.cleanupAttachments();
   await until(() => later.run(next.id)?.status === 'completed');
@@ -293,12 +338,25 @@ test('a request the limit ends before it was even answered as accepted keeps its
   assert.equal(f.waiting().length, 1);
 });
 
+test('a message accepted before the limit leaves the continuation the limit then brings', async t => {
+  const f = await fixture(t, [undefined, finished]);
+  const first = await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
+  await until(() => f.asked.length === 1);
+  // The next message is saved and its files are still being kept when the running turn meets the limit.
+  const inner = f.manager as unknown as { retainAttachments(run: Run): Promise<void> };
+  const retain = inner.retainAttachments.bind(f.manager);
+  inner.retainAttachments = async run => { f.say(stopped()); await until(() => f.waiting()[0]); await retain(run); };
+  const second = await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
+  assert.deepEqual(f.waiting().map(run => run.scheduled?.afterRunId), [first.id], 'both were asked for');
+  await until(() => f.run(second.id)?.status === 'completed');
+  assert.equal(f.waiting().length, 1);
+});
+
 test('the owner\'s next message takes the place of the waiting continuation; work that came by itself does not', async t => {
   const f = await fixture(t, [[says('looking'), ...stopped()], finished, finished]);
   await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
   const next = await until(() => f.waiting()[0]);
   assert.match(next.prompt, /Continue the unfinished work/);
-  // Its message is the conversation's latest request from then on, as in the real history.
   const other = await f.manager.enqueue(SESSION, 'a thread message', {}, { origin: slack });
   await until(() => f.run(other.id)?.status === 'completed');
   assert.equal(f.run(next.id)?.status, 'queued');
@@ -335,13 +393,19 @@ test('another account on this computer starts what waited for the last one\'s li
 });
 
 test('a run the owner stops, and the waiting continuation they take back, bring nothing back', async t => {
-  const f = await fixture(t, [stopped()]);
+  const f = await fixture(t, [stopped(), []]);
   const first = await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
   const next = await until(() => f.waiting()[0]);
   await f.manager.cancel(next.id);
   assert.deepEqual([f.run(first.id)?.status, f.run(next.id)?.status, f.run(next.id)?.ownerStopped], ['error', 'cancelled', true]);
-  assert.equal(continuedRun(f.manager.list(), f.run(first.id))?.status, 'cancelled');
+  assert.equal(continuedRun(f.manager.list(), f.run(first.id))?.id, first.id, 'the limit is what the work ended with');
   assert.equal(f.launches(), 1);
+  const second = await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
+  await until(() => f.asked.length === 2);
+  const cancelled = f.manager.cancel(second.id); f.say(stopped()); await cancelled;
+  await until(() => f.run(second.id)?.status === 'cancelled');
+  await f.manager.enqueue(SESSION, 'something else', {}, { origin: slack }); // Saved after the stopped turn's end.
+  assert.deepEqual(f.waiting(), []);
 });
 
 test('a process kept for a server takes the continuation as a turn of its own, and only once it is due', async t => {
@@ -357,6 +421,14 @@ test('a process kept for a server takes the continuation as a turn of its own, a
   assert.equal(f.run(next.id)?.steering, undefined);
 });
 
+test('another account leaves a continuation at its time while the process the last account started is kept', async t => {
+  const f = await fixture(t, [[...server, ...stopped()], finished]);
+  const first = await f.manager.enqueue(SESSION, 'start the server and fix it', {}, { origin: owner });
+  const next = await until(() => f.run(first.id)?.status === 'error' && f.waiting()[0]);
+  assert.equal(await f.manager.resumeProviderLimits('claude'), 0);
+  assert.deepEqual(f.waiting().map(run => [run.id, run.scheduled?.at]), [[next.id, next.scheduled?.at]]);
+});
+
 test('a continuation that cannot go into the kept process says what it waits for', async t => {
   const f = await fixture(t, [[...server, ...stopped()]]);
   const first = await f.manager.enqueue(SESSION, 'start the server and fix it', {}, { origin: owner });
@@ -368,27 +440,89 @@ test('a continuation that cannot go into the kept process says what it waits for
   assert.equal(f.launches(), 1);
 });
 
-test('a permission the owner approved meanwhile goes on with the limit\'s continuation: the work is carried on once', async t => {
-  const f = await fixture(t, [[says('asking'), ...stopped()], finished]);
-  const request = (runId: string) => ({ id: NEXT, sessionId: SESSION, runId, status: 'approved', createdAt: new Date().toISOString(), rule: { kind: 'command' } }) as never;
+test('a permission the owner approves while the limit is waited for goes on with that continuation: the work is carried on once', async t => {
+  const f = await fixture(t, [[says('asking'), ...stopped()], finished, finished]);
   const first = await f.manager.enqueue(SESSION, 'deploy it', {}, { origin: owner });
+  // Asked for by the turn, so before it ended and its continuation was made.
+  const request = { id: NEXT, sessionId: SESSION, runId: first.id, status: 'approved', createdAt: first.createdAt, rule: { kind: 'command' } } as never;
   const next = await until(() => f.waiting()[0]);
-  await f.manager.permissionDecision(request(first.id), 'The rule was approved.');
+  // A thread message is the conversation's latest request since; nothing the owner said replaces the work.
+  const other = await f.manager.enqueue(SESSION, 'a thread message', {}, { origin: slack });
+  await until(() => f.run(other.id)?.status === 'completed');
+  f.session.lastRequestAt = f.run(other.id)!.startedAt!;
+  await f.manager.permissionDecision(request, 'The rule was approved.');
   const waiting = f.waiting();
   assert.deepEqual(waiting.map(run => run.id), [next.id]);
   assert.deepEqual(waiting[0].permissionRequestIds, [NEXT]); assert.match(waiting[0].prompt, /usage limit[\s\S]*The rule was approved/);
   assert.equal(waiting[0].scheduled?.at, next.scheduled?.at);
+  await f.manager.resumeLimited(next.id);
+  await until(() => f.run(next.id)?.status === 'completed');
+});
+
+test('while an approved turn still runs, or after it failed, its work is told by the turn itself', async t => {
+  const f = await fixture(t, [[], [], [], []]);
+  const followed = (id: string) => { const run = followedRun(f.manager.list(), id)!; return [run.status, run.error?.split('\n')[0]]; };
+  const first = await f.manager.enqueue(SESSION, 'deploy it', {}, { origin: owner });
+  await until(() => f.asked.length === 1);
+  const approve = async (id: string, run: Run) => {
+    await f.manager.permissionDecision({ id, sessionId: SESSION, runId: run.id, status: 'approved', createdAt: run.createdAt, rule: { kind: 'command' } } as never, 'The rule was approved.');
+    await until(() => f.manager.list().some(item => item.permissionNotice?.targetRunId === run.id && item.steering?.state === 'delivered'));
+  };
+  await approve(NEXT, first);
+  assert.equal(f.run(NEXT)?.status, 'queued');
+  assert.deepEqual(followed(first.id), ['running', undefined]);
+  const second = await f.manager.enqueue(SESSION, 'and then this', {}, { origin: owner });
+  assert.equal(f.run(NEXT)?.status, 'cancelled', 'the newer message takes the continuation\'s place');
+  assert.deepEqual(followed(first.id), ['running', undefined]);
+  f.say(finished);
+  await until(() => f.run(second.id)?.status === 'running');
+  assert.deepEqual(followed(first.id), ['completed', undefined]);
+  await approve(LAST, second);
+  f.say([failure({ result: 'the real failure' })]);
+  await until(() => f.run(second.id)?.status === 'error' && f.run(LAST)?.status === 'cancelled');
+  assert.deepEqual(followed(second.id), ['error', 'the real failure']);
 });
 
 test('the run a continuation waits for stays in the history while newer runs push others out', async t => {
   const f = await fixture(t, [stopped()]);
   const first = await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
   await until(() => f.waiting()[0]);
-  const runs = (f.manager as unknown as { runs: Map<string, Run> }).runs;
-  for (let index = 0; index < 120; index++) { const id = `31000000-0000-4000-8000-${String(index).padStart(12, '0')}`; runs.set(id, record({ id, sessionId: 'claude:other', status: 'completed', finishedAt: new Date(Date.now() + index).toISOString() })); }
-  (f.manager as unknown as { changed(): void }).changed();
+  await crowd(f.manager);
   assert.ok(f.run(first.id), 'its watchers know the work by this record');
   assert.ok(f.manager.list().length <= 102);
+});
+
+/** More finished runs of other conversations than the history keeps. */
+async function crowd(manager: RunManager): Promise<void> {
+  const { runs, owned } = manager as unknown as { runs: Map<string, Run>; owned: Map<string, unknown> };
+  await until(() => !owned.size); // A run whose process still closes is kept for that.
+  for (let index = 0; index < 120; index++) { const id = `31000000-0000-4000-8000-${String(index).padStart(12, '0')}`; runs.set(id, record({ id, sessionId: 'claude:other', status: 'completed', finishedAt: new Date(Date.now() + index).toISOString() })); }
+  (manager as unknown as { changed(): void }).changed();
+}
+
+test('whoever still has to report a run keeps what carried its work on as well', async t => {
+  const f = await fixture(t, [stopped(), stopped(), finished]);
+  const first = await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
+  f.manager.setRetained(() => [first.id]);
+  const next = await until(() => f.waiting()[0]); await f.manager.resumeLimited(next.id);
+  const last = await until(() => f.waiting().find(run => run.id !== next.id)); await f.manager.resumeLimited(last.id);
+  await until(() => f.run(last.id)?.status === 'completed');
+  await crowd(f.manager);
+  assert.deepEqual([first, next, last].map(run => f.run(run.id)?.status), ['error', 'error', 'completed']);
+  assert.equal(followedRun(f.manager.list(), first.id)?.status, 'completed');
+});
+
+test('Tower\'s own turn in between is still known as its own after many other runs', async t => {
+  const f = await fixture(t, [stopped(), finished, []]);
+  await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
+  const next = await until(() => f.waiting()[0]);
+  const other = await f.manager.enqueue(SESSION, 'a thread message', {}, { origin: slack });
+  await until(() => f.run(other.id)?.status === 'completed');
+  f.session.lastRequestAt = f.run(other.id)!.startedAt!;
+  await crowd(f.manager);
+  await f.manager.resumeLimited(next.id);
+  await until(() => f.run(next.id)?.status !== 'queued');
+  assert.equal(f.run(next.id)?.status, 'running');
 });
 
 test('dismissing what a chain of limits ended in takes the turns before it along, and nothing else', () => {
@@ -396,6 +530,8 @@ test('dismissing what a chain of limits ended in takes the turns before it along
   const second = record({ id: NEXT, status: 'error', scheduled: { at: '', afterRunId: RUN, resume: 'limit' } });
   const third = record({ id: LAST, status: 'error', scheduled: { at: '', afterRunId: NEXT, resume: 'limit', limits: 4 } });
   assert.deepEqual(limitedBefore([first, second, third], third).map(run => run.id), [NEXT, RUN]);
+  const inserted = record({ id: '30000000-0000-4000-8000-0000000000a4', status: 'error', steering: { targetRunId: RUN, state: 'delivered', requestedAt: '', deliveredAt: '' } });
+  assert.deepEqual(limitedBefore([first, inserted, second], second).map(run => run.id), [RUN, inserted.id], 'with what was inserted into them');
   assert.deepEqual(limitedBefore([first, second], first), []);
   assert.deepEqual(limitedBefore([third], third), []);
   assert.deepEqual(limitedBefore([first], record({ id: NEXT, status: 'error', scheduled: { at: '', afterRunId: RUN, resume: 'update' } })), []);

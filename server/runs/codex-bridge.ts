@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { AppServerClient, RequestRefused, type Fault, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
-import { codexUsageLimit, readCodexLimit, type LimitStop } from './limit-resume.js';
+import { codexProgressed, codexUsageLimit, readCodexLimit, type LimitStop } from './limit-resume.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
 
@@ -200,6 +200,8 @@ class BridgeRun implements CodexBridgeRun {
   cancel(): Promise<void> {
     if (this.cancelPromise) return this.cancelPromise;
     if (this.settled) return this.result?.status === 'error' ? Promise.reject(new Error(this.result.error)) : Promise.resolve();
+    // The turn is over already: only when its limit resets was still asked for.
+    if (this.ending) { this.finish(this.ending); return Promise.resolve(); }
     this.cancelRequested = true;
     return this.cancelPromise = this.confirmCancellation();
   }
@@ -402,7 +404,7 @@ class BridgeRun implements CodexBridgeRun {
   private itemComplete(item: Item): void {
     if (this.settled || this.completedItems.has(item.id)) return;
     this.completedItems.add(item.id);
-    this.progressed ||= item.type === 'agentMessage' ? Boolean(item.text?.trim()) : !['userMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item.type);
+    this.progressed ||= codexProgressed(item);
     if (item.type === 'agentMessage' && typeof item.text === 'string') {
       const streamed = this.output.get(item.id) || '';
       this.options.onOutput((item.text.startsWith(streamed) ? item.text.slice(streamed.length) : `\n${item.text}`) + '\n\n');

@@ -92,7 +92,7 @@ async function harness(t: test.TestContext, options: { bound?: boolean; createSt
   const session = await open();
   // Reports Tower took: each became a turn of the master session.
   const reports = () => runs.filter(run => run.sessionId === MASTER && run.prompt.startsWith('[Tower report]')).map(run => ({ body: { prompt: run.prompt } }));
-  return { dir, session, settings, tower, runs, jobs, posted, finish, reports, open, tick, history, outcomes, setScanning: (value: boolean) => { scanning = value; }, setMessageStatus: (status: number) => { messageStatus = status; }, setPageSize: (size: number) => { pageSize = size; } };
+  return { dir, session, settings, room, tower, runs, jobs, posted, finish, reports, open, tick, history, outcomes, setScanning: (value: boolean) => { scanning = value; }, setMessageStatus: (status: number) => { messageStatus = status; }, setPageSize: (size: number) => { pageSize = size; } };
 }
 
 test('the first message starts the master session in its own folder, with its guide; a second start needs "replace"', async t => {
@@ -614,4 +614,34 @@ test('work a usage limit ended is one task until its continuation ends, whatever
   h.finish(child, 'Checked.'); h.finish(next, 'Fixed the login bug.');
   await h.session.follow();
   assert.match(h.reports().map(report => report.body.prompt).join('\n'), /"fix the login bug" — completed/);
+});
+
+test('a spoken request the usage limit stopped says so once; then its answer, or nothing when the owner spoke on', async t => {
+  const h = await harness(t, { bound: true });
+  h.session.setVoice({ speaks: () => 'pending', deliver: () => {} });
+  const said = () => h.room.recent(200).map(entry => entry.data).filter(data => data.kind !== 'owner').map(data => [data.kind, data.text]);
+  const limited = async (key: string) => {
+    await h.session.spoken({ text: `request ${key}`, voiceSession: 'v', key });
+    const run = h.runs.at(-1)!;
+    h.finish(run, '', 'error');
+    const next: Run = { id: `${run.id}-next`, sessionId: MASTER, prompt: run.prompt, status: 'queued', createdAt: h.tick(), output: '', origin: { kind: 'owner' },
+      scheduled: { at: new Date(Date.now() + 3_600_000).toISOString(), afterRunId: run.id, resume: 'limit' } };
+    h.runs.push(next);
+    await h.session.follow(); await h.session.follow();
+    return next;
+  };
+  const first = await limited('k1');
+  const waits = ['event', '사용 한도에 도달해 멈췄습니다. 한도가 풀리면 이어서 답하겠습니다.'];
+  assert.deepEqual(said(), [waits]);
+  first.status = 'running'; await h.session.follow();
+  h.finish(first, 'Fixed it.'); await h.session.follow();
+  assert.deepEqual(said(), [waits, ['master', 'Fixed it.']]);
+  const second = await limited('k2');
+  // The owner's next words took its place: the limit was told, and is no news again.
+  second.status = 'cancelled'; await h.session.follow();
+  assert.deepEqual(said().slice(2), [waits]);
+  const third = await limited('k3');
+  third.status = 'running'; await h.session.follow();
+  h.finish(third, '', 'error'); await h.session.follow();
+  assert.deepEqual(said().slice(3).map(([kind]) => kind), ['event', 'error'], 'a failure of its own is');
 });

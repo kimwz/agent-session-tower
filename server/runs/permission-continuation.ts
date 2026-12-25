@@ -51,6 +51,9 @@ export class PermissionContinuations {
   }
 
   private async checkUserMessage(run: Run): Promise<void> {
+    // The limit's continuation stands on its own, whatever Tower's turns or inserted messages came since the request; the
+    // owner going on elsewhere is looked for when it is due (RunManager.continuedOutside).
+    if (run.scheduled?.resume === 'limit') return;
     const observed = this.host.getSession(run.sessionId)?.lastRequestAt;
     let latest: { text: string; timestamp: string } | undefined;
     try { latest = await this.host.latestUserMessage(run.sessionId); }
@@ -97,7 +100,7 @@ export class PermissionContinuations {
     // A latest native outcome is usable only when its user message falls inside this exact provider turn.
     const finishedTask = this.goalFinished(target);
     const superseded = [...this.host.runs.values()].some(run => run.sessionId === target!.sessionId && !run.permissionNotice && !run.permissionRequestIds?.length
-      && !run.steering && run.id !== target!.id && Date.parse(run.createdAt) > Date.parse(request.createdAt) && run.origin?.kind === 'owner');
+      && !carriesOn(run.scheduled) && !run.steering && run.id !== target!.id && Date.parse(run.createdAt) > Date.parse(request.createdAt) && run.origin?.kind === 'owner');
     const stopped = options.closed || session?.closed || finishedTask || superseded || target.ownerStopped
       || ((target.status === 'cancelled' || target.status === 'error') && !resumed);
     const merge = approved && !stopped ? [...this.host.runs.values()].find(run => run.status === 'queued' && run.sessionId === target!.sessionId && run.scheduled?.afterRunId === target!.id && carriesOn(run.scheduled)) : undefined;

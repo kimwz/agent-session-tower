@@ -5,11 +5,12 @@ import { canonical, type RunDocuments, type RunRow, type RunChange } from './sto
 import type { Run, RunInstructions } from '../../shared/types.js';
 import { nativeContextObservation } from '../sessions/context.js';
 import { attachmentMetadata } from '../stores/attachments.js';
+import { continuationsOf } from './continuations.js';
 import { LIMIT_WAIT } from './limit-resume.js';
 import { parseRunOrigin } from './origin.js';
 import { restorePermissionRun } from './permission-continuation.js';
 import { FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, RunError, RunAdmissionUncertain, admissionUncertain } from './run-records.js';
-import { isSavedRun, type CreatedSession } from './saved-state.js';
+import { isSavedRun, savedLimit, unsavedLimit, type CreatedSession } from './saved-state.js';
 import { checkedInstructions } from './turn-notes.js';
 
 /** Finished runs kept; unfinished runs, and runs an automation still has to report, are never dropped for this. */
@@ -105,7 +106,7 @@ export class RunHistory {
     const newRunIds = [...this.newAdmissions];
     const newRuns = new Map<string, Run>();
     for (const run of current.documents.runs) if (this.newAdmissions.has(run.id)) {
-      const admitted = { ...run, ...(current.documents.instructions[run.id] ? { instructions: current.documents.instructions[run.id] } : {}) };
+      const admitted = { ...unsavedLimit(run), ...(current.documents.instructions[run.id] ? { instructions: current.documents.instructions[run.id] } : {}) };
       for (const marker of [NEEDS_INSTRUCTIONS, KEEP_QUEUED, RETAIN]) delete (admitted as unknown as Record<string, unknown>)[marker];
       newRuns.set(run.id, admitted);
     }
@@ -136,11 +137,15 @@ export class RunHistory {
   /** Runs an automation still has to report: kept through pruning and restarts. */
   setRetained(retained: () => Iterable<string>): void { this.retained = retained; }
 
-  /** The retained runs that are still here, newest first, at most MAX_RETAINED; and the permission `receipts`. */
+  /**
+   * The retained runs that are still here, newest first, at most MAX_RETAINED, each with what carried its work on (its
+   * outcome is there); and the `receipts`.
+   */
   retainedIds(runs: ReadonlyMap<string, Run>, receipts: readonly string[]): Set<string> {
     const ids = [...new Set([...this.restoredRetained, ...this.retained()])].map(id => runs.get(id)).filter((run): run is Run => !!run)
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, MAX_RETAINED).map(run => run.id);
-    return new Set([...ids, ...receipts]);
+    const all = [...runs.values()];
+    return new Set([...ids.flatMap(id => [id, ...continuationsOf(all, id).map(run => run.id)]), ...receipts]);
   }
 
   /** One owner operation: snapshot only its touched rows before joining the ordered write queue. */
@@ -229,8 +234,9 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
   const marked = (value: Run, key: string) => (value as unknown as Record<string, unknown>)[key] === true;
   const finished = valid.filter(value => FINISHED.has(value.status) && !marked(value, RETAIN)).sort((a, b) => finishedTime(a) - finishedTime(b));
   const dropped = new Set(finished.slice(0, Math.max(0, finished.length - MAX_RUNS)));
-  for (const value of valid) {
-    if (dropped.has(value)) continue;
+  for (const row of valid) {
+    if (dropped.has(row)) continue;
+    const value = unsavedLimit(row);
     const run: Run = { ...value, prompt: value.prompt.slice(0, MAX_PROMPT), output: value.output.slice(-MAX_OUTPUT),
       ...(value.attachments ? { attachments: value.attachments.map(item => attachmentMetadata(item)!) } : {}) };
     // A malformed origin never reads back as owner work.
@@ -291,7 +297,7 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
 /** A run as its row keeps it: live-only fields left out, the markers a restore reads added. */
 export function savedRun(run: Run, marks: { required: boolean; carried: boolean; retained: boolean }): Record<string, unknown> {
   const { approvals: _approvals, canSteer: _canSteer, steerBlocked: _steerBlocked, instructions: _instructions, ...saved } = run;
-  const value: Record<string, unknown> = { ...saved };
+  const value: Record<string, unknown> = { ...savedLimit(saved) };
   if (marks.required && !FINISHED.has(run.status)) value[NEEDS_INSTRUCTIONS] = true;
   if (marks.carried) value[KEEP_QUEUED] = true;
   if (marks.retained && FINISHED.has(run.status)) { value[RETAIN] = true; value.output = run.output.slice(-RETAINED_OUTPUT); }

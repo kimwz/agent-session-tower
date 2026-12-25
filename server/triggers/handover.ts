@@ -23,8 +23,11 @@ export interface TriggerExecutor {
    */
   coordinate?(event: TriggerEvent): Promise<{ workflowId: string }>;
   /** Where a coordinator conversation stands. */
-  coordination?(workflowId: string): { status: 'running' | 'completed' | 'error' | 'uncertain'; sessionId?: string; runId?: string; error?: string } | undefined;
+  coordination?(workflowId: string): Coordination | undefined;
 }
+
+/** `atLimit`: running, but only waiting for a usage limit to reset, in its own turn or in the work it handed out. */
+export interface Coordination { status: 'running' | 'completed' | 'error' | 'uncertain'; sessionId?: string; runId?: string; error?: string; atLimit?: boolean }
 
 
 export interface HandoverContext {

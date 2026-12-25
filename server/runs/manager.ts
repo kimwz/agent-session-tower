@@ -723,6 +723,8 @@ export class RunManager extends EventEmitter {
         try { this.history.linkTrigger(run.id,internal.triggerLink); }
         catch (error) { await this.attachments.rollback(prepared.createdIds); throw error; }
       }
+      // Only what waits by now gives way: a limit reached from here on ends work this message was sent beside.
+      const replaced = this.limits.replacedBy(run);
       this.admissions.add(run.id);
       this.runs.set(run.id, run); this.touch(run.id);
       this.prune();
@@ -736,9 +738,9 @@ export class RunManager extends EventEmitter {
       await this.retainAttachments(run);
       // An accepted instruction replaces the continuation the agent planned; its next turn can schedule again.
       // Tower's own continuation after an update is not the agent's plan: it runs first, then this instruction. One that
-      // waits for a usage limit gives way only to the owner's own words. This run may have ended by now: what it left stays.
-      for (const other of this.runs.values()) if (other.sessionId === sessionId && other.status === 'queued' && other.scheduled && other.scheduled.afterRunId !== run.id
-        && (other.scheduled.resume === 'limit' ? this.limits.replacedBy(run) : other.scheduled.resume !== 'update' || other.permissionRequestIds?.length)) this.supersede(other, 'A newer instruction was sent before the scheduled time.');
+      // waits for a usage limit gives way only to the owner's own words (`replaced`).
+      for (const other of this.runs.values()) if (other.sessionId === sessionId && other.status === 'queued' && other.scheduled
+        && (other.scheduled.resume === 'limit' ? replaced.includes(other) : other.scheduled.resume !== 'update' || other.permissionRequestIds?.length)) this.supersede(other, 'A newer instruction was sent before the scheduled time.');
       void this.pump();
       return shown(run);
     } finally { this.incomingAttachments.delete(incoming); }
@@ -1455,9 +1457,12 @@ export class RunManager extends EventEmitter {
     return this.list(run.sessionId).find(item => item.id === runId)!;
   }
 
-  /** Another account answers for `provider` on this computer now, so what waited for the last one's limit starts. */
+  /**
+   * Another account answers for `provider` on this computer now, so what waited for the last one's limit starts. Not where
+   * a process kept from before the switch would take it: that one still uses the last account, whose limit has not reset.
+   */
   async resumeProviderLimits(provider: Provider): Promise<number> {
-    const count = this.limits.bringForward(run => this.providerOf(run.sessionId) === provider);
+    const count = this.limits.bringForward(run => this.providerOf(run.sessionId) === provider && !this.keptRun(run.sessionId));
     if (count) await this.flush();
     return count;
   }

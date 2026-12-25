@@ -916,8 +916,26 @@ test('work that waits for a usage limit keeps its event open but takes no place 
   await service.tick(); await service.tick();
   assert.equal(f.calls.length, 2, 'the other trigger runs meanwhile');
   const event = () => service.events().find(item => item.triggerId === first.id)!;
+  assert.deepEqual([event().status, event().dispatch?.runId], ['running', limited.id], 'nothing goes on under another run yet');
+  Object.assign(next, { status: 'running', startedAt: new Date().toISOString() });
+  await service.tick();
   assert.deepEqual([event().status, event().dispatch?.runId], ['running', next.id]);
   Object.assign(next, { status: 'completed', output: 'done' });
   await service.tick();
   assert.equal(event().status, 'completed');
+});
+
+test('an event whose waiting continuation is taken back ends as the turn before it did', async t => {
+  const f = await fixture(t);
+  const service = await f.open();
+  const trigger = await service.create(hourly(f.project), OWNER);
+  await service.run(trigger.id, OWNER); await service.tick();
+  Object.assign(f.runs[0], { status: 'error', error: 'limit' });
+  const next: Run = { ...structuredClone(f.runs[0]), id: randomUUID(), status: 'queued', error: undefined, scheduled: { at: new Date(Date.now() + HOUR).toISOString(), afterRunId: f.runs[0].id, resume: 'limit' } };
+  f.runs.push(next);
+  await service.tick();
+  next.status = 'cancelled';
+  await service.tick();
+  const [event] = service.events();
+  assert.deepEqual([event.status, event.error], ['error', 'limit']);
 });

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { carriesOn, continuedRunById } from '../runs/continuations.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
+import { ownerMessage } from '../runs/run-records.js';
 import { join } from 'node:path';
 import { MASTER_FOLDER, MASTER_MESSAGE_MARK, masterName, masterRequestId, type MasterBinding, type MasterRef, type MasterSpeak, type MasterTaskState, type MasterUnspoken } from '../../shared/master.js';
 import type { AutoPromptJob, ChatMessage, Provider, Run, RunReply, SessionDetail, SessionOutcome, Snapshot } from '../../shared/types.js';
@@ -93,6 +95,8 @@ export interface Followed {
   /** Spoken or report runs that share one turn (steered into it) are read aloud once, as that turn's answer. */
   turn?: string;
   spoke?: true;
+  /** The run a usage limit ended, once the voice said that its answer waits for the reset. */
+  limited?: string;
   answer?: string;
   /** Its answer was longer than kept: reading it aloud ends saying the rest is on the screen. */
   cut?: true;
@@ -582,7 +586,7 @@ export class MasterSession {
     return response.state === 'succeeded' ? response.body as Snapshot : undefined;
   }
 
-  /** Whether something followed ended now; what happens next depends on what it was. */
+  /** Whether something followed ended now, or the voice said it waits; what happens next depends on what it was. */
   private async check(item: Followed, snapshot: Snapshot): Promise<boolean> {
     let ended: MasterTaskState | undefined;
     if (item.jobId && !item.runId) {
@@ -600,7 +604,7 @@ export class MasterSession {
       if (run && (run.status === 'completed' || run.status === 'error' || run.status === 'cancelled')) ended = run.status;
     }
     if (!ended && Date.now() - Date.parse(item.createdAt) > UNKNOWN_MS && !run && !(item.jobId && !item.runId && (snapshot.autoPrompts ?? []).some(entry => entry.id === item.jobId))) ended = 'unknown';
-    if (!ended) return false;
+    if (!ended) return waitsForLimit(run) && this.speakLimit(item, run!.scheduled!.afterRunId);
     // Messages steered into one turn share its answer, given after the last of them.
     const target = run ? run.steering?.targetRunId ?? run.id : undefined;
     // Only messages steered in after this one come after it in the history, before the turn's answer.
@@ -620,8 +624,31 @@ export class MasterSession {
       item.report = 'pending';
       if (found && 'outcome' in found && found.outcome) item.outcome = found.outcome;
       if (!found && run?.error) item.answer = `Error: ${truncate(run.error, 500)}`;
-    } else this.speak(item, ended, turnRun);
+    // Told already when the limit ended it; the owner's next words then took the place of what would have gone on.
+    } else if (!item.limited || turnRun?.id !== item.limited) this.speak(item, ended, turnRun);
     return true;
+  }
+
+  /**
+   * The turn a spoken request or a report waits on stopped at the usage limit: said once, as what comes of it may be
+   * hours away. A turn several of them were steered into is told of once.
+   */
+  private speakLimit(item: Followed, limited: string): boolean {
+    if (!this.voice || (item.kind !== 'spoken' && item.kind !== 'report') || item.limited === limited) return false;
+    const speak = this.file.followed.some(other => other.limited === limited) ? undefined : this.speakState(item);
+    item.limited = limited;
+    if (speak) {
+      this.options.room?.add({ kind: 'event', text: '사용 한도에 도달해 멈췄습니다. 한도가 풀리면 이어서 답하겠습니다.', speak });
+      this.voice.deliver();
+    }
+    return true;
+  }
+
+  /** Whether the voice reads something about this aloud, and for which request; nothing while it does not. */
+  private speakState(item: Followed): MasterSpeak | undefined {
+    const report = item.kind === 'report', state = this.voice?.speaks(report);
+    // Not read aloud because no voice page is there to read it: the owner is told when voice is on again.
+    return state && { state, ...(state === 'unspoken' ? { reason: this.voice?.quiet?.() ?? 'away' } : {}), ...(item.voice && !report ? { session: item.voice } : {}) };
   }
 
   /** A spoken request's answer, or the answer to a report while voice is on, handed to the voice to read aloud. */
@@ -632,10 +659,8 @@ export class MasterSession {
     const turn = item.turn ?? item.runId;
     if (turn && this.file.followed.some(other => other !== item && other.spoke && (other.turn ?? other.runId) === turn)) return;
     const report = item.kind === 'report';
-    const state = voice.speaks(report);
-    // Not read aloud because no voice page is there to read it: the owner is told when voice is on again.
-    const speak: MasterSpeak | undefined = state && { state, ...(state === 'unspoken' ? { reason: voice.quiet?.() ?? 'away' } : {}), ...(item.voice && !report ? { session: item.voice } : {}), timing: timingKey(item),
-      ...(item.cut && ended === 'completed' ? { cut: true as const } : {}) };
+    const state = this.speakState(item);
+    const speak: MasterSpeak | undefined = state && { ...state, timing: timingKey(item), ...(item.cut && ended === 'completed' ? { cut: true as const } : {}) };
     const request = !report && item.key ? { request: item.key } : {};
     const data: MasterEntryData | undefined = !speak ? undefined : ended === 'completed' && item.answer
       ? report ? { kind: 'event', text: item.answer, speak } : { kind: 'master', text: item.answer, turnId: item.id, final: true, speak, ...request }
@@ -1056,16 +1081,6 @@ export class MasterSession {
     await this.following?.catch(() => {});
     await this.writes;
   }
-}
-
-/**
- * Whether a run in a master's session is the owner speaking to it, spoken or written. Tower's reports and notices,
- * its continuations and permission decision records (which it files as the owner's), work other turns sent, and
- * messages other masters sent (marked by the worker, `senderMaster`) are not.
- */
-function ownerMessage(run: Run): boolean {
-  return !run.delegation && !run.senderMaster && !run.scheduled && !run.permissionNotice && !run.permissionRequestIds?.length && !run.updateWrapUp
-    && !run.prompt.startsWith(REPORT_MARK) && !run.prompt.startsWith(TOWER_NOTICE) && !run.prompt.startsWith(MASTER_MESSAGE_MARK) && (!run.origin || run.origin.kind === 'owner');
 }
 
 /** The run whose words answer `run`: the turn it was steered into, when it was. */
