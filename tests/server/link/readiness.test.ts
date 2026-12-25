@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GhLogin, ghAuthStatus, providerLogin } from '../../../server/link/readiness.js';
+import { GhLogin, ghAuthStatus, loginReading, providerLogin } from '../../../server/link/readiness.js';
 import type { ProviderHealth } from '../../../shared/types.js';
 
 const health = (fields: Partial<ProviderHealth>): ProviderHealth => ({ provider: 'claude', available: true, sessionCount: 0, ...fields });
@@ -16,6 +16,17 @@ test('a provider counts as signed in from what Tower already reads of it, and mi
   assert.equal(providerLogin(health({ usage: { status: 'available', windows: [] } })), 'ok');
   assert.equal(providerLogin(health({ usage: { status: 'error', windows: [], reason: 'rate_limited' } })), 'unknown');
   assert.equal(providerLogin(health({ usage: { status: 'loading', windows: [] } })), 'unknown');
+  assert.equal(providerLogin(health({ account: { plan: 'api_key' }, usage: { status: 'unavailable', windows: [], reason: 'not_signed_in' } })), 'ok', 'an API key has no sign-in to lose');
+});
+
+test('one reading of Codex says whether it is signed in and when it was read, and nothing when it did not get through', () => {
+  const at = Date.parse('2026-12-25T00:00:00Z'), readAt = '2026-12-25T00:00:00.000Z';
+  const of = (fields: Partial<ProviderHealth>) => loginReading({ at, health: health({ provider: 'codex', ...fields }) });
+  assert.equal(loginReading(undefined), undefined);
+  assert.deepEqual(of({ usage: { status: 'unavailable', windows: [], reason: 'not_signed_in' } }), { state: 'missing', readAt });
+  assert.deepEqual(of({ account: { plan: 'plus' }, usage: { status: 'available', windows: [] } }), { state: 'ok', readAt });
+  assert.deepEqual(of({ account: { plan: 'plus' }, usage: { status: 'error', windows: [], reason: 'unreachable' } }), { state: 'unknown', readAt }, 'an account without an answer is no proof of a sign-in');
+  assert.deepEqual(of({}), { state: 'unknown', readAt });
 });
 
 test('gh counts by `gh auth status`\'s exit code alone, and is asked again only after a few minutes', async t => {

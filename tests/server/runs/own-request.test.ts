@@ -165,7 +165,7 @@ test('a message taken back is no request any more: the same words are a new one,
   await assert.rejects(f.client.takeBack(lost.id), error => statusOf(error) === 409);
 });
 
-test('a restarted worker still knows them', async t => {
+test('a restarted worker still knows them, and does nothing again that the restart cut off', async t => {
   const f = await worker(t), [running, silent, waiting] = f.ids, asked = { running: own(), silent: own(), waiting: own(), created: own() };
   const input = { provider: 'codex' as const, cwd: f.directory, prompt: 'begin' };
   const first = await f.client.enqueue(running, 'hello', {}, asked.running), created = await f.client.create(input, asked.created);
@@ -178,8 +178,8 @@ test('a restarted worker still knows them', async t => {
   await until(() => f.prompts.includes('deploy'));
   await f.restart();
   f.with('starts');
-  assert.equal((await f.client.enqueue(running, 'hello', {}, asked.running)).id, first.id);
-  assert.equal((await f.client.create(input, asked.created)).run.id, created.run.id);
+  await assert.rejects(f.client.enqueue(running, 'hello', {}, asked.running), refused('uncertain'));
+  await assert.rejects(f.client.create(input, asked.created), refused('uncertain'));
   await assert.rejects(f.client.enqueue(silent, 'deploy', {}, asked.silent), refused('uncertain'));
   assert.notEqual((await f.client.enqueue(waiting, 'next', {}, asked.waiting)).id, queued.id, 'it only waited, and the restart ended it');
 });
@@ -192,8 +192,8 @@ for (const [name, run, answer] of [
   ['waits in the open Codex app', made({ status: 'queued', handedToApp: true }, true), 'run'],
   ['runs', made({ status: 'running' }, true), 'run'],
   ['completed', made({ status: 'completed', startedAt: at }, true), 'run'],
-  ['started and failed', made({ startedAt: at }, true), 'run'],
-  ['started and was stopped', made({ status: 'cancelled', startedAt: at }, true), 'run'],
+  ['started and failed', made({ startedAt: at }, true), 'uncertain'],
+  ['started and was stopped', made({ status: 'cancelled', startedAt: at }, true), 'uncertain'],
   ['was inserted, and it is not known whether that arrived', made({ startedAt: at, steering: { ...steering, state: 'uncertain' } }, true), 'uncertain'],
   ['was handed over without a sign of a start', made({ status: 'cancelled' }, true), 'uncertain'],
   ['was stopped in the queue', made({ status: 'cancelled' }), 'new'],
@@ -205,13 +205,18 @@ for (const [name, run, answer] of [
   assert.throws(() => requestedRun([run], 'asked', () => true), refused('uncertain'), 'a save nobody confirmed');
 });
 
-test('a run put back in the queue has not been handed over', () => {
+test('a run is handed over while it runs or waits in the Codex app, and not once it is back in the queue', () => {
   const run = made({ status: 'running' });
   noteHanded(run);
   assert.equal(run.request!.handed, true);
   noteHanded(Object.assign(run, { status: 'cancelled' }));
   assert.equal(run.request!.handed, true, 'its end changes nothing');
   noteHanded(Object.assign(run, { status: 'queued' }));
+  assert.equal(run.request!.handed, undefined);
+  noteHanded(Object.assign(run, { handedToApp: true }));
+  assert.equal(run.request!.handed, true, 'the open Codex app may take it at any moment');
+  delete run.handedToApp;
+  noteHanded(run);
   assert.equal(run.request!.handed, undefined);
 });
 

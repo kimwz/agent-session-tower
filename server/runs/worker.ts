@@ -436,7 +436,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         const instructions = [slackTurn.instructions, turn === slackTurn ? undefined : turn.instructions].filter(Boolean).join('\n\n');
         return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...once, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
         };
-        // Asked before the approval is read, so a message sent again approves nothing a second time.
+        // Asked before the approval is read: once its run is saved, a message sent again approves nothing a second time.
         return ownRequests.once(admitted, ['enqueue', args[0], args[1], args[2]], once => options.slack && owner ? options.slack.withOwnerTurnAdmission(() => enqueueOwner(once)) : enqueueOwner(once), shown);
       }
       case 'steer': {

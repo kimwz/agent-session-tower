@@ -8,7 +8,7 @@ import { api } from './lib';
  * Sends a change to this computer, or to joined computer `node`. `once` names a request that must not run twice there:
  * sent again unchanged after a lost answer it keeps its request ID and runs once. Once that computer answers that it
  * cannot tell whether an earlier send ran, the owner has been told to look first, and the next send is a new request.
- * This computer knows IDs only of what starts a turn (chat-drafts.ts, new-session-draft.ts), so nothing here has one.
+ * This computer knows IDs only of messages and new sessions, which are not sent from here, so nothing here has one.
  */
 export async function sendChange<T>(path: string, token: string, body: unknown = {}, { node, once, signal }: { node?: string; once?: string; signal?: AbortSignal } = {}): Promise<T> {
   const key = node && once, text = JSON.stringify(body), plain = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };

@@ -45,8 +45,10 @@ export function projectSessionStates(sessions: readonly Session[], runs: readonl
       lastRequestAt: latestTime(nativeSession.lastRequestAt, times.lastRequestAt),
       lastCompletedAt: latestTime(nativeSession.lastCompletedAt, times.lastCompletedAt),
     } : nativeSession;
-    if (running.has(session.id)) return { ...session, status: 'working', statusReason: waiting.has(session.id) ? '백그라운드 작업이 끝나기를 기다리는 중' : 'Agent Session Tower에서 작업 중' };
-    if (kept.has(session.id)) return { ...session, status: 'working', statusReason: '백그라운드 작업 실행 중' };
+    // What the terminal registry says of waiting is not about a turn that runs here, which has its own approval cards.
+    const { waiting: _waits, ...own } = session;
+    if (running.has(session.id)) return { ...own, status: 'working', statusReason: waiting.has(session.id) ? '백그라운드 작업이 끝나기를 기다리는 중' : 'Agent Session Tower에서 작업 중' };
+    if (kept.has(session.id)) return { ...own, status: 'working', statusReason: '백그라운드 작업 실행 중' };
     const run = latest.get(session.id);
     // A queued cancellation says nothing about the independent CLI's current task.
     if (session.status !== 'working' || !run?.startedAt || !run.finishedAt || !settledRunIds.has(run.id) || !['cancelled', 'error'].includes(run.status)) return session;
@@ -54,7 +56,7 @@ export function projectSessionStates(sessions: readonly Session[], runs: readonl
     const updatedAt = Date.parse(session.updatedAt);
     if (!Number.isFinite(finishedAt) || !Number.isFinite(updatedAt) || updatedAt > finishedAt) return session;
     return {
-      ...session,
+      ...own,
       status: 'error',
       statusReason: run.status === 'cancelled' ? 'Agent Session Tower에서 시작한 작업을 중단했습니다.' : 'Agent Session Tower에서 시작한 작업이 오류로 종료되었습니다.',
     };

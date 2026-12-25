@@ -463,6 +463,9 @@
 .row-status.scheduled {
   color:#b3bfda
 }
+.row-status.waiting {
+  color:var(--amber)
+}
 .row-status.error {
   color:#c59a8b
 }

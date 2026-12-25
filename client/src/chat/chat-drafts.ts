@@ -2,7 +2,7 @@ import type { Attachment, Run } from '../../../shared/types';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
 import { clearDrafts, dropDraft, readDraft, saveDraft } from '../common/draft-storage';
 import { translate as t } from '../i18n/i18n';
-import { forgetRequest, nodeHeaders, nodeOf, pendingRequest, refusedBeforeRunning, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
+import { forgetRequest, forgetRequests, nodeHeaders, nodeOf, pendingRequest, refusedBeforeRunning, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
 import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
@@ -84,9 +84,10 @@ function restore(id: string) {
   const state = keptState(readDraft(id) as Partial<KeptChat> | undefined);
   if (state) show(id, state);
 }
-/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back. */
+/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back; the same words later are a new request. */
 export function forgetDrafts(): void {
   clearDrafts();
+  forgetRequests();
   states.clear();
   for (const subscribers of listeners.values()) subscribers.forEach(listener => listener());
 }
@@ -107,15 +108,25 @@ export function restoreComposerEffort(id: string, runs: Run[], supported: (effor
 }
 export function setComposerDraft(id: string, draft: ChatDraft) {
   const { restored, unconfirmed, ...current } = getComposerState(id);
-  // Once emptied, the composer has nothing left to say about what it held.
+  // Once emptied, the composer has nothing left to say about what it held, and the same words later are a new request.
   const emptied = unwritten(draft) && !unwritten(current.draft);
+  if (emptied) forgetRequest(nodeOf(id), messageKey(id));
   update(id, { ...current, draft, ...(restored && !emptied ? { restored } : {}), ...(unconfirmed && !emptied ? { unconfirmed } : {}) });
 }
 export function setComposerError(id: string, error: string) { update(id, { ...getComposerState(id), error }); }
 
-/** Retrying restores the submitted model and effort, including the absence of an override. */
-export function draftFromRun(run: Run): ChatDraft {
+/** What `run` asked, with its model and effort, or without where none was chosen. */
+function draftFromRun(run: Run): ChatDraft {
   return { prompt: run.prompt, attachments: (run.attachments || []).map(savedAttachmentDraft), ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) };
+}
+
+/**
+ * Puts what `run` asked back in the composer, with its model and effort or the absence of a choice. It is asked anew:
+ * whatever was sent before, also this very request, is not what is sent next.
+ */
+export function writeAgain(id: string, run: Run) {
+  forgetRequest(nodeOf(id), messageKey(id));
+  update(id, { draft: draftFromRun(run), error: '' });
 }
 
 export function startComposerSend(id: string): ChatDraft | undefined {

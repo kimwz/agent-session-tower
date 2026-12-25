@@ -168,6 +168,32 @@ test('on this computer the same words sent again after a lost answer are the sam
   assert.notEqual(send(after, HERE), again, 'the same words after an answer are a new request');
 });
 
+test('a composer emptied by hand forgets the message whose answer is missing: the same words later are a new request', () => {
+  for (const id of [HERE, THERE]) {
+    const page = open().tab().load();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    const first = send(page, id, [], { status: 0 });
+    page.setComposerDraft(id, { prompt: '', attachments: [] });
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    assert.notEqual(send(page, id), first, id);
+  }
+});
+
+test('writing a failed request again is a new request, on the same page and after a reload', () => {
+  for (const id of [HERE, THERE]) {
+    const tab = open().tab(), page = tab.load(), failed = run(id, 'read this', time(1), { status: 'error', attachments: [{ id: 'f', name: file.name, mimeType: 'application/pdf', size: 10 }] });
+    page.setComposerDraft(id, { prompt: 'read this', attachments: [file] });
+    const first = send(page, id, [], { status: 0 });
+    page.writeAgain(id, failed);
+    assert.deepEqual([page.getComposerState(id).draft.prompt, page.getComposerState(id).draft.attachments.map(item => item.name)], ['read this', [file.name]]);
+    const after = tab.load();
+    assert.equal(after.restoredNotice(id, show(after, id)), undefined, 'nothing is said to be under way or lost');
+    assert.deepEqual(after.getComposerState(id).draft.attachments.map(item => item.name), [file.name], 'its file is on the computer already');
+    assert.notEqual(send(after, id), first, id);
+    assert.notEqual(send(page, id), first, id);
+  }
+});
+
 test('words sent without the files a reload lost are cleared like any other once the conversation shows them', t => {
   clock(t);
   const tab = open().tab(), page = tab.load();
@@ -258,6 +284,17 @@ test('signing out leaves no words behind, and the page does not write them back'
   page.finishComposerSend('claude:2', submitted, 'signed out', { status: 401 });
   assert.deepEqual([browser.local.length, tab.session.length], [0, 0]);
   assert.equal(page.getComposerState(HERE).draft.prompt, '');
+});
+
+test('after signing out and in again on the same page, the same words are a new request, here and on a joined computer', () => {
+  for (const id of [HERE, THERE]) {
+    const page = open().tab().load();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    const lost = send(page, id, [], { status: 0 });
+    page.forgetDrafts();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    assert.notEqual(send(page, id), lost, id);
+  }
 });
 
 test('the note above a restored composer says what the owner has to know', t => {

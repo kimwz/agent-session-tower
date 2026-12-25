@@ -21,8 +21,11 @@ import type { Run, Session, SessionCompaction, Snapshot } from '../../../shared/
 
 /**
  * What the page asks of one conversation or run, on this computer and through a link on a joined one: who may, what is
- * answered in each case, what reaches this computer's code and what a joined computer records. Written down as it was
- * before the actions shared one definition, to be read as the promise a change of that definition must keep.
+ * answered in each case, what reaches this computer's code and what a joined computer records. It is the promise a change
+ * of their shared definition must keep: what the routes did before they shared one, except for three intended changes.
+ * Cancelling a compaction on a joined computer is answered 404, not 200, when sharing ends meanwhile; stopping a run
+ * where that is not possible is answered 503; and an ID is decoded once everywhere, where this computer decoded it twice
+ * for an insert and a resume.
  */
 const NODE = 'a'.repeat(32), CONTROLLER = 'controllera1b2c3d4e5f6', MASTER = 'fixture-master-secret', at = '2026-12-25T00:00:00.000Z';
 const run = (id: string, sessionId: string): Run => ({ id, sessionId, prompt: 'p', status: 'running', createdAt: at, output: '' });

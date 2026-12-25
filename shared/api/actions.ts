@@ -79,7 +79,8 @@ const DECIDING = { raw: true, answer: 'run', unavailable: '이 실행기의 승�
  */
 export const ACTIONS = {
   'sessions.setTitle': action({ path: 'sessions/:id/title', body: body => normalizeSessionTitle(body.title), answer: 'session', unavailable: '제목을 저장할 수 없습니다.', note: 'title', text: '{title} — name a conversation.' }),
-  'sessions.close': action({ path: 'sessions/:id/close', ...CLOSING, note: 'close', text: '{} — close a conversation: it is only hidden, and what its agent planned to do in it later is cancelled.' }),
+  'sessions.close': action({ path: 'sessions/:id/close', ...CLOSING, note: 'close',
+    text: '{} — close a conversation: it is hidden, and what its agent planned to do in it later is cancelled. Its access to secrets, the permission rules made for it alone and the git worktrees it is done with go too, and reopening brings none of that back.' }),
   'sessions.reopen': action({ path: 'sessions/:id/reopen', ...CLOSING, note: 'reopen', text: '{} — show a closed one again.' }),
   'sessions.acknowledge': action({ path: 'sessions/:id/acknowledge', body: ignored, answer: 'session', unavailable: '세션 상태를 저장할 수 없습니다.', note: 'acknowledge', text: '{} — mark a finished turn seen.' }),
   'sessions.compact': action({ path: 'sessions/:id/compaction', ...COMPACTING, status: 202, startsWork: true, note: 'compact' }),

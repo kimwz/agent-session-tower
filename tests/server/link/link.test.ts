@@ -702,6 +702,7 @@ test('a joined computer reports whether new work can start there and how far the
   const b = await computer(t, 'computer-b', { version: '1.24.0', features: ['work', 'status'], update: {
     request: async () => ({ status: 409, body: {} }),
     report: async () => ({ versions: { web: '1.24.0' }, service: true, logins: { claude: 'ok', codex: 'missing', gh: 'token gho_123' },
+      codexLogin: { state: 'missing', readAt: '2026-10-15T00:00:00.000Z', account: 'someone@example.com' },
       managed: { revision: 'r1', appliedAt: '2026-10-15T00:00:00.000Z', errors: { skills: 'clash: 이 컴퓨터에 같은 이름의 Tower 스킬이 있어', secrets: 'not a section' } } }) as never,
   } });
   await a.listen();
@@ -709,5 +710,6 @@ test('a joined computer reports whether new work can start there and how far the
   await connected(a.controller, 'computer-b');
   const report = await until(() => a.controller.list()[0]?.report, 5000);
   assert.deepEqual(report.logins, { claude: 'ok', codex: 'missing', gh: 'unknown' });
+  assert.deepEqual(report.codexLogin, { state: 'missing', readAt: '2026-10-15T00:00:00.000Z' });
   assert.deepEqual(report.managed, { revision: 'r1', appliedAt: '2026-10-15T00:00:00.000Z', errors: { skills: 'clash: 이 컴퓨터에 같은 이름의 Tower 스킬이 있어' } });
 });

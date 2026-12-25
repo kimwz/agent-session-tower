@@ -222,6 +222,8 @@ export class DurableRunManager extends EventEmitter {
   /** Answers for the attached worker; after a proven handoff that is its successor. */
   supports(capability: RunnerCapability): boolean { return this.snapshot?.capabilities?.includes(capability) ?? false; }
   sessionList(): Session[] { return structuredClone(this.snapshot?.sessions ?? []); }
+  /** The terminal sessions that wait on the owner; none from a worker that predates saying so. */
+  waitingSessions(): Session[] { return structuredClone(this.snapshot?.sessions.filter(session => session.waiting) ?? []); }
   getSession(id: string): Session | undefined {
     return structuredClone(this.snapshot?.sessions.find(session => session.id === id || this.snapshot?.nativeIds[session.id] === id));
   }
