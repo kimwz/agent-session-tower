@@ -1,18 +1,17 @@
-import { useRef, useState } from 'react';
-import type { SlackWorkflow, SlackWorkflowSummary } from '../../../shared/slack';
+import { useEffect, useRef, useState } from 'react';
+import { slackCompletionRevision, type SlackWorkflow, type SlackWorkflowSummary } from '../../../shared/slack';
 import { useI18n, translateMessage } from '../i18n/i18n';
 import { SlackConversationAlert } from './SlackConversationAlert';
 import { slackPost } from './slack-reads';
 import { SLACK_CHANGED_EVENT, useSlackWorkflow } from './use-slack-monitor';
-import { useSlackRecordRead } from './use-slack-read-state';
 
 /**
- * Above a coordinator conversation's chat: what went wrong in it, and the replies the owner can send from here. A result
- * that proposes replies is read (`onRead`) once their text is on screen, not when the chat is.
+ * Above a coordinator conversation's chat: what went wrong in it, and the replies the owner can send from here.
+ * `onShown` names the result (its completion revision) whose replies are on screen, or none.
  */
-export function SlackConversationBanner({ workflow, token, connected, onRead }: { workflow?: SlackWorkflowSummary; token: string; connected: boolean; onRead?: () => void }) {
+export function SlackConversationBanner({ workflow, token, connected, onShown }: { workflow?: SlackWorkflowSummary; token: string; connected: boolean; onShown: (revision: string) => void }) {
   const { workflow: record, error, refresh } = useSlackWorkflow(workflow?.replyCount ? workflow.id : undefined, connected);
-  useSlackRecordRead(record, workflow?.revision ?? '', onRead);
+  useEffect(() => { onShown(record ? slackCompletionRevision(record) : ''); }, [record, onShown]);
   const retry = () => void refresh();
   return <>
     <SlackConversationAlert workflow={workflow} />

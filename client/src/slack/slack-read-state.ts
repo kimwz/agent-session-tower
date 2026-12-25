@@ -15,3 +15,11 @@ export function readSlackState(value: string | null): SlackReadState {
       ? Object.fromEntries(Object.entries(parsed).filter(([, revision]) => typeof revision === 'string')) : {};
   } catch { return {}; }
 }
+
+/**
+ * Whether everything a finished conversation shows besides its chat is on screen: the replies it proposed arrive on
+ * their own, above the chat. `shown` is the revision whose replies are there.
+ */
+export function slackProposalsShown(workflow: Pick<SlackWorkflowSummary, 'replyCount' | 'revision'> | undefined, shown: string): boolean {
+  return !workflow?.replyCount || shown === workflow.revision;
+}

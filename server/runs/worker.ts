@@ -1691,6 +1691,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     runner.releaseStorage();
     runs.markReady();
     startupComplete = true;
+    diagnosticHost?.changed();
     reviewer.release();
     void retention?.service.cycle('scheduled', 'startup').catch(error => console.error(`Session retention: ${error instanceof Error ? error.message : String(error)}`));
     // A restore's skills are written once the worker serves: linking into project folders (on a slow volume, say) never

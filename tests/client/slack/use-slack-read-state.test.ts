@@ -52,3 +52,14 @@ test('an open conversation counts as read once the listed result is the one on s
   f.document.dispatchEvent(new Event('visibilitychange'));
   assert.equal(reads, 2);
 });
+
+test('a chat that was read reads the Slack result only once the replies proposed with that result are on screen', () => {
+  const { slackProposalsShown } = readState;
+  const summary = (patch: Partial<SlackWorkflow>) => shared.summarizeSlackWorkflow({ ...record, ...patch });
+  const replies: SlackWorkflow['replies'] = [{ requestKey: 'a', text: 'proposal', status: 'proposed' }];
+  assert.equal(slackProposalsShown(summary({}), ''), true, 'nothing was proposed');
+  const first = summary({ replies }), next = summary({ replies, runId: 'r2' });
+  assert.equal(slackProposalsShown(first, ''), false, 'their text has not arrived');
+  assert.equal(slackProposalsShown(first, first.revision), true);
+  assert.equal(slackProposalsShown(next, first.revision), false, 'a later turn finished; what is shown is from before');
+});
