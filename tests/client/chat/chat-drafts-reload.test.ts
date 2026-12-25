@@ -103,6 +103,16 @@ test('a lost answer keeps the request over a reload, but not once that computer 
   assert.notEqual(send(told, THERE), first, 'that ID would only be refused again');
 });
 
+test('the same words for another model are not promised to run once', () => {
+  const tab = open().tab(), page = tab.load();
+  page.setComposerDraft(THERE, { prompt: 'go on', attachments: [], model: 'opus' });
+  send(page, THERE, [], { status: 0 });
+  const after = tab.load(), state = show(after, THERE);
+  assert.equal(after.restoredNotice(state)?.sent, 'once');
+  after.setComposerDraft(THERE, { ...state.draft, model: 'sonnet' });
+  assert.equal(after.restoredNotice(after.getComposerState(THERE))?.sent, 'unknown');
+});
+
 test('a request with files is not promised to run once: the files are attached anew, so it is another request', () => {
   const tab = open().tab(), page = tab.load();
   page.setComposerDraft(THERE, { prompt: 'read this', attachments: [file] });
@@ -121,9 +131,23 @@ test('on this computer a request cut off by a reload is cleared once the convers
   after.confirmSend(HERE, before);
   after.confirmSend(HERE, [...before, run(HERE, 'something else', time(1)), run('claude:2', 'go on', time(1)), run(HERE, 'go on', time(1), { attachments: [{ id: 'f', name: 'f', mimeType: 'text/plain', size: 1 }] })]);
   assert.equal(after.getComposerState(HERE).draft.prompt, ' go on ', 'the same words before it, elsewhere or with a file are not this request');
-  after.confirmSend(HERE, [...before, run(HERE, 'go on', time(1))]);
+  after.confirmSend(HERE, [...before, run(HERE, 'go on', time(1), { model: 'sonnet' })]);
+  assert.equal(after.getComposerState(HERE).draft.prompt, ' go on ', 'another tab asked another model');
+  after.confirmSend(HERE, [...before, run(HERE, 'go on', time(1), { model: 'opus' })]);
   assert.deepEqual(after.getComposerState(HERE).draft, { prompt: '', attachments: [], model: 'opus' });
   assert.equal(show(tab.load(), HERE).draft.prompt, '');
+});
+
+test('words sent without the files a reload lost are cleared like any other once the conversation shows them', t => {
+  clock(t);
+  const tab = open().tab(), page = tab.load();
+  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
+  const second = tab.load(); show(second, HERE);
+  send(second, HERE);
+  const after = tab.load();
+  assert.deepEqual(after.restoredNotice(show(after, HERE)), { files: [], sent: 'unknown' });
+  after.confirmSend(HERE, [run(HERE, 'read this', time(1))]);
+  assert.equal(after.getComposerState(HERE).draft.prompt, '');
 });
 
 test('words changed after the lost request stay when the conversation shows it', t => {

@@ -75,7 +75,8 @@ export function dropDraft(id: string): void {
   const key = PREFIX + id, own = storage('sessionStorage'), shared = storage('localStorage');
   const mine = parsed(own?.getItem(key));
   own?.removeItem(key);
-  if (mine && JSON.stringify(parsed(shared?.getItem(key))?.value) === JSON.stringify(mine.value)) shared?.removeItem(key);
+  // Without a copy of its own (the browser refuses them), the shared one is all this tab had.
+  if (!own || mine && JSON.stringify(parsed(shared?.getItem(key))?.value) === JSON.stringify(mine.value)) shared?.removeItem(key);
 }
 
 /** Leaves none of the browser's drafts, nor this tab's. */
