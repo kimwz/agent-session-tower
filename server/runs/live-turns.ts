@@ -3,6 +3,8 @@ import { FINISHED } from './run-records.js';
 import type { RunTable } from './run-table.js';
 import type { LiveTurn } from './turn-host.js';
 
+const PREVIOUS = 'Waiting for the previous instruction in this conversation.';
+
 /**
  * The turns alive now, by the run each serves, whoever runs them. A conversation has one at a time: from the moment one
  * is prepared until its provider is gone, nothing else starts there.
@@ -23,8 +25,6 @@ export class LiveTurns {
   get size(): number { return this.turns.size; }
   get(runId: string): LiveTurn | undefined { return this.turns.get(runId); }
   entries(): [runId: string, turn: LiveTurn][] { return [...this.turns]; }
-  /** What the Codex app was given and has not started. */
-  submitted(): [runId: string, turn: LiveTurn][] { return this.entries().filter(([id, turn]) => turn.provider === 'codex-app' && this.table.runs.get(id)?.status === 'queued'); }
 
   add(runId: string, turn: LiveTurn): void { this.turns.set(runId, turn); }
   /** A turn an earlier worker left goes on: `runIds` are the runs its process has served, the last one now. */
@@ -88,12 +88,13 @@ export class LiveTurns {
     return Boolean(session && (this.isWorking(session) || (session.provider === 'codex' && session.activeProcess)));
   }
 
-  /** What a new request for the conversation waits for, for its page. */
-  waitReason(session: Session): string {
+  /** What a new request for the conversation waits for, for its page; for one nobody has seen yet, the turn that goes on there. */
+  waitReason(session: Session | undefined): string {
+    if (!session) return PREVIOUS;
     if (this.isWorking(session)) return 'Waiting for the current turn to finish before resuming this conversation.';
     if (this.kept(session.id)) return 'Waiting: this conversation\'s Claude process still runs background work it started, and this request cannot go into it; it starts once that work ends.';
     if (session.provider === 'codex' && session.activeProcess) return 'Codex 앱이 이 세션의 쓰기 권한을 보유하고 있습니다. 기존 앱 서버에 연결할 수 있을 때 전달하거나, 원래 세션의 연결이 종료되면 재개합니다.';
-    if (this.occupies(session.id)) return 'Waiting for the previous instruction in this conversation.';
+    if (this.occupies(session.id)) return PREVIOUS;
     return 'Queued — preparing to resume this conversation.';
   }
 }

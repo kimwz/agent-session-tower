@@ -111,6 +111,9 @@ export class WorkerHandover {
   /** Whether the next worker starts from restored settings; also when the restore's own request never got here. */
   private restores(): boolean { return this.asked?.restore === true || !this.forced && this.options.restoreWaits?.() === true; }
 
+  /** Also turns that would go on without this worker are waited for, as `free` has it. */
+  private awaitsEveryTurn(): boolean { return this.storageHeld() || this.restores(); }
+
   /** Nothing is under way that would end, or be lost, with this worker. */
   private quiet(): boolean { return !this.host.pending() && this.free(); }
   /** The same but for requests, which are answered in a moment. */
@@ -133,6 +136,7 @@ export class WorkerHandover {
     // It also turns true by time alone, which would reach no page: they get the worker's state only after a change.
     const heldUp = this.heldUp();
     if (heldUp !== this.toldHeldUp) { this.toldHeldUp = heldUp; this.host.changed(); }
+    this.options.runs.awaitEveryTurn(this.awaitsEveryTurn());
     const quiet = this.quiet();
     // Also before the next try: a turn started meanwhile gets its commands.
     if (!quiet) this.holdBack(asked);

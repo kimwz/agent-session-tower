@@ -34,10 +34,20 @@ export function ownerMessage(run: Run): boolean {
     && (!run.origin || run.origin.kind === 'owner') && ![TOWER_NOTICE, REPORT_MARK, MASTER_MESSAGE_MARK].some(mark => run.prompt.startsWith(mark));
 }
 
-/** A run as anything outside the worker sees it: without its hidden instructions, the ID of the request that made it, and its process. */
-export function shown(run: Run): Run { const { instructions: _hidden, request: _request, turn: _turn, ...rest } = run; return { ...rest }; }
+/** A run as anything outside the worker sees it: without its hidden instructions, the ID of the request that made it, and where its turn runs. */
+export function shown(run: Run): Run { const { instructions: _hidden, request: _request, turn: _turn, app: _app, ...rest } = run; return { ...rest }; }
 /** Adds to what a run shows; only the last of it is kept. */
 export function addOutput(run: Run, text: string): void { run.output = (run.output + text).slice(-MAX_OUTPUT); }
+/** A run as a note of its turn's journal has it: without what was asked, which decides nothing there. */
+export const noted = ({ prompt: _prompt, instructions: _instructions, attachments: _attachments, ...run }: Run): Run => run as Run;
+/**
+ * A run with what its turn wrote on a `copy` of it while it was rebuilt; the copy itself, if the run is gone. The turn's
+ * journal has everything from its start, so that takes the place of whatever was last saved.
+ */
+export function asWritten(run: Run | undefined, copy: Run, fields: readonly (keyof Run)[]): Run {
+  if (run) for (const field of fields) if (copy[field] === undefined) delete (run as Partial<Run>)[field]; else Object.assign(run, { [field]: copy[field] });
+  return run ?? copy;
+}
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 /** A conversation Tower may send a turn to; there is nothing native to look at of one being created. */
 export function assertResumable(session: Session | undefined, creating = false): asserts session is Session {

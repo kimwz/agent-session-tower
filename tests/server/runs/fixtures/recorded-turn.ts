@@ -3,14 +3,15 @@ import { ClaudeControl } from '../../../../server/runs/claude-control.js';
 import { ClaudeTasks } from '../../../../server/runs/claude-tasks.js';
 import type { ClaudeTurn } from '../../../../server/runs/claude-turn.js';
 import type { TurnExit, TurnHost } from '../../../../server/runs/turn-host.js';
-import type { JournalEntry, JournalItem, StepPart } from '../../../../server/turns/journal.js';
+import type { StepRequest } from '../../../../server/turns/host.js';
+import type { JournalEntry, JournalItem, Step, StepPart } from '../../../../server/turns/journal.js';
 import type { OpenPipe } from '../../../../server/turns/pipe.js';
 import type { Run } from '../../../../shared/types.js';
 
 // ---- What a turn is, as text -----------------------------------------------------------------------------------------
 
 /** What only a turn that lives, or one being rebuilt, has. Everything else must come out of its journal, a field somebody adds later as well. */
-const LIVING = new Set(['live', 'told', 'paused', 'timers', 'saving', 'report', 'finish', 'done', 'answers', 'deliveries']);
+const LIVING = new Set(['lives', 'pipe', 'host', 'config', 'told', 'paused', 'timers', 'saving', 'report', 'finish', 'done', 'answers', 'deliveries']);
 /** What a turn changes in its runs, with what it judges them by. */
 const OF_A_RUN = ['id', 'status', 'output', 'replies', 'repliesTrimmed', 'approvals', 'backgroundWait', 'denied', 'contextUsage'] as const;
 const isRun = (value: object): value is Run => 'sessionId' in value && 'status' in value && 'output' in value;
@@ -67,6 +68,9 @@ export class Recording {
   entries(): JournalEntry[] { return this.journal.map(line => JSON.parse(line)); }
 }
 
+/** A step as a turn host's journal has it. */
+export const asJournaled = (step: StepRequest): Step => ({ ...step, step: step.step.map((part): StepPart => 'in' in part ? { in: part.kept ?? part.in } : part) });
+
 /** Notes everything that goes through the pipes `open` gives, each a recording of its own. */
 export const recorded = (open: OpenPipe, recordings: Recording[]): OpenPipe => reader => {
   const turn = reader as ClaudeTurn, recording = new Recording(turn);
@@ -81,11 +85,11 @@ export const recorded = (open: OpenPipe, recordings: Recording[]): OpenPipe => r
     },
   });
   return {
-    start: spec => { const { live } = turn as unknown as { live: { host: TurnHost } }; const host = watched(turn, live.host, recording.told); live.host = { ...host, exited: exit => { recording.over = recording.journal.length; host.exited(exit); } }; return pipe.start(spec); },
+    start: spec => { const living = turn as unknown as { host: TurnHost }, host = watched(turn, living.host, recording.told); living.host = { ...host, exited: exit => { recording.over = recording.journal.length; host.exited(exit); } }; return pipe.start(spec); },
     step: step => {
       const now = picture(turn);
       if (step.key === `line-${step.seen}`) recording.pictures.set(step.seen, now);
-      recording.pictures.set(recording.add(step).n, now);
+      recording.pictures.set(recording.add(asJournaled(step)).n, now);
       return pipe.step(step);
     },
   };

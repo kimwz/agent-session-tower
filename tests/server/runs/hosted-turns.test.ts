@@ -4,19 +4,16 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import test, { type TestContext } from 'node:test';
-import { CapabilityRegistry, type Capability } from '../../../server/api/mcp.js';
-import { heldByTurn } from '../../../server/api/turn-tools.js';
+import test from 'node:test';
 import { stillRuns } from '../../../server/instance/process-start.js';
-import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
 import { INTERRUPTED } from '../../../server/runs/run-history.js';
 import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
 import { turnHostPaths } from '../../../server/turns/host.js';
 import { TowerError } from '../../../shared/errors.js';
-import type { Run, Session } from '../../../shared/types.js';
 import { callTool, post } from '../../helpers/tool-endpoint.js';
 import { tickUntil, until } from '../../helpers/until.js';
-import { asks, init, OWNER, result, says, SESSION, taken, World, type Worker } from './fixtures/hosted-worker.js';
+import { toolsOf } from './fixtures/hosted-tools.js';
+import { asks, init, OWNER, result, says, SESSION, taken, World } from './fixtures/hosted-worker.js';
 
 const silent = (disposition: 'uncertain' | 'not-admitted') => new TowerError('unavailable', 'No answer came.', { disposition });
 
@@ -89,6 +86,25 @@ test('a turn whose run another release ended meanwhile is stopped, and the run s
   await until(() => claude.gone);
   await world.forgotten();
   assert.deepEqual([world.manager.get(run.id)!.status, world.manager.get(run.id)!.error], ['error', INTERRUPTED]);
+});
+
+test('a message behind a turn that goes on waits also while the next worker does not know the conversation yet', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const { claude } = await world.working(), waits = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  await world.caughtUp();
+  world.now.kill();
+  let known = false;
+  await world.worker({ getSession: id => known && id === SESSION ? world.session : undefined });
+  await world.manager['queue'].pump();
+  assert.equal(world.manager.get(waits.id)!.status, 'queued');
+  known = true;
+  claude.say(says('Done.'), result());
+  await claude.has('ended');
+  claude.exit();
+  const next = await world.claude(2);
+  await next.open();
+  assert.deepEqual(next.messages(), ['And this']);
 });
 
 test('a scheduled continuation and a message that wait for a conversation go on waiting while its turn does, however late', async t => {
@@ -253,6 +269,25 @@ test('a message accepted before the request had reached Claude waits behind it i
   claude.exit();
   await (await world.claude(3)).open();
   assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status, world.manager.get(behind.id)!.status], [[[], ['Do the work'], ['And this']], 'completed', 'running']);
+});
+
+test('a message whose turn before it was over when the worker died, and that had not started yet, is started by the next worker, once', async t => {
+  const world = await World.open(t);
+  let looks: (() => void) | undefined;
+  await world.worker({ refreshSessions: () => looks ? new Promise(() => looks!()) : Promise.resolve() });
+  const { run, claude } = await world.working(), behind = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  const later = await world.manager.enqueue(SESSION, 'Then this', {}, OWNER);
+  // The queue looks at the sessions before it starts anything, which takes this worker too long.
+  await new Promise<void>(resolve => { looks = resolve; });
+  claude.say(says('Done.'), result());
+  claude.exit();
+  await until(() => world.saved(run.id)!.turn?.ended);
+  world.now.kill();
+  await world.worker();
+  const next = await world.claude(2);
+  await next.open();
+  assert.deepEqual([run, behind, later].map(({ id }) => world.manager.get(id)!.status), ['completed', 'running', 'queued']);
+  assert.deepEqual(world.claudes.map(item => item.messages()), [['Do the work'], ['And this']]);
 });
 
 test('a run whose process nobody can name any more holds up nothing after its host is gone', async t => {
@@ -576,16 +611,6 @@ test('ownsWork counts a start until Claude has its request, a turn of this worke
 });
 
 // ---- Tools -----------------------------------------------------------------------------------------------------------
-
-/** A worker's own tools as run-tools.ts composes them: each answers with the worker's name. */
-async function toolsOf(t: TestContext, worker: Worker, name: string): Promise<void> {
-  const { manager } = worker, credentials = new CapabilityRegistry(heldByTurn(manager));
-  const kinds: Record<string, Capability['kind']> = { tower_todos: 'todo-tools', tower_secrets: 'secret-run' };
-  const endpoint = await openToolEndpoint((server, credential) => credentials.usable(credential)?.kind === kinds[server] ? { name: server, listTools: async () => [], callTool: async () => ({ by: name }) } : undefined);
-  t.after(() => endpoint.close());
-  manager.setRunToolResolver(Object.assign((run: Run, session: Session, toolPort?: number) => ({ required: false, servers: Object.fromEntries(Object.entries(kinds).map(([server, kind]) =>
-    [server, endpoint.server(server, credentials.issue({ kind, runId: run.id, sessionId: session.id } as Capability), toolPort)])) }), { endpoint, credentials }));
-}
 
 test('a turn keeps its tools across workers, by the same credentials and for these tools alone, until it has ended; and it still hears of a new secret', async t => {
   const world = await World.open(t), before = process.env.TMPDIR;

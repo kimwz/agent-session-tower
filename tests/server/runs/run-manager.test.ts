@@ -1306,7 +1306,7 @@ function stdioAdapter(log: string[], gate?: Promise<void>) {
     let ended = false;
     const finish = (status: 'completed' | 'cancelled') => { if (ended) return; ended = true; options.onFinished({ status }); };
     return { done: Promise.resolve(), respondToApproval: async () => {},
-      start: async () => { log.push('start'); await gate; await options.onSession(options.threadId!); options.onStarted?.('turn'); },
+      start: async () => { log.push('start'); await gate; await options.onSession(options.threadId!); options.onStarted?.('turn', new Date().toISOString()); },
       cancel: async () => { log.push('cancel'); finish('cancelled'); }, close: () => { log.push('close'); finish('cancelled'); },
       complete: () => finish('completed') } as never;
   };
@@ -1331,7 +1331,7 @@ function holdingStdio(seen: StdioOptions[]) {
     seen.push(options);
     const end = () => options.onFinished({ status: 'completed' });
     ends.push(end);
-    return { done: Promise.resolve(), respondToApproval: async () => {}, start: async () => { await options.onSession(options.threadId!); options.onStarted?.('turn'); }, cancel: async () => { end(); }, close: () => {} } as never;
+    return { done: Promise.resolve(), respondToApproval: async () => {}, start: async () => { await options.onSession(options.threadId!); options.onStarted?.('turn', new Date().toISOString()); }, cancel: async () => { end(); }, close: () => {} } as never;
   };
   return { open, complete: () => ends.shift()!() };
 }

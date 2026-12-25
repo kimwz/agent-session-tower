@@ -27,7 +27,7 @@ export interface RunTableHooks {
   recorded?(): Promise<unknown> | undefined;
 }
 
-/** The turns that outlived the worker before this one (see HostedTurns). */
+/** The turns that outlived the worker before this one (see HostedTurns and AppTurns). */
 export interface Outlived {
   restoredAs(rows: readonly Run[]): ReadonlyMap<string, RestoredAs>;
   /** Goes on with them, once the runs are back and before anything is saved or dropped. */
@@ -77,16 +77,16 @@ export class RunTable {
   }
 
   /** `keepRestored`: the automations that know which finished runs they still report are loaded later. */
-  async start(keepRestored: boolean, outlived?: Outlived): Promise<void> {
+  async start(keepRestored: boolean, ...outlived: readonly Outlived[]): Promise<void> {
     await mkdir(this.options.stateDir, { recursive: true, mode: 0o700 });
     await this.attachments.start();
     const saved = await this.history.readCreated();
     if (saved !== undefined) this.registry.load(saved);
-    for (const run of await this.history.restore(outlived && (rows => outlived.restoredAs(rows)))) this.runs.set(run.id, run);
+    for (const run of await this.history.restore(rows => new Map(outlived.flatMap(turns => [...turns.restoredAs(rows)])))) this.runs.set(run.id, run);
     this.touch(...this.history.storedRunIds(), ...this.runs.keys());
     this.started = true;
     if (!keepRestored) this.history.restoredRetained.clear();
-    outlived?.takeOver();
+    for (const turns of outlived) turns.takeOver();
     // No transport from the predecessor remains for an already terminal history item but those.
     // Unread results and approvals have their own retention protection; native activity is checked separately.
     for (const run of this.runs.values()) if (FINISHED.has(run.status) && !this.hooks.live(run.id)) this.settled.add(run.id);
@@ -197,6 +197,14 @@ export class RunTable {
       created: createdIds.flatMap(id => { const row = this.registry.records.get(id); return row ? [row] : []; }),
       deletedCreated: createdIds.filter(id => !this.registry.records.has(id)), retained,
     });
+  }
+
+  /**
+   * The turn before them in the conversation, which would have gone on without this worker, is over: messages that wait
+   * there are still started if this worker ends before it starts them, by the next one (see restoreRuns).
+   */
+  keepWaiting(sessionId: string): void {
+    for (const run of this.runs.values()) if (run.sessionId === sessionId && run.status === 'queued' && !run.scheduled && !run.updateWrapUp) { this.history.carried.add(run.id); this.touch(run.id); }
   }
 
   /** Once no other worker is to take over, a scheduled continuation keeps to its time again: marked, it would start however late (see restoreRuns). */

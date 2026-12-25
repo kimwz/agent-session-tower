@@ -8,7 +8,6 @@ import { SCHEDULED_OUTPUT } from './run-history.js';
 import { FINISHED, MAX_QUEUED } from './run-records.js';
 import type { RunTable } from './run-table.js';
 import type { ClaudeExitSummary, TurnExit } from './turn-host.js';
-import { UPDATE_WAIT } from './update-drain.js';
 import type { Wakeup } from './wakeup.js';
 
 const MAX_RECOVERIES = 3;
@@ -41,23 +40,18 @@ export class Outcomes {
     const { run } = exit;
     this.table.stopWaiting(run.id);
     this.live.remove(run.id);
-    // Once the app was asked to take it, never fall back to a new writer: a lost acknowledgement must not double it.
+    // Never a new writer instead: its run may be saved as one the app has all the same.
     if (exit.kind === 'not started') { this.table.fail(run, exit.error); return; }
     if (exit.kind === 'unstarted') {
       if (!FINISHED.has(run.status)) { run.status = 'queued'; delete run.startedAt; delete run.towerTools; delete run.turn; this.table.changed(run); }
       if (!this.table.stopping) this.table.wake();
       return;
     }
+    // Saved with the outcome, so no later worker tells this end again. Of one that was lost nobody has seen the end yet.
+    if (run.turn && !this.live.lingering.has(run.id)) run.turn = { ...run.turn, ended: true };
+    if (run.turn || run.app) this.table.keepWaiting(run.sessionId);
     if (exit.kind === 'claude') this.claudeEnded(run, exit.summary);
-    else {
-      // Taken back out of the app's queue before it started: it waits in Tower's queue for the new worker.
-      if (exit.withdrawn && run.status === 'queued' && !run.ownerStopped) {
-        run.output = UPDATE_WAIT; delete run.towerTools; delete run.handedToApp;
-        this.table.changed(run);
-        return;
-      }
-      this.codexEnded(exit);
-    }
+    else this.codexEnded(exit);
     // What waits for the conversation starts once its native history says the turn is over.
     // best-effort: the queue reads it again before it starts anything.
     if (!this.table.stopping) void this.options.refreshSessions().catch(() => {}).finally(() => this.table.wake());
@@ -76,8 +70,6 @@ export class Outcomes {
 
   private claudeEnded(run: Run, exit: ClaudeExitSummary): void {
     this.over(run);
-    // Saved with the outcome, so no later worker tells this end again. Of one that was lost nobody has seen the end yet.
-    if (run.turn && !this.live.lingering.has(run.id)) run.turn = { ...run.turn, ended: true };
     // The process is gone: nothing it ran keeps its conversation busy any more, whatever set the wait last.
     delete run.backgroundWait;
     const left = exit.outstanding > 0 || exit.noticePending;

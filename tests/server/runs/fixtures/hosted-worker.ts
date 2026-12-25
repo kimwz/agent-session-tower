@@ -48,10 +48,11 @@ export class FakeClaude {
     createInterface({ input: socket }).on('error', () => {}).on('line', text => {
       const said = JSON.parse(text);
       if (said.pid) { this.pid = said.pid; this.args = said.args; } else if (said.line) this.lines.push(said.line); else this.told.push(said);
-      // Started as Codex, it is asked this first by whoever wants something of it.
-      if (said.line?.method === 'initialize') this.do({ out: `${JSON.stringify({ id: said.line.id, result: {} })}\n` });
+      if (said.line?.method === 'initialize') this.greet(said.line.id);
     });
   }
+  /** Started as Codex, it is asked this first by whoever wants something of it. */
+  protected greet(id: unknown): void { this.do({ out: `${JSON.stringify({ id, result: {} })}\n` }); }
   do(what: { out?: string; exit?: number; stubborn?: true; busy?: true; deaf?: true; server?: true }): void { this.said += (what.out ?? '').split('\n').length - 1; this.socket.write(`${JSON.stringify(what)}\n`); }
   /** Lines it writes at once; every frame gets the ID of the conversation it was started for. */
   say(...frames: Frame[]): void { this.do({ out: frames.map(frame => `${JSON.stringify({ session_id: this.args[this.args.indexOf('--resume') + 1], ...frame })}\n`).join('') }); }
@@ -127,7 +128,7 @@ export class Worker {
     let read!: () => void;
     this.reads = new Promise(resolve => { read = resolve; });
     const storage = { ...client, read: (...args: Parameters<typeof client.read>) => { read(); return client.read(...args); }, write: (...args: Parameters<typeof client.write>) => this.saves ? client.write(...args) : never } as typeof client;
-    this.manager = new RunManager({ stateDir: world.stateDir, storage, turnHost: this.client, getSession: id => id === SESSION ? world.session : undefined, refreshSessions: async () => {}, pollMs: 20,
+    this.manager = new RunManager({ stateDir: world.stateDir, storage, turnHost: this.client, getSession: id => id === world.session.id ? world.session : undefined, refreshSessions: async () => {}, pollMs: 20,
       findExecutable: async () => world.executable, env: world.env, claudeFinishRecheckMs: 1, ...options });
   }
   async start(): Promise<void> {
@@ -173,21 +174,21 @@ export class World {
   env!: NodeJS.ProcessEnv;
   /** How often each run was saved as ended after it had not been. */
   readonly ends = new Map<string, number>();
-  private constructor() {
+  private constructor(provider: Session['provider']) {
     const at = new Date(0).toISOString();
-    this.session = { id: SESSION, nativeId: NATIVE, provider: 'claude', title: 'Hosted', cwd: '', project: 'hosted', status: 'completed', statusReason: '', createdAt: at, updatedAt: at, lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
+    this.session = { id: `${provider}:${NATIVE}`, nativeId: NATIVE, provider, title: 'Hosted', cwd: '', project: 'hosted', status: 'completed', statusReason: '', createdAt: at, updatedAt: at, lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
   }
-  /** `host: false`: the test brings the turn host itself, or none. */
-  static async open(t: TestContext, { host = true } = {}): Promise<World> {
-    const world = new World(), directory = await temporaryFixture('tower-hosted-');
+  /** `host: false`: the test brings the turn host itself, or none. `Process`: how the test drives another provider's (see hosted-codex.ts). */
+  static async open(t: TestContext, { host = true, provider = 'claude' as Session['provider'], Process = FakeClaude } = {}): Promise<World> {
+    const world = new World(provider), directory = await temporaryFixture('tower-hosted-');
     world.stateDir = join(directory, 'state');
     world.session.cwd = directory;
-    world.executable = join(directory, 'claude');
+    world.executable = join(directory, provider);
     writeFileSync(world.executable, `#!/bin/sh\nexec '${process.execPath}' '${fileURLToPath(new URL('./claude-process.mjs', import.meta.url))}' "$@"\n`);
     chmodSync(world.executable, 0o700);
     const socket = join(directory, 'claude.sock');
     world.env = { PATH: process.env.PATH, FIXTURE_CLAUDE: socket };
-    const server = createServer(connection => { world.claudes.push(new FakeClaude(connection)); });
+    const server = createServer(connection => { world.claudes.push(new Process(connection)); });
     await new Promise<void>(resolve => server.listen(socket, resolve));
     world.storage.save = async (rows, write) => {
       for (const { kind, id, value } of rows) {

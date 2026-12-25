@@ -6,8 +6,6 @@ import { RealWorkers, toolsOf } from './fixtures/real-workers.js';
 
 test('a real worker killed while Claude waits for an approval is replaced, and the turn goes on: same process, same approval, same tools, one end', { timeout: 240_000 }, async t => {
   const all = await RealWorkers.open(t, [NATIVE]), { run, claude } = await all.working(NATIVE);
-  /** Asked again while the worker there is still starting, which it says. */
-  const once = <T>(ask: () => Promise<T>) => all.sees(() => ask().catch((error: { disposition?: string }) => { if (error.disposition !== 'not-admitted') throw error; return undefined; }));
   claude.say(says('Looking.'), asks('ask-1'));
   await all.sees(() => all.run(run.id).approvals?.length);
   // Nobody starts another one but the web.
@@ -17,7 +15,7 @@ test('a real worker killed while Claude waits for an approval is replaced, and t
   const tools = listTools(toolsOf(claude).tower_sessions!);
   (await all.worker(2)).start();
   assert.ok((await tools).length);
-  await once(() => all.web.respondToApproval(run.id, 'ask-1', 'allow'));
+  await all.once(() => all.web.respondToApproval(run.id, 'ask-1', 'allow'));
   assert.equal((await claude.got(line => line.type === 'control_response')).response.response.behavior, 'allow');
   await all.sees(() => !all.run(run.id).approvals?.length);
   claude.say(says('Pushed.'), result());

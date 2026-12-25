@@ -3,13 +3,16 @@ import { mkdir, rmdir } from 'node:fs/promises';
 import test from 'node:test';
 import { handoffPath } from '../../../server/runs/handoff.js';
 import { callTool } from '../../helpers/tool-endpoint.js';
+import { says as codexSays } from './fixtures/hosted-codex.js';
 import { asks, devServer, OWNER, result, says, type FakeClaude, type Frame } from './fixtures/hosted-worker.js';
-import { CodexTurn, RealWorkers, toolsOf } from './fixtures/real-workers.js';
+import { CodexTurn, NO_HOST, RealWorkers, toolsOf } from './fixtures/real-workers.js';
 
 // Changes of real worker processes over a real turn host, with everything that can be under way at once. The next worker
 // starts only when the test lets it, so what happens "while nobody serves" does happen then.
 const TALKS = '50000000-0000-4000-8000-00000000000a', ASKS = '50000000-0000-4000-8000-00000000000b', ENDS = '50000000-0000-4000-8000-00000000000c',
   STAYS = '50000000-0000-4000-8000-00000000000d', SLEEPS = '50000000-0000-4000-8000-00000000000e';
+/** Codex's. */
+const HOSTED = '60000000-0000-4000-8000-000000000001', ALONE = '60000000-0000-4000-8000-000000000002';
 /** Claude has a prompt delivered to it later; it reports in how many seconds that is. */
 const wakes = (prompt: string, seconds: number): Frame[] => [{ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-fixture-1', content: [{ type: 'tool_use', id: 'call-wakeup', name: 'ScheduleWakeup', input: { delaySeconds: 1200, prompt } }] } },
   { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-wakeup', content: `Next wakeup scheduled for 19:52:00 (in ${seconds}s).` }] } }];
@@ -23,7 +26,8 @@ test('a change of workers with turns under way', { timeout: 240_000 }, async t =
   const logged = t.mock.method(console, 'log', () => {}), all = await RealWorkers.open(t, [TALKS, ASKS, ENDS, STAYS, SLEEPS]);
   const [talks, asked, ends, stays, sleeps] = await Promise.all([all.working(TALKS), all.working(ASKS), all.working(ENDS), all.working(STAYS), all.working(SLEEPS)]);
   const runs = (native: string) => all.web.list().filter(run => run.sessionId === `claude:${native}`);
-  const codex = await all.web.create({ provider: 'codex', cwd: all.world.session.cwd, prompt: 'Do the work' }, OWNER), direct = await CodexTurn.take(all);
+  const hosted = await all.codex(HOSTED), alone = await all.codex(ALONE, NO_HOST);
+  hosted.codex.say(codexSays('m1', 'Codex began.'));
   stays.claude.say(...devServer, says('It runs.'), result());
   await finishes(sleeps.claude, ...wakes('Look again.', 3600));
   await Promise.all([all.ended(stays.run.id), all.ended(sleeps.run.id)]);
@@ -36,17 +40,18 @@ test('a change of workers with turns under way', { timeout: 240_000 }, async t =
   const inserted = [await all.insert(TALKS, talks.run, 'Before')];
   await all.sees(() => talks.claude.messages().includes('Before'));
 
-  await t.test('a Codex turn beside hosted ones keeps the worker until it ends', async () => {
+  await t.test('a turn that the turn host did not take keeps the worker until it ends', async () => {
     assert.equal(await all.web.requestHandoff(true), true);
     await all.sees(web => web.heldUp());
     assert.deepEqual([all.web.endingTurns(), all.workers.length], [1, 1]);
-    await direct.finish('Codex is done.');
+    await alone.codex.finish('Codex is done.');
   });
 
   // The last one had closed everything before it started this one: nobody serves from here on, and the turns do not notice.
   const next = await all.worker(2);
   ends.claude.say(...wakes('Look again.', 1), says('All done.'), result());
   talks.claude.say(says('Second half.'));
+  hosted.codex.say(codexSays('m2', 'Codex went on.'));
   const called = callTool(toolsOf(talks.claude).tower_todos!, 'todos_add', { text: 'Tell nobody' });
   const [during, answered] = [all.insert(TALKS, talks.run, 'During'), all.web.respondToApproval(asked.run.id, 'ask-1', 'allow')];
   assert.deepEqual([all.todos.length, talks.claude.messages(), all.workers.length], [0, ['Do the work', 'Before'], 2]);
@@ -90,6 +95,14 @@ test('a change of workers with turns under way', { timeout: 240_000 }, async t =
     const run = await all.ended(talks.run.id);
     assert.deepEqual([run.status, run.output, all.shown.get(run.id)], ['completed', 'First half.\n\nSecond half.\n\n', ['running', 'completed']]);
   });
+  await t.test('a hosted Codex turn goes on through a change of workers, and is told what is put into it then', async () => {
+    const { run, codex } = hosted, { id } = await all.web.enqueue(run.sessionId, 'And this', {}, OWNER);
+    const [{ steering }, told] = await Promise.all([all.web.steer(id, { targetRunId: run.id }), codex.told()]);
+    await codex.finish('Codex ends.');
+    const { output } = await all.ended(run.id);
+    assert.deepEqual([told, steering?.state, output, all.shown.get(run.id)], ['And this', 'delivered', 'Codex began.\n\nCodex went on.\n\nCodex ends.\n\n', ['running', 'completed']]);
+    assert.equal(codex.process.lines.filter(line => line.method === 'turn/start').length, 1);
+  });
   await t.test('a process kept for background work survives the change', async () => {
     const more = await all.web.enqueue(`claude:${STAYS}`, 'And now?', {}, OWNER);
     await all.sees(() => stays.claude.messages().includes('And now?'));
@@ -107,10 +120,10 @@ test('a change of workers with turns under way', { timeout: 240_000 }, async t =
   await t.test('the log says how long nobody served, and how the turns came over', () => {
     const lines = logged.mock.calls.map(({ arguments: [line] }) => String(line)).filter(line => line.startsWith('Execution worker replaced'));
     assert.equal(lines.length, 1);
-    assert.match(lines[0]!, /answered \d+ ms after .* Running turns left to it: 3, of which it could not go on with 0\./);
+    assert.match(lines[0]!, /answered \d+ ms after .* Running turns left to it: 4, of which it could not go on with 0\./);
   });
   await all.sees(() => all.workers[0]!.gone);
-  assert.deepEqual([(await all.ended(codex.run.id)).status, all.run(codex.run.id).output.trim(), serving(all), all.workers.length], ['completed', 'Codex is done.', next.pid, 2]);
+  assert.deepEqual([(await all.ended(alone.run.id)).status, all.run(alone.run.id).output.trim(), serving(all), all.workers.length], ['completed', 'Codex is done.', next.pid, 2]);
 });
 
 test('changes of workers that do not go as asked', { timeout: 240_000 }, async t => {
@@ -128,17 +141,17 @@ test('changes of workers that do not go as asked', { timeout: 240_000 }, async t
     assert.deepEqual([all.workers.length, serving(all), all.shown.get(run.id)], [1, all.workers[0]!.pid, ['running']]);
   });
 
-  const codex = await all.web.create({ provider: 'codex', cwd: all.world.session.cwd, prompt: 'Do the work' }, OWNER), direct = await CodexTurn.take(all);
+  const alone = await all.codex(ALONE, NO_HOST);
   await t.test('update now asks only the turns that end with the worker', async () => {
     await rmdir(record);
     // Asked by the web of a newer build, which this one is only for this request.
     const options = all.web['options'], version = options.version;
     options.version = '99.0.0';
     try { await all.web.forceUpdate(); } finally { options.version = version; }
-    assert.match(await direct.told(), /update/i);
+    assert.match(await alone.codex.told(), /update/i);
     claude.say(says('Nobody asked me.'));
-    await direct.finish('Wrapped up.');
-    assert.equal((await all.ended(codex.run.id)).status, 'completed');
+    await alone.codex.finish('Wrapped up.');
+    assert.equal((await all.ended(alone.run.id)).status, 'completed');
     const refused = await all.worker(2);
     assert.deepEqual([claude.messages(), claude.gone], [['Do the work'], false]);
 
@@ -156,11 +169,11 @@ test('changes of workers that do not go as asked', { timeout: 240_000 }, async t
     const { status, output } = await all.ended(run.id);
     assert.deepEqual([status, output, all.shown.get(run.id)], ['completed', 'Still here.\n\nNobody asked me.\n\nStill working.\n\n', ['running', 'completed']]);
     // The turn that was asked to wrap up goes on there, once.
-    const again = await CodexTurn.take(all, 2);
+    const again = await CodexTurn.take(all, 2, ALONE);
     await again.finish('Finished.');
     const goesOn = () => all.web.list().filter(({ scheduled }) => scheduled?.resume === 'update');
     await all.sees(() => goesOn()[0]?.status === 'completed');
-    assert.deepEqual(goesOn().map(item => [item.scheduled!.afterRunId, item.output.trim()]), [[codex.run.id, 'Finished.']]);
+    assert.deepEqual(goesOn().map(item => [item.scheduled!.afterRunId, item.output.trim()]), [[alone.run.id, 'Finished.']]);
     assert.deepEqual([serving(all), all.claudes(TALKS).length, all.workers.length], [third.pid, 1, 3]);
   });
 });

@@ -133,7 +133,7 @@ test('runner forwards structured Codex answers and keeps child form metadata liv
   const done = new Promise<void>(resolve => { resolveDone = resolve; });
   const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 20,
     findExecutable: async () => '/fixture/codex', openCodexStdio: async options => ({ done,
-      start: async () => { await options.onSession(ID); options.onStarted?.('parent-turn'); options.onApproval(questions); options.onApproval(form); },
+      start: async () => { await options.onSession(ID); options.onStarted?.('parent-turn', new Date().toISOString()); options.onApproval(questions); options.onApproval(form); },
       respondToApproval: async (id, response) => { responses.push({ id, response }); options.onApprovalCancelled?.(id); },
       cancel: async () => { options.onFinished({ status: 'cancelled' }); resolveDone(); }, close: () => resolveDone(),
     }),
@@ -209,9 +209,9 @@ test('a Codex refusal offers its one retry only while the adapter still can, and
   const done = new Promise<void>(resolve => { resolveDone = resolve; });
   const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 20,
     findExecutable: async () => '/fixture/codex', openCodexStdio: async options => ({ done,
-      start: async () => { await options.onSession(ID); options.onStarted?.('turn'); for (const id of ['r1', 'r2', 'listed-only']) options.onDenied?.({ id, tool: 'Codex command', detail: `touch /${id}`, reason: 'Not asked for.', auto: true, at });
+      start: async () => { await options.onSession(ID); options.onStarted?.('turn', new Date().toISOString()); for (const id of ['r1', 'r2', 'listed-only']) options.onDenied?.({ id, tool: 'Codex command', detail: `touch /${id}`, reason: 'Not asked for.', auto: true, at });
         options.onDenied?.({ id: 'r1', tool: 'Codex command', at }); finish = () => { open.clear(); options.onFinished({ status: 'completed' }); resolveDone(); }; },
-      canApproveDenied: id => open.has(id), approveDenied: async id => { open.delete(id); if (id === 'r2') throw Object.assign(new Error('Codex did not accept the retry: no'), { statusCode: 409 }); approved.push(id); },
+      canApproveDenied: id => open.has(id), approveDenied: async id => { open.delete(id); if (id === 'r2') throw Object.assign(new Error('Codex did not accept the retry: no'), { statusCode: 409 }); approved.push(id); options.onRetried?.(id); },
       respondToApproval: async () => {}, cancel: async () => {}, close: () => resolveDone(),
     }),
   });
@@ -245,7 +245,7 @@ test('the next turn of a Codex goal starts the same run without the refusals of 
   const deny = (id: string) => adapter.onDenied!({ id, tool: 'Codex command', detail: `touch /${id}`, auto: true, at: '2026-12-25T00:00:00.000Z' });
   let changes = 0;
   const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 20, findExecutable: async () => '/fixture/codex',
-    openCodexStdio: async options => { adapter = options; return { done, start: async () => { await options.onSession(ID); options.onStarted?.('turn'); deny('first'); },
+    openCodexStdio: async options => { adapter = options; return { done, start: async () => { await options.onSession(ID); options.onStarted?.('turn', new Date().toISOString()); deny('first'); },
       // The answer comes back once the goal has already gone on.
       canApproveDenied: () => true, approveDenied: async () => { options.onContinued!(); },
       respondToApproval: async () => {}, cancel: async () => {}, close: () => resolveDone() }; } });

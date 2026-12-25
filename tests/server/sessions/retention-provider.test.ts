@@ -38,19 +38,16 @@ test('a Claude record brought back counts as written now, so Claude Code does no
     assert.equal(await readFile(f.file, 'utf8'), 'fixture');
   } finally { await f.close(); }
 });
-test('a restore that could not be confirmed goes through when asked again', async () => {
+test('a restore whose files are back but which was never recorded goes through when asked again', async () => {
   const f = await fixture();
   try {
     const lease = await f.adapter.reserve(candidate, [f.source], f.context); assert.ok(lease);
     const moved = await lease.moveCold(); await lease.release();
-    // The processes are read before the move, and not again after it.
-    let readings = 0;
-    const adapter = createNativeRetentionAdapter({ claude: [f.root], codex: [f.root] }, { coldRoot: join(f.base, 'cold'), codexHome: f.base, claudeHome: f.base,
-      inspect: async () => ({ complete: readings++ < 1, activeIds: new Set(), issues: [] }) });
-    const [unsure] = await adapter.restore!(manifest, 'restore-operation', moved, f.context);
-    assert.equal(unsure.state, 'conflict');
+    const commit = f.context.commitMember; f.context.commitMember = async () => { throw new Error('disk failed'); };
+    await assert.rejects(() => f.adapter.restore!(manifest, 'restore-operation', moved, f.context), /disk failed/);
     assert.equal(await readFile(f.file, 'utf8'), 'fixture');
-    assert.equal((await f.adapter.restore!(manifest, 'restore-operation', [unsure], f.context))[0].state, 'restored');
+    f.context.commitMember = commit;
+    assert.equal((await f.adapter.restore!(manifest, 'restore-operation', moved, f.context))[0].state, 'restored');
   } finally { await f.close(); }
 });
 test('active native parent and incomplete fresh inspection cannot cold move',async()=>{const f=await fixture();try{f.active(new Set(['claude:parent']));assert.equal(await f.adapter.reserve(candidate,[f.source],f.context),undefined);f.active(new Set());f.complete(false);await assert.rejects(()=>f.adapter.reserve(candidate,[f.source],f.context),/incomplete/);assert.equal(await readFile(f.file,'utf8'),'fixture');}finally{await f.close();}});

@@ -21,7 +21,7 @@ test('an older worker shows the pending badge, and "update now" only when it can
   assert.equal(renderToStaticMarkup(createElement(RunnerUpdateBadge, { snapshot: { ...base, runnerVersion: '1.86.0' }, token: 'x' })), '');
 });
 
-test('of a worker whose Claude turns outlive it the badge tells while something holds its replacement up, and counts only the turns that end with it', t => {
+test('of a worker whose turns outlive it the badge tells while something holds its replacement up, and counts only the turns that end with it', t => {
   t.after(() => setLanguage('ko'));
   setLanguage('ko');
   const running = { id: 'hosted', status: 'running' } as Run;

@@ -21,7 +21,7 @@ import { PAGE_SEARCH_BUDGET, PageSearch } from '../../../server/sessions/page-se
 import { startRunnerHost as startWorker, type RunnerHostOptions } from '../../../server/runs/worker-host.js';
 import type { SlackService } from '../../../server/slack/service.js';
 import { MIN_WORKER_VERSION, RUNNER_PROTOCOL, runnerPaths } from '../../../server/runs/runner-protocol.js';
-import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
+import type { CodexStdioOptions } from '../../../server/runs/codex-stdio.js';
 import type { Session } from '../../../shared/types.js';
 import { realDelay, until } from '../../helpers/until.ts';
 import { callWorkerTools } from '../../../server/mcp/stdio.js';
@@ -89,14 +89,15 @@ async function fixture(workerClosed = false, withRetention = false, retentionUna
     id: `codex:${id}`, nativeId: id, provider: 'codex', title: 'Durable fixture', cwd: directory,
     project: 'fixture', status: 'idle', statusReason: 'Ready', createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 1, isSubagent: false,
-    resumable: true, activeProcess: true,
+    resumable: true,
   };
   const sessions = new SessionService({ codexHome: join(directory, 'codex'), claudeHome: join(directory, 'claude'),
     inspectProcesses: async () => ({ claude: new Map(), codex: new Set(), providerRunning: { claude: false, codex: false } }),
   });
   sessions.list = () => [{ ...session }];
   sessions.get = value => value === session.id ? { ...session } : undefined;
-  let bridge: Omit<CodexBridgeOptions, 'codexHome'> | undefined;
+  /** The turn of the run, by Tower's own Codex: one that ends with its worker, so that a worker waits for it. */
+  let codex: CodexStdioOptions | undefined;
   let cancels = 0;
   let starts = 0;
   let resolveDone!: () => void;
@@ -104,9 +105,9 @@ async function fixture(workerClosed = false, withRetention = false, retentionUna
   const runs: RunManager = new RunManager({ ...(fault ? { fixtureThreadFault: true, fixtureOnUnavailable: status => fault.onUnavailable(status, runs) } : {}), stateDir, holdUntilReady, getSession: value => sessions.get(value), refreshSessions: async () => {}, pollMs: 10,
     findExecutable: async () => { await beforeExecutable?.(); return '/fixture/codex'; },
     spawnProcess: () => { throw new Error('Native provider launch is forbidden in this fixture.'); },
-    openCodexBridge: async options => {
-      bridge = options;
-      return { done, start: async () => { starts++; options.onStarted('fixture-turn'); },
+    openCodexStdio: async options => {
+      codex = options;
+      return { done, start: async () => { await options.onSession(id); starts++; options.onStarted?.('fixture-turn', new Date().toISOString()); }, respondToApproval: async () => {},
         cancel: async () => { cancels++; options.onFinished({ status: 'cancelled' }); resolveDone(); },
         close: () => resolveDone(),
       };
@@ -141,8 +142,8 @@ async function fixture(workerClosed = false, withRetention = false, retentionUna
     await rm(paths.directory, { recursive: true, force: true });
   };
   return { directory, stateDir, session, sessions, runs, host, paths, connect, closedSessions, retention, retentionStore, starts: () => starts, cancels: () => cancels,
-    output: (text: string) => { assert.ok(bridge); bridge.onOutput(text); },
-    finish: () => { assert.ok(bridge); bridge.onFinished({ status: 'completed' }); resolveDone(); },
+    output: (text: string) => { assert.ok(codex); codex.onOutput(text); },
+    finish: () => { assert.ok(codex); codex.onFinished({ status: 'completed' }); resolveDone(); },
     cleanup: async () => { await close(); await remove(); },
     close, remove,
   };
@@ -404,8 +405,7 @@ test('UI disconnect and reconnect preserve a running provider turn and its outpu
   const f = await fixture(); t.after(f.cleanup);
   const first = await f.connect();
   const run = await first.enqueue(f.session.id, 'Continue through the Tower restart');
-  await until(() => first.list().some(item => item.id === run.id && item.status === 'running'));
-  assert.equal(f.starts(), 1);
+  await until(() => f.starts() === 1 && first.list().some(item => item.id === run.id && item.status === 'running'));
   await first.close();
   f.output('Produced while the UI was disconnected.');
   assert.equal(f.cancels(), 0);

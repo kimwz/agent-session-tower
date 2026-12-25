@@ -6,6 +6,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { setImmediate as tick } from 'node:timers/promises';
 import type { RunApproval, RunDenial } from '../../../shared/types.js';
 import { openCodexStdioRun, type CodexStdioResult } from '../../../server/runs/codex-stdio.js';
+import { recordedCodex } from './fixtures/recorded-codex.js';
 import { MAX_RUN_DENIALS } from '../../../shared/run-denials.js';
 
 const ROOT = '10000000-0000-4000-8000-000000000001';
@@ -22,7 +23,7 @@ const metadata = (id: string, parentThreadId: string | null) => ({ id, parentThr
 async function fixture(t: TestContext, settings: { beforeStart?: (f: Harness) => void; onRequest?: (frame: Frame, f: Harness) => boolean } = {}) {
   const child = new EventEmitter() as ChildProcessWithoutNullStreams;
   const sent: Frame[] = [], approvals: RunApproval[] = [], cleared: string[] = [], finished: CodexStdioResult[] = [], denied: RunDenial[] = [];
-  Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), kill: () => { setImmediate(() => child.emit('close', 0, null)); return true; } });
+  Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, kill: () => { setImmediate(() => child.emit('close', 0, null)); return true; } });
   const f = { sent, approvals, cleared, finished, denied,
     send(frame: Frame) { child.stdout.emit('data', JSON.stringify(frame) + '\n'); },
     notice(method: string, params: any) { f.send({ method, params }); },
@@ -43,9 +44,10 @@ async function fixture(t: TestContext, settings: { beforeStart?: (f: Harness) =>
     }
     callback();
   } }) });
-  const run = await openCodexStdioRun({ executable: '/fixture/codex', cwd: '/tmp', threadId: ROOT, prompt: 'task', spawnProcess: () => child,
+  const recorded = recordedCodex({ executable: '/fixture/codex', cwd: '/tmp', threadId: ROOT, prompt: 'task', spawnProcess: () => child,
     onSession() {}, onOutput() {}, onApproval(approval) { approvals.push(approval); }, onApprovalCancelled(id) { cleared.push(id); }, onDenied(denial) { denied.push(denial); }, onFinished(result) { finished.push(result); } });
-  t.after(async () => { run.close(); await run.done; });
+  const run = await openCodexStdioRun(recorded.options);
+  t.after(async () => { run.close(); await run.done; await recorded.check(t); });
   await run.start(); await tick();
   return { ...f, run };
 }
@@ -176,7 +178,7 @@ test('cancel admission blocks stale allow responses before native interruption c
   assert.deepEqual(f.sent.find(frame => frame.id === 'pending')?.result, { decision: 'cancel' });
 });
 
-test('cancellation still interrupts when another concurrent approval resolves during denial', async t => {
+test('cancellation refuses all that is open and interrupts, also when Codex settles one of the requests itself meanwhile', async t => {
   const f = await fixture(t, { onRequest(frame, f) {
     if (frame.id === 'first' && frame.result) {
       f.notice('serverRequest/resolved', { threadId: CHILD, requestId: 'second' });
@@ -192,6 +194,7 @@ test('cancellation still interrupts when another concurrent approval resolves du
   f.request('first'); f.thread(CHILD, ROOT); f.turn(CHILD, CHILD_TURN); f.request('second', CHILD, CHILD_TURN); await flush();
   assert.equal(f.approvals.length, 2);
   await f.run.cancel();
+  assert.deepEqual(['first', 'second'].map(id => f.sent.find(frame => frame.id === id)?.result), [{ decision: 'cancel' }, { decision: 'cancel' }]);
   assert.equal(f.sent.filter(frame => frame.method === 'turn/interrupt').length, 1);
   assert.equal(f.finished[0].status, 'cancelled');
 });

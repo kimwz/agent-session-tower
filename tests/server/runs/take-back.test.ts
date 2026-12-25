@@ -33,7 +33,7 @@ async function fixture(t: TestContext, { app = false, pollMs = 10 } = {}) {
       const done = new Promise<void>(resolve => { over = resolve; });
       const finish = (status: 'completed' | 'cancelled' = 'completed') => { if (!active) return; active = false; options.onFinished({ status }); over(); };
       return { done, close: over, cancel: async () => { stopped.push(options.prompt); finish('cancelled'); }, respondToApproval: async () => {},
-        start: async () => { active = true; await options.onSession?.(options.threadId ?? randomUUID()); prompts.push(options.prompt); turns.push({ finish }); options.onStarted?.('turn'); },
+        start: async () => { active = true; await options.onSession?.(options.threadId ?? randomUUID()); prompts.push(options.prompt); turns.push({ finish }); options.onStarted?.('turn', new Date().toISOString()); },
         canSteer: () => active, steer: async input => { inserted.push(input.prompt); await hold.inserting; } };
     } });
   await manager.start();

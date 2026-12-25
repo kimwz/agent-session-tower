@@ -156,6 +156,17 @@ test('opening an archived conversation reads the running processes again when on
   assert.equal(f.members().find(member => member.provider === 'codex')!.state, 'conflict');
 });
 
+test('a conversation that may be opened is brought back however busy the computer gets meanwhile', async t => {
+  const f = await movableHome(t);
+  const { service } = await f.tower(f.old, []);
+  for (const id of ['claude:master', 'codex:thread']) {
+    let reads = 0; f.processes.unread = () => reads++ > 0;
+    await service.restoreSession(id);
+  }
+  assert.deepEqual(f.members().map(member => [member.state, member.error]), [['restored', undefined], ['restored', undefined]]);
+  assert.deepEqual(service.restoreProblems(), {});
+});
+
 test('the inspection every session list waits for reads the running processes once', async t => {
   const f = await movableHome(t);
   const { adapter } = await f.tower(f.old, []);

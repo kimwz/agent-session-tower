@@ -26,7 +26,7 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
   const reports = t.mock.method(console, 'error', () => {});
   const calls: string[] = [];
   /** `fail`: the step that fails; `during`: what happens while a step runs; `settled`: whether the tool calls under way end in time. */
-  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, settleMs: 0, pauseMs: 0, routing: false, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
+  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, settleMs: 0, pauseMs: 0, routing: false, everyTurn: undefined as boolean | undefined, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
     dueSoon: false, storage: true, fail: undefined as string | undefined, during: {} as Record<string, () => unknown> };
   const step = async (name: string) => {
     calls.push(name);
@@ -41,6 +41,7 @@ async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {})
     hasWorkWithin: () => state.dueSoon,
     beginUpdateDrain: (deadline: number) => { calls.push(deadline > clock ? 'wrap up' : 'hold starts'); state.during['hold starts']?.(); if (state.fail === 'hold starts') throw new Error('fixture: hold starts failed'); },
     endUpdateDrain: () => { calls.push('starts again'); },
+    awaitEveryTurn: (awaited: boolean) => { state.everyTurn = awaited; },
     driveUpdateDrain: () => {},
     serveTools: async (port: number | null) => { if (port === null) await step('hold tools'); else calls.push(`tools at ${port}`); },
     pauseTurns: (ms: number) => { state.pauseMs = ms; return step('pause turns'); },
@@ -156,6 +157,22 @@ test('a restore whose own request never arrived is waited for all the same; "upd
   forced.handover.force(forced.command, { deadlineMs: MINUTE });
   await forced.handover.attempt();
   assert.equal(forced.successors(), 1);
+});
+
+test('the turns are told whether those that would go on are waited for too, as a goal then gives way', async t => {
+  const f = await fixture(t), told = async () => { await f.handover.attempt(); return f.state.everyTurn; };
+  f.state.runs = [{ id: 'hosted', status: 'running' }];
+  f.state.busy = ['handoff'];
+  f.ask();
+  assert.equal(await told(), false, 'an update leaves them running');
+  f.state.storage = false;
+  assert.equal(await told(), true, 'with its storage held a worker leaves none');
+  f.state.storage = true;
+  assert.equal(await told(), false);
+  f.ask({ patient: true });
+  assert.equal(await told(), true, 'after a restore they go by other settings');
+  f.handover.force(f.command, { deadlineMs: MINUTE });
+  assert.equal(await told(), false);
 });
 
 test('a worker with its storage held stops no starts: it starts nothing', async t => {

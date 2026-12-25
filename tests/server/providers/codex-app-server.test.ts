@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { RequestRefused, stdioClient, type Fault } from '../../../server/providers/codex-app-server.js';
+import { AppServerClient, RequestRefused, stdioClient, type Fault } from '../../../server/providers/codex-app-server.js';
 
 /** A client over a process that is only its events, so each arrives exactly when a test says; its deadlines run on a fake clock. */
 function fixture(t: TestContext, maxLine = 1000) {
@@ -134,4 +134,22 @@ test('the handshake says who calls and is confirmed before anything else is aske
   f.answer({});
   await ready;
   assert.deepEqual(f.sent[1], { method: 'initialized' });
+});
+
+test('a waiter is told in the step that brings its answer, and the clock may be its caller\'s', () => {
+  const sent: any[] = [], told: string[] = [], dues = new Map<string, () => void>();
+  const client = new AppServerClient(text => { sent.push(JSON.parse(text)); }, { later: (name, ms, act) => { told.push(`${name} ${ms}`); dues.set(name, act); return () => { dues.delete(name); }; } });
+  client.onMethod = frame => { told.push(frame.method); };
+  client.onLost = error => { told.push(`lost: ${error.message}`); };
+  const waiter = (name: string) => ({ resolve: (result: unknown) => { told.push(`${name}: ${result}`); }, reject: (error: Error) => { told.push(`${name} failed: ${error.message}`); } });
+  client.ask('one', {}, waiter('one')); client.ask('two', {}, waiter('two'), { fatal: false, withinMs: 5000 }); client.ask('three', {}, waiter('three'));
+  client.receive(JSON.stringify({ id: sent[0].id, result: 'yes' })); client.receive(JSON.stringify({ method: 'after', params: {} }));
+  assert.deepEqual(told.splice(0), ['tower-1 15000', 'tower-2 5000', 'tower-3 15000', 'one: yes', 'after']);
+  assert.deepEqual([...dues.keys()], ['tower-2', 'tower-3']);
+  const late = dues.get('tower-2')!; dues.delete('tower-2'); late();
+  // Who keeps the connection is told first, so that it can say what the end means to those who still wait.
+  client.fail({ kind: 'lost', message: 'gone' });
+  client.ask('late', {}, waiter('late'));
+  assert.deepEqual(told, ['two failed: Codex did not acknowledge two within 5 seconds.', 'lost: gone', 'three failed: gone', 'late failed: gone']);
+  assert.deepEqual([...dues.keys()], [], 'what is over is not waited for');
 });

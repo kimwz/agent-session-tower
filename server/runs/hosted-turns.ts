@@ -3,10 +3,10 @@ import type { Run } from '../../shared/types.js';
 import { processIdentity, stillRuns, type ProcessIdentity } from '../instance/process-start.js';
 import { hostAbsent } from '../ipc/client.js';
 import type { TurnHostClient } from '../turns/client.js';
-import type { HeldProcess, StepRequest } from '../turns/host.js';
+import type { HeldProcess } from '../turns/host.js';
 import { asHandled, type JournalEntry } from '../turns/journal.js';
 import type { OpenPipe, PipeReader } from '../turns/pipe.js';
-import { foldClaudeTurn, type ClaudeTurn } from './claude-turn.js';
+import { foldTurn } from './fold-turn.js';
 import type { Inserts } from './inserts.js';
 import type { LiveTurns } from './live-turns.js';
 import { INTERRUPTED, type RestoredAs } from './run-history.js';
@@ -14,7 +14,7 @@ import { errorMessage, FINISHED } from './run-records.js';
 import type { RunTable } from './run-table.js';
 import type { RunToolResolver } from './session-mcp.js';
 import type { ToolNotices } from './tool-notices.js';
-import type { TurnHost, TurnOptions, TurnPlace } from './turn-host.js';
+import type { RestoredTurn, TurnHost, TurnOptions, TurnPlace } from './turn-host.js';
 
 /** After the host could not be had, turns run in this worker for this long before it is asked again: asking can take half a minute. */
 const WITHOUT_HOST_MS = 60_000;
@@ -24,7 +24,7 @@ const PAUSE_MS = 10_000;
 /** A process an earlier worker left in the host. */
 interface Found { held: HeldProcess; identity: ProcessIdentity;
   /** Its turn; none when this build cannot read the journal, or nothing is in it. */
-  turn?: ClaudeTurn;
+  turn?: RestoredTurn;
   /** Its run never reached it. */
   unasked: boolean;
   /** What its journal has after the turn's last step, and what is still to come. */
@@ -37,8 +37,8 @@ interface Way { id: string; reader: PipeReader; over: boolean }
 interface Parts {
   /** Without one, every turn runs in this worker. */
   client?: TurnHostClient;
-  /** Starts a process here, that ends with this worker. */
-  direct: OpenPipe;
+  /** Starts a process here, that ends with this worker (see directPipe). */
+  direct(longestLine?: number): OpenPipe;
   table: RunTable; live: LiveTurns; inserts: Inserts; notices: ToolNotices;
   host: TurnHost; options: TurnOptions;
   tools(): RunToolResolver | undefined;
@@ -49,17 +49,15 @@ const pause = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve,
 async function* handling<T>(entries: AsyncIterable<T>, count: number, then: () => void): AsyncGenerator<T> {
   try { for await (const entry of entries) { yield entry; if (!--count) then(); } } finally { then(); }
 }
-/** What the journal has of a line with images: all but the images. */
-const withoutImages = (line: string): string => line.replace(/("type":"base64","media_type":"[^"]*","data":")[^"]+/g, '$1');
 
 /**
- * The Claude turns whose processes run in the turn host, which outlive this worker: the only part of the runner that
- * knows of that host. It starts processes there and goes on with the turns an earlier worker left, each rebuilt from its
+ * The turns whose processes run in the turn host, which outlive this worker, whoever their provider is: the only part of
+ * the runner that knows of that host. It starts processes there and goes on with the turns an earlier worker left, each rebuilt from its
  * journal. A process is held under the ID of the run it was started for, and the run it serves now names it (`Run.turn`).
  *
  * The journal is always ahead of the saved runs: a save waits until the host has every step taken before it
  * (`recorded`). So what a worker that died had saved of a turn is in the journal too, and the only thing left to repair
- * is a run whose end was not saved any more (see ClaudeTurn.goOn, `Run.turn.ended`).
+ * is a run whose end was not saved any more (see RestoredTurn.goOn, `Run.turn.ended`).
  */
 export class HostedTurns {
   private found: Found[] = [];
@@ -77,15 +75,15 @@ export class HostedTurns {
 
   // ---- Starting a turn ----
 
-  /** Where the run's process is to run: in the host, or here when that cannot be had. */
-  async placeFor(run: Run): Promise<TurnPlace> {
+  /** Where the run's process is to run: in the host, or here when that cannot be had. `longestLine`: see directPipe. */
+  async placeFor(run: Run, longestLine?: number): Promise<TurnPlace> {
     const { client, direct } = this.parts;
-    if (!client || Date.now() < this.withoutHostUntil || this.refused.delete(run.id)) return { open: direct };
+    if (!client || Date.now() < this.withoutHostUntil || this.refused.delete(run.id)) return { open: direct(longestLine) };
     try { return { toolPort: (await client.open()).toolPort, open: this.pipe(run.id) }; }
     catch (error) {
       console.error('The turn host cannot be used, so turns end with this worker for now:', error);
       this.withoutHostUntil = Date.now() + WITHOUT_HOST_MS;
-      return { open: direct };
+      return { open: direct(longestLine) };
     }
   }
 
@@ -113,10 +111,9 @@ export class HostedTurns {
           if (serving) { serving.turn = { ...serving.turn!, ...identity }; table.changed(serving); }
           return pid;
         },
-        step: ({ seen, key, step }) => {
+        step: step => {
           if (way.over) return;
-          const request: StepRequest = { seen, key, step: step.map(part => 'in' in part && part.in.includes('"type":"base64"') ? { in: part.in, kept: withoutImages(part.in) } : part) };
-          void this.sent(begun.then(there => there ? client!.record(id, request) : undefined).catch(error => { void this.lost(way, error); }));
+          void this.sent(begun.then(there => there ? client!.record(id, step) : undefined).catch(error => { void this.lost(way, error); }));
         },
       };
     };
@@ -212,11 +209,11 @@ export class HostedTurns {
     const caughtUp = new Promise<void>(resolve => { then = resolve; });
     const rest = handling(asHandled(this.journal(id), seen), entries, then), found = { held, identity: await processIdentity(pid), rest, caughtUp };
     try {
-      const turn = await foldClaudeTurn(rest, seen.length, this.parts.options);
+      const turn = await foldTurn(rest, seen.length, this.parts.options);
       return { ...found, turn, unasked: !turn?.prompted };
     } catch (error) {
       if (hostAbsent(error) || isKind(error, 'gone')) throw error;
-      console.error(`The turn in process ${pid} cannot be taken over; its input is closed, so it ends once it has nothing left to do:`, error);
+      console.error(`The turn in process ${pid} cannot be taken over; its input is closed, so it ends by itself:`, error);
       return { ...found, unasked: false };
     }
   }
@@ -252,12 +249,12 @@ export class HostedTurns {
     return as;
   }
   /** Its end is saved already, or nobody knows its run: there is nothing to go on with. */
-  private settled(turn: ClaudeTurn, last: Run | undefined): boolean { return !last || last.turn?.ended === true; }
+  private settled(turn: RestoredTurn, last: Run | undefined): boolean { return !last || last.turn?.ended === true; }
 
   /** Goes on with the turns found, on the restored runs. Nothing may save or drop runs before this. */
   takeOver(): void {
     const { table, live, inserts, notices, host } = this.parts, find = (id: string) => table.runs.get(id);
-    const goingOn: (Found & { turn: ClaudeTurn })[] = [];
+    const goingOn: (Found & { turn: RestoredTurn })[] = [];
     for (const found of this.found) {
       const { held: { id, meta }, turn, unasked, identity, rest } = found, run = find(turn?.runIds.at(-1) ?? id) ?? this.serving(id);
       if (turn && run && !unasked && !this.settled(turn, run)) {
@@ -308,8 +305,9 @@ export class HostedTurns {
   }
 
   /**
-   * Once this has settled, no turn of the host changes a run any more, and every step is in its journal: the next worker
-   * goes on from there. Rejects when the host does not say so within `ms`: then the turns stay with this one, after `resume`.
+   * Once this has settled, no turn that outlives this worker changes a run any more, those in the Codex app included, and
+   * every step of the host's is in its journal: the next worker goes on from there. Rejects when that takes longer than
+   * `ms`: then the turns stay with this one, after `resume`.
    */
   async pause(ms = PAUSE_MS): Promise<void> {
     if (!this.gate) { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); this.gate = { open, opened }; }
@@ -322,6 +320,7 @@ export class HostedTurns {
     for (const turn of this.turns()) turn.resume!();
     gate?.open();
   }
+  /** The host's, and those in the Codex app: this is where both are paused. */
   private turns() { return this.parts.live.entries().flatMap(([, turn]) => turn.outlives?.() ? [turn] : []); }
   private async unpaused(): Promise<void> { while (this.gate) await this.gate.opened; }
 

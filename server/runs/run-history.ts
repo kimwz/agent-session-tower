@@ -60,7 +60,7 @@ export class RunHistory {
   private readonly newAdmissions = new Set<string>();
   private writes: Promise<void> = Promise.resolve();
   private persistenceError?: Error;
-  /** Queued runs accepted while Tower switched workers; a restart keeps them queued (see KEEP_QUEUED). */
+  /** Queued runs accepted while Tower switched workers, or left waiting by a turn that would have gone on without this one (see RunTable.keepWaiting); a restart keeps them queued (see KEEP_QUEUED). */
   readonly carried = new Set<string>();
   /** Runs saved as retained: kept until the automations that know which runs they need are loaded (`markReady`). */
   readonly restoredRetained = new Set<string>();
@@ -236,7 +236,7 @@ export class RunHistory {
  * The saved runs as a new worker takes them over. Every unfinished run and every run an automation still has to
  * report comes back; of the rest, the newest. Nothing interrupted starts again by itself: a running turn ends as an
  * error and a queued one as cancelled, except Tower's own continuations, a scheduled one still within its grace
- * period, one accepted while Tower switched workers (`carried`), and what `as` says of turns that outlived the worker.
+ * period, one marked as `carried`, and what `as` says of turns that outlived the worker.
  */
 export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string, RunInstructions>, now = Date.now(), options: { afterRetiredStage?: boolean; as?: (rows: readonly Run[]) => ReadonlyMap<string, RestoredAs> } = {}): { runs: Run[]; restoredRetained: string[]; carried: string[] } {
   const runs: Run[] = [], restoredRetained: string[] = [], carried: string[] = [];
@@ -266,7 +266,7 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
     delete run.canSteer; delete run.steerBlocked;
     delete run.backgroundWait;
     if (restoredAs?.get(run.id) === 'going on') { runs.push(run); continue; }
-    if (again) { run.status = 'queued'; run.output = ''; delete run.startedAt; delete run.steering; delete run.towerTools; delete run.turn; }
+    if (again) { run.status = 'queued'; run.output = ''; delete run.startedAt; delete run.steering; delete run.towerTools; delete run.turn; delete run.handedToApp; delete run.app; }
     if (run.steering?.state === 'sending') run.steering.state = 'uncertain';
     const context = nativeContextObservation(run.contextUsage);
     if (context) run.contextUsage = context; else delete run.contextUsage;
@@ -293,7 +293,7 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
     // However long this computer was off: the limit has reset all the more, and the work still waits for it.
     else if (run.status === 'queued' && run.scheduled?.resume === 'limit') run.output = LIMIT_WAIT;
     else if (run.status === 'queued' && run.scheduled && Date.parse(run.scheduled.at) > now - SCHEDULE_GRACE_MS) run.output = SCHEDULED_OUTPUT;
-    // Accepted while Tower switched to its new version: it runs here, exactly once.
+    // The worker before this one was to start it, or was leaving: it runs here, exactly once.
     else if (run.status === 'queued' && keepQueued && !needsInstructions) carried.push(run.id);
     else if (run.status === 'running' || run.status === 'queued') {
       const missedSchedule = run.status === 'queued' && run.scheduled;
