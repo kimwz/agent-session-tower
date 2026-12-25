@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { apiCatalog, FILE_ROUTES, isFileRoute } from '../../server/tower-tools/api-catalog.js';
+import { ACTIONS } from '../../shared/api/actions.js';
 import { OPERATIONS } from '../../shared/api/operations.js';
 
 /** Where Tower's HTTP routes are matched. */
@@ -28,6 +29,8 @@ const NOT_FOR_AGENTS = new Map<string, string>([
   ...['on', 'off', 'presence', 'token', 'usage', 'request', 'activity', 'finished', 'played', 'progress', 'missed'].map(action => [`/api/master/voice/${action}`, 'the page\'s microphone and speaker'] as [string, string]),
   ['/api/nodes/{}/{}', 'the joined-computer prefix; every route takes it through node'],
   ...['settings','session','sharing','session-connect','session-disconnect','session-reallow','initialize','unlock','lock','password','create','remove','trust','untrust','preview','import','view-unlock','value','value-update','view-lock'].map(action => [`/api/secrets/${action}`, 'dedicated owner Vault input; agents use run-scoped reference-only secret MCP tools'] as [string, string]),
+  ['/api/runs/{}/take-back', 'puts a waiting message back into the owner\'s composer; agents have runs/{}/cancel'],
+  ['/api/runs/{}/denials/{}/approve', 'overrules the provider\'s reviewer; only the owner\'s own page does'],
   ['/api/auth/credentials', 'the login password also opens the secret vault; only the owner\'s own page changes it'],
   ...['/api/remote-mcp', '/api/remote-mcp/create', '/api/remote-mcp/revoke'].map(route => [route, 'keys of the owner\'s outside MCP clients; only the owner\'s own page makes or revokes them'] as [string, string]),
 ]);
@@ -72,8 +75,10 @@ function catalogRoutes(text: string): Set<string> {
 async function missingFrom(catalog: string): Promise<string[]> {
   const listed = catalogRoutes(catalog);
   const missing: string[] = [];
-  for (const source of SOURCES) {
-    for (const route of sourceRoutes(await readFile(source, 'utf8'))) {
+  // The actions on a conversation or run are matched from their definitions.
+  const actions = Object.values(ACTIONS).map(({ path }) => `/api/${path.replace(/:\w+/g, '{}')}`);
+  for (const routes of [actions, ...await Promise.all(SOURCES.map(async source => sourceRoutes(await readFile(source, 'utf8'))))]) {
+    for (const route of routes) {
       if (route === '/api/v1/{}' || NOT_FOR_AGENTS.has(route) || listed.has(route)) continue;
       missing.push(route);
     }
@@ -95,6 +100,7 @@ test('a route left out of the catalog is noticed, whether matched by literal, pa
   assert.deepEqual(await missingFrom(without(catalog, /\/api\/remote\/exclusions/)), ['/api/remote/exclusions', '/api/nodes/{}/view']);
   assert.ok((await missingFrom(without(catalog, /\/api\/skills\/pin/))).includes('/api/skills/pin'));
   assert.ok((await missingFrom(without(catalog, /\/api\/backup\/\(run/))).includes('/api/backup/run'));
+  assert.deepEqual(await missingFrom(without(catalog, /\/compaction|\/steer/)), ['/api/sessions/{}/compaction', '/api/sessions/{}/compaction/cancel', '/api/runs/{}/steer', '/api/sessions/{}/compaction']);
 });
 
 

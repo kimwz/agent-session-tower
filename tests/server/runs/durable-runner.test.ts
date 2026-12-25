@@ -356,6 +356,21 @@ test('reopening does not claim success or change visibility when archive cancell
   assert.equal(unavailableClient.applyClosed(unavailable.session).closed, true);
 });
 
+test('reopening brings back a conversation retention holds only when it is not read here, and says why one stays away', async t => {
+  const f = await fixture(true, true); t.after(f.cleanup);
+  const client = await f.connect(), asked: string[] = [];
+  const problems: Record<string, string> = {};
+  t.mock.method(f.retention!.service, 'restoreProblems', () => problems);
+  t.mock.method(f.retention!.service, 'restoreSession', async (id: string) => { asked.push(id); problems[id] = 'Its place is taken.'; throw new TowerError('conflict', problems[id]!); });
+  assert.equal((await client.setClosed(f.session.id, false))?.id, f.session.id);
+  assert.deepEqual(asked, [], 'one still listed is opened as it is, whatever retention holds of it');
+  t.mock.method(f.sessions, 'get', () => undefined); t.mock.method(f.sessions, 'list', () => []);
+  assert.equal(client.restoreProblem(f.session.id), undefined);
+  await assert.rejects(client.setClosed(f.session.id, false), { kind: 'conflict', message: 'Its place is taken.' });
+  assert.deepEqual(asked, [f.session.id]);
+  await until(() => client.restoreProblem(f.session.id) === 'Its place is taken.');
+});
+
 test('reopening retries a real archive cancellation write failure and remains cancelled after state reload', async t => {
   const f = await fixture(true, true); t.after(f.cleanup);
   t.mock.method(console, 'error', () => {});
@@ -711,6 +726,21 @@ test('behind a worker from before Slack summaries the web process makes the summ
   assert.deepEqual([...new Set(legacy.methods.filter(method => method !== 'snapshot'))], ['requestHandoff', 'slackOverview', 'slackMutate']);
 });
 
+test('of the sessions a worker reports, those that wait in a terminal can be asked for alone; an older worker reports none', async t => {
+  const directory = await temporaryFixture('tower-terminal-waits-');
+  const stateDir = join(directory, 'state');
+  const session = (id: string, more: Partial<Session> = {}): Session => ({ id: `claude:${id}`, nativeId: id, provider: 'claude', title: id, cwd: '/work', project: 'work', status: 'working', statusReason: '',
+    createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:00:00.000Z', lastMessage: '', messageCount: 1, isSubagent: false, resumable: true, ...more });
+  const wait = { for: 'approval', since: '2026-12-25T00:00:00.000Z' } as const;
+  const runner = await startLegacyRunner(stateDir, { runs: [], sessions: [session('older'), session('waits', { waiting: wait })], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await runner.close(); await removeTemporaryFixture(directory); await rm(runner.directory, { recursive: true, force: true }); });
+  assert.deepEqual(client.waitingSessions(), [], 'before the first answer');
+  await client.start();
+  assert.equal(client.sessionList().length, 2);
+  assert.deepEqual(client.waitingSessions().map(item => [item.id, item.waiting]), [['claude:waits', wait]]);
+});
+
 test('only the owner’s own message can approve a Slack send; agent work and correlation IDs never can', async t => {
   const f = await fixture(); t.after(f.cleanup);
   await f.host.close();
@@ -849,7 +879,7 @@ test('Auto Prompt snapshots read coordinator IDs once and use a fresh set on eac
   let calls = 0;
   let coordinator = listed[0]!.id;
   const slack = {
-    automation: { list: () => [] }, sessionWorkflow: () => undefined, sessionThread: () => undefined,
+    automation: { workflows: () => [] }, sessionWorkflow: () => undefined, sessionThread: () => undefined,
     on: () => undefined,
     coordinatorSessionIds: () => { calls++; return [coordinator]; },
   } as unknown as SlackService;
@@ -1574,6 +1604,26 @@ test('trigger operations run in the worker as the owner and their state reaches 
   await assert.rejects(client.api('triggers.updateSettings', { settings: { maxTriggers: 0 } }), { kind: 'invalid' });
   await assert.rejects(client.api('sessions.destroyEverything', {}), { kind: 'not-found' });
   assert.equal(client.supports('triggers'), true);
+  // Pages ask to read every few seconds, and the engine's state holds every session: only a change sends it again.
+  const token = await readFile(f.paths.token, 'utf8');
+  const { instance } = JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [] })).body) as { instance: string };
+  const reply = async (operation: string, value: unknown) => JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'api', args: [operation, value], instance })).body) as { result: { triggers?: unknown[] }; snapshot?: { triggers: { triggers: { enabled: boolean }[] } } };
+  const read = await reply('triggers.list', {});
+  assert.equal(read.result.triggers?.length, 1); assert.equal(read.snapshot, undefined);
+  assert.equal((await reply('triggers.setEnabled', { id: trigger.id, expectedRevision: 1, enabled: false })).snapshot?.triggers.triggers[0].enabled, false);
+});
+
+test('the worker names the provider\'s ID only of a session listed under another one', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const created = { ...f.session, id: 'codex:created' };
+  f.sessions.list = () => [{ ...f.session }, created];
+  f.runs.nativeSessionId = id => id === created.id ? 'codex:native' : id;
+  const client = await f.connect();
+  assert.equal(client.nativeSessionId(created.id), 'codex:native');
+  assert.equal(client.getSession('codex:native')?.id, created.id);
+  assert.equal(client.nativeSessionId(f.session.id), f.session.id);
+  const { snapshot } = JSON.parse((await rpc(f.host.socketPath, await readFile(f.paths.token, 'utf8'), { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [] })).body) as { snapshot: { nativeIds: unknown } };
+  assert.deepEqual(snapshot.nativeIds, { [created.id]: 'codex:native' });
 });
 
 test('the current worker says it takes requests that name their place', async t => {
@@ -2201,6 +2251,16 @@ test('a waiting limit continuation starts now through the worker, by run or by p
   assert.equal((await client.resumeLimited('waiting')).id, 'waiting');
   assert.equal(await client.resumeProviderLimits('claude'), 2);
   assert.deepEqual(calls, ['run waiting', 'provider claude']);
+});
+
+test('behind a worker that cannot give a waiting message back, it is never asked to', async t => {
+  const directory = await temporaryFixture('tower-legacy-take-back-');
+  const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir: join(directory, 'state'), pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  await assert.rejects(client.takeBack('run'), { kind: 'unavailable' });
+  assert.equal(legacy.methods.includes('takeBack'), false);
 });
 
 test('behind a worker from before limit continuations there is nothing to bring forward, and it is never asked', async t => {

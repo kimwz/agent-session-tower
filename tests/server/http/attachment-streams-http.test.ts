@@ -24,7 +24,7 @@ test('original binary uploads send references, stream downloads, and preserve au
   let autoInput: AutoPromptInput | undefined;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: root, auth, remote: { origins }, attachmentStores: { chat: attachments, auto: staging }, attachmentUploads: uploads, backend: {
     snapshot: () => ({ sessions: [session], runs, providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: '' }),
-    detail: async () => undefined, subscribe: () => () => {}, cancel: async () => {},
+    detail: async () => undefined, subscribe: () => () => {},
     enqueue: async (id, prompt, input) => {
       assert.equal(input?.attachments, undefined);
       const saved = await attachments.prepare(id, input);

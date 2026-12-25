@@ -2,10 +2,10 @@ import { parseExecLaunch, promptDigest, type ExecLaunch } from './exec-lineage.j
 import { isTaskNotification, taskNotice, TASK_NOTICE } from '../../shared/task-notification.js';
 import { isCommandOutput, isLocalCommand } from '../../shared/local-command.js';
 import { agentQuestions, QUESTION_TOOL, questionsText } from '../../shared/questions.js';
-import { readdir, stat } from 'node:fs/promises';
-import { compressedTranscript, transcriptChunks } from './transcript-file.js';
+import type { Stats } from 'node:fs';
+import { transcriptChunks } from './transcript-file.js';
 import { narrationText } from './claude-narration.js';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute } from 'node:path';
 import type { AgentQuestion, ChatMessage, Provider, Session } from '../../shared/types.js';
 import type { ProcessSnapshot } from './processes.js';
 import { validEffort } from '../providers/models.js';
@@ -218,28 +218,7 @@ export function parseMessages(provider: Provider, row: Json, byteOffset = 0, fal
   return messages;
 }
 
-/**
- * `unreadable` hears of each folder that could not be listed, a missing one included, so a caller knows the list may be
- * incomplete. `compressed` lists Codex's compressed transcripts too (transcript-file.ts), except one whose `.jsonl` is
- * beside it: Codex writes that when the conversation goes on, and it is the live one.
- */
-export async function walk(directory: string, maxDepth = 6, unreadable?: (path: string) => void, options: { compressed?: boolean } = {}): Promise<string[]> {
-  const files: string[] = [];
-  async function visit(path: string, depth: number): Promise<void> {
-    let entries;
-    try { entries = await readdir(path, { withFileTypes: true }); } catch { unreadable?.(path); return; }
-    const plain = new Set(entries.filter(entry => entry.isFile() && entry.name.endsWith('.jsonl')).map(entry => entry.name));
-    for (const entry of entries) {
-      if (entry.isFile() && (plain.has(entry.name) || (options.compressed && compressedTranscript(entry.name) && !plain.has(entry.name.slice(0, -4))))) files.push(join(path, entry.name));
-      else if (entry.isDirectory() && depth < maxDepth) await visit(join(path, entry.name), depth + 1);
-      // Do not follow symlinks out of the explicitly selected session roots.
-    }
-  }
-  await visit(directory, 0);
-  return files;
-}
-
-export function initial(path: string, provider: Provider, info: Awaited<ReturnType<typeof stat>>, archived: boolean): RecordState {
+export function initial(path: string, provider: Provider, info: Stats, archived: boolean): RecordState {
   const subagent = provider === 'claude' && basename(dirname(path)) === 'subagents';
   const nativeId = provider === 'codex'
     ? basename(path).match(/([\da-f-]{36})\.jsonl(?:\.zst)?$/i)?.[1] || basename(basename(path, '.zst'), '.jsonl')
@@ -495,16 +474,43 @@ export async function appendFile(state: RecordState, end?: number): Promise<numb
   return position;
 }
 
-export function applyStatus(state: RecordState, processes: ProcessSnapshot, now: number): void {
+/** What Claude Code's registry says a session waits for, when it is the owner's word; any other value (`dialog open`) is not told. */
+const WAITS = new Map<string | undefined, NonNullable<Session['waiting']>['for']>([['permission prompt', 'approval'], ['sandbox request', 'approval'], ['worker request', 'approval'], ['input needed', 'answer']]);
+
+/** Brings the session's status up to its processes and the clock, and says whether that changed anything of it. */
+export function applyStatus(state: RecordState, processes: ProcessSnapshot, now: number): boolean {
+  const s = state.session;
+  const { title, status, statusReason, activeProcess, waiting } = s;
+  setStatus(state, processes, now);
+  return s.title !== title || s.status !== status || s.statusReason !== statusReason || s.activeProcess !== activeProcess
+    || s.waiting?.for !== waiting?.for || s.waiting?.since !== waiting?.since;
+}
+
+function setStatus(state: RecordState, processes: ProcessSnapshot, now: number): void {
   const s = state.session;
   const registry = s.provider === 'claude' && !s.isSubagent ? processes.claude.get(s.nativeId) : undefined;
   const active = registry !== undefined || (s.provider === 'codex' && processes.codex.has(s.nativeId));
   s.activeProcess = active;
   const fresh = state.activityAt > 0 && now - state.activityAt < FRESH_MS;
   if (registry?.name && !state.titleSet) s.title = compact(registry.name, 120);
+  const before = s.waiting;
+  delete s.waiting;
   if (state.archived) {
     s.status = state.activity === 'completed' ? 'completed' : 'error';
     s.statusReason = state.activity === 'completed' ? 'Archived after the last task finished' : 'Archived without a completed last task';
+    return;
+  }
+  // A prompt stays open whatever is recorded meanwhile (another tool's result, or the main answer's end while a subagent
+  // asks), so until the registry is read again its word stands even against newer records.
+  // `claude -p` says it waits too, but no terminal answers it: whoever started it does (Tower with its approval cards).
+  const wait = registry?.status === 'waiting' && !registry.entrypoint?.startsWith('sdk') ? WAITS.get(registry.waitingFor) : undefined;
+  if (wait) {
+    s.status = 'working';
+    s.statusReason = wait === 'approval' ? 'Claude process is waiting for an approval in its terminal' : 'Claude process is waiting for an answer in its terminal';
+    // The registry's own time tells one prompt from the next, also when what came between was never seen, and is the same
+    // after a new worker reads it. Without one (or ahead of the clock) it is the first sight of this kind of wait.
+    const changed = registry!.statusUpdatedAt;
+    s.waiting = { for: wait, since: changed && changed <= now ? new Date(changed).toISOString() : before?.for === wait ? before.since : new Date(now).toISOString() };
     return;
   }
   // Process discovery is cached. An older idle registry cannot override a newly started

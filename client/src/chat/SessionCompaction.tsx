@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, LoaderCircle, Shrink, Square, TriangleAlert, X } from 'lucide-react';
 import type { ContinuationSource, Run, Session, SessionCompaction } from '../../../shared/types';
 import { COMPACTION_ACTIVE, REFUSAL_MESSAGES, compactionRefusal } from '../../../shared/compaction';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
+import { sendAction } from '../common/change';
 import { api } from '../common/lib';
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
-import { nodeHeaders, nodeOf, pathFor, scopedId } from '../remote/scope';
+import { nodeOf, pathFor, scopedId } from '../remote/scope';
 
 const POLL_MS = 1_500;
 const ACTIVE = COMPACTION_ACTIVE;
@@ -85,12 +85,10 @@ export function useSessionCompaction(sessionId: string, token: string, connected
     setBusy('start'); setError('');
     generation.current++;
     try {
-      // Each click is a request of its own: the worker answers a second one with the compaction already running or done.
-      const { compaction } = await api<{ compaction: SessionCompaction }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/compaction`), {
-        method: 'POST', headers: nodeHeaders(nodeOf(id), { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }), body: '{}',
-      });
+      // The worker answers a second click with the compaction already running or done.
+      const { compaction } = await sendAction('sessions.compact', id, token);
       if (current.current !== id) return;
-      followed.current = compaction.id;
+      followed.current = compaction?.id;
       setJob(compaction);
       setWatch(value => value + 1);
     } catch (cause) { if (current.current === id) setError(cause instanceof Error ? cause.message : String(cause)); }
@@ -102,9 +100,7 @@ export function useSessionCompaction(sessionId: string, token: string, connected
     if (!token || busy) return;
     setBusy('cancel'); setError('');
     try {
-      const { compaction } = await api<{ compaction: SessionCompaction }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/compaction/cancel`), {
-        method: 'POST', headers: nodeHeaders(nodeOf(id), { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }), body: '{}',
-      });
+      const { compaction } = await sendAction('sessions.cancelCompaction', id, token);
       if (current.current === id) setJob(compaction);
     } catch (cause) { if (current.current === id) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (current.current === id) setBusy(''); }

@@ -195,3 +195,9 @@ label.settings-row { cursor:pointer; }
 }
 .models-scope .primary-button { padding: 6px 12px; border: 1px solid #5278a9; border-radius: 7px; background: #254c7a; color: #edf5ff; font-size: 13px; font-weight: 600; cursor: pointer; }
 .models-scope .primary-button:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width:680px), (pointer:coarse) {
+  .settings-button { min-width:40px; height:40px; }
+  .canvas-only .canvas-quick-controls { top:max(5px, calc(var(--settings-middle, 28px) - 23px)); }
+  .canvas-only .canvas-zoom-controls { height:46px; }
+  .canvas-only .canvas-zoom-controls>button { width:40px; height:40px; }
+}

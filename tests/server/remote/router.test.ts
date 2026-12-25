@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OWNER_PAGE_CHECKED } from '../../../shared/link.js';
-import type { AutoPromptJob, Run, Session, Snapshot } from '../../../shared/types.js';
+import type { AutoPromptJob, Run, Session, SessionCompaction, Snapshot } from '../../../shared/types.js';
 import type { Backend } from '../../../server/http/server.js';
 import type { RequestContext } from '../../../server/http/request-context.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
@@ -44,10 +44,15 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
       origin: { kind: 'owner', controllerId: CONTROLLER } }];
   const calls: Array<{ method: string; args: unknown[] }> = [];
   const listeners = new Set<() => void>();
+  let restoring = false;
   const repository = (cwd: string, root = cwd) => ({ cwd, root, branch: 'main', upstream: 'origin/main', ahead: 0, behind: 1, changes: 0, checkedAt: now, lastAction: { kind: 'pull' as const, ok: false, error: `could not pull ${root}`, at: now } });
-  const snapshot = (): Snapshot => ({ sessions, runs, providers: [], autoPrompts: jobs, groups: [{ cwd: open, title: 'Open', pinned: true }, { cwd: secret, title: 'Secret', pinned: true }],
-    ...(options.repositories ? { repositories: [repository(open), repository(join(open, 'nested'), secret)] } : {}), scanning: false, hostname: 'machine-b', version: 'test', updatedAt: now });
+  const snapshot = (): Snapshot => ({ sessions, runs: restoring ? [] : runs, providers: [], autoPrompts: jobs, groups: [{ cwd: open, title: 'Open', pinned: true }, { cwd: secret, title: 'Secret', pinned: true }],
+    ...(options.repositories ? { repositories: [repository(open), repository(join(open, 'nested'), secret)] } : {}), scanning: restoring, hostname: 'machine-b', version: 'test', updatedAt: now });
   const lookup = (id: string) => sessions.find(item => item.id === id || `${item.provider}:${item.nativeId}` === id);
+  const compaction = async (action: 'start' | 'get' | 'cancel', id: string, context?: RequestContext): Promise<SessionCompaction> => {
+    calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
+    return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
+  };
   const backend: Backend = {
     snapshot, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     detail: async (id, ...page) => { pages.push(page); await options.beforeDetail?.(); const found = lookup(id); return found ? { session: found, messages: [{ id: 'm', role: 'user', text: `hello from ${found.cwd}`, timestamp: now }], hasMore: false, ...(page[2] !== undefined ? { nextAfter: page[2] + 1 } : {}), ...(options.historySkipped !== undefined ? { skipped: options.historySkipped } : {}) } : undefined; },
@@ -70,14 +75,15 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     getAutoPrompt: id => jobs.find(job => job.id === id),
     cancelAutoPrompt: async id => { await options.beforeCancel?.(); return { ...jobs.find(job => job.id === id)!, status: 'cancelled' }; },
     setGroup: async patch => { calls.push({ method: 'setGroup', args: [patch] }); return { cwd: patch.cwd, title: patch.title ?? '', pinned: true, hidden: true }; },
-    cancel: async id => { calls.push({ method: 'cancel', args: [id] }); },
-    compaction: async (action, id, context) => {
-      calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
-      return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
+    compaction: id => compaction('get', id),
+    actions: {
+      'runs.cancel': async ([id]) => { calls.push({ method: 'cancel', args: [id] }); },
+      'sessions.compact': ([id], _, context) => compaction('start', id, context),
+      'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
+      'runs.retryDenied': async ([id, denialId]) => { calls.push({ method: 'approveDenied', args: [id, denialId] }); return { ...runs.find(run => run.id === id)!, denied: [{ id: denialId, tool: 'Codex command', at: now, retry: 'approved' }] }; },
+      'runs.resume': async ([id]) => { calls.push({ method: 'resumeRun', args: [id] }); return { ...runs.find(run => run.id === id)!, scheduled: { at: now, afterRunId: 'before', resume: 'limit' } }; },
+      'runs.steer': async ([id], steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     },
-    approveDenied: async (id, denialId) => { calls.push({ method: 'approveDenied', args: [id, denialId] }); return { ...runs.find(run => run.id === id)!, denied: [{ id: denialId, tool: 'Codex command', at: now, retry: 'approved' }] }; },
-    resumeRun: async id => { calls.push({ method: 'resumeRun', args: [id] }); return { ...runs.find(run => run.id === id)!, scheduled: { at: now, afterRunId: 'before', resume: 'limit' } }; },
-    steerRun: async (id, steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     api: async (operation, input, context) => {
       calls.push({ method: 'api', args: [operation, input, context] });
       if (operation === 'permissions.overview') { await options.beforeProtection?.(); return options.protection ?? { requests: [] }; }
@@ -115,7 +121,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     let json: any; try { json = JSON.parse(text); } catch { json = undefined; }
     return { status: response.status, json, text, headers: response.headers };
   };
-  return { root, open, secret, runs, exclusions, attach, calls, pages, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
+  return { root, open, secret, runs, exclusions, attach, calls, pages, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; }, setRestoring: (value: boolean) => { restoring = value; } };
 }
 
 test('a remote controller reads sessions, conversations and attachments only outside excluded folders', async t => {
@@ -316,6 +322,15 @@ test('nothing is served while the worker cannot name its coordinator conversatio
   const response = await f.call('/api/snapshot');
   assert.equal(response.status, 503);
   assert.equal(response.json.disposition, 'not-admitted');
+});
+
+test('while the worker restores its runs none of them is said to be gone', async t => {
+  const f = await fixture(t), ask = async (id: string) => { const { status, json } = await f.call(`/api/runs/${id}/cancel`, { body: {} }); return [status, json.disposition]; };
+  f.setRestoring(true);
+  assert.deepEqual([await ask('run-open'), await ask('run-secret')], [[503, 'not-admitted'], [503, 'not-admitted']]);
+  f.setRestoring(false);
+  assert.deepEqual([await ask('run-gone'), await ask('run-secret'), await ask('run-open')], [[404, undefined], [404, undefined], [200, undefined]]);
+  assert.equal(f.calls.length, 1);
 });
 
 test('a folder excluded while a request waits is not in its answer, and a retry never reveals it', async t => {

@@ -39,7 +39,7 @@ async function serve(t: test.TestContext) {
   const backup = { overview: async () => ({ ok: true }), saveSettings: async () => ({ ok: true }) } as never;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, localMcp, backup, remoteMcp: { keys, answer: tools.answer },
     links: { node: { list: () => [] }, controller: { update: async (id: string) => { linkUpdates.push(id); } } } as never,
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
       setGroup: async patch => { groups.push(patch); return { cwd: patch.cwd, title: patch.title ?? null } as never; } } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as { port: number }).port;

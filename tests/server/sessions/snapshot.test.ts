@@ -87,3 +87,14 @@ test('a kept process still running work keeps its session working; a service alo
   // A failed run kept for its work does not read as a stopped session either.
   assert.equal(projectSessionStates([session], [kept('error', { since: run.finishedAt!, tasks: 1, work: 1 })], settled)[0]?.status, 'working');
 });
+
+test('a turn Tower runs has its own approval cards, so what the terminal registry says of waiting is left out', () => {
+  const waiting: Session = { ...session, waiting: { for: 'approval', since: '2026-09-14T10:00:01.000Z' } };
+  const project = (runs: Run[]) => projectSessionStates([waiting], runs, settled)[0]!;
+  assert.deepEqual(project([]).waiting, waiting.waiting);
+  assert.deepEqual(project([{ ...run, status: 'completed' }]).waiting, waiting.waiting, 'a turn that is over leaves the session to the terminal again');
+  assert.equal('waiting' in project([{ ...run, status: 'running', finishedAt: undefined }]), false);
+  assert.equal('waiting' in project([{ ...run, status: 'completed', backgroundWait: { tasks: 1, work: 1 } } as unknown as Run]), false);
+  assert.equal('waiting' in project([run]), false, 'stopped');
+  assert.ok(waiting.waiting, 'projection must not mutate native evidence');
+});

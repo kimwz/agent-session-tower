@@ -13,18 +13,20 @@ import { SessionContextIcon } from '../sessions/SessionContextIcon';
 import { CompactButton, CompactionStatus, compactBlock, useSessionCompaction } from './SessionCompaction';
 import { ResumeCommandButton } from '../sessions/ResumeCommandButton';
 import { resumeCommand } from '../sessions/resume-command';
-import { absoluteTime, api, copyText, providerLabels, statusLabels } from '../common/lib';
+import { sendAction } from '../common/change';
+import { absoluteTime, api, copyText, providerLabels, sessionState, statusLabels } from '../common/lib';
 import { appendNewerPage, mergeLatestPage, pageAround, prependOlderPage, type ChatHistory, type ChatPlace } from './chat-history';
 import { ChatTranscript } from './ChatTranscript';
 import { PinnedPrompt } from './PinnedPrompt';
 import { SessionTasks } from './SessionTasks';
+import { TerminalWaitNote } from './TerminalWaitNote';
 import { WorktreeCleanupNote } from './WorktreeCleanupNote';
 import { DeniedActions, refusedTurn } from './DeniedActions';
 import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from './RunControl';
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
-import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
+import { confirmSend, finishComposerSend, MAX_PROMPT, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, startTakeBack, subscribeComposer, takeBack, writeAgain, type ChatDraft } from './chat-drafts';
 import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
 import { withAsked } from './chat-questions';
@@ -38,6 +40,8 @@ import { SecretComposer, SecretChips, SecretComposerProvider } from '../secrets/
 import { RemoteContent } from '../remote/remote-content';
 
 const emptyMessages: readonly ChatMessage[] = [];
+/** A message is asked back again after this long, twice as long each time up to the most. */
+const TAKE_BACK_RETRY_MS = 2000, TAKE_BACK_RETRY_MOST_MS = 30_000;
 
 export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = [], provider, host, compactionReady = true, runs, token, connected, onClose, onNavigate, onSnapshotRefresh, onSessionUpdate, onSessionClose, onAcknowledgeOutcome, sessionClosed = false, changingClosed = false, readRevision = '', onRead, contextBanner, widthProperty, place, onLeavePlace }: { contextBanner?: ReactNode;
   /** The message a search opened this conversation at: it stays there, whatever is said meanwhile, until it is left for the latest. */
@@ -70,7 +74,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const composerState = useSyncExternalStore(subscribe, readComposer, readComposer);
   const { draft, stage, error: sendError, unconfirmed } = composerState;
   const { prompt, attachments } = draft;
-  const sending = !!stage;
+  const sending = !!stage, taking = composerState.taking?.run;
   const setSendError = useCallback((error: string) => setComposerError(sessionId, error), [sessionId]);
   const [dragging, setDragging] = useState(false);
   const [cancelling, setCancelling] = useState('');
@@ -155,7 +159,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (followRef.current && scroller.current && !loadingOlder) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [detail?.messages, runs, loadingOlder, appearance.fontSize, appearance.width]);
 
-  // A panel kept hidden behind another page (Todo) has no height, so it could not follow; shown again, it catches up.
+  // A panel kept hidden behind another page (Todo), or whose room all went to an approval, has no height: it could not
+  // follow and shows nothing to read. Shown again, it catches up.
+  const [inView, setInView] = useState(true);
   useEffect(() => {
     const element = scroller.current;
     if (!element || typeof ResizeObserver === 'undefined') return;
@@ -164,6 +170,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       const hidden = !height;
       height = element.clientHeight;
       if (hidden && height && followRef.current) element.scrollTop = element.scrollHeight;
+      setInView(height > 0);
     });
     observer.observe(element);
     return () => observer.disconnect();
@@ -176,13 +183,13 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   }, []);
 
   useEffect(() => {
-    if (!onRead || !readRevision || !pageVisible || !following || loading || loadError || !detail || detail.session.id !== sessionId) return;
+    if (!onRead || !readRevision || !pageVisible || !inView || !following || loading || loadError || !detail || detail.session.id !== sessionId) return;
     // A selected panel may still be showing an older page while its fetch is
     // pending. Acknowledge only content that reached the latest visible view.
     if (session && (detail.session.messageCount !== session.messageCount || detail.session.lastMessage !== session.lastMessage)) return;
     const frame = requestAnimationFrame(() => onRead(sessionId, readRevision));
     return () => cancelAnimationFrame(frame);
-  }, [detail, following, loadError, loading, onRead, pageVisible, readRevision, session, sessionId]);
+  }, [detail, following, inView, loadError, loading, onRead, pageVisible, readRevision, session, sessionId]);
 
   const current = session || detail?.session;
   const openWorkspace = useOpenWorkspace();
@@ -199,6 +206,22 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const currentRuns = useMemo(() => runs.filter(run => run.sessionId === sessionId), [runs, sessionId]);
   useEffect(() => { restoreComposerEffort(sessionId, currentRuns, effort => supportedEffort(provider, current?.model || provider?.defaultModel, effort)); }, [sessionId, currentRuns, provider, current?.model]);
   useEffect(() => { if (unconfirmed && !stage) confirmSend(sessionId, currentRuns); }, [sessionId, currentRuns, unconfirmed, stage]);
+  // A waiting message is asked back until it is known what became of it, also after a reload or a lost connection.
+  useEffect(() => {
+    if (!taking || !token || !reachable) return;
+    let timer: number | undefined, left = false;
+    const ask = async (wait = TAKE_BACK_RETRY_MS) => {
+      const known = await takeBack(sessionId, id => sendAction('runs.takeBack', id, token));
+      if (!known && !left) timer = window.setTimeout(() => { void ask(Math.min(wait * 2, TAKE_BACK_RETRY_MOST_MS)); }, wait);
+    };
+    void ask();
+    return () => { left = true; window.clearTimeout(timer); };
+  }, [sessionId, taking, token, reachable]);
+  const takenIn = useRef('');
+  useEffect(() => {
+    if (takenIn.current === sessionId && !taking) { composer.current?.focus(); onSnapshotRefresh(); }
+    takenIn.current = taking ? sessionId : '';
+  }, [sessionId, taking, onSnapshotRefresh]);
   const controlRuns = useMemo(() => withoutResumed(currentRuns).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
   const approvalKey = controlRuns.flatMap(run => run.status === 'error' ? [] : run.approvals?.map(approval => `${run.id}:${approval.id}`) || []).join('|');
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
@@ -284,7 +307,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const cancelRun = useCallback(async (id: string) => {
     if (!token || !attached) return;
     setCancelling(id); setSendError('');
-    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/cancel`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); onSnapshotRefresh(); }
+    try { await sendAction('runs.cancel', id, token); onSnapshotRefresh(); }
     catch (error) { setSendError(error instanceof Error ? error.message : t("작업을 중지하지 못했습니다.")); }
     finally { setCancelling(''); }
   }, [attached, onSnapshotRefresh, setSendError, token]);
@@ -293,7 +316,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     const requestedSession = sessionRef.current;
     setSteering(id); setSendError('');
     try {
-      await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/steer`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction('runs.steer', id, token);
       onSnapshotRefresh();
     } catch (error) {
       if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("요청을 끼워넣지 못했습니다."));
@@ -304,7 +327,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (!token || !reachable) return;
     const requestedSession = sessionRef.current;
     setResuming(id); setSendError('');
-    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/resume`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); }
+    try { await sendAction('runs.resume', id, token); }
     catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("작업을 이어가지 못했습니다.")); }
     finally { setResuming(''); onSnapshotRefresh(); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
@@ -313,16 +336,17 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     const requestedSession = sessionRef.current;
     setDismissing(id); setSendError('');
     try {
-      await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/dismiss`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction('runs.dismiss', id, token);
       onSnapshotRefresh();
     } catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("실패 내역을 지우지 못했습니다.")); }
     finally { setDismissing(''); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
   const retryPrompt = useCallback((run: Run) => {
     if (getComposerState(sessionId).stage) return;
-    const next = draftFromRun(run);
-    setComposerDraft(sessionId, next); setComposerError(sessionId, ''); composer.current?.focus();
+    writeAgain(sessionId, run); composer.current?.focus();
   }, [sessionId]);
+
+  const editWaiting = useCallback((run: Run) => startTakeBack(sessionId, run), [sessionId]);
 
   let composerHint: ReactNode = <><kbd>⌘</kbd><kbd>Enter</kbd><span>{t("전송")}</span></>;
   if (!connected) composerHint = t("서버에 다시 연결되면 요청을 보낼 수 있습니다.");
@@ -332,7 +356,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   else if (provider && !provider.available) composerHint = t("{0} CLI를 설치하면 이어서 작업할 수 있습니다.", { 0: current ? providerLabels[current.provider] : t("에이전트") });
   else if (!token) composerHint = t("연결을 준비하는 중…");
   const disabled = !reachable || !current?.resumable || !provider?.available || !token || (host !== undefined && !host.canWork);
-  const sendingLabel = stage === 'preparing' ? t("파일 준비 중") : t("보내는 중");
+  const sendingLabel = stage === 'preparing' ? t("파일 준비 중") : stage === 'taking' ? t("가져오는 중") : t("보내는 중");
 
   return <RemoteContent.Provider value={host?.name}><WorkspaceFilesContext.Provider value={files}><div className="chat-panel-spacer" aria-hidden="true" style={{ width: appearance.width, flexBasis: appearance.width }} /><aside className="chat-panel" style={{ '--chat-font-size': `${appearance.fontSize}px`, '--chat-width': `${appearance.width}px` } as CSSProperties} aria-label={t("세션 대화")}>
     <PanelResizeHandle panel={appearance.panel} label={t("대화창 너비 조절")} />
@@ -349,7 +373,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       <div className="chat-context-row">
         {/* A judged outcome says more than the plain finished status, so it takes the status's place. */}
         {current && (current.status !== 'working' && current.outcome ? <SessionOutcomeBadge outcome={current.outcome} disabled={!reachable || !token} onAcknowledge={onAcknowledgeOutcome} onError={setSendError} />
-          : <span className={`status-badge ${current.status}`} title={translateMessage(current.statusReason)}><i />{statusLabels[current.status]}</span>)}
+          : <span className={`status-badge ${current.waiting ? 'waiting' : current.status}`} title={translateMessage(current.statusReason)}><i />{current.waiting ? sessionState(current).label : statusLabels[current.status]}</span>)}
         <button className="chat-project" onClick={() => setShowMetadata(!showMetadata)} aria-expanded={showMetadata}><Folder size={12} /><span className="folder-tail" title={(current?.cwd && localPart(current.cwd)) || current?.project || t("세션 정보")}><bdi dir="ltr">{current?.project || t("세션 정보")}</bdi></span><ChevronDown size={12} className={showMetadata ? 'rotate' : ''} /></button>
         {current?.cwd && <WorkspaceActions key={current.cwd} cwd={current.cwd} token={token} disabled={!connected || (host ? !host.workspace : false)} note={host?.workspaceNote} machine={host?.name} />}
         <SessionFamilyNav sessions={allSessions} selectedId={sessionId} onNavigate={onNavigate} />
@@ -384,7 +408,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       {current?.resumable === false && current.parentId && <button className="parent-session-link" onClick={() => onNavigate(current.parentId!)}><GitBranch size={14} /><span>{t("부모 세션에서 이어가기")}</span><ArrowUp size={13} /></button>}
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
-      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} onResume={resumeRun} resuming={resuming === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering || !!resuming} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} onTakeBack={editWaiting} onResume={resumeRun} resuming={resuming === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering || !!resuming} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {current?.waiting && <TerminalWaitNote waiting={current.waiting} machine={host?.name} />}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}
       <form className={`composer ${disabled ? 'disabled' : ''} ${dragging ? 'composer-dragging' : ''}`} onSubmit={event => { event.preventDefault(); void sendPrompt(); }}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = disabled || sending ? 'none' : 'copy'; if (!disabled && !sending) setDragging(true); } }}
@@ -393,7 +418,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
         <input ref={fileInput} className="attachment-file-input" type="file" multiple aria-label={t("첨부할 파일 선택")} disabled={disabled || sending} onChange={event => { addFiles(Array.from(event.currentTarget.files || [])); event.currentTarget.value = ''; }} />
         {!!attachments.length && <DraftAttachments attachments={attachments} disabled={disabled || sending} onRemove={key => updateDraft({ ...draft, attachments: attachments.filter(file => file.key !== key) })} />}
         {dragging && <div className="attachment-drop-hint" aria-live="polite"><Paperclip size={14} />{t("파일을 놓아 첨부하기")}</div>}
-        <textarea ref={composer} aria-label={t("에이전트에게 보낼 요청")} placeholder={current?.resumable === false ? t("이 세션은 읽기 전용입니다") : t("이 세션에서 이어서 작업하기…")} value={prompt} disabled={disabled || sending} rows={3} maxLength={32000}
+        <textarea ref={composer} aria-label={t("에이전트에게 보낼 요청")} placeholder={current?.resumable === false ? t("이 세션은 읽기 전용입니다") : t("이 세션에서 이어서 작업하기…")} value={prompt} disabled={disabled || sending} rows={3} maxLength={MAX_PROMPT}
           onChange={event => updateDraft({ ...getComposerState(sessionId).draft, prompt: event.target.value })}
           onPaste={event => {
             const files = Array.from(event.clipboardData.files);
@@ -412,7 +437,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
             updateDraft({ ...latest, model, effort: supportedEffort(provider, model || current?.model || provider?.defaultModel, latest.effort) });
           }} />
           <EffortPicker provider={provider} model={draft.model || current?.model || provider?.defaultModel} value={draft.effort} disabled={disabled || sending} onChange={effort => updateDraft({ ...getComposerState(sessionId).draft, effort })} />
-          <button className="send-button" type="submit" disabled={disabled || (!prompt.trim() && !attachments.length) || sending} aria-label={sending ? t("요청 보내는 중") : t("요청 보내기")}>{sending ? <LoaderCircle className="spin" size={14} /> : <Send size={14} />}<span>{sending ? sendingLabel : t("보내기")}</span></button>
+          <button className="send-button" type="submit" disabled={disabled || (!prompt.trim() && !attachments.length) || sending} aria-label={taking ? sendingLabel : sending ? t("요청 보내는 중") : t("요청 보내기")}>{sending ? <LoaderCircle className="spin" size={14} /> : <Send size={14} />}<span>{sending ? sendingLabel : t("보내기")}</span></button>
         </div>
       </form>
       <p className="composer-note"><Terminal size={11} />{host ? t("{0}의 {1}에서 기존 대화를 이어갑니다.", { 0: host.name, 1: current ? providerLabels[current.provider] : t("에이전트") })

@@ -19,7 +19,7 @@ test('remote editor authenticates file APIs and accepts escaped JSON for files n
   t.after(() => rm(authDir, { recursive: true, force: true }));
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(authDir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: cwd, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(cwd, { recursive: true, force: true }); });

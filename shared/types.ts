@@ -48,6 +48,11 @@ export interface Session {
   contextUsage?: SessionContextUsage;
   status: SessionStatus;
   statusReason: string;
+  /**
+   * A terminal session that waits on its owner, since when (first seen; the same for as long as it waits). Its status stays
+   * `working`: the turn goes on once they answer there. A turn Tower runs has approval cards and questions instead.
+   */
+  waiting?: { for: 'approval' | 'answer'; since: string };
   createdAt: string;
   updatedAt: string;
   lastRequestAt?: string;
@@ -155,6 +160,8 @@ export interface ProviderHealth {
   usage?: ProviderUsage;
   /** The signed-in account, for this computer's own screen only: never sent to a remote controller. */
   account?: ProviderAccount;
+  /** When the stored Claude sign-in ends and must be made again (not its access token, which renews itself); Codex states none. */
+  loginEndsAt?: string;
   models?: ModelOption[];
   defaultModel?: string;
   /** Effort levels for models outside the catalog, such as a session's observed full model ID. */
@@ -258,6 +265,12 @@ export interface RunDelegation {
    */
   publicChain?: boolean;
 }
+/**
+ * The controlling Tower's todo that work was handed over for: its agent reads that todo and comments on it
+ * (server/todo/host-tools.ts). `assignment` is what that Tower saved before it sent the work, and all it goes by; `todo`
+ * only tells work for one todo from work for another here. `runId`: the run it was given to, on one that carries that on.
+ */
+export interface RunHostTodo { assignment: string; todo: string; runId?: string }
 export interface Run {
   id: string;
   sessionId: string;
@@ -265,6 +278,7 @@ export interface Run {
   node?: string;
   origin?: RunOrigin;
   delegation?: RunDelegation;
+  hostTodo?: RunHostTodo;
   sender?: RunSender;
   senderMaster?: RunSenderMaster;
   /** Authenticated internal heartbeat admission, never selectable in a public message body. */
@@ -297,6 +311,11 @@ export interface Run {
   /** The reviewer a trigger or Slack thread started with. Tower's own turns always use the automatic one. */
   codexApprovalsReviewer?: CodexApprovalsReviewer;
   autoPromptId?: string;
+  /**
+   * The page's own request this run was made for: its ID, a fingerprint of what it asked, and whether that may have
+   * reached the provider (server/runs/own-requests.ts). The worker keeps it; pages never receive it.
+   */
+  request?: { id: string; content: string; handed?: true };
   contextUsage?: SessionContextUsage & { model: string; updatedAt: string };
   approvals?: RunApproval[];
   /** Actions refused in this run without the owner being asked, oldest first; only the latest are kept. */
@@ -304,6 +323,8 @@ export interface Run {
   canSteer?: boolean;
   /** Why a queued instruction cannot go into the turn running in its session now. Live, like `canSteer`. */
   steerBlocked?: SteerBlock;
+  /** The owner's own waiting message, which they may take back into the composer now (`runs.takeBack`). Live, like `canSteer`. */
+  editable?: true;
   steering?: { targetRunId: string; state: 'sending' | 'delivered' | 'uncertain'; requestedAt: string; deliveredAt?: string };
   /**
    * A continuation the agent scheduled for itself (Claude's ScheduleWakeup) in the turn `afterRunId`. The native
@@ -323,6 +344,8 @@ export interface Run {
   permissionRequestedAt?: string;
   /** Durable evidence of an explicit owner stop, distinct from provider/update cancellation. */
   ownerStopped?: true;
+  /** The owner took it back to change it, with this `cancelled`: its words are in a composer, and its request is answered. */
+  takenBack?: true;
   /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
   handedToApp?: true;
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;
@@ -370,8 +393,9 @@ export interface RunReply {
  * `instructions`: it carries instructions Tower must not drop; `model`/`effort`: it asks for another one than the
  * running turn; `origin`: the running turn was started elsewhere (a trigger, Slack, another computer); `delegation`: the
  * same origin, but it or the running turn is work another turn handed over (`Run.delegation`) and the other is not, or comes
- * from another calling turn; `starting`: the running turn cannot take input right now (it is starting or ending, or a Codex
- * turn is taking another insert). Clients of an earlier version read an unknown reason as `starting`.
+ * from another calling turn, or this one is for a todo of a controlling Tower that the running turn is not for; `starting`:
+ * the running turn cannot take input right now (it is starting or ending, or a Codex turn is taking another insert).
+ * Clients of an earlier version read an unknown reason as `starting`.
  */
 export type SteerBlock = 'instructions' | 'model' | 'effort' | 'origin' | 'delegation' | 'starting';
 export interface RunInstructions { text: string; required?: boolean }
@@ -475,6 +499,8 @@ export interface AutoPromptJob {
   node?: string;
   origin?: RunOrigin;
   delegation?: RunDelegation;
+  /** Goes to the run it starts. */
+  hostTodo?: RunHostTodo;
   sender?: RunSender;
   /** The master whose call submitted it (see MASTER_SENDER_HEADER); its run is marked when it lands in another master's conversation. */
   senderMaster?: RunSenderMaster;

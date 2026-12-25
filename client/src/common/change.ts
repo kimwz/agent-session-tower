@@ -1,23 +1,35 @@
 import { useCallback, useRef, useState } from 'react';
+import { ACTIONS, actionPath, type ActionAnswers, type ActionKind, type ActionName } from '../../../shared/api/actions';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest } from '../remote/scope';
+import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest, splitScopedId } from '../remote/scope';
 import { api } from './lib';
 
 /**
  * Sends a change to this computer, or to joined computer `node`. `once` names a request that must not run twice there:
  * sent again unchanged after a lost answer it keeps its request ID and runs once. Once that computer answers that it
  * cannot tell whether an earlier send ran, the owner has been told to look first, and the next send is a new request.
+ * This computer knows IDs only of messages and new sessions, which are not sent from here, so nothing here has one.
  */
 export async function sendChange<T>(path: string, token: string, body: unknown = {}, { node, once, signal }: { node?: string; once?: string; signal?: AbortSignal } = {}): Promise<T> {
-  const text = JSON.stringify(body), plain = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };
+  const key = node && once, text = JSON.stringify(body), plain = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };
   try {
-    const answer = await api<T>(nodePath(node, path), { method: 'POST', headers: once ? nodeHeaders(node, plain, once, text) : plain, body: text, ...(signal ? { signal } : {}) });
-    if (once) settleRequest(node, once);
+    const answer = await api<T>(nodePath(node, path), { method: 'POST', headers: key ? nodeHeaders(node, plain, key, text) : plain, body: text, ...(signal ? { signal } : {}) });
+    if (key) settleRequest(node, key);
     return answer;
   } catch (error) {
-    if (once && node) { if (outcomeUnknownThere(error)) forgetRequest(node, once); else settleRequest(node, once, error); }
+    if (key) { if (outcomeUnknownThere(error)) forgetRequest(node, key); else settleRequest(node, key, error); }
     throw error;
   }
+}
+
+/**
+ * Does something to one conversation or run (shared/api/actions.ts), named as this page names it, on the computer it is
+ * on; `ids` are what else the action's path names. A joined computer asks for a request ID with what starts work. Each
+ * press is a request of its own: what must not happen twice there is told by what it is about.
+ */
+export async function sendAction<Name extends ActionName>(name: Name, scoped: string, token: string, body: unknown = {}, ...ids: string[]): Promise<Pick<ActionAnswers, ActionKind<Name>>> {
+  const { node, id } = splitScopedId(scoped), plain = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };
+  return api(nodePath(node, actionPath(name, id, ...ids)), { method: 'POST', headers: ACTIONS[name].startsWork ? nodeHeaders(node, plain) : plain, body: JSON.stringify(body) });
 }
 
 const quiet = { error: '', notice: '' };

@@ -38,6 +38,14 @@ test('a row shows its project, status and the last message as a single preview l
   assert.match(markup, /class="session-row-preview">제목 여러 줄에 걸친 메시지</);
 });
 
+test('a terminal session that waits on its owner says for what, in place of being at work', () => {
+  const approval = render({ waiting: { for: 'approval', since: '2026-09-15T00:00:00.000Z' } });
+  assert.match(approval, /class="row-status waiting">승인 대기</);
+  assert.match(approval, /class="status-pip waiting"/);
+  assert.doesNotMatch(approval, /작업 중/);
+  assert.match(render({ waiting: { for: 'answer', since: '2026-09-15T00:00:00.000Z' } }), /class="row-status waiting">응답 대기</);
+});
+
 test('a session without any message falls back to naming its agent', () => {
   assert.match(render({ lastMessage: '' }), /class="session-row-preview">Claude Code</);
 });

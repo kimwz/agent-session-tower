@@ -1,9 +1,11 @@
+import { actionsText } from '../../shared/api/actions.js';
 import { OPERATIONS } from '../../shared/api/operations.js';
 import { issueRequest } from '../../shared/issues.js';
 
 /**
  * The routes the owner's pages use, for the model. The master calls exactly these routes, so anything the pages can
- * do it can do unless a route below is explicitly owner-only. `/api/v1` operations are listed from their own definitions.
+ * do it can do unless a route below is explicitly owner-only. `/api/v1` operations, and what a page does to one
+ * conversation or run, are listed from their own definitions.
  */
 const ROUTES = `
 State
@@ -15,13 +17,8 @@ State
 Sessions and work
 - POST /api/sessions {provider:"claude"|"codex", cwd, prompt, title?, model?, effort?, modelRole?:"master.worker"} — start a new session with a first request. With modelRole, provider may be omitted and missing model fields use that role; explicit fields win.
 - POST /api/sessions/{id}/messages {prompt, model?, effort?} — send a message to a session (queued if it is working).
-- POST /api/sessions/{id}/title {title} · POST /api/sessions/{id}/(close|reopen) {} · POST /api/sessions/{id}/acknowledge {} (mark a finished turn seen)
 - GET /api/sessions/{id}/compaction — the conversation's latest compaction (state, progress, newSessionId, the new session's model/effort) or null. POST /api/sessions/{id}/compaction {} and POST /api/sessions/{id}/compaction/cancel {} are the owner's compact button only; master, local agents and run-capability callers are refused.
-- POST /api/runs/{runId}/cancel {} — stop a running request. Only when the owner asked to stop it.
-- POST /api/runs/{runId}/steer {} — insert a queued message into the running turn now.
-- POST /api/runs/{runId}/resume {} — a queued run with scheduled.resume "limit" waits for the provider's usage limit to reset (scheduled.at); start it now, only when the owner asked. Cancel takes it back.
-- POST /api/runs/{runId}/dismiss {} — hide a failed run.
-- POST /api/runs/{runId}/approvals/{approvalId} {decision:"allow"|"deny"} or {answers:{[question]:{answers:[...]}}} or {action:"accept"|"decline"|"cancel", content} — the approval id as the run gives it, URL-encoded.
+${actionsText()}
 - POST /api/auto-prompts {requestId(uuid), provider, prompt, cwd?, sessionMode?:"new", targetSessionId?, model?, effort?, modelRole?:"master.worker"} — with modelRole, provider may be omitted; role model defaults apply only to new sessions. Let Tower route a task to the right project/session. GET /api/auto-prompts/{id} · POST /api/auto-prompts/{id}/cancel {}
 - Register an issue in a project's repository: POST /api/sessions in that folder with a short title ("이슈 등록: …") and the prompt ${JSON.stringify(issueRequest('<the issue as the owner described it>'))}; the session analyses it and files it.
 

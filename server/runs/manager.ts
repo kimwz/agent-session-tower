@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock } from '../../shared/types.js';
 import { attachmentPrompt, AttachmentStore, claudeImageBlocks, imagePaths } from '../stores/attachments.js';
-import { normalizeSessionTitle } from '../stores/session-titles.js';
+import { normalizeSessionTitle } from '../../shared/session-title.js';
 import type { CodexBridgeRun, CodexBridgeOptions } from './codex-bridge.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { movesForegroundAside, SteeringError } from './steering.js';
@@ -33,10 +33,11 @@ import { OwnerAnswers } from './owner-answers.js';
 import { checkedInstructions, TurnNotes } from './turn-notes.js';
 import { sessionEnv, type LaunchMarks } from './turn-env.js';
 import { ToolNotices } from './tool-notices.js';
-import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, RunError, shown, admissionUncertain } from './run-records.js';
+import { noteHanded, requestedRun } from './own-requests.js';
+import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, ownerMessage, RunError, shown, admissionUncertain } from './run-records.js';
 import { MAX_RUNS, RunHistory, SCHEDULED_OUTPUT } from './run-history.js';
 import { PermissionContinuations, retainedReceipts, type DecisionOptions } from './permission-continuation.js';
-import { inheritedRunFields, heartbeatRunProtected } from './continuations.js';
+import { followedRun, inheritedRunFields, heartbeatRunProtected } from './continuations.js';
 import { continuedForLimit, LimitContinuations, waitsForLimit, type LimitStop } from './limit-resume.js';
 import { CreatedSessionRegistry } from './session-registry.js';
 import { UPDATE_WAIT, UpdateDrain } from './update-drain.js';
@@ -111,6 +112,8 @@ export interface RunAdmission {
   origin?: RunOrigin;
   /** Validated reporting links; never supplied by a public request body. */
   delegation?: Run['delegation'];
+  /** Only a paired controller names one (HOST_TODO_HEADER). */
+  hostTodo?: Run['hostTodo'];
   /** Display only (see RunSender); saved on the run. */
   sender?: Run['sender'];
   /** Which master's own tool call sent it (verified by the web); marks a message into another master's conversation. */
@@ -127,6 +130,8 @@ export interface RunAdmission {
   trustWorkspace?: boolean;
   /** A remote controller's ID for this request; the worker runs a retry with the same ID only once. */
   requestId?: string;
+  /** Saved on the run (see Run.request and own-requests.ts). */
+  request?: Run['request'];
   /** Hidden instructions for this turn (see Run.instructions). */
   instructions?: RunInstructions;
   /**
@@ -521,9 +526,14 @@ export class RunManager extends EventEmitter {
   private retainedIds(): Set<string> { return this.history.retainedIds(this.runs, [...retainedReceipts(this.runs.values()), ...continuedForLimit(this.runs)]); }
 
   /** Copies of the runs, or only one session's: the filter comes before the copying. */
-  list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map((run) => ({ ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map(run => this.copy(run)); }
+  /** A copy of one run. Looking an ID up in `list()` copies every run there is, which adds up where it is asked often. */
+  get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
+  /** `followedRun` among all runs. The coordinators ask it every second for every task they ever gave away, so only the answer is copied. */
+  followed(id: string): Run | undefined { return followedRun([...this.runs.values()], id, run => this.copy(run)); }
+  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
-    ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) })); }
+    ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) }; }
 
   /** The run's refusals; the ones the owner can have retried now say so (see approveDenied). */
   private denials(run: Run): RunDenial[] {
@@ -533,10 +543,14 @@ export class RunManager extends EventEmitter {
 
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
 
-  private sessionWithContext(session: Session): Session {
+  /** The run an earlier send of this request made (see own-requests.ts). */
+  requested(id: string): Run | undefined { return requestedRun(this.runs.values(), id, runId => this.uncertainAdmissions.has(runId)); }
+
+  /** The session with what `runs` say of it: how full its context is, and when a turn set for later starts. */
+  private sessionWithContext(session: Session, runs: Iterable<Run> = this.runs.values()): Session {
     let latest: Run['contextUsage'];
     let scheduledAt: string | undefined;
-    for (const run of this.runs.values()) {
+    for (const run of runs) {
       if (run.sessionId !== session.id) continue;
       if (run.contextUsage && (!latest || run.contextUsage.updatedAt > latest.updatedAt)) latest = run.contextUsage;
       if (run.status === 'queued' && run.scheduled) scheduledAt = run.scheduled.at;
@@ -548,19 +562,25 @@ export class RunManager extends EventEmitter {
   /** Stable monitor IDs keep layout, titles and closure attached after native discovery. */
   nativeSessionId(id: string): string { return this.registry.nativeId(id); }
 
-  getSession(id: string): Session | undefined {
+  getSession(id: string): Session | undefined { return this.viewSession(id, session => this.sessionWithContext(session)); }
+
+  private viewSession(id: string, withContext: (session: Session) => Session): Session | undefined {
     id = this.monitorSessionId(id);
     if (this.coldSessionIds.has(this.nativeSessionId(id))) return undefined;
-    if (this.registry.has(id)) return this.registry.view(id, runId => this.runs.get(runId), session => this.sessionWithContext(session));
+    if (this.registry.has(id)) return this.registry.view(id, runId => this.runs.get(runId), withContext);
     const native = this.options.getSession(id);
     if (!native) return undefined;
-    return this.sessionWithContext(native.parentId ? { ...native, parentId: this.monitorSessionId(native.parentId) } : native);
+    return withContext(native.parentId ? { ...native, parentId: this.monitorSessionId(native.parentId) } : native);
   }
 
   private monitorSessionId(id: string): string { return this.registry.monitorId(id); }
 
   sessionList(nativeSessions: readonly Session[]): Session[] {
-    const listed = markMaster(this.registry.list(nativeSessions, id => this.getSession(id)).filter(session => !this.coldSessionIds.has(this.nativeSessionId(session.id))).map(session => this.sessionWithContext(session)), this.options.stateDir ?? defaultStateDir());
+    // Sorted out once: every session looking through every run is what makes a long list expensive.
+    const runs = new Map<string, Run[]>();
+    for (const run of this.runs.values()) { const own = runs.get(run.sessionId); if (own) own.push(run); else runs.set(run.sessionId, [run]); }
+    const withContext = (session: Session) => this.sessionWithContext(session, runs.get(session.id) ?? []);
+    const listed = markMaster(this.registry.list(nativeSessions, id => this.viewSession(id, withContext)).filter(session => !this.coldSessionIds.has(this.nativeSessionId(session.id))).map(withContext), this.options.stateDir ?? defaultStateDir());
     const overlay = this.options.sessionOverlay;
     return overlay ? listed.map(overlay) : listed;
   }
@@ -604,10 +624,10 @@ export class RunManager extends EventEmitter {
       } catch (error) { await this.attachments.rollback(prepared.createdIds); throw error; }
       const createdAt = new Date().toISOString();
       const origin = internal.origin ?? { kind: 'unknown' as const };
-      const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+      const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...(internal.hostTodo ? { hostTodo: { ...internal.hostTodo } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(approvalsReviewer ? { codexApprovalsReviewer: approvalsReviewer } : {}),
-        ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}), ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}) };
+        ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}), ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}) };
       // Provenance commits with the session identity, before any provider starts.
       this.registry.add(input, id, input.provider === 'claude' ? uuid : '', run, title, origin, internal.untrustedInput === true);
       this.runs.set(run.id, run); this.touch(run.id);
@@ -678,11 +698,11 @@ export class RunManager extends EventEmitter {
 
   private validateHeartbeat(sessionId: string, prompt: string, guard: HeartbeatAdmission): void {
     const session = this.getSession(sessionId);
-    const turns = this.list().filter(run => run.sessionId === sessionId);
+    const turns = this.list(sessionId);
     const latest = [...turns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
     const protectedTarget = guard.sessionIds.some(id => {
       const target = this.getSession(id);
-      const targetTurns = this.list().filter(run => run.sessionId === this.monitorSessionId(id));
+      const targetTurns = this.list(this.monitorSessionId(id));
       const targetLatest = [...targetTurns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
       return !target || heartbeatRunProtected(targetTurns, targetLatest)
         || targetTurns.some(run => (run.status === 'running' || run.status === 'queued') && run.approvals?.length);
@@ -725,10 +745,10 @@ export class RunManager extends EventEmitter {
         // Recorded before the run exists: once external content is queued, the session stays marked.
         this.registry.markUntrusted(sessionId);
       }
-      const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
+      const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...(internal.hostTodo ? { hostTodo: { ...internal.hostTodo } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(model ? { model } : {}), ...(effort ? { effort } : {}),
-        ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}),
+        ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}),
         ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}) };
       if (internal.heartbeat) run.heartbeatRootRunId = run.id;
       if (internal.triggerLink) {
@@ -783,6 +803,9 @@ export class RunManager extends EventEmitter {
     // calling turn in the same session carries exactly the same authority.
     if (!sameOrigin(run.origin, target.origin)) return { blocked: 'origin' };
     if (!sameDelegation(run.delegation, target.delegation)) return { blocked: 'delegation' };
+    // Work for a controlling Tower's todo reports there with its turn's own tools, so it joins only a turn for that todo;
+    // in a kept process it is a turn of its own.
+    if (run.hostTodo && !FINISHED.has(target.status) && run.hostTodo.todo !== target.hostTodo?.todo) return { blocked: 'delegation' };
     const adapter = this.stdio.get(target.id) ?? this.bridged.get(target.id) ?? this.owned.get(target.id)?.claude;
     // A kept process takes a run only as a turn of its own, between the turns Claude starts there by itself.
     if (FINISHED.has(target.status) && !this.adoptable(target)) return { blocked: 'starting' };
@@ -815,8 +838,7 @@ export class RunManager extends EventEmitter {
 
   /** The run the Claude process started for `runId` serves now: a turn's tool credentials follow its process. */
   servingRun(runId: string): Run | undefined {
-    const id = this.servedBy(runId);
-    return this.list().find(run => run.id === id);
+    return this.get(this.servedBy(runId));
   }
 
   /** Whether a Claude process is kept for background work after its run ended (see claudeProcess). */
@@ -859,7 +881,7 @@ export class RunManager extends EventEmitter {
       throw error;
     }
     if (this.storageHeld) throw notAdmitted(new RunError('Storage is unavailable; instruction insertion is held.', 'unavailable'));
-    if (run.steering) return this.list().find(item => item.id === runId)!;
+    if (run.steering) return this.get(runId)!;
     const selected = this.steeringTarget(run);
     if (!selected) throw new RunError('This queued instruction cannot be inserted into an active Tower turn.', 'conflict');
     if (options.targetRunId !== undefined && selected.target.id !== options.targetRunId) throw new SteeringError('The active turn changed before delivery.', 'rejected');
@@ -874,7 +896,7 @@ export class RunManager extends EventEmitter {
       if (!current || current.target !== selected.target || current.adapter !== selected.adapter || (options.whileWaiting && !current.target.backgroundWait)) throw new SteeringError('The active turn changed before delivery.', 'rejected');
       if (selected.adapter instanceof ClaudeControl && this.adoptable(selected.target)) {
         submitted = await this.adopt(run, selected.target, attachments);
-        return this.list().find(item => item.id === runId)!;
+        return this.get(runId)!;
       }
       run.status = 'running'; run.startedAt = new Date().toISOString(); run.output = '';
       run.steering = { targetRunId: selected.target.id, state: 'sending', requestedAt: run.startedAt };
@@ -894,14 +916,14 @@ export class RunManager extends EventEmitter {
         // answer is that it was handed over and the run records how it ends.
         this.admissions.delete(run.id);
         void delivery.then(() => this.settleSteer(run, selected.target.id), error => this.settleSteer(run, selected.target.id, error)).catch(() => {});
-        return this.list().find(item => item.id === runId)!;
+        return this.get(runId)!;
       }
       const sending = selected.adapter.steer!({ id: run.id, prompt, imagePaths: imagePaths(attachments) });
       // Codex takes one insert at a time: other queued instructions show they wait for this one. Its outcome is
       // recorded even if telling the page fails.
       try { this.changed(run); } finally { await sending; }
       await this.settleSteer(run, selected.target.id);
-      return this.list().find(item => item.id === runId)!;
+      return this.get(runId)!;
     } catch (error) {
       if (!submitted && admissionUncertain(error)) { this.unsentSteering.set(run.id, selected.target.id); this.uncertainAdmissions.add(run.id); throw error; }
       try { await this.settleSteer(run, selected.target.id, error, !submitted); }
@@ -1026,6 +1048,31 @@ export class RunManager extends EventEmitter {
     await this.flush();
   }
 
+  /**
+   * A message the owner wrote that nothing has begun to act on. One the Codex app has, one being inserted, one Tower acted
+   * on when it came (`instructions.required`), one an issue master of a controlling computer sent for its todo, and the
+   * first of a conversation, which nothing could be written in without it, stay.
+   */
+  private takeable(run: Run): boolean {
+    return run.status === 'queued' && ownerMessage(run) && !run.sender && !run.hostTodo && !run.instructions?.required
+      && !run.handedToApp && !this.admissions.has(run.id) && this.registry.creationRun(run.sessionId) !== run.id;
+  }
+
+  /**
+   * The owner takes a waiting message back to change it. Unlike `cancel` this never stops a turn: whether it still waits
+   * is looked at in the step that ends it, and every start and insert looks at its status in the step that begins. Asked
+   * again after a lost answer it answers the same, saving what an earlier try could not.
+   */
+  async takeBack(runId: string): Promise<Run> {
+    const run = this.runs.get(runId);
+    if (!run) throw new RunError('Task not found.', 'not-found');
+    if (this.takeable(run)) { run.status = 'cancelled'; run.takenBack = true; run.finishedAt = new Date().toISOString(); }
+    else if (!run.takenBack) throw new RunError('이미 시작했거나 취소된 메시지라 고칠 수 없습니다.', 'conflict');
+    this.changed(run);
+    await this.flush();
+    return this.list(run.sessionId).find(item => item.id === runId)!;
+  }
+
   async respondToApproval(runId: string, approvalId: string, decision: RunApprovalResponse): Promise<Run> {
     const run = this.runs.get(runId);
     if (!run) throw new RunError('Task not found.', 'not-found');
@@ -1040,7 +1087,7 @@ export class RunManager extends EventEmitter {
     else {
       await owned!.claude!.respond(approvalId, decision);
     }
-    return this.list().find(item => item.id === runId)!;
+    return this.get(runId)!;
   }
 
   /** The owner approves one retry of an action Codex's reviewer refused. Whose request this is, the web decides (`ownerPage`). */
@@ -1055,7 +1102,7 @@ export class RunManager extends EventEmitter {
     // Gone when a goal's next turn began meanwhile.
     if (run.denied) run.denied = run.denied.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
     this.changed(run);
-    return this.list().find(item => item.id === runId)!;
+    return this.get(runId)!;
   }
 
   /** The state lock cannot be released while this store still deletes published originals. */
@@ -1605,6 +1652,7 @@ export class RunManager extends EventEmitter {
 
   private changed(...changedRuns: Run[]): void {
     this.touch(...changedRuns.map(run => run.id));
+    changedRuns.forEach(noteHanded);
     for (const run of this.runs.values()) {
       if (run.status !== 'running' || run.steering?.state !== 'delivered') continue;
       const target = this.runs.get(run.steering.targetRunId);

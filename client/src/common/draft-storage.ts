@@ -8,8 +8,8 @@ const PREFIX = 'agent-session-tower.draft:';
 /** As long as a joined computer remembers a request ID (REMOTE_REQUEST_RETENTION_MS), so none is sent after that. */
 export const MAX_DRAFT_AGE_MS = 7 * 86_400_000;
 export const MAX_DRAFTS = 30;
-/** A request holds up to 32,000 characters; anything far beyond that is not a draft written here. */
-export const MAX_DRAFT_CHARS = 80_000;
+/** A request holds up to 32,000 characters, kept twice while a waiting message joins them; anything far beyond that is not a draft written here. */
+export const MAX_DRAFT_CHARS = 160_000;
 
 interface KeptDraft { at: number; value?: unknown }
 

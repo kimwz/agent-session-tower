@@ -1,7 +1,6 @@
-import { api, ApiError } from '../common/lib';
+import { sendAction } from '../common/change';
+import { ApiError } from '../common/lib';
 import type { Run, RunApprovalResponse } from '../../../shared/types';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { pathFor } from '../remote/scope';
 
 export type ApprovalDecision = RunApprovalResponse;
 type Result = 'accepted' | 'stale';
@@ -43,11 +42,7 @@ export function submitApprovalDecision(runId: string, approvalId: string, decisi
   const key = keyFor(runId, approvalId);
   const existing = pending.get(key);
   if (existing) return existing.promise;
-  const request = api(pathFor(runId, id => `/api/runs/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token },
-    body: JSON.stringify(typeof decision === 'string' ? { decision } : decision),
-  }).then(() => 'accepted' as const).catch(error => {
+  const request = sendAction('runs.answerApproval', runId, token, typeof decision === 'string' ? { decision } : decision, approvalId).then(() => 'accepted' as const).catch(error => {
     if (error instanceof ApiError && error.status === 409) return 'stale' as const;
     throw error;
   }).then(result => { const entry = pending.get(key); if (entry) entry.state = 'settled'; changed(); return result; }, error => { pending.delete(key); changed(); throw error; });
@@ -58,7 +53,5 @@ export function submitApprovalDecision(runId: string, approvalId: string, decisi
 
 /** Approves one retry of an action Codex's reviewer refused. The server takes it once, and only from the owner's page. */
 export async function approveDeniedRetry(runId: string, denialId: string, token: string): Promise<void> {
-  await api(pathFor(runId, id => `/api/runs/${encodeURIComponent(id)}/denials/${encodeURIComponent(denialId)}/approve`), {
-    method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}',
-  });
+  await sendAction('runs.retryDenied', runId, token, {}, denialId);
 }
