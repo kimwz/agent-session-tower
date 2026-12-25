@@ -11,6 +11,8 @@ interface SentMessage extends Unconfirmed {
   text: string;
   /** The names of the files that went with it. */
   files: string[];
+  /** The model and effort it asked for: with others, the same words are another request. */
+  choice: string;
   /** When the conversation's newest request known then was made, by the clock of the computer it runs on. */
   after?: string;
 }
@@ -45,6 +47,7 @@ function update(id: string, state: ComposerState) {
 }
 
 interface KeptChat { prompt: string; model?: string; effort?: string; files?: string[]; sent?: SentMessage }
+const choiceOf = ({ model = '', effort = '' }: ChatDraft) => `${model} ${effort}`;
 const attachedNames = ({ draft }: ComposerState) => draft.attachments.map(file => file.name);
 const unwritten = (draft: ChatDraft) => !draft.prompt.trim() && !draft.attachments.length;
 /** What a reload brings back: the words and choices, the names of the files, and the request that may be under way. */
@@ -113,7 +116,7 @@ export function sendingHeaders(id: string, submitted: ChatDraft, body: string, r
   if (earlier) resumeRequest(node, key, earlier);
   const named = nodeHeaders(node, headers, key, body), request = pendingRequest(node, key);
   const after = runs.reduce<string | undefined>((last, run) => run.sessionId === id && (!last || Date.parse(run.createdAt) > Date.parse(last)) ? run.createdAt : last, undefined);
-  markComposerSending(id, { at: Date.now(), text: requestFingerprint(submitted.prompt.trim()), files: submitted.attachments.map(file => file.name), ...(after ? { after } : {}), ...(request ? { request } : {}) });
+  markComposerSending(id, { at: Date.now(), text: requestFingerprint(submitted.prompt.trim()), files: submitted.attachments.map(file => file.name), choice: choiceOf(submitted), ...(after ? { after } : {}), ...(request ? { request } : {}) });
   return named;
 }
 /** `error` is what the owner reads, `failure` what the send ended in. */
@@ -149,7 +152,8 @@ export function confirmSend(id: string, runs: readonly Run[]): void {
 export function restoredNotice(state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
   if (!state.restored || state.stage) return undefined;
   const { files } = state.restored;
-  const sent = unchanged(state) ? state.unconfirmed!.request && !state.unconfirmed!.files.length ? 'once' : 'unknown' : undefined;
+  const { unconfirmed, draft } = state;
+  const sent = unconfirmed && unchanged(state) ? unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
   return files.length || sent ? { files, ...(sent ? { sent } : {}) } : undefined;
 }
 export function dismissRestoredNotice(id: string) {
