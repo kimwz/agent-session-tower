@@ -7,7 +7,7 @@ import { chatImageReference, readChatImage, sendChatImage, withChatImages } from
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import type { Backend } from '../http/server.js';
-import type { RequestContext } from '../http/request-context.js';
+import { REQUEST_ID_HEADER, type RequestContext } from '../http/request-context.js';
 import { attachmentUploadRoute, approvalResponse, DENIED_RETRY_OWNER_ONLY, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
 import { publicSnapshot } from '../http/public-snapshot.js';
 import { SnapshotStream } from '../http/snapshot-stream.js';
@@ -53,7 +53,6 @@ export interface RemoteRouterOptions {
 const NOT_FOUND = '찾을 수 없습니다.';
 const FOLDER_NOT_FOUND = '작업 폴더를 찾을 수 없습니다.';
 const notFound = () => httpError(404, NOT_FOUND);
-const REQUEST_ID_HEADER = 'x-tower-request-id';
 
 /**
  * Serves one machine's Tower to its paired controllers. Only the requests listed here exist for them; each

@@ -33,6 +33,7 @@ import { OwnerAnswers } from './owner-answers.js';
 import { checkedInstructions, TurnNotes } from './turn-notes.js';
 import { sessionEnv, type LaunchMarks } from './turn-env.js';
 import { ToolNotices } from './tool-notices.js';
+import { noteHanded, requestedRun } from './own-requests.js';
 import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, RunError, shown, admissionUncertain } from './run-records.js';
 import { MAX_RUNS, RunHistory, SCHEDULED_OUTPUT } from './run-history.js';
 import { PermissionContinuations, retainedReceipts, type DecisionOptions } from './permission-continuation.js';
@@ -127,6 +128,8 @@ export interface RunAdmission {
   trustWorkspace?: boolean;
   /** A remote controller's ID for this request; the worker runs a retry with the same ID only once. */
   requestId?: string;
+  /** Saved on the run (see Run.request and own-requests.ts). */
+  request?: Run['request'];
   /** Hidden instructions for this turn (see Run.instructions). */
   instructions?: RunInstructions;
   /**
@@ -533,6 +536,9 @@ export class RunManager extends EventEmitter {
 
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
 
+  /** The run an earlier send of this request made (see own-requests.ts). */
+  requested(id: string): Run | undefined { return requestedRun(this.runs.values(), id, runId => this.uncertainAdmissions.has(runId)); }
+
   private sessionWithContext(session: Session): Session {
     let latest: Run['contextUsage'];
     let scheduledAt: string | undefined;
@@ -607,7 +613,7 @@ export class RunManager extends EventEmitter {
       const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(approvalsReviewer ? { codexApprovalsReviewer: approvalsReviewer } : {}),
-        ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}), ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}) };
+        ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}), ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}) };
       // Provenance commits with the session identity, before any provider starts.
       this.registry.add(input, id, input.provider === 'claude' ? uuid : '', run, title, origin, internal.untrustedInput === true);
       this.runs.set(run.id, run); this.touch(run.id);
@@ -728,7 +734,7 @@ export class RunManager extends EventEmitter {
       const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(model ? { model } : {}), ...(effort ? { effort } : {}),
-        ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}),
+        ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}),
         ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}) };
       if (internal.heartbeat) run.heartbeatRootRunId = run.id;
       if (internal.triggerLink) {
@@ -1605,6 +1611,7 @@ export class RunManager extends EventEmitter {
 
   private changed(...changedRuns: Run[]): void {
     this.touch(...changedRuns.map(run => run.id));
+    changedRuns.forEach(noteHanded);
     for (const run of this.runs.values()) {
       if (run.status !== 'running' || run.steering?.state !== 'delivered') continue;
       const target = this.runs.get(run.steering.targetRunId);

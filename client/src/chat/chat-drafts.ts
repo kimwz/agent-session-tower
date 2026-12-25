@@ -5,7 +5,7 @@ import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/u
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
 export interface ChatDraft { prompt: string; attachments: DraftAttachment[]; model?: string; effort?: string }
-/** A message on its way or without an answer. One to this computer has no request ID; its conversation is looked at instead (`confirmSend`). */
+/** A message on its way or without an answer; its conversation may show that it arrived (`confirmSend`). */
 interface SentMessage extends Unconfirmed {
   /** Fingerprint of the text, which the conversation's run repeats. */
   text: string;
@@ -32,7 +32,7 @@ const emptyState: ComposerState = { draft: emptyDraft(), error: '' };
 const states = new Map<string, ComposerState>();
 const listeners = new Map<string, Set<() => void>>();
 
-/** Under what name a conversation's message to a joined computer keeps its request ID. */
+/** Under what name a conversation's message keeps its request ID. */
 const messageKey = (id: string) => `message:${id}`;
 
 export function getComposerState(id: string): ComposerState { return states.get(id) || emptyState; }
@@ -152,12 +152,12 @@ export function confirmSend(id: string, runs: readonly Run[]): void {
   update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
 }
 
-/** What the owner should know about a draft that came back after a reload, if anything. */
-export function restoredNotice(state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
+/** What the owner should know about the draft that came back to `id` after a reload, if anything. */
+export function restoredNotice(id: string, state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
   if (!state.restored || state.stage) return undefined;
   const { files } = state.restored;
   const { unconfirmed, draft } = state;
-  const sent = unconfirmed && unchanged(state) ? unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
+  const sent = unconfirmed && unchanged(state) ? nodeOf(id) && unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
   return files.length || sent ? { files, ...(sent ? { sent } : {}) } : undefined;
 }
 export function dismissRestoredNotice(id: string) {

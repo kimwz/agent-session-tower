@@ -3,7 +3,8 @@ import type { RunOrigin, RunSender, RunSenderMaster } from '../../shared/types.j
 
 /**
  * Who is asking, set by the entry point that authenticated the request and never read from its body.
- * A remote controller's requests carry its origin and a request ID that makes a retry run only once.
+ * A remote controller's requests carry its origin and a request ID that makes a retry run only once; this computer's own
+ * pages send one too with what starts work (server/runs/own-requests.ts).
  */
 export interface RequestContext {
   heartbeat?: HeartbeatAdmission;
@@ -16,3 +17,5 @@ export interface RequestContext {
   /** Unverified local reporting credential. Only the execution worker may resolve it. */
   callerCapability?: string;
 }
+
+export const REQUEST_ID_HEADER = 'x-tower-request-id';

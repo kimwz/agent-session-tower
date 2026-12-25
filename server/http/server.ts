@@ -17,7 +17,7 @@ import { CLAUDE_ACCOUNTS_CHECKED, DENIED_RETRY_PATH, OWNER_PAGE_CHECKED } from '
 import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, DENIED_RETRY_OWNER_ONLY, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
 import { MAX_SKILL_BUNDLE_BYTES } from '../../shared/skills.js';
-import type { RequestContext } from './request-context.js';
+import { REQUEST_ID_HEADER, type RequestContext } from './request-context.js';
 import { CALLER_CAPABILITY_HEADER } from '../runs/session-mcp.js';
 import type { RemoteExclusionStore } from '../remote/exclusions.js';
 import { handleLinkRoute, type LinkRoutes } from '../link/routes.js';
@@ -463,6 +463,11 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
           throw new TowerError('forbidden', 'A calling turn must use its local reporting credential.');
         }
         return { callerCapability: capability, ...sender };
+      };
+      /** For what starts work: with the ID the page gave the request, so sending it again does not run it twice. */
+      const startContext = (): RequestContext | undefined => {
+        const id = req.headers[REQUEST_ID_HEADER];
+        return typeof id === 'string' && UUID.test(id) ? { ...callerContext(), requestId: id.toLowerCase() } : callerContext();
       };
       if (req.method === 'POST') {
         const header = req.headers[REQUEST_TOKEN_HEADER.toLowerCase()];
@@ -1053,7 +1058,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const body = await readJson(req);
         const input = parseCreateSession(masterCall ? { ...body, modelRole: 'master.worker' } : body);
         if (!backend.createSession) return json(res, 503, { error: '새 세션을 생성할 수 없습니다.' });
-        const result = await backend.createSession(input, callerContext());
+        const result = await backend.createSession(input, startContext());
         issueOf(taskId => backend.todos?.issueSession?.(taskId, result.session.id));
         return json(res, 202, { ...result, session: publicSession(result.session) });
       }
@@ -1113,7 +1118,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       const messageMatch = path.match(/^\/api\/sessions\/([^/]+)\/messages$/);
       if (req.method === 'POST' && messageMatch) {
         const message = parseMessage(await readJson(req, ATTACHMENT_BODY_BYTES));
-        let context = callerContext();
+        let context = startContext();
         const heartbeatHeader = req.headers[MASTER_HEARTBEAT_HEADER.toLowerCase()];
         if (heartbeatHeader !== undefined) {
           if (!masterCall || typeof heartbeatHeader !== 'string' || Buffer.byteLength(heartbeatHeader) > 8192) throw new TowerError('forbidden', 'Heartbeat admission requires the authenticated master.');

@@ -72,6 +72,29 @@ test('tool approvals require authentication, reject modified inputs, and preserv
   }
 });
 
+test('the ID a page gives a message or a new session goes with it, and one that is no ID is left out', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-http-request-id-'));
+  const ids: Array<string | undefined> = [];
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
+    snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
+    detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {},
+    enqueue: async (_id, _prompt, _attachments, context) => { ids.push(context?.requestId); return run; },
+    createSession: async (_input, context) => { ids.push(context?.requestId); return { session, run }; },
+  } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { token } = await (await fetch(`${base}/api/bootstrap`)).json();
+  const id = '01a2ab64-71a1-7972-b2ff-d312d75d473f';
+  for (const [path, body] of [[`sessions/${encodeURIComponent(session.id)}/messages`, { prompt: 'Continue' }], ['sessions', { provider: 'codex', cwd: '/tmp/project', prompt: 'Begin' }]] as const) {
+    for (const given of [undefined, id, id.toUpperCase(), 'not-an-id', `${id}0`]) {
+      const answer = await fetch(`${base}/api/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Monitor-Token': token, ...(given ? { 'X-Tower-Request-Id': given } : {}) }, body: JSON.stringify(body) });
+      assert.equal(answer.status, 202);
+    }
+    assert.deepEqual(ids.splice(0), [undefined, id, id, undefined, undefined], path);
+  }
+});
+
 test('local HTTP service protects session data and task mutations, and streams real snapshots', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'monitor-http-'));
   await writeFile(join(dir, 'index.html'), '<!doctype html><title>Agent Session Tower</title>');

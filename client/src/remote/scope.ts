@@ -33,7 +33,7 @@ export function workspacePath(cwd: string, path: string, query: Record<string, s
   return `${nodePath(node, path)}?${new URLSearchParams({ cwd: id, ...query })}`;
 }
 
-/** A time-ordered UUID, which another computer requires to run a new request at most once. */
+/** A time-ordered UUID, which names a request that must not run twice; another computer requires one. */
 export function requestId(now = Date.now()): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   let time = now;
@@ -45,11 +45,11 @@ export function requestId(now = Date.now()): string {
 }
 /** When `id` was made. */
 export const requestIssuedAt = (id: string): number => Number.parseInt(id.replace('-', '').slice(0, 12), 16);
-/** A request to another computer whose outcome is not known yet: its ID, and the fingerprint of the body it was sent with. */
+/** A request whose outcome is not known yet: its ID, and the fingerprint of the body it was sent with. */
 export interface PendingRequest { id: string; body: string }
 const attempts = new Map<string, PendingRequest & { uncertain?: true }>();
-const attemptKey = (node: string, key: string) => `${node}\u0000${key}`;
-/** Tells changed content from the same content; the other computer compares what it received in full. */
+const attemptKey = (node: string | undefined, key: string) => `${node ?? ''}\u0000${key}`;
+/** Tells changed content from the same content; the computer it goes to compares what it received in full. */
 export function requestFingerprint(content: string): string {
   let a = 0xdeadbeef, b = 0x41c6ce57;
   for (let index = 0; index < content.length; index++) {
@@ -62,12 +62,11 @@ export function requestFingerprint(content: string): string {
   return `${content.length}.${(b >>> 0).toString(16)}.${(a >>> 0).toString(16)}`;
 }
 /**
- * Headers for a request to `node` that creates work. The same request (`key` and `body`) keeps its ID until it is
- * settled, so sending it again after an unknown outcome can never run it twice; changed content is a new request.
+ * Headers for a request that creates work on `node`, or on this computer. The same request (`key` and `body`) keeps its ID
+ * until it is settled, so sending it again after an unknown outcome does not run it twice; changed content is a new request.
  */
 export function nodeHeaders(node: string | undefined, headers: Record<string, string>, key?: string, body?: string): Record<string, string> {
-  if (!node) return headers;
-  if (!key) return { ...headers, 'X-Tower-Request-Id': requestId() };
+  if (!key) return node ? { ...headers, 'X-Tower-Request-Id': requestId() } : headers;
   const scoped = attemptKey(node, key);
   const known = attempts.get(scoped);
   const fingerprint = requestFingerprint(body ?? '');
@@ -77,28 +76,28 @@ export function nodeHeaders(node: string | undefined, headers: Record<string, st
 }
 /** The request under `key` that is not settled, for keeping beside what was sent. */
 export function pendingRequest(node: string | undefined, key: string): PendingRequest | undefined {
-  const known = node ? attempts.get(attemptKey(node, key)) : undefined;
+  const known = attempts.get(attemptKey(node, key));
   return known && { id: known.id, body: known.body };
 }
 /** Takes up a request an earlier load of this page sent without learning its outcome: sent again unchanged, it keeps its ID. */
 export function resumeRequest(node: string | undefined, key: string, request: PendingRequest): void {
-  if (node && !attempts.has(attemptKey(node, key))) attempts.set(attemptKey(node, key), { ...request, uncertain: true });
+  if (!attempts.has(attemptKey(node, key))) attempts.set(attemptKey(node, key), { ...request, uncertain: true });
 }
 /**
- * Records how a request to `node` ended. Success, or a refusal before anything ran, settles it: the next send is new.
+ * Records how a request ended. Success, or a refusal before anything ran, settles it: the next send is new.
  * Any other failure may have run it, and once that is possible the ID is kept until a send succeeds, even if a
- * later attempt is refused.
+ * later attempt is refused. This computer saying that it cannot tell settles it too: the owner has been told to look
+ * first, and sending again here has never waited for a reload.
  */
 export function settleRequest(node: string | undefined, key: string, error?: unknown): void {
-  if (!node) return;
   const scoped = attemptKey(node, key);
   const known = attempts.get(scoped);
-  if (error === undefined) { attempts.delete(scoped); return; }
+  if (error === undefined || !node && outcomeUnknownThere(error)) { attempts.delete(scoped); return; }
   if (!refusedBeforeRunning(error)) { if (known) known.uncertain = true; return; }
   if (!known?.uncertain) attempts.delete(scoped);
 }
 /** Forgets a request's ID: the next send is a new request. */
-export function forgetRequest(node: string, key: string): void { attempts.delete(attemptKey(node, key)); }
+export function forgetRequest(node: string | undefined, key: string): void { attempts.delete(attemptKey(node, key)); }
 /** Whether an error says the request was not accepted, so a new one may be sent. */
 export function refusedBeforeRunning(error: unknown): boolean {
   const { disposition, status = 0 } = (error ?? {}) as { disposition?: string; status?: number };

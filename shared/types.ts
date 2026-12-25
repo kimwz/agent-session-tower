@@ -297,6 +297,11 @@ export interface Run {
   /** The reviewer a trigger or Slack thread started with. Tower's own turns always use the automatic one. */
   codexApprovalsReviewer?: CodexApprovalsReviewer;
   autoPromptId?: string;
+  /**
+   * The page's own request this run was made for: its ID, a fingerprint of what it asked, and whether that may have
+   * reached the provider (server/runs/own-requests.ts). The worker keeps it; pages never receive it.
+   */
+  request?: { id: string; content: string; handed?: true };
   contextUsage?: SessionContextUsage & { model: string; updatedAt: string };
   approvals?: RunApproval[];
   /** Actions refused in this run without the owner being asked, oldest first; only the latest are kept. */
