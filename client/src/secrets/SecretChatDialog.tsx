@@ -1,59 +1,57 @@
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ClipboardPaste, KeyRound, ListChecks, X } from 'lucide-react';
 import type { SecretSessionView } from '../../../shared/secrets';
+import { useChange } from '../common/change';
+import { useRead } from '../common/use-read';
 import { useI18n } from '../i18n/i18n';
 import { openSettings } from '../settings/settings-open';
 import type { SecretChange } from './SecretAccess';
 import { SecretPaste } from './SecretPaste';
 import { SecretAvailable, SecretSessionState } from './SecretAvailable';
-import { SecretSessionPoller } from './session-poller';
-import { failureCode, postSecret, readSecretSession, secretFailure, secretLoadFailure, secretSession, sessionBlocked, usedSecrets } from './secrets-client';
+import { failureCode, pollDelay, postSecret, readSecretSession, secretFailure, secretLoadFailure, secretSession, sessionBlocked, usedSecrets } from './secrets-client';
 
 /** Actions on this session's task; their answer is the session view. Vault setup and unlocks answer with the settings view. */
 const SESSION_ACTIONS = new Set(['create', 'session-connect', 'session-disconnect', 'session-reallow']);
 
-/** One session's secret view, read by `SecretSessionPoller`; nothing here connects anything until a button asks. */
+/** One session's secret view, for its chips and its window; nothing here connects anything until a button asks. */
 function useSecretSession(token: string, sessionId: string, open: boolean) {
   const { t } = useI18n();
-  const [view, setView] = useState<SecretSessionView>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
-  const poller = useRef<SecretSessionPoller | undefined>(undefined); const mutating = useRef(false);
-  const latest = useRef({ open, t }); latest.current = { open, t };
-  useEffect(() => {
-    setView(undefined); setError(''); setBusy(false); mutating.current = false;
-    if (!token) return;
-    const current = new SecretSessionPoller({ open: latest.current.open, load: signal => readSecretSession(sessionId, signal),
-      onView: next => { setView(next); setError(''); }, onError: failure => setError(secretLoadFailure(failure, latest.current.t)) });
-    poller.current = current; current.start();
-    const focus = () => current.wake();
-    window.addEventListener('focus', focus);
-    return () => { current.stop(); window.removeEventListener('focus', focus); if (poller.current === current) poller.current = undefined; };
-  }, [token, sessionId]);
-  useEffect(() => { poller.current?.setOpen(open); }, [open]);
+  // Named by the token too: nothing read or answered before another sign-in is shown after it.
+  const key = token ? `secrets ${token} ${sessionId}` : undefined;
+  const { value: view, error: unread, loading, renew, during } = useRead<SecretSessionView>(key, { read: signal => readSecretSession(sessionId, signal), every: last => pollDelay(last, open) });
+  const { busy, error, run, say } = useChange(`${key} ${open}`);
+  // Opening the window reads now, and so does the page regaining focus: also in a state that is otherwise not read again.
+  // In the layout effect, so before the reading looks at its clock, which the open window sets shorter: it asks once.
+  useLayoutEffect(() => {
+    const read = () => void renew();
+    if (open) read();
+    window.addEventListener('focus', read);
+    return () => window.removeEventListener('focus', read);
+  }, [open, renew]);
+  /** What `change` may still act for; a session or sign-in that is gone gets no further request, such as a value pasted before its unlock. */
+  const here = useRef<string>(undefined);
+  useEffect(() => { here.current = key; return () => { here.current = undefined; }; }, [key]);
   const change: SecretChange = useCallback(async (action, body, refused) => {
-    const current = poller.current;
-    if (mutating.current || !current) return false;
-    mutating.current = true; setBusy(true); setError(''); current.hold();
-    try {
-      if (SESSION_ACTIONS.has(action)) {
-        const next = await postSecret<SecretSessionView>(action, token, { ...body as Record<string, unknown>, ...secretSession(sessionId) });
-        if (poller.current === current) current.apply(next);
-      } else {
-        await postSecret<unknown>(action, token, body);
-        if (poller.current === current) current.release(true);
-      }
-      return poller.current === current;
-    } catch (failure) {
-      if (poller.current === current) {
+    if (!key || here.current !== key) return false;
+    const done = await run(async () => {
+      try {
+        if (SESSION_ACTIONS.has(action)) await during(() => postSecret<SecretSessionView>(action, token, { ...body as Record<string, unknown>, ...secretSession(sessionId) }), next => next);
+        else {
+          // Nothing is read under it, which would take the password form away, but the look after it is not waited for:
+          // what follows an unlock is sent at once, and answers with the view itself.
+          const sent = postSecret<unknown>(action, token, body);
+          await Promise.race([sent, during(() => sent)]);
+        }
+      } catch (failure) {
         const code = failureCode(failure);
-        if (!code || !refused?.(code)) setError(secretFailure(failure, latest.current.t, action));
-        current.release();
+        throw new Error(code && here.current === key && refused?.(code) ? '' : secretFailure(failure, t, action));
       }
-      return false;
-    } finally { if (poller.current === current) { mutating.current = false; setBusy(false); } }
-  }, [token, sessionId]);
-  const reload = useCallback(() => { setError(''); poller.current?.wake(); }, []);
-  return { view, error, busy, change, reload };
+    });
+    return !!done && here.current === key;
+  }, [key, token, sessionId, run, during, t]);
+  const reload = useCallback(() => { say({}); void renew(); }, [say, renew]);
+  return { view, error: error || (unread && !loading ? secretLoadFailure(unread, t) : ''), busy: !!busy, change, reload };
 }
 
 export type SecretTab = 'paste' | 'available';

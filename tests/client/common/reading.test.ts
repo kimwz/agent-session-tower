@@ -210,7 +210,7 @@ test('a change that answers nothing to show ends once what is read after it show
   assert.equal(f.reading.state.value, 'b');
 });
 
-test('with two changes at once, or a refresh asked for meanwhile, it is read again after the last of them', async () => {
+test('with two changes at once, or a refresh asked for meanwhile, it is read again after the last of them; none that answered waits for that', async () => {
   const f = fixture<string>();
   f.requests[0]!.resolve('a'); await flush();
   const ends: Array<(value: string) => void> = [];
@@ -218,15 +218,17 @@ test('with two changes at once, or a refresh asked for meanwhile, it is read aga
   const first = send(), second = send();
   ends[1]!('second'); await second;
   assert.equal(f.requests.length, 1, 'the first is still under way');
-  ends[0]!('first'); await flush();
+  ends[0]!('first'); await first;
+  assert.equal(f.reading.state.value, 'first');
   assert.equal(f.requests.length, 2);
-  f.requests[1]!.resolve('both'); await first;
+  f.requests[1]!.resolve('both'); await flush();
   assert.equal(f.reading.state.value, 'both');
   const third = send();
   await f.reading.refresh();
   assert.equal(f.requests.length, 2);
-  ends[2]!('third'); await flush();
+  ends[2]!('third'); await third;
+  assert.equal(f.reading.state.value, 'third');
   assert.equal(f.requests.length, 3);
-  f.requests[2]!.resolve('read'); await third;
+  f.requests[2]!.resolve('read'); await flush();
   assert.equal(f.reading.state.value, 'read');
 });
