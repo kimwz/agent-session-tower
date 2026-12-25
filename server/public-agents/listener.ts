@@ -72,7 +72,6 @@ export class PublicListener {
     const server = createServer((req, res) => { void this.handle(req, res); });
     server.requestTimeout = 30_000;
     server.headersTimeout = 10_000;
-    server.on('clientError', (_error, socket) => socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));
     try {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject);

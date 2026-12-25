@@ -352,7 +352,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   }, [node, allSessions, onNavigate]);
   const editWaiting = useCallback((run: Run) => startTakeBack(sessionId, run), [sessionId]);
 
-  let composerHint: ReactNode = <><kbd>⌘</kbd><kbd>Enter</kbd><span>{t("전송")}</span></>;
+  let composerHint: ReactNode = <span className="composer-keys"><kbd>⌘</kbd><kbd>Enter</kbd>{t("전송")}</span>;
   if (!connected) composerHint = t("서버에 다시 연결되면 요청을 보낼 수 있습니다.");
   else if (host?.problem) composerHint = host.problem;
   else if (current?.creationPending) composerHint = t("새 세션을 시작하고 있습니다.");

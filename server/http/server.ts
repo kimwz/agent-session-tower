@@ -1153,8 +1153,8 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
   });
   // A large attachment for another computer can arrive slowly when the link to it is slow.
   server.requestTimeout = 60_000;
+  // Node answers a connection it closes for this with 408, on which a browser sends a request that crossed it again.
   server.headersTimeout = 10_000;
-  server.on('clientError', (_err, socket) => socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));
   const dispose = () => {
     for (const client of sockets.clients) client.terminate();
     sockets.close();
