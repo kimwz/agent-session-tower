@@ -11,10 +11,11 @@ on:
       - 'scripts/cli-contract.ts'
       - 'scripts/cli-contract/**'
       - 'server/auto-prompt/native.ts'
+      - 'server/mcp/stdio.ts'
+      - 'server/permissions/inspect.ts'
       - 'server/providers/capabilities.ts'
       - 'server/providers/codex-app-server.ts'
-      - 'server/runs/claude-*.ts'
-      - 'server/runs/codex-*.ts'
+      - 'server/runs/**'
       - 'server/sessions/retention/codex-maintenance.ts'
 permissions:
   contents: read
