@@ -4,8 +4,8 @@ import test, { type TestContext } from 'node:test';
 import { openCodexBridgeRun } from '../../../server/runs/codex-bridge.js';
 import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns } from '../../../server/runs/run-history.js';
 import type { Run } from '../../../shared/types.js';
-import { until } from '../../helpers/until.js';
-import { openFakeApp, type FakeTurn, type Hook } from './fixtures/codex-app.js';
+import { settle, tickUntil, until } from '../../helpers/until.js';
+import { openFakeApp, type FakeTurn, type Hook, type Request } from './fixtures/codex-app.js';
 import { FINISHED, OWNER, World } from './fixtures/hosted-worker.js';
 
 const NATIVE = '60000000-0000-4000-8000-000000000001', SESSION = `codex:${NATIVE}`;
@@ -116,17 +116,21 @@ test('a turn in the Codex app is the same whenever its worker is replaced or die
 
 // ---- The request on its way ------------------------------------------------------------------------------------------
 
-test('a request that surely never went out waits in the queue again, and goes out once', async t => {
-  let cut = true;
-  const f = await open(t, request => { if (cut && request.method === 'thread/turns/list') { cut = false; f.die(); return true; } }), { world, app } = f;
+test('a request that surely never went out waits in the queue again, and goes out once; so does what waited behind it', async t => {
+  let deaf = true;
+  const f = await open(t, request => deaf && request.method === 'thread/turns/list'), { world, app } = f;
   await f.worker();
   const run = await f.send();
-  await until(() => !cut);
+  await f.heard('thread/turns/list');
+  const behind = await f.send('And after that');
   assert.deepEqual([world.saved(run.id)!.handedToApp, world.saved(run.id)!.app], [true, {}]);
+  f.die(); deaf = false;
   await f.worker();
   app.complete(await f.turnOf(run), 'Done.');
   assert.equal((await f.over(run)).status, 'completed');
-  assert.equal(app.asked('thread/queue/add').length, 1);
+  app.complete(await f.turnOf(behind), 'That too.');
+  assert.equal((await f.over(behind)).status, 'completed');
+  assert.equal(app.asked('thread/queue/add').length, 2);
 });
 
 test('a request the app has, though its answer never came, is found by the ID it was sent with', async t => {
@@ -148,24 +152,6 @@ test('a request the app has, though its answer never came, is found by the ID it
     app.complete(await f.turnOf(run), 'Done.');
     assert.deepEqual([(await f.over(run)).output, app.asked('thread/queue/add').length], ['Done.\n\n', 1]);
   });
-});
-
-test('a request the app does not have ends with that word after a while, and is not sent again', async t => {
-  let sent: string | undefined;
-  const f = await open(t, request => { if (request.method === 'thread/queue/add') { sent = request.params.clientUserMessageId; f.die(); return true; } }), { world, app } = f;
-  await f.worker();
-  const run = await f.send();
-  await until(() => sent);
-  await f.worker();
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  // It was missed the first time by the second look.
-  await f.heard('thread/items/list', 2);
-  assert.deepEqual([world.manager.get(run.id)!.status, world.manager.ownsWork()], ['queued', true], 'it is not known yet where the next worker would find it');
-  t.mock.timers.tick(10_001);
-  const { status, error } = await f.over(run);
-  assert.equal(status, 'error');
-  assert.match(error!, /대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다/);
-  assert.equal(app.asked('thread/queue/add').length, 1);
 });
 
 // ---- Leaving, and staying after all ----------------------------------------------------------------------------------
@@ -202,6 +188,28 @@ test('a worker need not stay for a turn the app has; until that is known, and wh
   await stopped;
   await until(() => !world.manager.busy());
   assert.deepEqual([...state(), world.manager.get(run.id)!.status], [false, false, 'cancelled']);
+});
+
+test('once the app has taken a request nothing more of it holds up a change of workers, however slow the app is; what goes wrong then ends the run', async t => {
+  for (const method of ['thread/read', 'thread/queue/start']) await t.test(method, async t => {
+    let how: 'silent' | 'refused' | undefined = 'silent';
+    const f = await open(t, (request, fake) => {
+      if (request.method !== method || !how) return;
+      if (how === 'refused') fake.error(request, 'The app cannot do that.');
+      return true;
+    }), { world, app } = f;
+    await f.worker();
+    const run = await f.send();
+    await f.heard(method);
+    await f.leave();
+    how = undefined;
+    await f.worker();
+    app.complete(await f.turnOf(run), 'Done.');
+    assert.equal((await f.over(run)).status, 'completed');
+    how = 'refused';
+    const refused = await f.over(await f.send('And after that'));
+    assert.deepEqual([refused.status, refused.error], ['error', 'The app cannot do that.']);
+  });
 });
 
 test('a paused worker changes no run any more; it goes on from what the app did meanwhile when it stays after all', async t => {
@@ -327,6 +335,51 @@ test('a stop pressed while the app is still looked for reaches the turn once it 
   assert.equal(world.manager.get(run.id)!.status, 'cancelled');
 });
 
+test('a stop pressed before the app shows the request takes it out of the queue, or stops its turn, as soon as it does', async t => {
+  for (const begun of [false, true]) await t.test(begun ? 'its turn' : 'in the queue', async t => {
+    let sent: Request | undefined;
+    const f = await open(t, request => { if (request.method === 'thread/queue/add') { sent = request; f.die(); return true; } }), { world, app } = f;
+    await f.worker();
+    const run = await f.send();
+    await until(() => sent);
+    app.active = true;
+    await f.worker();
+    // Looked for, and not there yet.
+    await f.heard('thread/items/list', 2);
+    const stopped = world.manager.cancel(run.id);
+    app.queue.push({ id: 'late', clientUserMessageId: run.id, input: [] });
+    if (begun) app.createTurn('late');
+    await stopped;
+    assert.equal(world.manager.get(run.id)!.status, 'cancelled');
+    assert.deepEqual([app.queue, app.turns.map(({ status }) => status), app.asked('thread/queue/start').length], [[], begun ? ['interrupted'] : [], 0]);
+  });
+});
+
+test('a connection from before a pause that comes to nothing later does not cost the turn the one it has since', async t => {
+  const f = await open(t), { world, app } = f;
+  await f.worker();
+  const { run } = await f.running();
+  await world.manager.flushState();
+  f.die();
+  let late: (() => void) | undefined;
+  app.hook = (request, fake) => {
+    if (request.method !== 'thread/loaded/list') return;
+    const { socket } = fake;
+    app.hook = undefined;
+    late = () => socket.send(JSON.stringify({ id: request.id, result: { data: [], nextCursor: null } }));
+    return true;
+  };
+  await f.worker();
+  await until(() => late);
+  await world.manager.pauseTurns();
+  world.manager.resumeTurns();
+  await world.reached(manager => manager['live'].get(run.id)!.canSteer());
+  late!();
+  await settle();
+  await world.manager.cancel(run.id);
+  assert.equal(world.manager.get(run.id)!.status, 'cancelled');
+});
+
 // ---- The usage limit -------------------------------------------------------------------------------------------------
 
 test('a turn the usage limit ended is carried on once, also when its worker goes while the app is asked when the limit resets', async t => {
@@ -378,24 +431,62 @@ test('a slow app holds up neither the worker\'s start nor the next change of wor
   assert.deepEqual([world.ends.get(run.id), app.asked('thread/queue/add').length], [1, 2]);
 });
 
-test('an app that is gone is looked for for half a minute, then its runs end as when its connection is lost', async t => {
-  for (const how of ['quit', 'the conversation is not open in it'] as const) await t.test(how, async t => {
-    const f = await open(t), { world, app } = f;
+const LOST = /^Codex 데스크톱 연결이 끊겼습니다\. 요청이 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다/, MISSING = /^Codex 앱에서 이 요청을 찾지 못했습니다\. 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다/;
+/** How an app does not say where a request is; `asked`: all it is asked meanwhile. */
+const UNFOUND: Record<string, { error: RegExp; asked?: string[]; does(f: Awaited<ReturnType<typeof open>>): unknown }> = {
+  'it was quit': { error: LOST, asked: [], does: ({ app }) => app.quit() },
+  'the conversation is not open in it': { error: LOST, asked: ['initialize', 'initialized', 'thread/loaded/list'], does: ({ app }) => { app.loaded = []; } },
+  'it answers late, and then not at all': { error: LOST, does: ({ app }) => {
+    app.hook = (request, fake) => { if (!['initialize', 'thread/loaded/list'].includes(request.method)) return true; setTimeout(() => fake.handle(request), 14_000); return true; };
+  } },
+  'it is connected to and answers nothing about the request': { error: LOST, does: ({ app }) => { app.hook = request => request.method === 'thread/turns/list' || request.method === 'thread/queue/list'; } },
+  'every connection to it breaks': { error: LOST, does: ({ app }) => { app.hook = (request, fake) => { if (request.method !== 'thread/queue/list') return; fake.drop(); return true; }; } },
+  'it does not have the request': { error: MISSING, asked: ['initialize', 'initialized', 'thread/loaded/list', 'thread/resume', 'thread/queue/list', 'thread/items/list'], does: ({ app }) => { app.queue = []; app.turns = []; } },
+};
+
+test('a request is looked for in the app for half a minute altogether, whatever the app does meanwhile; then its run ends with that word, and nothing is sent again', async t => {
+  for (const [how, { error, asked, does }] of Object.entries(UNFOUND)) await t.test(how, async t => {
+    let sent = false;
+    const f = await open(t, (request, fake) => { if (request.method !== 'thread/queue/add') return; fake.handle(request); sent = true; f.die(); return true; }), { world, app } = f;
+    app.active = true;
     await f.worker();
-    const { run } = await f.running();
-    await world.manager.flushState();
-    f.die();
-    if (how === 'quit') await app.quit(); else app.loaded = [];
+    const run = await f.send();
+    await until(() => sent);
+    await does(f);
     const { length } = app.requests;
-    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
     await f.worker();
-    assert.equal(world.manager.get(run.id)!.status, 'running');
-    t.mock.timers.tick(30_000);
-    const { status, error } = await f.over(run);
-    assert.equal(status, 'error');
-    assert.match(error!, /대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다/);
-    assert.deepEqual([...new Set(app.requests.slice(length).map(({ method }) => method))], how === 'quit' ? [] : ['initialize', 'initialized', 'thread/loaded/list'], 'a conversation nobody has open is not opened');
+    for (let second = 0; second < 29; second++) { await settle(); t.mock.timers.tick(1000); }
+    await settle();
+    assert.deepEqual([world.manager.get(run.id)!.status, world.manager.ownsWork()], ['queued', true], 'after 29 seconds it is still looked for, and it is not known where the next worker would find it');
+    t.mock.timers.tick(1000);
+    const ended = await f.over(run);
+    assert.equal(ended.status, 'error');
+    assert.match(ended.error!, error);
     assert.equal(world.manager.busy(), false);
+    await until(() => app.socket.readyState === app.socket.CLOSED);
+    if (asked) assert.deepEqual([...new Set(app.requests.slice(length).map(({ method }) => method))], asked);
+    assert.equal(app.asked('thread/queue/add').length, 1);
+  });
+});
+
+test('an app that breaks off or falls silent before it said where the request is, is asked again', async t => {
+  for (const [how, method] of [['breaks off', 'thread/queue/list'], ['breaks off', 'thread/turns/list'], ['falls silent', 'thread/items/list']] as const) await t.test(`${how} at ${method}`, async t => {
+    const f = await open(t), { world, app } = f;
+    if (method === 'thread/queue/list') app.active = true;
+    await f.worker();
+    const run = await f.send();
+    if (method === 'thread/queue/list') await f.queued(run); else await world.reached(manager => manager.get(run.id)!.status === 'running');
+    await f.leave();
+    app.hook = (request, fake) => { if (request.method !== method) return; app.hook = undefined; if (how === 'breaks off') fake.drop(); return true; };
+    if (how === 'falls silent') t.mock.timers.enable({ apis: ['setTimeout'] });
+    await f.worker();
+    await until(() => !app.hook);
+    if (method === 'thread/queue/list') app.createTurn(app.queue[0]!.id);
+    app.complete(await f.turnOf(run), 'Done.');
+    if (how === 'falls silent') await tickUntil(t, () => FINISHED.has(world.manager.get(run.id)!.status), 1000);
+    const { status, output } = await f.over(run);
+    assert.deepEqual([status, output, app.asked('thread/queue/add').length], ['completed', 'Done.\n\n', 1]);
   });
 });
 
@@ -425,6 +516,21 @@ test('a request in the app\'s queue waits there also while the next worker does 
   known.add(SESSION);
   app.complete(app.createTurn(app.queue[0]!.id), 'Done.');
   assert.deepEqual([(await f.over(run)).status, app.asked('thread/queue/add').length], ['completed', 1]);
+});
+
+test('a message behind a request the app has waits also while the next worker does not know the conversation yet', async t => {
+  const f = await open(t), { world, app, known } = f;
+  await f.worker();
+  const { run, turn } = await f.running(), behind = await f.send('And after that');
+  await f.leave();
+  known.clear();
+  await f.worker();
+  await world.manager['queue'].pump();
+  assert.deepEqual([world.manager.get(run.id)!.status, world.manager.get(behind.id)!.status], ['running', 'queued']);
+  known.add(SESSION);
+  app.complete(turn, 'Done.');
+  app.complete(await f.turnOf(behind), 'That too.');
+  assert.deepEqual([(await f.over(run)).status, (await f.over(behind)).status], ['completed', 'completed']);
 });
 
 // ---- Other builds ----------------------------------------------------------------------------------------------------

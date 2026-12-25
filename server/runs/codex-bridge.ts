@@ -34,9 +34,12 @@ export interface CodexBridgeOptions {
   approvalsReviewer?: 'auto_review';
   /**
    * The app may have the request already, given to it by an earlier worker: it is looked for and followed from where it
-   * is now, and nothing is sent again.
+   * is now, and nothing is sent again. What goes wrong before it is found is told by `start` alone, not by `onFinished`:
+   * whoever looks for it asks again.
    */
   from?: AppRequest;
+  /** Aborted, the connection ends, also one still being made. */
+  signal?: AbortSignal;
   /** The request goes to the app next, unless this answers false: the run is over. */
   onSending?(request: AppRequest): Promise<boolean>;
   /** The app has it in its queue. */
@@ -53,6 +56,7 @@ export interface CodexBridgeOptions {
   onFinished(result: Result): void;
 }
 export interface CodexBridgeRun {
+  /** Resolves once the app surely has the request: it said so, or it was found there. What follows is told by the callbacks. */
   start(): Promise<void>;
   canSteer?(): boolean;
   steer?(input: SteeringInput): Promise<void>;
@@ -63,9 +67,14 @@ export interface CodexBridgeRun {
 }
 
 export const CONNECTION_LOST = 'Codex 데스크톱 연결이 끊겼습니다. 요청이 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다. 원래 앱에서 확인하세요.';
+/** The app answered, and had it neither in its queue nor in a turn for as long as it was looked for. */
+export const NOT_IN_APP = 'Codex 앱에서 이 요청을 찾지 못했습니다. 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다. 원래 앱에서 확인하세요.';
 /** Shown in the run, whose turn goes ahead as the app has it. */
 const NOT_REVIEWED = '[Tower] The Codex app did not accept Auto approval review. Approval requests will wait for you in the Codex app.\n';
-/** Whether an item of a turn under way will not change any more. One taken for unfinished is only shown later. */
+/**
+ * Whether an item of a turn under way will not change any more. Codex 0.180 lists none before it is complete, with both
+ * times; should one be listed while it still changes, it is shown once the turn is over.
+ */
 const complete = ({ item, startedAtMs, completedAtMs }: Entry) => item.status ? item.status !== 'inProgress' : !(startedAtMs && completedAtMs === null);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const explain = (fault: Fault) => fault.kind === 'timeout' ? `Codex ${fault.method} 응답을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다. 원래 앱에서 확인하세요.`
@@ -92,11 +101,14 @@ export async function openCodexBridgeRun(options: CodexBridgeOptions): Promise<C
   const path = join(options.codexHome, 'app-server-control', 'app-server-control.sock');
   try { if (!(await stat(path)).isSocket()) throw new Error('Codex control socket 경로가 소켓이 아닙니다.'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  if (options.signal?.aborted) return undefined;
   // ws supports WebSocket-over-Unix directly; raw JSONL is not this transport.
   const socket = new WebSocket(`ws+unix://${path}:/`, { perMessageDeflate: false, handshakeTimeout: 3000, maxPayload: 16 * 1024 * 1024 });
   const lost = () => rpc.fail({ kind: 'lost', message: CONNECTION_LOST });
   const rpc = new AppServerClient(frame => socket.send(frame, error => { if (error) lost(); }), { explain });
   const disconnect = () => { rpc.close(new Error(CONNECTION_LOST)); socket.terminate(); };
+  let bridge: BridgeRun | undefined;
+  options.signal?.addEventListener('abort', () => { if (bridge) bridge.close(); else disconnect(); }, { once: true });
   socket.on('message', data => rpc.receive(data.toString()));
   socket.on('error', lost);
   socket.on('close', lost);
@@ -108,7 +120,7 @@ export async function openCodexBridgeRun(options: CodexBridgeOptions): Promise<C
     });
     await rpc.initialize({ name: LEGACY_APP_NAME, title: APP_TITLE, version: APP_VERSION });
     if (!await loaded(rpc, options.threadId)) { disconnect(); return undefined; }
-    const bridge = new BridgeRun(rpc, disconnect, options);
+    bridge = new BridgeRun(rpc, disconnect, options);
     // From here nothing of the turn is missed, wherever it is.
     if (options.from) await bridge.subscribe();
     return bridge;
@@ -124,12 +136,18 @@ class BridgeRun implements CodexBridgeRun {
   private resolveDone!: () => void;
   private readonly turnKnown: Promise<void>;
   private resolveTurnKnown!: () => void;
+  /** Whether how the request ends is told by this: from the start for one sent here, once it is found for one looked for. */
+  private found: boolean;
+  private readonly located: Promise<void>;
+  private resolveLocated!: () => void;
   private settled = false;
   private result?: Result;
   /** How the turn ended while the app is asked when its usage limit resets; the run ends with it whatever comes. */
   private ending?: Result;
   private progressed = false;
   private startPromise?: Promise<void>;
+  /** The app is asked to begin the turn now. */
+  private beginning?: Promise<unknown>;
   private cancelPromise?: Promise<void>;
   private cancelRequested = false;
   private steeringPending = false;
@@ -144,17 +162,23 @@ class BridgeRun implements CodexBridgeRun {
   private previousTurnIds = new Set<string>();
   /** Shown once the turn has started, since starting clears the run's output. */
   private reviewerNotice?: string;
-  private early = new Map<string, { events: ServerFrame[]; size: number }>();
+  /** What was told of turns before it was known which one is this request's; `lost`: it became too much, and what came then is not there. */
+  private early = new Map<string, { events: ServerFrame[]; size: number; lost: boolean }>();
+  /** Some of what the turn did was lost that way, and is still to be read from its history. */
+  private missed = false;
+  /** The end the turn was told to have, while what was missed is read. */
+  private told?: Turn;
   private output = new Map<string, string>();
-  /** Items whose beginning was told here. A message whose was not is shown once it is complete, never from the middle. */
+  /** Items told here from their beginning. A message that was not is shown once it is complete, never from the middle. */
   private seen = new Set<string>();
   private completedItems = new Set<string>();
 
   constructor(private readonly rpc: AppServerClient, private readonly disconnect: () => void, private readonly options: CodexBridgeOptions) {
     this.done = new Promise(resolve => { this.resolveDone = resolve; });
     this.turnKnown = new Promise(resolve => { this.resolveTurnKnown = resolve; });
+    this.located = new Promise(resolve => { this.resolveLocated = resolve; });
     const { from } = options;
-    this.whole = !from;
+    this.found = this.whole = !from;
     if (from) {
       this.submitted = true;
       this.queueId = from.queueId;
@@ -166,14 +190,25 @@ class BridgeRun implements CodexBridgeRun {
   }
 
   start(): Promise<void> {
-    if (this.settled) return Promise.resolve();
+    if (this.settled && this.found) return Promise.resolve();
     // One lost before this fails the first request.
     this.rpc.onLost = error => this.finish(this.ending ?? { status: 'error', error: message(error) });
-    return this.startPromise ||= (this.options.from ? this.reconcile() : this.submit()).catch(error => {
+    return this.startPromise ||= this.options.from ? this.find() : this.submit().catch(error => {
       if (this.settled) return;
       this.finish({ status: 'error', error: message(error) });
       throw error;
     });
+  }
+
+  private async find(): Promise<void> {
+    this.follow();
+    await this.located;
+    if (!this.found) throw new Error(this.result!.error);
+  }
+
+  /** Looks where the request is now, and again from time to time until it is over. */
+  private follow(): void {
+    void this.reconcile().catch(error => { if (!this.settled) this.finish({ status: 'error', error: message(error) }); });
   }
 
   canSteer(): boolean {
@@ -236,14 +271,17 @@ class BridgeRun implements CodexBridgeRun {
     if (this.settled) return;
     if (!added.queuedSubmission?.id || added.queuedSubmission.clientUserMessageId !== this.options.runId) throw new Error('Codex 대기열에 접수된 요청을 식별하지 못했습니다. 자동으로 다시 보내지 않았습니다.');
     this.queued(added.queuedSubmission.id);
-    await this.reconcile();
+    // It is submitted with that: what the app takes to begin it, and to say so, holds up nobody.
+    this.follow();
   }
 
   private queued(id: string): void {
+    this.locate();
     if (this.queueId === id) return;
     this.queueId = id;
     this.options.onQueued?.(id);
   }
+  private locate(): void { this.found = true; this.resolveLocated(); }
 
   cancel(): Promise<void> {
     if (this.cancelPromise) return this.cancelPromise;
@@ -271,6 +309,8 @@ class BridgeRun implements CodexBridgeRun {
   private async cancelOwned(): Promise<void> {
     if (!this.startPromise) { this.finish({ status: 'cancelled' }); return; }
     await this.startPromise;
+    // Asked to begin it, the app may do so whatever it says of its queue meanwhile.
+    await this.beginning?.catch(() => {}); // best-effort: its failure is told where it was asked
     if (this.settled) return;
     if (!this.turnId && this.queueId) {
       const result = await this.rpc.request<{ deleted: boolean }>('thread/queue/delete', { threadId: this.options.threadId, queuedSubmissionId: this.queueId });
@@ -290,14 +330,14 @@ class BridgeRun implements CodexBridgeRun {
   }
 
   close(): void {
-    if (!this.settled) this.finish({ status: 'error', error: 'Monitor가 Codex 연결을 종료했습니다. 접수된 요청은 원래 앱에서 계속 실행될 수 있습니다.' });
+    if (!this.settled) this.finish({ status: 'error', error: this.found ? 'Monitor가 Codex 연결을 종료했습니다. 접수된 요청은 원래 앱에서 계속 실행될 수 있습니다.' : this.missingSince ? NOT_IN_APP : CONNECTION_LOST });
   }
 
   private schedule(delay = 1000): void {
     if (this.settled || this.timer || !this.startPromise) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.reconcile().catch(error => { if (!this.settled) this.finish({ status: 'error', error: message(error) }); });
+      this.follow();
     }, delay);
     this.timer.unref();
   }
@@ -322,8 +362,8 @@ class BridgeRun implements CodexBridgeRun {
         await this.recoverTurn();
         if (!this.turnId && !this.settled) {
           this.missingSince ??= Date.now();
-          if (Date.now() - this.missingSince > 10_000) throw new Error(this.queueId ? 'Codex 대기열에서 요청이 사라졌지만 실행 여부를 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다.'
-            : 'Codex 앱에서 이 요청을 찾지 못했습니다. 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다. 원래 앱에서 확인하세요.');
+          // One that was not found here yet is given up by whoever looks for it.
+          if (this.found && Date.now() - this.missingSince > 10_000) throw new Error('Codex 대기열에서 요청이 사라졌지만 실행 여부를 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다.');
         }
         return;
       }
@@ -334,8 +374,10 @@ class BridgeRun implements CodexBridgeRun {
       const state = await this.rpc.request<{ thread: { status: { type: string } } }>('thread/read', { threadId: this.options.threadId, includeTurns: false });
       if (this.settled || this.turnId || this.cancelRequested || state.thread.status.type === 'active') return;
       try {
-        const started = await this.rpc.request<{ turn: Turn }>('thread/queue/start', { threadId: this.options.threadId, queuedSubmissionId: this.queueId });
-        if (!this.settled) this.acceptTurn(started.turn);
+        const beginning = this.rpc.request<{ turn: Turn }>('thread/queue/start', { threadId: this.options.threadId, queuedSubmissionId: this.queueId });
+        this.beginning = beginning;
+        const { turn } = await beginning;
+        if (!this.settled) this.acceptTurn(turn);
       } catch (error) {
         if (this.settled || this.turnId) return;
         if (/active or pending turn|already.*active|Core declined to start queued/i.test(message(error))) return;
@@ -367,15 +409,20 @@ class BridgeRun implements CodexBridgeRun {
     this.bindTurn(id, items);
     // Told meanwhile whose turn it is, it is bound already; what it did is told once either way.
     if (this.turnId === id) for (const item of items) this.itemComplete(item);
+    // It was over before its history was read: that has everything.
+    if (over) this.missed = false;
     this.acceptTurn(turn);
     return true;
   }
 
   private async readTurn(): Promise<void> {
-    const turn = await this.findTurn(this.turnId!);
-    if (!turn || turn.status === 'inProgress') return;
-    for (const { item } of await this.readItems(turn.id)) this.itemComplete(item);
-    this.acceptTurn(turn);
+    const turn = this.told ?? await this.findTurn(this.turnId!), over = turn?.status !== 'inProgress';
+    if (!turn || !over && !this.missed) return;
+    const entries = await this.readItems(turn.id);
+    // Nothing is lost of a turn that is known, so that was all.
+    this.missed = false;
+    for (const entry of entries) if (over || complete(entry)) this.itemComplete(entry.item);
+    this.acceptTurn(this.told ?? turn);
   }
 
   private async findTurn(id: string): Promise<Turn | undefined> {
@@ -412,24 +459,34 @@ class BridgeRun implements CodexBridgeRun {
     if (this.settled) return;
     if (!this.turnId) {
       if (!this.early.has(turnId) && this.early.size >= 8) this.early.delete(this.early.keys().next().value!);
-      const early = this.early.get(turnId) || { events: [], size: 0 };
+      const early = this.early.get(turnId) || { events: [], size: 0, lost: false };
       const size = (params.delta?.length || 0) + (params.item?.text?.length || 0)
         + (params.item?.aggregatedOutput?.length || 0)
         + (params.turn?.items?.reduce((total, item) => total + (item.text?.length || 0) + (item.aggregatedOutput?.length || 0), 0) || 0) + 256;
-      if (early.events.length < 256 && early.size + size < 512_000) { early.events.push(notice); early.size += size; }
+      // From the first that is too much on nothing is kept, so what is there has no gaps. Only a refusal is in no history.
+      early.lost ||= early.events.length >= 256 || early.size + size >= 512_000;
+      if (!early.lost || method === 'item/autoApprovalReview/completed') { early.events.push(notice); early.size += size; }
       this.early.set(turnId, early);
       return;
     }
     if (turnId !== this.turnId) return;
-    if (method === 'item/started' && params.item) this.seen.add(params.item.id);
-    else if (method === 'item/agentMessage/delta' && params.itemId && typeof params.delta === 'string') {
-      if (this.completedItems.has(params.itemId) || !this.whole && !this.seen.has(params.itemId)) return;
-      this.output.set(params.itemId, (this.output.get(params.itemId) || '') + params.delta);
-      this.progressed ||= Boolean(params.delta.trim());
-      this.options.onOutput(params.delta);
+    if (method === 'item/started' && params.item) {
+      const { id, type, text } = params.item;
+      this.seen.add(id);
+      // To whoever subscribes in the middle of a message Codex tells it as begun, with what there is of it.
+      if (type === 'agentMessage' && text && !this.output.has(id)) this.streamed(id, text);
+    } else if (method === 'item/agentMessage/delta' && params.itemId && typeof params.delta === 'string') {
+      if (this.whole || this.seen.has(params.itemId)) this.streamed(params.itemId, params.delta);
     } else if (method === 'item/completed' && params.item) this.itemComplete(params.item);
     else if (method === 'item/autoApprovalReview/completed') { const denial = codexDenial({ ...params }, new Date().toISOString(), this.options.cwd); if (denial) this.options.onDenied?.(denial); }
     else if (method === 'turn/completed' && params.turn) this.acceptTurn(params.turn);
+  }
+
+  private streamed(id: string, text: string): void {
+    if (this.completedItems.has(id)) return;
+    this.output.set(id, (this.output.get(id) || '') + text);
+    this.progressed ||= Boolean(text.trim());
+    this.options.onOutput(text);
   }
 
   private bindTurn(id: string, items: readonly Item[] = []): void {
@@ -437,13 +494,15 @@ class BridgeRun implements CodexBridgeRun {
     // client ID to the old tail turn. A queued submission must create a new turn.
     if (this.settled || this.turnId || this.previousTurnIds.has(id)) return;
     this.turnId = id;
-    this.resolveTurnKnown();
+    this.locate(); this.resolveTurnKnown();
     this.options.onStarted(id);
     if (this.reviewerNotice) this.options.onOutput(this.reviewerNotice);
     for (const item of items) this.itemComplete(item);
-    const events = this.early.get(id)?.events || [];
+    const { events, lost } = this.early.get(id) ?? { events: [], lost: false };
     this.early.clear();
     for (const event of events) this.notice(event);
+    // A message that was under way then goes on where nobody knows how: it is shown once it is complete.
+    if (lost) { this.missed = true; this.whole = false; this.seen.clear(); this.schedule(0); }
   }
 
   private acceptTurn(turn: Turn): void {
@@ -452,6 +511,7 @@ class BridgeRun implements CodexBridgeRun {
     // input starts. Only its persisted client ID proves ownership of a new turn.
     if (turn.items?.some(item => item.type === 'userMessage' && item.clientId === this.options.runId)) this.bindTurn(turn.id);
     if (this.settled || this.ending || this.turnId !== turn.id) return;
+    if (this.missed && turn.status !== 'inProgress') { this.told = turn; this.schedule(0); return; }
     if (turn.status !== 'inProgress') for (const item of turn.items || []) this.itemComplete(item);
     if (turn.status === 'completed') this.finish({ status: 'completed' });
     else if (turn.status === 'interrupted') this.finish({ status: 'cancelled' });
@@ -484,7 +544,7 @@ class BridgeRun implements CodexBridgeRun {
     if (this.timer) clearTimeout(this.timer);
     this.early.clear(); this.output.clear();
     this.disconnect();
-    this.resolveTurnKnown();
-    try { this.options.onFinished(result); } finally { this.resolveDone(); }
+    this.resolveTurnKnown(); this.resolveLocated();
+    try { if (this.found) this.options.onFinished(result); } finally { this.resolveDone(); }
   }
 }

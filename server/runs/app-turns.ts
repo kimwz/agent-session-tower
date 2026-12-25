@@ -23,7 +23,6 @@ export class AppTurns implements Outlived {
     const as = new Map<string, RestoredAs>();
     for (const run of rows) {
       if (!run.app || FINISHED.has(run.status) || !this.host.options.openCodexBridge) continue;
-      if (run.app.after === undefined) { as.set(run.id, 'unsent'); continue; }
       for (const row of rows) if (row.sessionId === run.sessionId && !FINISHED.has(row.status)) as.set(row.id, row.app?.after !== undefined || row.steering?.targetRunId === run.id ? 'going on' : 'unsent');
     }
     return as;

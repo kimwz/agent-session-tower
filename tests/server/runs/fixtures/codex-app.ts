@@ -36,6 +36,8 @@ export class FakeApp {
   queue: QueueItem[] = [];
   /** The newest first. */
   turns: FakeTurn[] = [];
+  /** The messages still being written, each with what there is of it. */
+  private readonly writing = new Map<string, { turn: FakeTurn; text: string }>();
   /** Ids of the requests this fake has answered. */
   answered = new Set<number>();
   private serving?: { server: ReturnType<typeof createServer>; sockets: WebSocketServer };
@@ -75,6 +77,8 @@ export class FakeApp {
   /** What was asked of it by this method, by every connection there was. */
   asked(method: string): Request[] { return this.requests.filter(request => request.method === method); }
   notice(method: string, params: object) { this.send({ method, params }); }
+  /** All that was said so far on the connection made last has arrived, and what is done about it at once is done. */
+  arrived(): Promise<void> { const { socket } = this; return new Promise(resolve => { socket.once('pong', () => resolve()).once('close', () => resolve()); socket.ping(); }); }
   private send(message: object): void { this.socket?.send(JSON.stringify(message)); }
 
   createTurn(queueId: string, announce = true) {
@@ -96,12 +100,17 @@ export class FakeApp {
   }
   /** The first words of a message that is still being written. */
   begins(turn: FakeTurn, id: string, delta: string): void {
+    this.writing.set(id, { turn, text: '' });
     this.notice('item/started', { threadId: this.threadId, turnId: turn.id, item: { type: 'agentMessage', id, text: '' } });
     this.delta(turn, id, delta);
   }
-  delta(turn: FakeTurn, itemId: string, delta: string): void { this.notice('item/agentMessage/delta', { threadId: this.threadId, turnId: turn.id, itemId, delta }); }
+  delta(turn: FakeTurn, itemId: string, delta: string): void {
+    const message = this.writing.get(itemId);
+    if (message) message.text += delta;
+    this.notice('item/agentMessage/delta', { threadId: this.threadId, turnId: turn.id, itemId, delta });
+  }
   completeItem(turn: FakeTurn, item: { id: string; type: string; [key: string]: unknown }): void {
-    turn.items.push(item);
+    turn.items.push(item); this.writing.delete(item.id);
     this.notice('item/completed', { threadId: this.threadId, turnId: turn.id, item });
   }
   end(turn: FakeTurn, status = 'completed', error?: FakeTurn['error']): void {
@@ -119,7 +128,11 @@ export class FakeApp {
     const p = request.params;
     if (request.method === 'initialize') this.reply(request, {});
     else if (request.method === 'thread/loaded/list') this.reply(request, { data: this.loaded, nextCursor: null });
-    else if (request.method === 'thread/resume') this.reply(request, { thread: { id: p.threadId } });
+    else if (request.method === 'thread/resume') {
+      this.reply(request, { thread: { id: p.threadId } });
+      // As the real one does: whoever comes in the middle of a message is told it as begun, with what there is of it.
+      for (const [id, { turn, text }] of this.writing) this.notice('item/started', { threadId: this.threadId, turnId: turn.id, item: { type: 'agentMessage', id, text } });
+    }
     else if (request.method === 'thread/read') this.reply(request, { thread: { id: p.threadId, status: { type: this.active ? 'active' : 'idle' } } });
     else if (request.method === 'thread/queue/add') {
       const queued = { id: `queue-${p.clientUserMessageId}`, clientUserMessageId: p.clientUserMessageId, input: p.input };

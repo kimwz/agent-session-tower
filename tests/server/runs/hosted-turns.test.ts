@@ -89,6 +89,25 @@ test('a turn whose run another release ended meanwhile is stopped, and the run s
   assert.deepEqual([world.manager.get(run.id)!.status, world.manager.get(run.id)!.error], ['error', INTERRUPTED]);
 });
 
+test('a message behind a turn that goes on waits also while the next worker does not know the conversation yet', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const { claude } = await world.working(), waits = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  await world.caughtUp();
+  world.now.kill();
+  let known = false;
+  await world.worker({ getSession: id => known && id === SESSION ? world.session : undefined });
+  await world.manager['queue'].pump();
+  assert.equal(world.manager.get(waits.id)!.status, 'queued');
+  known = true;
+  claude.say(says('Done.'), result());
+  await claude.has('ended');
+  claude.exit();
+  const next = await world.claude(2);
+  await next.open();
+  assert.deepEqual(next.messages(), ['And this']);
+});
+
 test('a scheduled continuation and a message that wait for a conversation go on waiting while its turn does, however late', async t => {
   const world = await World.open(t);
   await world.worker();

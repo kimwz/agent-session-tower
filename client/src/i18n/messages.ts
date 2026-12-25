@@ -1698,6 +1698,7 @@ export const english: Record<string, string> = {
   '12초 안에 Codex 작업 종료를 확인하지 못했습니다. 취소가 완료된 것으로 처리하지 않았습니다. 원래 앱에서 확인하세요.': 'Could not confirm that the Codex task stopped within 12 seconds. Cancellation is unconfirmed; check the original app.',
   '이 요청의 실행 ID를 찾지 못해 다른 작업을 중지하지 않았습니다. 원래 앱에서 확인하세요.': 'Could not find this request’s execution ID. No other task was stopped; check the original app.',
   'Monitor가 Codex 연결을 종료했습니다. 접수된 요청은 원래 앱에서 계속 실행될 수 있습니다.': 'Tower closed the Codex connection. Accepted requests may continue in the original app.',
+  'Codex 앱에서 이 요청을 찾지 못했습니다. 대기 중이거나 실행 중일 수 있어 자동으로 다시 보내지 않았습니다. 원래 앱에서 확인하세요.': 'This request was not found in the Codex app. It may be queued or running, so it was not resent automatically. Check the original app.',
   'Codex 대기열에서 요청이 사라졌지만 실행 여부를 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다.': 'The request left the Codex queue, but execution could not be confirmed. It was not resent automatically.',
   'Codex가 실행 ID를 반환하지 않았습니다. 요청을 다시 보내지 않았습니다.': 'Codex did not return an execution ID. The request was not resent.',
   'Codex 작업이 실패했습니다.': 'The Codex task failed.',

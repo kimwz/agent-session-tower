@@ -40,7 +40,7 @@ export class Outcomes {
     const { run } = exit;
     this.table.stopWaiting(run.id);
     this.live.remove(run.id);
-    // Once the app was asked to take it, never fall back to a new writer: a lost acknowledgement must not double it.
+    // Never a new writer instead: its run may be saved as one the app has all the same.
     if (exit.kind === 'not started') { this.table.fail(run, exit.error); return; }
     if (exit.kind === 'unstarted') {
       if (!FINISHED.has(run.status)) { run.status = 'queued'; delete run.startedAt; delete run.towerTools; delete run.turn; this.table.changed(run); }

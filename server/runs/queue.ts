@@ -101,6 +101,8 @@ export class Queue {
     }
     try {
       const session = view.session(run.sessionId), creating = table.registry.creationRun(run.sessionId) === run.id;
+      // A turn an earlier worker left may go on in a conversation this one has not seen yet: it waits for that turn.
+      if (!session && live.occupies(view.monitorId(run.sessionId))) { table.waits(run, live.waitReason(session)); return; }
       assertResumable(session, creating);
       // Looked at in the step of the reservation, so neither a switch to a new worker nor a CLI's update crosses a launch.
       const wait = live.isWorking(session) || live.occupies(session.id) ? live.waitReason(session) : this.parts.drain.active ? UPDATE_WAIT

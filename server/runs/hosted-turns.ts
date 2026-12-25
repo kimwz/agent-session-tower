@@ -285,7 +285,10 @@ export class HostedTurns {
     return answer;
   }
 
-  /** Once this has settled, no turn of the host changes a run any more, and every step is in its journal: the next worker goes on from there. */
+  /**
+   * Once this has settled, no turn that outlives this worker changes a run any more, those in the Codex app included, and
+   * every step of the host's is in its journal: the next worker goes on from there.
+   */
   async pause(): Promise<void> {
     if (!this.gate) { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); this.gate = { open, opened }; }
     await Promise.all(this.turns().map(turn => turn.pause!()));
@@ -297,6 +300,7 @@ export class HostedTurns {
     for (const turn of this.turns()) turn.resume!();
     gate?.open();
   }
+  /** The host's, and those in the Codex app: this is where both are paused. */
   private turns() { return this.parts.live.entries().flatMap(([, turn]) => turn.outlives?.() ? [turn] : []); }
   private async unpaused(): Promise<void> { while (this.gate) await this.gate.opened; }
 

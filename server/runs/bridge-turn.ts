@@ -1,6 +1,6 @@
 import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
-import { CONNECTION_LOST, type AppRequest, type CodexBridgeOptions, type CodexBridgeRun } from './codex-bridge.js';
+import { CONNECTION_LOST, NOT_IN_APP, type AppRequest, type CodexBridgeOptions, type CodexBridgeRun } from './codex-bridge.js';
 import { codexInput } from './codex-turn.js';
 import { recordDenial } from './denials.js';
 import { ownerOrigin } from './origin.js';
@@ -10,9 +10,9 @@ import { SteeringError } from './steering.js';
 import type { Insert, LiveTurn, Prepared, TurnExit, TurnHost } from './turn-host.js';
 
 /**
- * For how long the app is looked for before a request it has is given up: it may be slow, or just starting again. No
- * longer, as the run shows as running and its conversation waits meanwhile, while an app that is gone took its turn
- * along, and one that was opened again without the conversation answers nothing about it.
+ * For how long a request is looked for in the app before it is given up, whatever the app does meanwhile: it may be slow,
+ * or just starting again. No longer, as the run shows as running and its conversation waits meanwhile, while an app that
+ * is gone took its turn along, and one that was opened again without the conversation answers nothing about it.
  */
 const ATTACH_MS = 30_000;
 
@@ -21,9 +21,9 @@ const ATTACH_MS = 30_000;
  * server instead of starting a second writer. The app runs it with its own tools, so only a turn that can do without
  * Tower's tools and instructions goes there (`unsupported` otherwise, or when no app takes it).
  *
- * `start` resolves once the submission settled: the queue waits for it, as one run occupies the loop until then.
- * A submission that fails before the app reported its end is reported as `not started` and is never retried by another
- * writer; one that fails after only closes the app's handle.
+ * `start` resolves once the app has taken the request into its queue, or will not get it: the queue waits for that, as
+ * one run occupies the loop until then. How the request ends is told through `host.exited`, also when it could not be
+ * submitted, and it is never retried by another writer.
  */
 export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Session): Promise<Prepared> {
   // The desktop app owns its tools; only turns that can do without Tower's tools are forwarded.
@@ -65,9 +65,9 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
 
 /**
  * A request the Codex app has, or is about to get, as a live turn. The app goes on with it whatever becomes of Tower: from
- * where the app has it a later worker finds it again (see AppTurns), and so does this one after a pause. Everything there
- * is to know of the turn is in the app's history, so whoever connects tells it anew from its beginning. The end is
- * reported once, through `host.exited`.
+ * where the app has it a later worker finds it again (see AppTurns), and so does this one after a pause. All a turn did is
+ * in the app's history, so whoever connects tells it anew from its beginning; only a refusal of the app's reviewer is told
+ * once, to those connected then. The end is reported once, through `host.exited`.
  */
 export class AppTurn implements LiveTurn {
   readonly provider = 'codex-app';
@@ -76,8 +76,10 @@ export class AppTurn implements LiveTurn {
   private bridge?: CodexBridgeRun;
   /** How often it was disconnected: what a connection from before still tells is not heard. */
   private disconnected = 0;
-  /** The connection to come, while the app is looked for. */
+  /** The connection to come, while the request is looked for in the app. */
   private attaching?: Promise<CodexBridgeRun>;
+  /** Ends that look, and the connection it has. */
+  private search?: AbortController;
   /** Stops and inserts the app has not answered. */
   private readonly unanswered = new Set<Promise<void>>();
   /** What an earlier worker sent into the turn and heard no answer to, by its run. */
@@ -91,14 +93,14 @@ export class AppTurn implements LiveTurn {
   get prompted(): boolean { return !this.unanswered.size; }
   canSteer(): boolean { return Boolean(this.bridge?.canSteer?.() && this.bridge.steer); }
   steer(insert: Insert): Promise<void> { return this.answered(this.bridge!.steer!(codexInput(insert))); }
-  stop(): Promise<void> { return this.answered(this.bridge ? this.bridge.cancel() : this.stopOnceFound()); }
+  stop(): Promise<void> { return this.answered(this.bridge && !this.attaching ? this.bridge.cancel() : this.stopOnceFound()); }
   private async stopOnceFound(): Promise<void> {
     if (!this.attaching) throw new Error(CONNECTION_LOST);
     await (await this.attaching).cancel();
   }
   async end(): Promise<void> {
     const { bridge } = this;
-    if (!bridge) { this.over = true; this.disconnect(); throw new Error(CONNECTION_LOST); }
+    if (!bridge || this.attaching) { this.over = true; this.disconnect(); throw new Error(CONNECTION_LOST); }
     try { await bridge.cancel(); } finally { bridge.close(); }
   }
   async pause(): Promise<void> {
@@ -138,20 +140,21 @@ export class AppTurn implements LiveTurn {
         this.ended({ kind: 'codex', run, result, started, settled: started && result.status === 'completed' });
       },
     });
-    if (bridge && !now()) { bridge.close(); return undefined; }
+    if (!now()) { bridge?.close(); return undefined; }
     return this.bridge = bridge;
   }
   /** The connection ends, and nothing is told of it; what the app has goes on there. */
   disconnect(): void {
     const { bridge } = this;
     this.disconnected++; this.bridge = undefined; this.attaching = undefined;
+    this.search?.abort();
     bridge?.close();
   }
   /** Whether what is known of the request is on disk; false when the run was stopped meanwhile. */
   async saved(): Promise<boolean> {
     try { return await this.host.runSaved(this.run); } catch (error) { throw new Error(startNotSaved(error)); }
   }
-  /** The app was to take the request, and it is not known whether it did. */
+  /** That the request may go to the app could not be saved, so it did not. A failure from there on is told by the bridge. */
   failed(error: unknown): void {
     this.disconnect();
     this.ended({ kind: 'not started', run: this.run, error });
@@ -178,24 +181,25 @@ export class AppTurn implements LiveTurn {
     }).catch(() => {}); // best-effort: a request not found, and a stop not confirmed, are the run's error already
   }
   private async find(): Promise<CodexBridgeRun> {
-    const { host, run, disconnected } = this, until = Date.now() + ATTACH_MS;
-    for (;;) {
-      let failure: unknown;
-      try {
-        const session = host.getSession(run.sessionId);
-        const bridge = session && await this.connect({ threadId: session.nativeId, cwd: session.cwd, prompt: run.prompt, from: run.app! });
-        if (bridge) {
-          // best-effort: what goes wrong from here ends the run, and is its error
-          void bridge.start().catch(() => {});
-          return bridge;
-        }
-      } catch (error) { failure = error; }
-      if (Date.now() < until) await new Promise(resolve => { setTimeout(resolve, 1000).unref(); });
-      else if (this.disconnected === disconnected) {
-        if (failure) console.error('The Codex app could not be asked about a request it was given:', failure);
-        this.ended({ kind: 'codex', run, result: { status: 'error', error: CONNECTION_LOST }, started: Boolean(run.app?.turnId), settled: false });
+    const { host, run, disconnected } = this, search = this.search = new AbortController(), { signal } = search;
+    const deadline = setTimeout(() => search.abort(), ATTACH_MS).unref(), aborted = new Promise<void>(resolve => { signal.addEventListener('abort', () => resolve(), { once: true }); });
+    let failure: unknown;
+    try {
+      while (!signal.aborted && !this.over && !host.stopping()) {
+        try {
+          const session = host.getSession(run.sessionId);
+          const bridge = session && await this.connect({ threadId: session.nativeId, cwd: session.cwd, prompt: run.prompt, from: run.app!, signal });
+          if (bridge) { await bridge.start(); return bridge; }
+          failure = undefined;
+        } catch (error) { failure = error; }
+        await Promise.race([aborted, new Promise<void>(resolve => { setTimeout(resolve, 1000).unref(); })]);
       }
-      if (this.disconnected !== disconnected || this.over || host.stopping()) throw new Error(CONNECTION_LOST);
+    } finally { clearTimeout(deadline); }
+    const missing = failure instanceof Error && failure.message === NOT_IN_APP, error = missing ? NOT_IN_APP : CONNECTION_LOST;
+    if (this.disconnected === disconnected && !this.over && !host.stopping()) {
+      if (failure && !missing) console.error('The Codex app could not be asked about a request it was given:', failure);
+      this.ended({ kind: 'codex', run, result: { status: 'error', error }, started: Boolean(run.app?.turnId), settled: false });
     }
+    throw new Error(error);
   }
 }

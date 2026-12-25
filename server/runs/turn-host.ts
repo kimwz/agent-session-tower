@@ -188,5 +188,5 @@ export type TurnExit =
   | { kind: 'unstarted'; run: Run }
   /** Tower's own Codex or the open app's. `settled`: the provider is known to be done with the run. */
   | { kind: 'codex'; run: Run; result: CodexStdioResult; started: boolean; settled: boolean }
-  /** The Codex app was asked to take it, and whether it did is not known. */
+  /** That the Codex app is to get its request could not be saved, so the request did not go out. */
   | { kind: 'not started'; run: Run; error: unknown };
