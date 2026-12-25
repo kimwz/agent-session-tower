@@ -12,7 +12,8 @@ import type { RunOrigin } from '../../shared/types.js';
 import type { SlackProjection } from '../triggers/service.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { ConversationCoordinator } from '../coordinator/conversations.js';
-import { validateSlackRules } from '../coordinator/storage-codec.js';
+import { conversationAdmission, conversationRuns, coordinatorSessionIds, turnAdmission, workflowOfSession } from '../coordinator/sessions.js';
+import { validateSlackRules, validEmoji } from '../coordinator/storage-codec.js';
 import type { SlackFileRef } from '../coordinator/messages.js';
 import { SlackApiError, SlackClient } from './client.js';
 import { SlackSocket, type SlackSocketOptions } from './socket.js';
@@ -26,17 +27,14 @@ import type { SlackStatusSummary, SlackWorkflow } from '../../shared/slack.js';
 import { found, tagged, type Tagged } from './reads.js';
 import { StorageCommandError } from '../storage/contract.js';
 import { MAX_PROMPT } from '../runs/run-records.js';
-import { followedRun } from '../runs/continuations.js';
 
 type Account = { teamId: string; userId: string; teamName?: string; userName?: string };
 type Settings = { enabled: boolean; allowSelfMentions?: boolean; language?: 'ko' | 'en'; workingReaction?: string; appToken?: string; userToken?: string; account?: Account };
-/** An emoji name as Slack's reactions use it, without colons. */
-const EMOJI_NAME = /^[a-z0-9_+'-]{1,100}$/;
 
 /** Saved Slack connection settings this build can read (a restore checks them before writing them). */
 export function validSlackConnection(value: unknown): value is Settings {
   const saved = value as Settings;
-  return !!saved && typeof saved === 'object' && !Array.isArray(saved) && !((saved.language !== undefined && saved.language !== 'ko' && saved.language !== 'en') || (saved.allowSelfMentions !== undefined && typeof saved.allowSelfMentions !== 'boolean') || (saved.workingReaction !== undefined && !(typeof saved.workingReaction === 'string' && EMOJI_NAME.test(saved.workingReaction))) || typeof saved.enabled !== 'boolean' || (saved.userToken && typeof saved.userToken !== 'string') || (saved.appToken && typeof saved.appToken !== 'string'));
+  return !!saved && typeof saved === 'object' && !Array.isArray(saved) && !((saved.language !== undefined && saved.language !== 'ko' && saved.language !== 'en') || (saved.allowSelfMentions !== undefined && typeof saved.allowSelfMentions !== 'boolean') || (saved.workingReaction !== undefined && !validEmoji(saved.workingReaction)) || typeof saved.enabled !== 'boolean' || (saved.userToken && typeof saved.userToken !== 'string') || (saved.appToken && typeof saved.appToken !== 'string'));
 }
 interface Dependencies {
   client?: (token: string) => Pick<SlackClient, 'auth' | 'thread' | 'reply'> & Partial<Pick<SlackClient, 'searchOwnMessages' | 'react' | 'fileInfo' | 'download' | 'isPerson'>>;
@@ -95,17 +93,15 @@ export class SlackService extends EventEmitter {
         const { prompt, attachments } = await this.withFiles(workflow, request, files);
         const created = await options.runs.create!({ provider, model: workflow.rules[0]?.model, cwd: join(options.stateDir, 'slack-sessions', workflow.id), prompt, ...(attachments.length ? { attachments } : {}),
           title: `Slack: ${workflow.mention.text.replace(/\s+/g, ' ').slice(0, 100)}`,
-          ...(provider === 'codex' ? { codexApprovalsReviewer: 'auto_review' as const } : {}) }, { autoPromptId: workflow.id, origin: slackOrigin(workflow.id), untrustedInput: true, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+          ...(provider === 'codex' ? { codexApprovalsReviewer: 'auto_review' as const } : {}) }, turnAdmission(slackOrigin(workflow.id), workflow.id, instructions));
         return { sessionId: created.session.id, runId: created.run.id };
       } } : {}),
       ...(options.runs.enqueue ? { resumeConversation: async (workflow, request, correlationId, instructions, files) => {
         const { prompt, attachments } = await this.withFiles(workflow, request, files);
-        const run = await options.runs.enqueue!(workflow.sessionId!, prompt, { model: workflow.rules[0]?.model, ...(attachments.length ? { attachments } : {}) }, { autoPromptId: correlationId, origin: slackOrigin(workflow.id), untrustedInput: true, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+        const run = await options.runs.enqueue!(workflow.sessionId!, prompt, { model: workflow.rules[0]?.model, ...(attachments.length ? { attachments } : {}) }, turnAdmission(slackOrigin(workflow.id), correlationId, instructions));
         return { runId: run.id };
       } } : {}),
-      findConversation: id => { const run = options.runs.list().find(run => run.autoPromptId === id); return run ? { sessionId: run.sessionId, runId: run.id } : undefined; },
-      // list(id) keeps the copying to this session's runs; the filter also holds for stand-ins that ignore it.
-      getSessionRuns: id => options.runs.list(id).filter(run => run.sessionId === id).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+      ...conversationRuns(options.runs),
       fetchThread: mention => this.client(mention.teamId).thread(mention.channel, mention.threadTs),
       match: async input => {
         const model = await resolveModel(options.stateDir, 'slack.match', { provider: input.rules[0]?.provider ?? 'codex' });
@@ -125,9 +121,8 @@ export class SlackService extends EventEmitter {
           schema: OWNER_REPLY_INTENT_SCHEMA, signal: AbortSignal.timeout(30_000),
         }, { stateDir: options.stateDir, beforeSpawn: () => this.effectsGate() });
       },
-      submitAutoPrompt: async (request, workflowId) => { await options.refresh(); return options.autoPrompts.submit(request, { origin: slackOrigin(workflowId), untrustedInput: true }); },
+      submitAutoPrompt: async (request, workflowId) => { await options.refresh(); return options.autoPrompts.submit(request, conversationAdmission(slackOrigin(workflowId))); },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => followedRun(options.runs.list(), id),
       composeReply: async input => {
         const model = await resolveModel(options.stateDir, 'slack.replyDraft', { provider: input.rule.provider });
         await this.effectsGate();
@@ -238,21 +233,13 @@ export class SlackService extends EventEmitter {
     return { id: `slack:${account.teamId}:${account.userId}`, name: `Slack · ${account.teamName ?? account.teamId}`, enabled: this.settings.enabled, updatedAt: this.changedAt,
       ...(this.error ? { error: this.error } : {}) };
   }
-  coordinatorSessionIds(): string[] {
-    const workflows = this.automation.list().filter(item => item.mode === 'conversation');
-    const runs = this.options.runs.list();
-    return [...new Set(workflows.flatMap(item => item.sessionId ? [item.sessionId] : runs.filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
-  }
-  /** The Slack conversation a session is: its own, or the one whose Auto Prompt run made it. */
-  private conversationOf(sessionId: string) {
-    const runs = this.options.runs.list(sessionId);
-    return this.automation.list().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)));
-  }
-  sessionWorkflow(sessionId: string): string | undefined { return this.conversationOf(sessionId)?.id; }
+  coordinatorSessionIds(): string[] { return coordinatorSessionIds(this.automation, this.options.runs); }
+  sessionWorkflow(sessionId: string): string | undefined { return workflowOfSession(this.automation, this.options.runs, sessionId); }
   /** The Slack thread a session's conversation is in, for the todos its turns add (todo/agent-mcp.ts). */
   sessionThread(sessionId: string): TodoSlackThread | undefined {
-    const mention = this.conversationOf(sessionId)?.mention;
-    return mention && { teamId: mention.teamId, channel: mention.channel, threadTs: mention.threadTs };
+    const id = this.sessionWorkflow(sessionId);
+    const mention = id && this.automation.workflow(id)?.mention;
+    return mention ? { teamId: mention.teamId, channel: mention.channel, threadTs: mention.threadTs } : undefined;
   }
   tool(workflowId: string, name: string, args: Record<string, unknown>) { return this.automation.tool(workflowId, name, args); }
   /** I must hold this queue through ownerChat AND durable native run admission/enqueue. */
@@ -340,7 +327,7 @@ export class SlackService extends EventEmitter {
       });
     } else if (action === 'settings') {
       if (!Object.keys(body).length || Object.entries(body).some(([key, value]) => key === 'language' ? value !== 'ko' && value !== 'en'
-        : key === 'workingReaction' ? !(typeof value === 'string' && (value === '' || EMOJI_NAME.test(value.replace(/^:|:$/g, '')))) : typeof value !== 'boolean')) throw invalid('감시 설정이 올바르지 않습니다.');
+        : key === 'workingReaction' ? !(typeof value === 'string' && (value === '' || validEmoji(value.replace(/^:|:$/g, '')))) : typeof value !== 'boolean')) throw invalid('감시 설정이 올바르지 않습니다.');
       const workingReaction = typeof body.workingReaction === 'string' ? body.workingReaction.replace(/^:|:$/g, '') : undefined;
       if (body.enabled && !this.settings.userToken) throw invalid('Slack 계정을 먼저 연결하세요.');
       const next: Settings = { ...this.settings, ...('workingReaction' in body ? { workingReaction: workingReaction || undefined } : {}), ...('language' in body ? { language: body.language as 'ko' | 'en' } : {}), ...('enabled' in body ? { enabled: body.enabled as boolean } : {}), ...('allowSelfMentions' in body ? { allowSelfMentions: body.allowSelfMentions as boolean } : {}) };

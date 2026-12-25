@@ -1097,7 +1097,7 @@ test('follow-ups are left alone without a judgment, and a claimed delivery is se
   const saved = JSON.parse(await readWorkflowFixture(f.options.repository));
   saved.workflows[0].followUps.push({ ts: '4.0', user: 'U2', text: '<@U1> merge?', mentioned: true, status: 'delivering', receivedAt: new Date().toISOString() });
   await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
-  const correlation = (await import('../../../server/coordinator/conversations.js')).slackRequestId({ ...mention, id: JSON.stringify(['follow-up', saved.workflows[0].id, '4.0']) });
+  const correlation = (await import('../../../server/coordinator/storage-codec.js')).slackRequestId({ ...mention, id: JSON.stringify(['follow-up', saved.workflows[0].id, '4.0']) });
   f.runs.push({ ...f.coordinator, id: 'delivered-before-restart', autoPromptId: correlation });
   const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(restarted.list()[0].followUps![1].status, 'delivered'); assert.equal(restarted.list()[0].followUps![1].runId, 'delivered-before-restart');

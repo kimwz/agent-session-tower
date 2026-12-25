@@ -7,16 +7,15 @@ import type { AutoPromptManager } from '../auto-prompt/manager.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { resolveModel } from '../models/settings.js';
 import type { RunManager } from '../runs/manager.js';
-import { followedRun } from '../runs/continuations.js';
 import type { WorkflowRepository } from '../coordinator/storage-repository.js';
 import { ConversationCoordinator } from '../coordinator/conversations.js';
+import { conversationAdmission, conversationRuns, coordinatorSessionIds, turnAdmission, workflowOfSession } from '../coordinator/sessions.js';
+import { GITHUB_REACTIONS } from '../coordinator/storage-codec.js';
 import { ownerIntentPrompt, OWNER_REPLY_INTENT_SCHEMA, type CoordinatorChannel } from '../coordinator/policy.js';
 import { coordinatorTools, toolInput } from '../coordinator/tools.js';
 import { GitHubError, type GitHubFetch, type GitHubIssue } from './github.js';
 import type { Coordination } from './handover.js';
 
-/** The reactions GitHub accepts on an issue. */
-export const GITHUB_REACTIONS = ['+1', '-1', 'laugh', 'confused', 'heart', 'hooray', 'rocket', 'eyes'];
 const NAMES = '(?:깃허브|깃헙|GitHub)';
 export const GITHUB_CHANNEL: CoordinatorChannel = {
   key: 'github', label: 'GitHub', korean: '깃허브',
@@ -95,7 +94,6 @@ export class GitHubCoordinator extends EventEmitter {
   constructor(private readonly options: GitHubCoordinatorOptions) {
     super();
     const origin = (workflow: Pick<SlackWorkflow, 'id' | 'mention'>): RunOrigin => ({ kind: 'trigger', triggerId: triggerOf(workflow.mention), eventId: workflow.mention.id, workflowId: workflow.id });
-    const workflowOf = (id: string) => this.automation.list().find(item => item.id === id);
     const issuePath = (mention: SlackMention) => `/repos/${mention.channel}/issues/${mention.threadTs}`;
     const pullPath = (mention: SlackMention) => `/repos/${mention.channel}/pulls/${mention.threadTs}`;
     const withReview = (workflow: SlackWorkflow, given?: string) => workflow.mention.review ? [given, reviewInstructions(workflow.mention.review.verdicts)].filter(Boolean).join('\n\n') : given;
@@ -111,17 +109,15 @@ export class GitHubCoordinator extends EventEmitter {
         const provider = rule?.provider ?? 'codex';
         const created = await options.runs.create({ provider, model: rule?.model, cwd: join(options.stateDir, 'github-sessions', workflow.id), prompt,
           title: `GitHub: ${workflow.mention.channel}#${workflow.mention.threadTs} ${workflow.mention.text.replace(/\s+/g, ' ')}`.slice(0, 120),
-          ...(provider === 'codex' && workflow.approvals === 'auto' ? { codexApprovalsReviewer: 'auto_review' as const } : {}) }, { autoPromptId: workflow.id, origin: origin(workflow), untrustedInput: true, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+          ...(provider === 'codex' && workflow.approvals === 'auto' ? { codexApprovalsReviewer: 'auto_review' as const } : {}) }, turnAdmission(origin(workflow), workflow.id, instructions));
         return { sessionId: created.session.id, runId: created.run.id };
       },
       resumeConversation: async (workflow, prompt, correlationId, given) => {
         const instructions = withReview(workflow, given);
-        const run = await options.runs.enqueue(workflow.sessionId!, prompt, { model: workflow.rules[0]?.model }, { autoPromptId: correlationId, origin: origin(workflow), untrustedInput: true, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+        const run = await options.runs.enqueue(workflow.sessionId!, prompt, { model: workflow.rules[0]?.model }, turnAdmission(origin(workflow), correlationId, instructions));
         return { runId: run.id };
       },
-      findConversation: id => { const run = options.runs.list().find(item => item.autoPromptId === id); return run ? { sessionId: run.sessionId, runId: run.id } : undefined; },
-      // list(id) keeps the copying to this session's runs; the filter also holds for stand-ins that ignore it.
-      getSessionRuns: id => options.runs.list(id).filter(run => run.sessionId === id).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+      ...conversationRuns(options.runs),
       fetchThread: async mention => {
         const get = await options.github(triggerOf(mention), false, this.sourceGate(triggerOf(mention)));
         const issue = await get(issuePath(mention));
@@ -169,13 +165,12 @@ export class GitHubCoordinator extends EventEmitter {
         }, { stateDir: options.stateDir, beforeSpawn: () => this.effectsGate() });
       },
       submitAutoPrompt: async (request: AutoPromptRequest, workflowId: string): Promise<AutoPromptJob> => {
-        const workflow = workflowOf(workflowId);
+        const workflow = this.automation.workflow(workflowId);
         if (!workflow) throw new Error('GitHub conversation not found.');
         await options.refresh();
-        return options.autoPrompts.submit(request, { origin: origin(workflow), untrustedInput: true, unattended: workflow.approvals === 'auto' });
+        return options.autoPrompts.submit(request, { ...conversationAdmission(origin(workflow)), unattended: workflow.approvals === 'auto' });
       },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => followedRun(options.runs.list(), id),
       // Posting is the only write; a failure after it may have arrived is uncertain and never retried.
       sendReply: async (mention, text) => {
         const notSent = (error: unknown, known = true) => Object.assign(error instanceof Error ? error : new Error(String(error)), { notSent: known });
@@ -239,26 +234,19 @@ export class GitHubCoordinator extends EventEmitter {
     return { workflowId: workflow.id };
   }
   coordination(workflowId: string): Coordination | undefined {
-    const workflow = this.automation.list().find(item => item.id === workflowId);
+    const workflow = this.automation.workflow(workflowId);
     if (!workflow) return undefined;
     const status = workflow.status === 'admission-uncertain' ? 'uncertain' : workflow.status === 'completed' || workflow.status === 'ignored' ? 'completed' : workflow.status === 'error' || workflow.status === 'reply-uncertain' ? 'error' : 'running';
     return { status, ...(workflow.sessionId ? { sessionId: workflow.sessionId } : {}), ...(workflow.runId ? { runId: workflow.runId } : {}), ...(workflow.error ? { error: workflow.error } : {}),
       ...(this.automation.atLimit(workflow) ? { atLimit: true } : {}) };
   }
   /** Every coordinator conversation, including those still waiting for their first session. */
-  coordinatorSessionIds(): string[] {
-    const runs = this.options.runs.list();
-    const workflows = this.automation.list().filter(item => item.mode === 'conversation');
-    return [...new Set(workflows.flatMap(item => item.sessionId ? [item.sessionId] : runs.filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
-  }
+  coordinatorSessionIds(): string[] { return coordinatorSessionIds(this.automation, this.options.runs); }
   /** The conversation a coordinator session belongs to. */
-  sessionWorkflow(sessionId: string): string | undefined {
-    const runs = this.options.runs.list();
-    return this.automation.list().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)))?.id;
-  }
+  sessionWorkflow(sessionId: string): string | undefined { return workflowOfSession(this.automation, this.options.runs, sessionId); }
   workflow(sessionId: string): SlackWorkflow | undefined {
     const id = this.sessionWorkflow(sessionId);
-    return id ? this.automation.list().find(item => item.id === id) : undefined;
+    return id ? this.automation.workflow(id) : undefined;
   }
   tool(workflowId: string, name: string, args: Record<string, unknown>) { return this.automation.tool(workflowId, name, args); }
   ownerChat(sessionId: string, message: string) { return this.automation.ownerChat(sessionId, message); }
