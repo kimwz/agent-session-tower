@@ -18,7 +18,7 @@ import { ClaudeDenials } from './denials.js';
 import { ClaudeLimitWatch } from './limit-resume.js';
 import { addOutput, assertResumable, asWritten, errorMessage, FINISHED, MAX_PROMPT, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
-import { privateMcpConfig } from './claude-mcp.js';
+import { privateMcpConfig, removeMcpConfig } from './claude-mcp.js';
 import { awaitToolServers } from './session-mcp.js';
 import { checkClaudeSubscription, MASTER_APPROVED_TOOLS } from './subscription.js';
 import { turnEnv } from './turn-env.js';
@@ -48,7 +48,6 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
   if (!executable) throw new Error(`${session.provider} CLI is no longer available in PATH.`);
   if (!(await stat(session.cwd)).isDirectory()) throw new Error('The session working directory no longer exists.');
   const place = await host.placeFor(run);
-  if (!place) return { kind: 'refused' };
   const attachments = await host.attachments.resolve(run.sessionId, run.attachments);
   await host.notes.add(run, session, creating);
   host.touch(run);
@@ -195,7 +194,7 @@ export class ClaudeTurn extends JournaledTurn<TurnNote, Given> implements Restor
 
   // What only a turn that lives has: who hears of it, and what is under way there.
   private host?: TurnHost;
-  private config?: PrivateConfig;
+  private config?: Pick<PrivateConfig, 'remove'>;
   private readonly saving = new Set<Save>();
   private report?: Promise<void>;
   private finish!: () => void;
@@ -276,12 +275,12 @@ export class ClaudeTurn extends JournaledTurn<TurnNote, Given> implements Restor
   /** Asks for the process. Claude gets `input` once it has initialized and the start of the run is saved. */
   start(host: TurnHost, open: OpenPipe, spec: ProcessSpec, input: Message, config?: PrivateConfig): void {
     this.host = host; this.config = config;
-    this.begin(open, spec).then(pid => pid === undefined ? undefined : config?.bindConsumer(pid)).catch(error => console.error('Claude temporary consumer registration failed:', error));
+    this.begin(open, { ...spec, meta: { config: config?.path } }).then(pid => pid === undefined ? undefined : config?.bindConsumer(pid)).catch(error => console.error('Claude temporary consumer registration failed:', error));
     this.changed(this.started.run);
     void this.tell({ kind: 'started', ...this.started, run: noted(this.started.run) }, { message: input });
   }
 
-  goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined): void {
+  goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined, config?: string): void {
     // The runs its copies stand for take their places; one that is gone needs none.
     const real = (copy: Run): Run => asWritten(runs(copy.id), copy, WRITTEN);
     this.state = withRuns(this.state, real);
@@ -289,6 +288,7 @@ export class ClaudeTurn extends JournaledTurn<TurnNote, Given> implements Restor
     this.previous &&= real(this.previous);
     this.output.serve(servedRun(this.state));
     this.host = host;
+    if (config) this.config = { remove: () => removeMcpConfig(config) };
     // A step is in the journal before what it did to the runs is saved, so only they can have missed how a run ended.
     for (const { id, error } of this.answers.splice(0)) { const run = runs(id); if (run) host.answered(run, error?.text, error?.limit); }
     const { last } = this.state;

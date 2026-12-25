@@ -83,8 +83,8 @@ export interface RestoredTurn extends LiveTurn, Pick<PipeReader, 'take'> {
   readonly runIds: readonly string[];
   /** Whether the provider takes each message that went into the turn, by its run. */
   readonly deliveries: ReadonlyMap<string, Promise<unknown>>;
-  /** From here it lives again, with its process's pipe. */
-  goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined): void;
+  /** From here it lives again, with its process's pipe. `config`: where its private configuration is, if its provider has one. */
+  goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined, config?: string): void;
 }
 
 /** Where a turn's process runs, decided before its tools are composed: they may have to be reached somewhere else there. */
@@ -147,8 +147,8 @@ export interface TurnHost {
    * through `exited`, for the last run it served.
    */
   answered(run: Run, error?: string, limit?: LimitStop): void;
-  /** Where the run's process is to run; undefined while that cannot be said, and the run waits. `longestLine`: if its provider writes longer ones than Claude's. */
-  placeFor(run: Run, longestLine?: number): Promise<TurnPlace | undefined>;
+  /** Where the run's process is to run. `longestLine`: if its provider writes longer ones than Claude's. */
+  placeFor(run: Run, longestLine?: number): Promise<TurnPlace>;
   runTools(run: Run, session: Session, toolPort?: number): RunTools;
   executable(provider: Provider): Promise<string | undefined>;
   getSession(id: string): Session | undefined;

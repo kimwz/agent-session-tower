@@ -410,9 +410,11 @@ export class DurableRunManager extends EventEmitter {
       .catch((error: HostFailure) => { throw Object.assign(error, { statusCode: 503, disposition: error.sent ? 'uncertain' : 'not-admitted' }); });
     const incompatible = () => Object.assign(new TowerError('unavailable', 'Runner identity changed or is incompatible. Restart Tower to reconnect; requests were not retried.'), { incompatible: true });
     if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== stateDir) throw incompatible();
-    if (this.snapshot && reply.instance !== this.snapshot.instance) {
+    while (this.snapshot && reply.instance !== this.snapshot.instance) {
       // Only the successor that the attached worker recorded and started may replace it, or any once that worker is gone.
-      const gone = this.gone === this.snapshot.instance, record = gone ? undefined : await this.handoffFrom(this.snapshot.instance);
+      const { instance: attached } = this.snapshot, gone = this.gone === attached, record = gone ? undefined : await this.handoffFrom(attached);
+      // Another answer came first, usually the successor's as well: this one replaces nothing it brought.
+      if (this.snapshot.instance !== attached) continue;
       if (!reply.snapshot || reply.snapshot.instance !== reply.instance || !gone && (!record || reply.snapshot.handoff !== record.successor)) throw incompatible();
       if (record) this.replaced = { ms: Date.now() - Date.parse(record.at), turns: record.turns ?? [] };
       this.snapshot = undefined;

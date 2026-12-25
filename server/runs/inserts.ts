@@ -191,14 +191,19 @@ export class Inserts {
   }
 
   /** What an earlier worker sent into a turn that goes on here: whether Claude takes it (`delivery`) decides the same as there. */
-  resume(run: Run, turn: LiveTurn, delivery: Promise<unknown>, previousId = ''): void {
-    if (run.steering?.state === 'sending') this.settles(run, run.steering.targetRunId, delivery);
-    else if (!run.steering) this.adopted(run, previousId, turn, delivery);
+  resume(run: Run | undefined, turn: LiveTurn, delivery: Promise<unknown>, previousId = ''): void {
+    if (run?.status === 'running' && run.steering?.state === 'sending') this.settles(run, run.steering.targetRunId, delivery);
+    else if (run?.status === 'running' && !run.steering) this.adopted(run, previousId, turn, delivery);
+    // No run, or one that ended already: only the turn may still wait for it, to close its input (see settle).
+    // best-effort: whether it was taken is told to nobody any more.
+    else void delivery.catch(() => {}).then(() => turn.finishInput?.());
   }
 
+  /** The outcome of one that was handed over. Whoever sent Tower's own words to a turn follows them no more by then: those end here, and start no turn of their own. */
   private settles(run: Run, targetRunId: string, delivery: Promise<unknown>): void {
+    const outcome = insertedAs(run).notice ? delivery.catch(error => { throw new SteeringError(errorMessage(error), 'uncertain'); }) : delivery;
     // best-effort: what could not be saved of its end is saved with the next change.
-    void delivery.then(() => this.settle(run, targetRunId), error => this.settle(run, targetRunId, error)).catch(() => {});
+    void outcome.then(() => this.settle(run, targetRunId), error => this.settle(run, targetRunId, error)).catch(() => {});
   }
 
   /** Records how an instruction for a running turn ended, then lets that turn close if it has nothing left. */

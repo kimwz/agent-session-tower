@@ -123,7 +123,7 @@ test('an answer nobody can say was taken is refused and not sent again: the turn
   const world = await opened(t), { client } = world.now, { run, codex } = await working(world);
   codex.say(asks('ask'));
   const [approval] = await world.reached(manager => manager.get(run.id)?.approvals), record = client.record.bind(client);
-  client.record = async (id, step) => { if (step.key === 'let-go') return record(id, step); throw silent('uncertain'); };
+  client.record = async (id, step) => { if (step.key.startsWith('let-go')) return record(id, step); throw silent('uncertain'); };
   await assert.rejects(world.manager.respondToApproval(run.id, approval.id, 'allow'), /ended before it took this answer/);
   await world.reached(manager => manager.get(run.id)?.status === 'error');
   await until(() => codex.gone);

@@ -55,7 +55,7 @@ interface Held {
   seen: number[];
   /** The steps taken, so none is done twice. */
   keys: Set<string>;
-  /** Its lines the pipe has not taken yet. */
+  /** The way of its lines to it. */
   lines: LinesOut;
   exit?: ProcessExit;
 }
@@ -96,7 +96,7 @@ export async function startTurnHost(options: TurnHostOptions) {
     const child = spawn(command, args, { cwd, env, detached: true, stdio: 'pipe', shell: false });
     if (child.pid === undefined) throw new TowerError('unprocessable', ((await once(child, 'error'))[0] as Error).message);
     const journal = new Journal(join(paths.journals, `${id}.jsonl`));
-    const turn: Held = { child, meta, version, journal, seen: [], keys: new Set(), lines: new LinesOut(item => journal.add(item)) };
+    const turn: Held = { child, meta, version, journal, seen: [], keys: new Set(), lines: new LinesOut(child.stdin, item => journal.add(item)) };
     held.set(id, turn);
     // A failed line is told by its own write, an end by `close`; an error nobody listens to would end every turn.
     for (const source of [child, child.stdin, child.stdout, child.stderr]) source.on('error', () => {});
@@ -107,15 +107,11 @@ export async function startTurnHost(options: TurnHostOptions) {
     child.on('exit', (code, signal) => { journal.add({ left: { code, signal } }); });
     child.on('close', (code, signal) => {
       lines.end();
-      turn.lines.end();
+      turn.lines.over();
       turn.exit = { code, signal, stderr };
       journal.add({ exit: turn.exit });
     });
     return { pid: child.pid };
-  };
-  const write = ({ child: { stdin }, lines }: Held, text: string, key: string, line: number) => {
-    // Written after its end, the pipe would drop the lines it still holds as well.
-    if (stdin.writable) stdin.write(`${text}\n`, error => lines.over(key, line, Boolean(error))); else lines.over(key, line, true);
   };
   /** Ours to the end, whatever becomes of the worker; and to that of the whole group, which may outlive the process itself. */
   const stop = ({ child, exit }: Held) => {
@@ -132,19 +128,16 @@ export async function startTurnHost(options: TurnHostOptions) {
       child.stderr.destroy();
     }, options.killMs ?? 3000);
   };
-  /** Taken once it is in the journal, and then carried out in order. */
+  /** Taken once it is in the journal, and then carried out. */
   const record = (id: string, { key, seen, step }: StepRequest) => {
     const turn = known(id);
     if (!step.every(part => ('in' in part && typeof part.in === 'string') || 'note' in part || 'end' in part || 'stop' in part)) throw new TowerError('invalid', 'Unknown step.');
     turn.keys.add(key);
     turn.seen.push(seen);
     turn.journal.add({ seen, key, step: step.map(part => 'in' in part ? { in: part.kept ?? part.in } : part) });
-    turn.lines.begin(key, step);
-    for (const [line, part] of step.entries()) {
-      if ('in' in part) write(turn, part.in, key, line);
-      else if ('end' in part) turn.child.stdin.end();
-      else if ('stop' in part) stop(turn);
-    }
+    turn.lines.step(key, step);
+    // Not behind the lines: a process that reads none is to end too.
+    if (step.some(part => 'stop' in part)) stop(turn);
   };
   const list = (): HeldProcess[] => [...held].map(([id, { child, meta, journal, seen, exit }]) => ({ id, pid: child.pid!, meta, entries: journal.entries, bytes: journal.bytes, seen, ...(exit ? { exit } : {}) }));
   const forget = (id: string) => {

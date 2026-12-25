@@ -69,7 +69,6 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
   if (!executable) throw new Error('Codex CLI is no longer available in PATH.');
   if (!(await stat(session.cwd)).isDirectory()) throw new Error('The session working directory no longer exists.');
   const place = await host.placeFor(run, CODEX_MAX_LINE);
-  if (!place) return { kind: 'refused' };
   const attachments = await host.attachments.resolve(run.sessionId, run.attachments);
   const latest = host.getSession(session.id);
   if (run.status !== 'queued' || host.stopping() || host.writtenElsewhere(latest)) return { kind: 'refused' };

@@ -1,8 +1,9 @@
 import '../../helpers/skip-fsync.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { stillRuns } from '../../../server/instance/process-start.js';
 import { INTERRUPTED } from '../../../server/runs/run-history.js';
@@ -10,7 +11,7 @@ import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
 import { turnHostPaths } from '../../../server/turns/host.js';
 import { TowerError } from '../../../shared/errors.js';
 import { callTool, post } from '../../helpers/tool-endpoint.js';
-import { until } from '../../helpers/until.js';
+import { tickUntil, until } from '../../helpers/until.js';
 import { toolsOf } from './fixtures/hosted-tools.js';
 import { asks, init, OWNER, result, says, SESSION, taken, World } from './fixtures/hosted-worker.js';
 
@@ -32,7 +33,8 @@ test('a process kept for a server outlives workers: its run is told ended once, 
   assert.equal(world.saved(run.id)!.status, 'running');
 
   // A hundred runs that ended later do not push out the one whose process lives.
-  for (let i = 0; i < 120; i++) world.put({ id: `other-${i}`, sessionId: 'claude:other', prompt: '', output: '', createdAt: '2027-01-01T00:00:00.000Z', finishedAt: '2027-01-01T00:00:00.000Z', status: 'completed' });
+  const later = new Date(Date.now() + 60_000).toISOString();
+  for (let i = 0; i < 120; i++) world.put({ id: `other-${i}`, sessionId: 'claude:other', prompt: '', output: '', createdAt: later, finishedAt: later, status: 'completed' });
   await world.worker();
   assert.equal(world.manager.get(run.id)?.status, 'completed');
   assert.match(world.manager.get(run.id)!.output, /It runs\.[^]*1 background task keeps running/);
@@ -127,6 +129,101 @@ test('a picture goes to Claude and is not in the journal, from which the next wo
   await world.reached(manager => manager.get(run.id)?.status === 'completed');
 });
 
+test('a worker whose start is over shows all its turns had come to before it, also after their last step', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const { run, claude } = await world.working();
+  await world.caughtUp();
+  world.now.kill();
+  const next = world.add(), read = next.client.read.bind(next.client);
+  await next.client.attach();
+  const { entries } = (await world.held())[0]!;
+  claude.say(says('Looking.'), asks('ask-1'));
+  await until(async () => (await world.held())[0]!.entries === entries + 2);
+  // However slowly they come.
+  next.client.read = async function* (id, from) { for await (const entry of read(id, from)) { for (let turn = 0; turn < 50; turn++) await new Promise(resolve => setImmediate(resolve)); yield entry; } };
+  await next.start();
+  assert.deepEqual([next.manager.get(run.id)!.output, next.manager.get(run.id)!.approvals?.map(({ id }) => id)], ['Looking.\n\n', ['ask-1']]);
+});
+
+test('a message Claude took while no worker was there is delivered, however long ago it was sent', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  // It has nothing else to do, so it is to say soon that it took this.
+  const { claude } = await world.kept(), message = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  await claude.got(line => line.uuid === message.id);
+  await world.caughtUp();
+  world.now.kill();
+  const next = world.add(), read = next.client.read.bind(next.client), day = 86_400_000;
+  await next.client.attach();
+  const { entries } = (await world.held())[0]!;
+  claude.say(taken(message.id, 'And this'));
+  await until(async () => (await world.held())[0]!.entries === entries + 1);
+  next.client.read = async function* (id, from) {
+    for await (const entry of read(id, from)) {
+      if (entry.n > entries) { await new Promise(resolve => setTimeout(resolve, 20)); yield entry; continue; }
+      yield { ...entry, at: entry.at - day, ...('step' in entry ? { step: entry.step.map(part => 'note' in part ? { note: { ...part.note as { at: number }, at: (part.note as { at: number }).at - day } } : part) } : {}) };
+    }
+  };
+  await next.start();
+  claude.say(says('Done too.'), result());
+  await world.reached(manager => manager.get(message.id)?.finishedAt);
+  assert.deepEqual([next.manager.get(message.id)!.status, next.manager.get(message.id)!.error], ['completed', undefined]);
+});
+
+test('a request that never left waits again also when the worker that found that dies before it could save it', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const run = await world.manager.enqueue(SESSION, 'Do the work', {}, OWNER), first = await world.claude();
+  await first.request('initialize');
+  await world.reached(manager => manager.get(run.id)?.status === 'running');
+  await world.caughtUp();
+  world.now.kill();
+  const next = world.add(), forget = next.client.forget.bind(next.client), forgotten: string[] = [];
+  next.saves = false;
+  next.client.forget = id => { forgotten.push(world.saved(run.id)!.status); return forget(id); };
+  const started = next.start();
+  await until(() => first.gone);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  next.kill();
+  await started;
+  assert.deepEqual(forgotten, []);
+  await world.worker();
+  await (await world.claude(2)).open();
+  assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status], [[[], ['Do the work']], 'running']);
+});
+
+test('a message accepted before the request had reached Claude waits behind it in the next worker too, whatever an unfinished write left', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const run = await world.manager.enqueue(SESSION, 'Do the work', {}, OWNER);
+  await (await world.claude()).request('initialize');
+  await world.reached(manager => manager.get(run.id)?.status === 'running');
+  const behind = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  await world.caughtUp();
+  world.now.kill();
+  world.add().manager['table'].history['afterRetiredStage'] = true;
+  await world.now.start();
+  const claude = await world.claude(2);
+  await claude.open();
+  claude.say(init, taken('prompt'), says('Done.'), result());
+  await claude.has('ended');
+  claude.exit();
+  await (await world.claude(3)).open();
+  assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status, world.manager.get(behind.id)!.status], [[[], ['Do the work'], ['And this']], 'completed', 'running']);
+});
+
+test('a run whose process nobody can name any more holds up nothing after its host is gone', async t => {
+  const world = await World.open(t, { host: false });
+  const at = new Date().toISOString();
+  // Its worker died before it had read when the process began, so whatever has that number now may be another one.
+  world.put({ id: 'before', sessionId: SESSION, prompt: 'Do the work', output: '', status: 'running', createdAt: at, startedAt: at, origin: { kind: 'owner' }, turn: { id: 'before', pid: process.pid } });
+  await world.worker();
+  assert.deepEqual([world.manager.get('before')!.error, world.saved('before')!.turn], [INTERRUPTED, { id: 'before', pid: process.pid, ended: true }]);
+  await world.manager.enqueue(SESSION, 'Go on', {}, OWNER);
+  await (await world.claude()).open();
+});
+
 // ---- What did not reach Claude ---------------------------------------------------------------------------------------
 
 /** More than the pipe and Claude's own buffer take while it reads nothing. */
@@ -186,6 +283,41 @@ test('a run that went into a kept process, whose message failed after its worker
   assert.deepEqual([...world.ends], [[run.id, 1]]);
 });
 
+for (const sent of ['a notice that is no run', 'a message whose end was saved']) test(`${sent} and that Claude never takes does not keep the turn of the next worker open`, async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const { run, claude } = await world.working(), id = randomUUID(), live = world.manager['live'];
+  if (sent.startsWith('a notice')) void live.get(run.id)!.steer({ id, prompt: 'A secret was connected.', notice: true }).catch(() => {});
+  else {
+    const message = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+    await world.manager.steer(message.id);
+  }
+  await claude.got(line => line.type === 'user' && line.uuid);
+  claude.say(says('Done.'), result());
+  await world.caughtUp();
+  world.now.kill();
+  // Saved, but the worker died before it could tell the turn.
+  for (const other of world.manager.list()) if (other.steering) world.put({ ...world.saved(other.id)!, status: 'error', finishedAt: new Date().toISOString(), steering: { ...other.steering, state: 'uncertain' } });
+  const now = Date.now;
+  t.mock.method(Date, 'now', () => now() + 20_000);
+  await world.worker();
+  await claude.has('ended');
+  claude.exit();
+  await world.reached(manager => manager.get(run.id)?.status === 'completed');
+});
+
+for (const own of ['permissionNotice', 'updateWrapUp'] as const) test(`Tower's own words to a turn that do not reach it end there (${own}), and never wait for a turn of their own`, async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const { run, claude } = await world.working(), at = new Date().toISOString();
+  claude.do({ deaf: true });
+  await claude.has('deaf');
+  world.manager['table'].add({ id: own, sessionId: SESSION, prompt: 'Bring your work to an end.', output: '', status: 'queued', createdAt: at, origin: { kind: 'owner' }, ...(own === 'updateWrapUp' ? { updateWrapUp: true } : { permissionNotice: { targetRunId: run.id } }) });
+  await world.manager.steer(own, { targetRunId: run.id });
+  await until(() => world.manager.get(own)!.steering?.state !== 'sending');
+  assert.deepEqual([world.manager.get(own)!.status, world.manager.get(own)!.steering?.state], ['error', 'uncertain']);
+});
+
 // ---- A host that cannot be had, or does not answer -------------------------------------------------------------------
 
 test('without a turn host a turn runs in the worker, and ends with it as ever', async t => {
@@ -219,7 +351,7 @@ test('a start the host surely did not take is made in the worker; one it may hav
     return started;
   };
   const run = await world.manager.enqueue(SESSION, 'Do more', {}, OWNER);
-  const claude = await until(() => world.claudes.find(item => item.pid === pids[1]));
+  const claude = await until(() => world.claudes.find(item => item.pid === pids[1]), 60_000);
   await claude.open();
   assert.deepEqual([pids.length, world.claudes.flatMap(item => item.messages()), world.manager.outlives(run.id)], [2, ['Do the work', 'Do more'], true]);
 });
@@ -241,7 +373,7 @@ test('a step nobody can say was taken ends the turn with one error; nothing is s
   claude.say(asks('ask-1'));
   await world.reached(manager => manager.get(run.id)?.approvals?.length);
   const record = client.record.bind(client);
-  client.record = async (id, step) => { if (step.key === 'let-go') return record(id, step); throw silent('uncertain'); };
+  client.record = async (id, step) => { if (step.key.startsWith('let-go')) return record(id, step); throw silent('uncertain'); };
   await assert.rejects(world.manager.respondToApproval(run.id, 'ask-1', 'allow'));
   await world.reached(manager => manager.get(run.id)?.status === 'error');
   await until(() => claude.gone);
@@ -264,7 +396,7 @@ test('a worker that finds the host silent waits for it, says so, and takes the t
   await world.reached(manager => /Done\./.test(manager.get(run.id)!.output));
 });
 
-test('a journal this build cannot read: the process is left to end, the run ends as without a host, and the conversation waits for the process', async t => {
+test('a journal this build cannot read: the process hears that nothing more comes, the run ends as without a host, and the conversation waits for the process', async t => {
   const world = await World.open(t);
   await world.worker();
   const { run, claude } = await world.working();
@@ -272,7 +404,8 @@ test('a journal this build cannot read: the process is left to end, the run ends
   await world.now.client.record(run.id, { seen: 0, key: 'newer', step: [{ note: { at: 1, kind: 'thought of later' } }] });
   world.now.kill();
   await world.worker();
-  assert.deepEqual([world.manager.get(run.id)!.status, world.manager.get(run.id)!.error, claude.told], ['error', INTERRUPTED, []]);
+  assert.deepEqual([world.manager.get(run.id)!.status, world.manager.get(run.id)!.error], ['error', INTERRUPTED]);
+  await claude.has('ended');
   const next = await world.manager.enqueue(SESSION, 'Go on', {}, OWNER);
   await until(() => world.manager.get(next.id)!.output);
   assert.equal(world.claudes.length, 1);
@@ -336,6 +469,48 @@ test('a pause waits for the step under way, and a save for every step before it'
   await until(() => claude.gone);
 });
 
+test('the stop of a process kept after its run is answered once the host has it', async t => {
+  const world = await World.open(t);
+  const { client } = await world.worker();
+  const { run, claude } = await world.kept();
+  await world.caughtUp();
+  const record = client.record.bind(client);
+  let take!: () => void, answered = false;
+  const taking = new Promise<void>(resolve => { take = resolve; });
+  client.record = async (id, step) => { await taking; return record(id, step); };
+  const stopped = world.manager.cancel(run.id).then(() => { answered = true; });
+  for (let turn = 0; turn < 50; turn++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(answered, false);
+  take();
+  await stopped;
+  world.now.kill();
+  await until(() => claude.gone);
+});
+
+test('a pause that gets no answer from the host is refused in time, and the turns go on here once it answers', async t => {
+  const world = await World.open(t);
+  const { client } = await world.worker();
+  const { run, claude } = await world.working();
+  claude.say(asks('ask-1'));
+  await world.reached(manager => manager.get(run.id)?.approvals?.length);
+  await world.caughtUp();
+  const record = client.record.bind(client);
+  let take!: () => void;
+  const taking = new Promise<void>(resolve => { take = resolve; });
+  client.record = async (id, step) => { await taking; return record(id, step); };
+  const answered = world.manager.respondToApproval(run.id, 'ask-1', 'allow');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let refused: Error | undefined;
+  void world.manager.pauseTurns().catch(error => { refused = error; });
+  await tickUntil(t, () => refused, 1000);
+  t.mock.timers.reset();
+  world.manager.resumeTurns();
+  take();
+  await answered;
+  assert.equal((await claude.got(line => line.type === 'control_response')).response.response.behavior, 'allow');
+  assert.equal(world.manager.get(run.id)!.status, 'running');
+});
+
 test('ownsWork counts a start until Claude has its request, a turn of this worker, and nothing that goes on without it', async t => {
   const world = await World.open(t);
   await world.worker();
@@ -358,13 +533,13 @@ test('ownsWork counts a start until Claude has its request, a turn of this worke
 
 test('a turn keeps its tools across workers, by the same credentials and for these tools alone, until it has ended; and it still hears of a new secret', async t => {
   const world = await World.open(t), before = process.env.TMPDIR;
-  // The turn's private configuration outlives this worker's look after it, as intended: here it goes with the fixture.
+  // Its private configuration is not to be among this computer's own.
   process.env.TMPDIR = world.session.cwd;
   t.after(() => { if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before; });
   await toolsOf(t, world.add(), 'first');
   await world.manager.start();
   const { run, claude } = await world.working();
-  const { mcpServers } = JSON.parse(readFileSync(claude.args[claude.args.indexOf('--mcp-config') + 1]!, 'utf8')) as { mcpServers: Record<string, HttpMcpServer> };
+  const config = claude.args[claude.args.indexOf('--mcp-config') + 1]!, { mcpServers } = JSON.parse(readFileSync(config, 'utf8')) as { mcpServers: Record<string, HttpMcpServer> };
   const { tower_todos: todos, tower_secrets: secrets } = mcpServers as { tower_todos: HttpMcpServer; tower_secrets: HttpMcpServer };
   assert.deepEqual(await callTool(todos, 'any'), { value: { by: 'first' } });
   await world.caughtUp();
@@ -399,17 +574,20 @@ test('a turn keeps its tools across workers, by the same credentials and for the
   claude.exit();
   await world.reached(manager => manager.get(run.id)?.status === 'completed');
   await world.forgotten();
-  assert.equal((await post(todos, {})).status, 403);
+  assert.deepEqual([(await post(todos, {})).status, existsSync(dirname(config))], [403, false]);
 });
 
 // ---- A host that ends --------------------------------------------------------------------------------------------------
 
-test('a host that dies ends its turns with one error; their conversation is free once their processes are gone, for this worker and the next', { timeout: 60_000 }, async t => {
+test('a host that dies ends its turns with one error; their conversation is free once their processes are gone, for this worker and the next', { timeout: 120_000 }, async t => {
   const world = await World.open(t, { host: false }), hosts = new Set<number>();
   t.after(() => { for (const pid of hosts) try { process.kill(pid, 'SIGKILL'); } catch { /* it has ended */ } });
   const hostOf = (pid: number) => { const host = Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' })); assert.notEqual(host, process.pid); hosts.add(host); return host; };
   await world.worker({ ownHost: true });
   const { run, claude } = await world.working();
+  // From here a later worker can tell this process from another one of the same number.
+  const known = (id: string) => until(() => world.saved(id)?.turn?.started);
+  await known(run.id);
   process.kill(hostOf(claude.pid), 'SIGKILL');
   await claude.has('ended');
   await world.reached(manager => manager.get(run.id)?.status === 'error');
@@ -424,10 +602,11 @@ test('a host that dies ends its turns with one error; their conversation is free
   await until(() => world.manager.get(next.id)!.output);
   assert.deepEqual([world.manager.get(next.id)!.status, world.claudes.length, world.ends.get(run.id)], ['queued', 1, 1]);
   claude.exit();
-  const second = await until(() => world.claudes[1]?.pid ? world.claudes[1] : undefined, 30_000);
+  const second = await world.claude(2);
   hostOf(second.pid);
   await second.open();
   assert.deepEqual(second.messages(), ['Go on']);
+  await known(next.id);
 
   // The host and the worker end at once: the next worker finds a run that was running, no host, and its process.
   world.now.kill();

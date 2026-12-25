@@ -1,5 +1,5 @@
 import { closeSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
-import { Readable } from 'node:stream';
+import { Readable, type Writable } from 'node:stream';
 
 /** One part of a worker's step: a line for the process, a note only workers understand, the end of its input, or its stop. */
 export type StepPart = { in: string } | { note: unknown } | { end: true } | { stop: true };
@@ -20,26 +20,54 @@ export type JournalEntry = { n: number; at: number } & JournalItem;
 export type JournalItem = { out: string; cut?: true } | Step | { failed: { key: string; line: number } } | { sent: string }
   | { left: Omit<ProcessExit, 'stderr'> } | { exit: ProcessExit };
 
-/** Follows the lines of a process's steps on their way to it, and tells its journal what became of them. */
+/** A line on its way, by its place in its step; without a `text`, the end of the input. */
+interface Outgoing { key: string; line: number; text?: string; last?: boolean }
+/**
+ * Writes the lines of a process's steps to it, and tells its journal what became of them. A pipe says of several lines
+ * given to it at once only that not all arrived, though the process may have read the first; so each waits for the one
+ * before, and a `failed` line surely did not arrive whole.
+ */
 export class LinesOut {
-  private readonly waiting = new Map<string, Set<number>>();
-  constructor(private readonly tell: (item: JournalItem) => void) {}
-  /** Before the first line of the step is written. */
-  begin(key: string, step: readonly object[]): void {
-    const lines = step.flatMap((part, line) => 'in' in part ? [line] : []);
-    if (lines.length) this.waiting.set(key, new Set(lines));
-  }
-  /** One line has left, or is `lost`. */
-  over(key: string, line: number, lost: boolean): void {
-    const lines = this.waiting.get(key);
-    if (!lines?.delete(line)) return;
-    if (lost) this.tell({ failed: { key, line } });
-    if (lines.size) return;
-    this.waiting.delete(key);
-    this.tell({ sent: key });
+  private readonly waiting: Outgoing[] = [];
+  private leaving?: Outgoing;
+  constructor(private readonly input: Writable, private readonly tell: (item: JournalItem) => void) {}
+
+  /** Behind those of the steps before. */
+  step(key: string, step: readonly StepPart[]): void {
+    let last: Outgoing | undefined;
+    for (const [line, part] of step.entries()) {
+      if ('in' in part) this.waiting.push(last = { key, line, text: part.in });
+      else if ('end' in part) this.waiting.push({ key, line });
+    }
+    if (last) last.last = true;
+    this.next();
   }
   /** The process has ended: what had not left did not reach it. */
-  end(): void { for (const [key, lines] of [...this.waiting]) for (const line of [...lines]) this.over(key, line, true); }
+  over(): void {
+    const lost = [...this.leaving ? [this.leaving] : [], ...this.waiting.splice(0)];
+    this.leaving = undefined;
+    for (const line of lost) this.left(line, true);
+  }
+
+  private next(): void {
+    while (!this.leaving && this.waiting.length) {
+      const line = this.waiting.shift()!;
+      if (line.text === undefined) { if (!this.input.writableEnded) this.input.end(); continue; }
+      this.leaving = line;
+      this.input.write(`${line.text}\n`, error => {
+        // The process may have ended before this was told.
+        if (this.leaving !== line) return;
+        this.leaving = undefined;
+        this.left(line, Boolean(error));
+        this.next();
+      });
+    }
+  }
+  private left({ key, line, text, last }: Outgoing, lost: boolean): void {
+    if (text === undefined) return;
+    if (lost) this.tell({ failed: { key, line } });
+    if (last) this.tell({ sent: key });
+  }
 }
 
 const CHUNK = 256 * 1024;

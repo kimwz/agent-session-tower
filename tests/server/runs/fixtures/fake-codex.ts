@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
+import type { Writable } from 'node:stream';
 import type { TestContext } from 'node:test';
 import { openCodexStdioRun } from '../../../../server/runs/codex-stdio.js';
 import { prepareCodexTurn } from '../../../../server/runs/codex-turn.js';
@@ -26,19 +27,23 @@ export class FakeCodex {
   /** What becomes of the next steps' lines: they do not arrive. */
   broken = false;
   private reader!: PipeReader;
-  private readonly lines = new LinesOut(item => this.entry(item));
+  /** Of each line on its way to it: whether it is lost. */
+  private readonly coming: boolean[] = [];
+  private readonly lines = new LinesOut({ end() {}, write: (_text: string, left: (error?: Error) => void) => {
+    const error = this.coming.shift() ? new Error('Its input is closed.') : undefined;
+    queueMicrotask(() => left(error));
+  } } as unknown as Writable, item => this.entry(item));
   readonly open: OpenPipe = reader => {
     this.reader = reader;
     return { start: async () => 1, step: ({ key, step }) => {
       if (this.over) return;
-      this.lines.begin(key, step);
       for (const [line, part] of step.entries()) {
         if ('stop' in part) this.stopped = true;
         if (!('in' in part)) continue;
-        const lost = this.broken;
-        if (!lost) this.sent.push({ frame: JSON.parse(part.in), key, line });
-        queueMicrotask(() => this.lines.over(key, line, lost));
+        this.coming.push(this.broken);
+        if (!this.broken) this.sent.push({ frame: JSON.parse(part.in), key, line });
       }
+      this.lines.step(key, step);
     } };
   };
   private entry(item: JournalItem): void { if (!this.over) this.reader.take({ n: 0, at: Date.now(), ...item }); }
@@ -55,7 +60,7 @@ export class FakeCodex {
   has(method: string): boolean { return this.sent.some(item => item.frame.method === method); }
   leaves(code: number | null, signal: NodeJS.Signals | null = null): void { this.entry({ left: { code, signal } }); }
   breaks(text: string): void { this.reader.broke(text); }
-  exits(code: number | null, signal: NodeJS.Signals | null = null, stderr = ''): void { this.lines.end(); this.entry({ exit: { code, signal, stderr } }); this.over = true; }
+  exits(code: number | null, signal: NodeJS.Signals | null = null, stderr = ''): void { this.lines.over(); this.entry({ exit: { code, signal, stderr } }); this.over = true; }
 
   /** Up to its confirmation of the turn. */
   async begins(thread: object = {}): Promise<void> {

@@ -137,6 +137,21 @@ test('what a failed call says: surely not taken, or unknown', async t => {
   assert.equal(await client.attach(), undefined);
 });
 
+test('the time a call goes on trying counts from its first failure, and a step is tried longest', async t => {
+  const f = await fixture(t), client = await f.worker('w');
+  let clock = 0, calls = 0;
+  t.mock.method(performance, 'now', () => clock);
+  const inner = client as unknown as { exchange(...args: unknown[]): Promise<unknown> }, exchange = inner.exchange.bind(client);
+  // As when the computer slept while it was asked.
+  inner.exchange = async () => { clock += 60_000; inner.exchange = exchange; throw new Error('Turn host response timed out.'); };
+  assert.deepEqual(await client.list(), []);
+  inner.exchange = async () => { calls++; clock += 1000; throw new Error('Turn host response timed out.'); };
+  await assert.rejects(client.list());
+  const list = calls;
+  await assert.rejects(client.record('run', step(0, 'stop')));
+  assert.deepEqual([list, calls - list], [6, 31]);
+});
+
 test('a start whose host ended is not done by the next one, where nothing is known of a first process', async t => {
   const f = await fixture(t), client = await f.worker('w');
   const inner = client as unknown as { exchange(...args: unknown[]): Promise<{ result: { pid: number } }> }, exchange = inner.exchange.bind(client);
@@ -172,6 +187,21 @@ test('lines that no longer reach the process come back as failed, with those beh
   assert.deepEqual(new Set(failed.map(line => `${line.key} ${line.line}`)), new Set([`${lines.key} 0`, `${lines.key} 1`, `${after.key} 1`]));
   assert.equal(failed.length, 3);
   assert.ok('exit' in live.entries.at(-1)!);
+});
+
+test('of lines given together, the ones the process took before it closed its input are not told as failed', async t => {
+  const f = await fixture(t), client = await f.worker('w');
+  await f.start(client, 'run');
+  const live = follow(client, 'run');
+  await live.has('ready');
+  // The first is on its way while the others are given, which a pipe would then write at once.
+  const lines = step(1, { id: 'x'.repeat(5_000_000) }, { id: 'taken', deaf: 'closed', stay: true }, { id: 'y'.repeat(5_000_000) });
+  await client.record('run', lines);
+  await live.has('deaf');
+  await until(() => live.entries.some(entry => 'sent' in entry));
+  assert.deepEqual(live.entries.flatMap(entry => 'failed' in entry ? [entry.failed] : []), [{ key: lines.key, line: 2 }]);
+  await client.record('run', step(1, 'stop'));
+  await live.over();
 });
 
 test('the input is closed and the process stopped in one step; one that ignores SIGTERM ends though the caller is gone', async t => {
