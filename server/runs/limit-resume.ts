@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { TOWER_NOTICE } from '../../shared/task-notification.js';
 import type { Run } from '../../shared/types.js';
 import { carriesOn, inheritedRunFields } from './continuations.js';
-import { ownerMessage } from './run-records.js';
+import { MAX_LIMITS, ownerMessage } from './run-records.js';
 
 /** A turn the provider's usage limit ended, as its adapter read it from the provider's own structured events. */
 export interface LimitStop {
@@ -18,8 +18,6 @@ const RESET_MARGIN_MS = 60_000;
 const SPREAD_MS = 120_000;
 /** The longest limit is a week; a later time is not one that waiting lifts, or not one to trust. */
 const MAX_WAIT_MS = 8 * 24 * 60 * 60 * 1000;
-/** This many turns in a row that the limit ended before they got anywhere: Tower stops trying by itself. */
-export const MAX_LIMITS = 5;
 /** Codex answers at once or is not worth waiting for: the turn has already ended. */
 const CODEX_LIMITS_TIMEOUT_MS = 5000;
 
@@ -120,7 +118,11 @@ export function continuedForLimit(runs: ReadonlyMap<string, Run>): string[] {
     let last: Run | undefined;
     for (const other of runs.values()) if (other.sessionId === run.sessionId && other.startedAt && (!last || Date.parse(other.startedAt) >= Date.parse(last.startedAt!))) last = other;
     if (last) ids.add(last.id);
-    for (let next: Run | undefined = run; next && carriesOn(next.scheduled) && !ids.has(next.scheduled.afterRunId); next = runs.get(next.scheduled.afterRunId)) ids.add(next.scheduled.afterRunId);
+    const before = new Set<string>();
+    for (let next: Run | undefined = run; next && carriesOn(next.scheduled) && !before.has(next.scheduled.afterRunId); next = runs.get(next.scheduled.afterRunId)) before.add(next.scheduled.afterRunId);
+    for (const id of before) ids.add(id);
+    // What was inserted into those turns goes on with them: whoever sent it finds the work through its own record.
+    for (const other of runs.values()) if (other.steering && before.has(other.steering.targetRunId)) ids.add(other.id);
   }
   return [...ids];
 }

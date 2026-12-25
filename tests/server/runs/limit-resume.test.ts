@@ -8,8 +8,9 @@ import { PassThrough, Writable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { fixtureDocuments, fixtureReplaceRuns, RunManager } from './sql-fixture.js';
 import { carriesOn, continuedRun, continuedRunById, followedRun, heartbeatRunLineage, noticeTiming } from '../../../server/runs/continuations.js';
-import { ClaudeLimitWatch, codexResetTime, codexUsageLimit, LimitContinuations, limitedBefore, MAX_LIMITS, readCodexLimit, waitsForLimit } from '../../../server/runs/limit-resume.js';
+import { ClaudeLimitWatch, codexResetTime, codexUsageLimit, continuedForLimit, LimitContinuations, limitedBefore, readCodexLimit, waitsForLimit } from '../../../server/runs/limit-resume.js';
 import { restoreRuns, savedRun } from '../../../server/runs/run-history.js';
+import { MAX_LIMITS } from '../../../server/runs/run-records.js';
 import { isSavedRun } from '../../../server/runs/saved-state.js';
 import type { AttachmentStore } from '../../../server/stores/attachments.js';
 import type { Run, Session } from '../../../shared/types.js';
@@ -390,6 +391,9 @@ test('a continuation the Codex app already has is under way: a new message goes 
   inner.runs.get(next.id)!.handedToApp = true;
   await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
   assert.equal(f.run(next.id)?.status, 'queued');
+  // The app writes it down as the conversation's latest request, which is no one going on elsewhere.
+  f.session.lastRequestAt = new Date(Date.now() + HOUR).toISOString();
+  assert.equal((f.manager as unknown as { continuedOutside(run: Run): boolean }).continuedOutside(inner.runs.get(next.id)!), false);
 });
 
 test('Tower\'s own turn in between does not count as the owner going on elsewhere; a message outside Tower does', async t => {
@@ -536,6 +540,14 @@ test('whoever still has to report a run keeps what carried its work on as well',
   await crowd(f.manager);
   assert.deepEqual([first, next, last].map(run => f.run(run.id)?.status), ['error', 'error', 'completed']);
   assert.equal(followedRun(f.manager.list(), first.id)?.status, 'completed');
+});
+
+test('a message inserted into a turn the limit ended is kept while its work waits, through one limit after another', () => {
+  const [first, second, waiting, inserted] = [1, 2, 3, 4].map(index => `90000000-0000-4000-8000-00000000000${index}`) as [string, string, string, string];
+  const limit = (afterRunId: string) => ({ at: new Date(NOW + HOUR).toISOString(), afterRunId, resume: 'limit' as const }), at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString();
+  const runs = [record({ id: first, status: 'error', startedAt: at(0) }), record({ id: inserted, status: 'error', startedAt: at(1), steering: { targetRunId: first, state: 'delivered', requestedAt: at(1), deliveredAt: at(1) } }),
+    record({ id: second, status: 'error', startedAt: at(2), scheduled: limit(first) }), record({ id: waiting, status: 'queued', scheduled: limit(second) })];
+  assert.deepEqual(continuedForLimit(new Map(runs.map(run => [run.id, run]))).sort(), [first, second, inserted]);
 });
 
 test('Tower\'s own turn in between is still known as its own after many other runs', async t => {

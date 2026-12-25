@@ -63,5 +63,8 @@ export function takeAnswered<T extends { question: AgentQuestion }>(open: T[], t
   return [...taken.values()];
 }
 
-/** Whether a message ended before the agent had it: what it answered is still open. */
-export const unsentAnswer = (run: Run): boolean => (run.status === 'cancelled' || run.status === 'error') && !run.startedAt;
+/**
+ * Whether a run's message answers nothing: it ended before the agent had it, so what it answered is still open, or it
+ * goes on after a usage limit and at most repeats a message that counts already.
+ */
+export const answersNothing = (run: Run): boolean => run.scheduled?.resume === 'limit' || ((run.status === 'cancelled' || run.status === 'error') && !run.startedAt);

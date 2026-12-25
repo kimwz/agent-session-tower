@@ -1,5 +1,5 @@
 import type { AgentQuestion, AskedQuestions, ChatMessage, Run } from '../../../shared/types';
-import { answerText, QUESTION_TOOL, questionId, questionsText, takeAnswered, unsentAnswer } from '../../../shared/questions';
+import { answerText, QUESTION_TOOL, questionId, questionsText, takeAnswered, answersNothing } from '../../../shared/questions';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { api } from '../common/lib';
 import { nodeHeaders, nodeOf, pathFor, scopedId, settleRequest } from '../remote/scope';
@@ -21,9 +21,10 @@ function show(next: ReadonlySet<string>) { sending = next; for (const listener o
 
 /**
  * Codex answers each question call with a receipt, which is no work to show, or with why it did not ask. The reasons come in
- * any words, so only the receipt that accepts the call means it was asked; until there is one, it is taken as asked.
+ * any words, so only the receipt that accepts the call means it was asked; until there is one, it is taken as asked. One
+ * that was not asked is a tool call like any other, unless a search opened the conversation at it.
  */
-export function settledQuestions(messages: readonly ChatMessage[]): readonly ChatMessage[] {
+export function settledQuestions(messages: readonly ChatMessage[], foundId?: string): readonly ChatMessage[] {
   const asked = new Set(messages.flatMap(message => message.questions && message.callId ? [message.callId] : []));
   if (!asked.size) return messages;
   const ofQuestion = (message: ChatMessage) => message.callId !== undefined && asked.has(message.callId);
@@ -31,7 +32,8 @@ export function settledQuestions(messages: readonly ChatMessage[]): readonly Cha
   return messages.flatMap(message => {
     if (!ofQuestion(message)) return [message];
     if (!notAsked.has(message.callId)) return message.questions ? [message] : [];
-    return [message.questions ? { ...message, role: 'tool' as const, toolName: QUESTION_TOOL, questions: undefined } : message];
+    if (!message.questions) return [message];
+    return [{ ...message, ...(message.id === foundId ? {} : { role: 'tool' as const, toolName: QUESTION_TOOL }), questions: undefined }];
   });
 }
 
@@ -40,9 +42,10 @@ const asMessage = ({ id, askedAt, questions }: AskedQuestions): ChatMessage => (
 /**
  * The loaded history with its questions settled, and at the end those only the run list has: what was asked since, until
  * the history holds it, and what the latest turn asked before the loaded page began while it still waits for an answer.
+ * `asked` has the answered ones of these too: an answer on the page is theirs, not the next question's of the same title.
  */
-export function withAsked(history: readonly ChatMessage[], runs: readonly Run[], delivered: ReadonlySet<string>): readonly ChatMessage[] {
-  const messages = settledQuestions(history), known = new Set(history.map(message => message.id));
+export function withAsked(history: readonly ChatMessage[], runs: readonly Run[], delivered: ReadonlySet<string>, foundId?: string): { shown: readonly ChatMessage[]; asked: readonly ChatMessage[] } {
+  const messages = settledQuestions(history, foundId), known = new Set(history.map(message => message.id));
   const first = history.length ? Date.parse(history[0].timestamp) : -Infinity, last = history.length ? Date.parse(history[history.length - 1].timestamp) : -Infinity;
   const turn = runs.filter(run => run.startedAt && !run.steering).sort((a, b) => Date.parse(b.startedAt!) - Date.parse(a.startedAt!))[0];
   const asked = runs.flatMap(run => run.asked ?? []).filter(item => !known.has(item.id) && known.add(item.id)).sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt));
@@ -50,7 +53,8 @@ export function withAsked(history: readonly ChatMessage[], runs: readonly Run[],
   const states = before.length ? questionStates('', [...before, ...messages], runs, delivered, new Set(), {}) : undefined;
   const waiting = before.filter(message => message.questions!.some((_, index) => !states!.has(questionId(message.id, index))));
   const since = asked.filter(item => Date.parse(item.askedAt) >= last).map(asMessage);
-  return waiting.length + since.length ? [...messages, ...waiting, ...since] : messages;
+  const shown = waiting.length + since.length ? [...messages, ...waiting, ...since] : messages;
+  return { shown, asked: waiting.length < before.length ? [...before, ...messages, ...since] : shown };
 }
 
 /**
@@ -66,13 +70,18 @@ export function questionStates(sessionId: string, messages: readonly ChatMessage
     for (const { item, answer } of takeAnswered(asked, text)) { states.set(item.id, { answer }); open.splice(open.indexOf(item), 1); }
   };
   if (!messages.some(message => message.questions)) return states;
+  // Sent again after a usage limit, a message stands in the history twice and answers once.
+  const repeated = runs.filter(run => run.scheduled?.resume === 'limit' && delivered.has(run.id)).map(run => run.prompt.trim()), said = new Set<string>();
   // By time, since an open question of an earlier page stands at the end.
   for (const message of [...messages].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))) {
-    if (message.role === 'user') settle(message.text);
-    else message.questions?.forEach((question, index) => open.push({ id: questionId(message.id, index), question, at: Date.parse(message.timestamp) }));
+    if (message.role === 'user') {
+      const text = message.text.trim(), again = said.has(text) ? repeated.indexOf(text) : -1;
+      said.add(text);
+      if (again < 0) settle(message.text); else repeated.splice(again, 1);
+    } else message.questions?.forEach((question, index) => open.push({ id: questionId(message.id, index), question, at: Date.parse(message.timestamp) }));
   }
   if (!open.length) return states;
-  for (const run of [...runs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) if (!delivered.has(run.id) && !unsentAnswer(run)) settle(run.prompt, Date.parse(run.createdAt));
+  for (const run of [...runs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) if (!delivered.has(run.id) && !answersNothing(run)) settle(run.prompt, Date.parse(run.createdAt));
   for (const { id } of open) {
     if (sending.has(answerKey(sessionId, id))) states.set(id, { sending: true });
     else if (sent[id] !== undefined && !runs.some(run => run.id === sent[id])) states.set(id, {});

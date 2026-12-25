@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AskedQuestions, Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
-import { takeAnswered, unsentAnswer } from '../../shared/questions.js';
+import { takeAnswered, answersNothing } from '../../shared/questions.js';
 import { DEFAULT_NOTIFICATION_EVENTS, type NotificationDevice, type NotificationEvents, type NotificationLanguage, type NotificationOverview, type NotificationPayload } from '../../shared/notifications.js';
 import { TowerError } from '../../shared/errors.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
@@ -432,7 +432,7 @@ export class NotificationService {
       const runs = this.context.runs().filter(other => other.sessionId === run.sessionId);
       const asked = new Map([event.asked, ...runs.flatMap(other => other.asked ?? [])].map(item => [item.id, item]));
       let open = [...asked.values()].sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt)).flatMap(({ id, askedAt, questions }) => questions.map(question => ({ id, askedAt, question })));
-      for (const answer of runs.filter(other => !unsentAnswer(other)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
+      for (const answer of runs.filter(other => !answersNothing(other)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
         const taken = new Set(takeAnswered(open.filter(item => item.askedAt <= answer.createdAt), answer.prompt).map(({ item }) => item));
         open = open.filter(item => !taken.has(item));
       }
