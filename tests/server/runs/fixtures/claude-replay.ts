@@ -30,15 +30,16 @@ export type On =
   | { out: Frame[] } | { raw: string } | { err: string }
   /** The clock moves on by this many milliseconds; every timer due on the way runs out at its own time. */
   | { wait: number }
-  /**
-   * Claude's process is over: `gone` while something it started still holds its output open, `exit` once that has closed.
-   * `process`: not the last one started, but the first, second… (1, 2…).
-   */
-  | { gone: number | NodeJS.Signals } | { exit: number | NodeJS.Signals; process?: number }
+  /** Claude's process is over: `gone` while something it started still holds its output open, `exit` once that has closed. */
+  | { gone: number | NodeJS.Signals } | { exit: number | NodeJS.Signals }
   /** The pipe Tower writes to: Claude `closed` its end, it is `broken` itself, or `full` until it `flows` again. */
   | { pipe: 'closed' | 'broken' | 'full' | 'flows' }
   /** The owner (or the master for them) sends a message, which becomes the run of this name; `insert`: "insert now". */
   | { send: string; insert?: true; by?: 'master' }
+  /** Tower judged that this waiting message belongs to the work in progress, and inserts it into the turn that runs. */
+  | { judged: string }
+  /** Tower's own words into the turn that runs: the owner refused a `rule` its agent asked for, or an `update` asks it to wrap up. */
+  | { tells: 'rule refused' | 'update' }
   /** The owner answers a permission request, or stops a run. */
   | { answer: string; with: 'allow' | 'deny' } | { stop: string }
   /** The owner stops one background task of this run, reads the end of its log, or looks at those the page shows. */
@@ -53,13 +54,15 @@ export interface RunChange {
   status?: Run['status'] | null; error?: string | null; says?: string;
   /** Background tasks it waits for, or its kept process runs (`work`: of these, the ones that are no service). */
   wait?: { tasks: number; work?: number } | null;
+  /** Why the page offers no "insert now" for a waiting message. */
+  blocked?: Run['steerBlocked'] | null;
   asks?: string[] | null; inserted?: string | null; refused?: string[] | null; context?: number | null;
   /** Tower's own continuation: which run it goes on for, why, in how many ms and with what. */
   after?: string; why?: string; starts?: number; prompt?: string;
 }
 /** Everything that changed outside after a step; what is not listed did not change. */
 export interface Then {
-  /** Written to Claude, in order. This, the input and the signals are the last process's, unless they name another. */
+  /** Written to Claude, in order. */
   sent?: string[];
   input?: 'closed' | 'open';
   signals?: string[];
@@ -82,8 +85,8 @@ export interface Case { name: string; from?: string; note?: string; steps: Step[
 
 const NATIVE = '40000000-0000-4000-8000-000000000001', SESSION = `claude:${NATIVE}`;
 const NOW = Date.UTC(2026, 11, 1);
-/** The manager's own: telling the page about output, saving output, and the notes every turn waits for. */
-const OUTPUT_TIMERS = new Set([200, 2000, 6000]);
+/** The manager's own: telling the page about output, saving output, the notes every turn waits for, and a refused rule's receipt. */
+const OTHER_TIMERS = new Set([200, 2000, 6000, 30_000]);
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 type StoredRow = { kind: string; id: string; ordinal: number; json: string };
@@ -149,8 +152,7 @@ export class Replay {
   private manager!: RunManager;
   private time!: ReturnType<typeof clock>;
   private directory!: string;
-  private readonly processes: FakeChild[] = [];
-  private get process(): FakeChild | undefined { return this.processes.at(-1); }
+  private process?: FakeChild;
   private held = false;
   private waiting?: { rows: string[]; end(how: 'ok' | 'refused' | 'lost' | 'lost, but written'): void };
   private log: { sent: string[]; signals: string[]; refusedAction: string[]; told: string[] } = { sent: [], signals: [], refusedAction: [], told: [] };
@@ -217,13 +219,15 @@ export class Replay {
     else if ('err' in on) this.process!.child.stderr.push(on.err);
     else if ('wait' in on) await this.wait(on.wait);
     else if ('gone' in on) Object.assign(this.process!.child, typeof on.gone === 'number' ? { exitCode: on.gone } : { signalCode: on.gone });
-    else if ('exit' in on) this.exit(on.exit, this.processes.at((on.process ?? 0) - 1)!);
+    else if ('exit' in on) this.exit(on.exit);
     else if ('pipe' in on) this.pipe(on.pipe);
     else if ('send' in on) {
       const run = await this.manager.enqueue([...this.manager.list()][0].sessionId, `Message ${on.send}`, {}, { origin: { kind: 'owner' }, ...(on.by ? { sender: on.by } : {}) });
       this.names.set(run.id, on.send);
       if (on.insert) this.refused(this.manager.steer(run.id));
-    } else if ('answer' in on) this.refused(this.manager.respondToApproval(this.manager.list().find(run => run.approvals?.some(item => item.id === on.answer))?.id ?? this.id('first'), on.answer, on.with));
+    } else if ('judged' in on) this.refused(this.manager.steer(this.id(on.judged), { targetRunId: this.running().id }));
+    else if ('tells' in on) this.tell(on.tells);
+    else if ('answer' in on) this.refused(this.manager.respondToApproval(this.manager.list().find(run => run.approvals?.some(item => item.id === on.answer))?.id ?? this.id('first'), on.answer, on.with));
     else if ('stop' in on) this.refused(this.manager.cancel(this.id(on.stop)));
     else if ('stopTask' in on) this.told(this.manager.stopTask(this.id(on.of), on.stopTask).then(() => `${on.stopTask} stopped`));
     else if ('readTask' in on) this.told(this.manager.taskOutput(this.id(on.of), on.readTask).then(({ output }) => `${on.readTask} wrote: ${output}`));
@@ -259,23 +263,22 @@ export class Replay {
   }
 
   private spawn(): ChildProcessWithoutNullStreams {
-    const number = this.processes.length + 1, named = (what: string): string => number === this.processes.length ? what : `${what} (process ${number})`;
     const made: FakeChild = { ended: false, pipe: 'flows', child: Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null,
-      kill: (signal: string) => { this.log.signals.push(named(signal)); if (this.closing) this.exit(signal as NodeJS.Signals, made); return true; },
+      kill: (signal: string) => { this.log.signals.push(signal); if (this.closing) this.exit(signal as NodeJS.Signals); return true; },
       stdin: new Writable({
         write: (chunk, _encoding, done) => {
           if (made.pipe === 'closed') { done(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })); return; }
-          const arrives = () => { this.log.sent.push(named(this.received(JSON.parse(String(chunk))))); done(); };
+          const arrives = () => { this.log.sent.push(this.received(JSON.parse(String(chunk)))); done(); };
           if (made.pipe === 'full') made.waiting = arrives; else arrives();
         },
         final: done => { made.ended = true; done(); },
       }) }) as unknown as ChildProcessWithoutNullStreams };
-    this.processes.push(made);
+    this.process = made;
     return made.child;
   }
 
-  private exit(how: number | NodeJS.Signals, { child }: FakeChild): void {
-    const code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
+  private exit(how: number | NodeJS.Signals): void {
+    const { child } = this.process!, code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
     Object.assign(child, { exitCode: code, signalCode: signal });
     child.stdin.destroy();
     child.emit('close', code, signal);
@@ -290,7 +293,7 @@ export class Replay {
     }
     const text = frame.message.content.map((block: { text: string }) => block.text).join('\n');
     if (!frame.uuid) return `prompt: ${text}`;
-    const name = this.names.get(frame.uuid);
+    const name = this.name(this.manager.list().find(run => run.id === frame.uuid));
     if (name) return `${frame.priority ? 'message' : 'unordered message'} ${name}`;
     this.ids.notice = frame.uuid;
     return `notice: ${text.split('\n').filter((line: string) => line.startsWith('- ')).join('; ')}`;
@@ -316,15 +319,14 @@ export class Replay {
   private look(): Seen {
     const runs: Seen['runs'] = {};
     for (const run of this.manager.list()) {
-      if (!this.names.has(run.id)) this.names.set(run.id, `continuation${[...this.names.values()].filter(name => name.startsWith('continuation')).length || ''}`);
       const { backgroundWait: wait, scheduled } = run;
-      runs[this.names.get(run.id)!] = { status: run.status, error: run.error, wait: wait && { tasks: wait.tasks, ...(wait.work === undefined ? {} : { work: wait.work }) },
-        asks: run.approvals?.map(item => item.id), inserted: run.steering?.state, refused: run.denied?.map(item => `${item.tool} ${item.id}`), context: run.contextUsage?.usedTokens,
+      runs[this.name(run)!] = { status: run.status, error: run.error, wait: wait && { tasks: wait.tasks, ...(wait.work === undefined ? {} : { work: wait.work }) },
+        blocked: run.steerBlocked, asks: run.approvals?.map(item => item.id), inserted: run.steering?.state, refused: run.denied?.map(item => `${item.tool} ${item.id}`), context: run.contextUsage?.usedTokens,
         ...(scheduled ? { after: this.names.get(scheduled.afterRunId), why: scheduled.resume ?? (scheduled.backgroundRecoveryAttempt ? `recovery ${scheduled.backgroundRecoveryAttempt}` : 'wakeup'),
           starts: Date.parse(scheduled.at) - NOW, prompt: run.prompt.length > 80 ? `${run.prompt.slice(0, 80)}…` : run.prompt } : {}), output: run.status === 'queued' ? '' : run.output };
     }
     return { input: this.process && (this.process.ended || this.process.child.stdin.destroyed) ? 'closed' : 'open', saving: this.waiting?.rows ?? null, runs,
-      timers: [...this.time.open.values()].filter(timer => !OUTPUT_TIMERS.has(timer.ms)).map(timer => timer.due).sort((a, b) => a - b) };
+      timers: [...this.time.open.values()].filter(timer => !OTHER_TIMERS.has(timer.ms)).map(timer => timer.due).sort((a, b) => a - b) };
   }
 
   private change(before: Record<string, unknown>, now: Record<string, unknown>, name: string): RunChange {
@@ -345,6 +347,20 @@ export class Replay {
     return this.manager.list().filter(run => !isDeepStrictEqual(plain(rows.get(run.id)), plain(run))).map(run => this.names.get(run.id)!);
   }
 
+  private running(): Run { return this.manager.list().find(run => run.status === 'running' && !run.steering)!; }
+  private tell(what: Extract<On, { tells: unknown }>['tells']): void {
+    if (what === 'update') { this.manager.beginUpdateDrain(Date.now() + 600_000, () => false); this.manager.driveUpdateDrain(); return; }
+    const { id: runId, sessionId } = this.running(), at = new Date().toISOString();
+    this.refused(this.manager.permissionDecision({ id: 'rule-1', runId, sessionId, status: 'denied', createdAt: at, decidedAt: at, cwd: this.directory, reason: 'To push.',
+      rule: { kind: 'command', value: 'git push', providers: ['claude'], scope: 'project', cwd: this.directory } }, 'The owner refused the rule.'));
+  }
+
+  /** The name of a run no case has named: Tower's own words, its record of a decision, or its continuation. */
+  private name(run: Run | undefined): string | undefined {
+    if (run && !this.names.has(run.id)) this.names.set(run.id, run.permissionNotice ? 'refusal' : run.updateWrapUp ? 'wrap-up' : run.permissionRequestIds ? 'decision'
+      : `continuation${[...this.names.values()].filter(name => name.startsWith('continuation')).length || ''}`);
+    return run && this.names.get(run.id);
+  }
   private id(name: string): string { return [...this.names].find(([, value]) => value === name)![0]; }
   /** Placeholders become the IDs they stand for. */
   private named<T>(value: T): T {
