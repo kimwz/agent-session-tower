@@ -154,8 +154,11 @@ export class OwnerTools {
     this.watch.unref();
   }
 
-  /** `callerCapability` is the calling turn's reporting credential, so work it starts here records its parent run. */
-  async call(name: string, args: Record<string, unknown>, callerCapability?: string): Promise<unknown> {
+  /**
+   * `caller` is the calling turn: its reporting credential, so work it starts here records its parent run, and whether it
+   * still goes on, so no change that had to wait is sent once it has ended.
+   */
+  async call(name: string, args: Record<string, unknown>, caller?: { credential: string; live?: () => boolean }): Promise<unknown> {
     if (!OWNER_TOOLS.some(tool => tool.name === name)) return { error: `알 수 없는 도구: ${name}` };
     if (name === 'tower_guide') {
       if (typeof args.operation === 'string' && args.operation) return operationGuide(args.operation);
@@ -164,9 +167,10 @@ export class OwnerTools {
       return ownerGuide(this.port);
     }
     if (!this.tower.hasCredentials()) {
-      try { await this.find(); } catch (error) { return { error: (error as Error).message }; }
+      // One that was here before is restarting, whichever caller lost it: this call waits for it too (`watch` finds it).
+      try { await this.find(); } catch (error) { if (this.port === undefined || !await this.tower.connected()) return { error: (error as Error).message }; }
     }
-    const answer = await this.tools.call(name, args, callerCapability ? { [CALLER_CAPABILITY_HEADER]: callerCapability } : undefined) as Record<string, unknown>;
+    const answer = await this.tools.call(name, args, caller && { [CALLER_CAPABILITY_HEADER]: caller.credential }, caller?.live) as Record<string, unknown>;
     if (name !== 'tower_api' || answer.state !== 'succeeded') return answer;
     const target = apiTarget(String(args.method), String(args.path), typeof args.node === 'string' ? args.node : undefined, AGENT_REFUSED);
     if (!startsWork(target)) return answer;
@@ -199,8 +203,9 @@ export function ownerBridge(tools: { call(name: string, args: Record<string, unk
 export async function startOwnerMcp(stateDir: string, input: Readable = process.stdin, output: Writable = process.stdout, cwd = process.cwd()): Promise<void> {
   // Registered for every session, it reaches the master too, which has its own tools (they report the work it hands out).
   const tools = new OwnerTools(stateDir);
-  const caller = { call: (name: string, args: Record<string, unknown>) => tools.call(name, args, process.env[CALLER_CAPABILITY_ENV]) };
-  try { await serveToolBridge(ownerBridge(caller, inMasterFolder(stateDir, cwd)), input, output); }
+  const credential = process.env[CALLER_CAPABILITY_ENV];
+  const called = { call: (name: string, args: Record<string, unknown>) => tools.call(name, args, credential ? { credential } : undefined) };
+  try { await serveToolBridge(ownerBridge(called, inMasterFolder(stateDir, cwd)), input, output); }
   finally { tools.close(); }
 }
 

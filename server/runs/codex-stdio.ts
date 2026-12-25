@@ -72,10 +72,8 @@ const requestId = (value: unknown): value is RequestId => typeof value === 'stri
 const timestamp = (seconds: unknown): string | undefined => typeof seconds === 'number' && Number.isFinite(seconds) && Math.abs(seconds) < 8_640_000_000_000 ? new Date(seconds * 1000).toISOString() : undefined;
 /** How Codex names the setting when it refuses a reviewer it does not know. */
 const REVIEWER_REFUSAL = /approvals_?reviewer|auto_review/i;
-/** How it refuses a server of Tower's when the user's own configuration names a program under the same name. */
+/** How it refuses a server of Tower's when the user's own configuration has a program under the same name. */
 const SERVER_CLASH = /is not supported for stdio\s+in `mcp_servers\.([\w-]+)`/;
-/** Those the user may have registered too, for sessions Tower does not start; theirs then answers, without this turn's own binding. */
-const REGISTRABLE: ReadonlySet<string> = new Set(['tower_local', 'tower_sessions', 'tower_todos']);
 /** How long a finished turn waits for Codex to start the next turn of an active goal; it starts at once when it does. */
 const GOAL_FOLLOW_MS = 5000;
 /** Codex keeps an active goal going even when a turn only talks: this many such turns in a row end the run. */
@@ -222,11 +220,13 @@ class StdioRun implements CodexStdioRun {
     const open = async (approvalsReviewer?: CodexApprovalsReviewer): Promise<any> => {
       try { return await request(approvalsReviewer); }
       catch (error) {
-        // Codex merges the two entries and then refuses the whole thread: the user's stands, with Tower's approvals only.
+        // Codex merges the two entries and then refuses the whole thread. The user's program knows nothing of this turn
+        // (its caller, its Slack thread), so it is off for this thread, and Tower's own server goes by another name.
         const name = (error as { rpcRejected?: boolean }).rpcRejected ? SERVER_CLASH.exec(message(error))?.[1] : undefined;
-        if (!name || !REGISTRABLE.has(name) || this.result || !servers || !('url' in servers[name]!)) throw error;
-        servers = { ...servers, [name]: { tools: this.options.mcpServers![name]!.tools ?? {} } };
-        this.options.onOutput(`[Tower] This turn uses the ${name} tools from your Codex configuration.\n`);
+        const own = name && servers?.[name];
+        if (!own || !('url' in own) || this.result) throw error;
+        servers = { ...servers, [name]: { enabled: false }, [`${name}_turn`]: own };
+        this.options.onOutput(`[Tower] Your Codex configuration has its own ${name} server. This turn uses Tower's as ${name}_turn.\n`);
         return open(approvalsReviewer);
       }
     };

@@ -42,7 +42,7 @@ const WORKER_SERVERS: Readonly<Record<string, { kind: Capability['kind']; name: 
  * and the todos are asked of the web, the master's page tools of the master host.
  */
 export function turnTools({ stateDir, context, ask }: TurnToolsOptions): { open(server: string, credential: string): ToolBridge | undefined; close(): void } {
-  // One for every turn, made when a turn first calls: each call carries its own turn's reporting credential.
+  // One for every turn, made when a turn first calls: each call names its own turn.
   let owner: OwnerTools | undefined;
   const master = new MasterClient({ stateDir, credentials: () => undefined, attachOnly: true });
   return {
@@ -59,7 +59,10 @@ export function turnTools({ stateDir, context, ask }: TurnToolsOptions): { open(
       const run = capability.kind === 'caller-run' ? context.run(capability.runId) : undefined;
       // The master host asks this worker at each call what the heartbeat covers.
       if (server === MASTER_TOOLS_SERVER && run?.heartbeat?.targets?.length) return masterBridge(master, { heartbeat: credential });
-      if (server === OWNER_TOOLS_SERVER && run?.towerTools === 'attached') return ownerBridge({ call: (name, args) => (owner ??= new OwnerTools(stateDir)).call(name, args, credential) });
+      if (server === OWNER_TOOLS_SERVER && run?.towerTools === 'attached') {
+        const caller = { credential, live: () => context.capabilities.usable(credential) !== undefined };
+        return ownerBridge({ call: (name, args) => (owner ??= new OwnerTools(stateDir)).call(name, args, caller) });
+      }
       return undefined;
     },
     close: () => { owner?.close(); master.dispose(); },

@@ -113,7 +113,7 @@ export async function callWebTools(stateDir: string, path: string, key: string, 
         catch { resolve({ status: res.statusCode ?? 0, reply: {} }); }
       });
     });
-    // Shorter than the providers' own tool timeout (Codex: a minute), so the agent hears that the change is uncertain.
+    // Shorter than any provider's own limit for a call, so the agent hears that the change is uncertain.
     const deadline = setTimeout(() => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })), 50_000);
     req.on('close', () => clearTimeout(deadline));
     // Only a connection that was never made is safe to try elsewhere; anything after sending may have been applied.

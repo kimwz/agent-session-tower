@@ -23,9 +23,10 @@ import type { SessionService } from '../../../server/sessions/service.js';
 import { startSlackMcp, startTowerMcp } from '../../../server/slack/mcp-bridge.js';
 import { startTodosMcp, todoToolsKey } from '../../../server/todo/agent-mcp.js';
 import { TODO_TOOLS_PATH } from '../../../server/todo/agent-tools.js';
-import { callTool, credentialOf, listTools, post } from '../../helpers/tool-endpoint.js';
+import { callTool, credentialOf, listTools, post, stillServed } from '../../helpers/tool-endpoint.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
 import { currentStorage } from '../../helpers/current-storage.js';
+import { until } from '../../helpers/until.js';
 import { importFixtureRuns, RunManager } from '../runs/sql-fixture.js';
 
 const WORKFLOW = '11111111-1111-4111-8111-111111111111';
@@ -81,11 +82,16 @@ async function overStdio(start: (input: Readable, output: Writable) => Promise<v
   return text.trim().split('\n').map(line => JSON.parse(line));
 }
 
-/** A web of this state directory, found the way tool servers find it; `answer` gives each request's reply. */
+/**
+ * A web of this state directory, found the way tool servers find it; `answer` gives each request's reply. While `restarting`
+ * it is not found, and refuses whoever still holds its old page token before looking at the request, as the next one does.
+ */
 async function web(t: TestContext, stateDir: string, answer: (path: string, headers: Record<string, unknown>, body: any) => unknown) {
+  const state = { restarting: false };
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
+    if (state.restarting) { res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: '연결 인증이 만료되었습니다.' })); return; }
     const reply = req.url === '/api/health' ? { ok: true, application: HEALTH_APPLICATION_ID } : req.url === '/api/bootstrap' ? { token: 'e'.repeat(64) }
       : answer(req.url!, req.headers, chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined);
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
@@ -93,6 +99,7 @@ async function web(t: TestContext, stateDir: string, answer: (path: string, head
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const release = await acquireStateLock(stateDir, (server.address() as { port: number }).port);
   t.after(async () => { await release(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+  return state;
 }
 
 test('every server the worker gives a turn answers like the program it replaces', async t => {
@@ -195,6 +202,31 @@ test('work a turn starts through tower_local records that turn as its parent, wh
   assert.deepEqual(headers.at(-1), ['/api/skills', 'local', false]);
 });
 
+test('a change that waits for the web is not sent once its turn has ended; another turn’s still is', async t => {
+  const f = await worker(t);
+  const sent: unknown[] = [];
+  const tower = await web(t, f.stateDir, (path, _headers, body) => { if (body) sent.push([path, body]); return {}; });
+  const ended = f.turn(session('codex:one')), goes = f.turn(session('codex:two'));
+  let taken = 0;
+  const save = (turn: typeof ended, name: string) => callTool(turn.server('tower_local'), 'tower_api', { method: 'POST', path: '/api/groups', body: { name } }, () => { taken++; });
+  assert.equal((await save(ended, 'before')).value.state, 'succeeded');
+  tower.restarting = true;
+  const waiting = [save(ended, 'ended'), save(goes, 'goes')];
+  await until(() => taken === 3);
+  f.end(ended.run);
+  tower.restarting = false;
+  const [stopped, succeeded] = await Promise.all(waiting);
+  assert.deepEqual([stopped!.value.state, succeeded!.value.state], ['not-admitted', 'succeeded']);
+  assert.deepEqual(sent, [['/api/groups', { name: 'before' }], ['/api/groups', { name: 'goes' }]]);
+});
+
+test('no turn in a master’s folder gets the owner’s own tools, the folders below it included', async t => {
+  const f = await worker(t);
+  const given = (cwd: string) => { const { tools } = f.turn(session('codex:mine', cwd)); assert.equal(tools.towerTools, 'attached'); return 'tower_local' in tools.servers!; };
+  assert.deepEqual(['master-session', 'master-session/below', 'todo-masters/task-1', 'todo-masters/task-1/below'].map(folder => given(join(f.stateDir, folder))), [false, false, false, false]);
+  assert.equal(given('/project'), true);
+});
+
 test('tasks a Slack conversation’s turn adds link to its thread; another turn’s do not', async t => {
   const f = await worker(t);
   const key = await todoToolsKey(f.stateDir), seen: any[] = [];
@@ -208,7 +240,7 @@ test('the endpoint closes with the worker', async t => {
   const server = f.turn(session('codex:mine')).server('tower_todos');
   assert.ok((await listTools(server)).length);
   await f.close();
-  await assert.rejects(post(server, { jsonrpc: '2.0', id: 1, method: 'tools/list' }), { code: 'ECONNREFUSED' });
+  assert.equal(await stillServed(server), false);
 });
 
 test('a worker that cannot open the endpoint does not start, so no turn runs without its tools unnoticed', async t => {

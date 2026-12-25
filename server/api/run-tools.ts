@@ -1,6 +1,6 @@
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
-import { subscriptionOnly, todoMasterTaskId } from '../runs/subscription.js';
+import { inMasterFolder, subscriptionOnly, todoMasterTaskId } from '../runs/subscription.js';
 import type { Run, Session } from '../../shared/types.js';
 import { browserTools, type BrowserEnvironment, type BrowserTools } from '../browser/tools.js';
 import type { RunManager } from '../runs/manager.js';
@@ -15,7 +15,7 @@ import type { SecretRuntime } from '../secrets/runtime.js';
 import { SESSION_TOOLS_SERVER } from './session-tools.js';
 import { TODO_TOOLS_SERVER } from '../todo/agent-tools.js';
 
-/** How to start this build's own entry, so a turn's browser server always matches the worker that started the turn. */
+/** How to start this build's own entry. After an update replaced its files, a worker still in service starts the new ones. */
 export function thisBuild(): { command: string; args: string[] } {
   const entry = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url));
   return { command: process.execPath, args: isSea() ? [] : [...process.execArgv.filter(arg => !/^--inspect(?:-brk|-port|-publish-uid)?(?:=|$)/.test(arg)), entry] };
@@ -73,8 +73,9 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
     const tools = resolve(run, session, secrets);
     if (run.origin?.controllerId) return withBrowsers(run, session, tools);
     const caller: Capability = { kind: 'caller-run', runId: run.id, sessionId: run.sessionId };
-    // The owner's own registration of these tools knows no calling turn. Override it only where owner tools already belong.
-    const local = tools.towerTools === 'attached' && !subscriptionOnly(options.stateDir, session.cwd) ? served(OWNER_TOOLS_SERVER, caller) : {};
+    // The owner's own registration of these tools knows no calling turn; this one takes its place, only where owner tools
+    // already belong. A master has its own, which report the work it hands out, and nothing in its folder gets these.
+    const local = tools.towerTools === 'attached' && !inMasterFolder(options.stateDir, session.cwd) ? served(OWNER_TOOLS_SERVER, caller) : {};
     // Given here too, so they work even where the user configuration does not name them.
     const lookups = served(SESSION_TOOLS_SERVER, { kind: 'session-tools', runId: run.id, sessionId: session.id });
     return withBrowsers(run, session, { ...tools, env: { [CALLER_CAPABILITY_ENV]: options.capabilities.issue(caller) }, servers: { ...tools.servers, ...local, ...lookups } });

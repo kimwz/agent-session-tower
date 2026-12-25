@@ -11,8 +11,8 @@ export const SECRET_CLI_HELP = `agent-session-tower secrets
   compare LEFT_REF RIGHT_REF
   fingerprint REF [--domain NAME]
 
-Tower의 secrets_cli 도구에서 같은 인자로 사용할 수 있습니다.
-직접 CLI 실행에는 Tower가 발급한 현재 실행의 secret capability가 필요합니다.
+Tower의 secrets_cli 도구에 secrets 뒤의 인자를 넘겨 사용하세요.
+셸에서 이 명령을 직접 실행하면 시크릿을 쓸 권한이 없습니다.
 run/pipe의 --operation-id는 같은 작업의 재시도에서 그대로 사용하세요.
 값을 출력하는 read/export 명령은 제공하지 않습니다.`;
 

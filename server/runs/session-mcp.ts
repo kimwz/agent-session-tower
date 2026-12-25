@@ -1,6 +1,7 @@
-import { access } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
 
 export const CALLER_CAPABILITY_ENV = 'TOWER_CALLER_CAPABILITY';
 export const CALLER_CAPABILITY_HEADER = 'X-Tower-Run-Capability';
@@ -23,6 +24,10 @@ export interface HttpMcpServer {
  * minutes, too short for a command run with a secret or a wait for the owner.
  */
 export const TOWER_TOOL_TIMEOUT_SECONDS = 1800;
+/** What a turn is told for one of these servers, whichever CLI runs it: only a master's page tools have a limit of their own. */
+export function toolTimeoutSeconds(server: string, master: boolean): number {
+  return master && server === 'tower_master' ? MASTER_TOOL_TIMEOUT_SECONDS : TOWER_TOOL_TIMEOUT_SECONDS;
+}
 /** Trusted worker configuration; never accepted from a public session request. */
 export type SessionMcpServer = StdioMcpServer | HttpMcpServer;
 export type SessionMcpServers = Record<string, SessionMcpServer>;
@@ -44,26 +49,21 @@ export interface RunTools {
 }
 export const NO_RUN_TOOLS: RunTools = { required: false };
 
-/** The script a tool server runs, if any; its program is the running Node itself or a packaged build. Tower's own servers run in this worker. */
+/** The script a tool server runs, if any (the browsers'; Tower's own are served by this worker); its program is the running Node itself or a packaged build. */
 function serverFiles(server: SessionMcpServer): string[] {
   return 'url' in server ? [] : server.args.filter(arg => isAbsolute(arg) && /\.[cm]?[jt]s$/.test(arg));
 }
 
 /**
- * Waits while a tool server's script is missing, as they briefly may be while this build is replaced, so a turn
- * does not start with tools that cannot connect. Required tools still missing afterwards fail the turn; optional
- * ones are attached anyway and the provider reports them unavailable.
+ * Waits while a tool server's script is missing, as it briefly may be while this build is replaced, so a turn does not
+ * start with tools that cannot connect. A turn goes on without one that stays missing, and its provider says so: what a
+ * turn cannot do without (`required`) is served by this worker.
  */
 export async function awaitToolServers(tools: RunTools, options: { timeoutMs?: number; intervalMs?: number } = {}): Promise<void> {
   const files = [...new Set(Object.values(tools.servers ?? {}).flatMap(serverFiles))];
   const deadline = Date.now() + (options.timeoutMs ?? 120_000);
   for (;;) {
-    const missing = (await Promise.all(files.map(file => access(file).then(() => '', () => file)))).filter(Boolean);
-    if (!missing.length) return;
-    if (Date.now() >= deadline) {
-      if (tools.required) throw new Error(`Tower's tools for this turn cannot start: ${missing.join(', ')} is missing.`);
-      return;
-    }
+    if (files.every(file => existsSync(file)) || Date.now() >= deadline) return;
     await delay(options.intervalMs ?? 250);
   }
 }

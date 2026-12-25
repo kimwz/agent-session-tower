@@ -1,13 +1,11 @@
 import { chmod, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createPrivateTemporary } from '../temporary/directories.js';
-import { TOWER_TOOL_TIMEOUT_SECONDS, type SessionMcpServers } from './session-mcp.js';
-import { MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
+import { toolTimeoutSeconds, type SessionMcpServers } from './session-mcp.js';
 
-/** The servers a turn is given, as Claude Code's `--mcp-config` takes them. A server's `timeout` wins over MCP_TOOL_TIMEOUT. */
+/** The servers a turn is given, as Claude Code's `--mcp-config` takes them. */
 function claudeMcpServers(servers: SessionMcpServers, master: boolean): Record<string, unknown> {
-  const timeout = (master ? MASTER_TOOL_TIMEOUT_SECONDS : TOWER_TOOL_TIMEOUT_SECONDS) * 1000;
-  return Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, 'url' in server ? { type: 'http', ...server, timeout } : server]));
+  return Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, 'url' in server ? { type: 'http', ...server, timeout: toolTimeoutSeconds(name, master) * 1000 } : server]));
 }
 
 /**

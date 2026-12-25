@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { privateMcpConfig } from '../../../server/runs/claude-mcp.js';
+import { codexMcpServers } from '../../../server/runs/codex-mcp.js';
 import { awaitToolServers } from '../../../server/runs/session-mcp.js';
 
 async function folder(t: test.TestContext) {
@@ -12,21 +15,32 @@ async function folder(t: test.TestContext) {
 }
 
 test('a turn waits for a tool server script that is being rebuilt', async t => {
-  const entry = join(await folder(t), 'index.js');
+  const entry = join(await folder(t), 'entry.js');
   setTimeout(() => void writeFile(entry, ''), 60);
-  const started = Date.now();
-  await awaitToolServers({ servers: { tower_slack: { command: '/fixture/node', args: [entry, '--slack-mcp', '/state', 'workflow'] } }, required: true }, { intervalMs: 10 });
-  assert.ok(Date.now() - started >= 50);
+  await awaitToolServers({ servers: { browser: { command: '/fixture/node', args: [entry, 'general', '/state'] } }, required: false }, { intervalMs: 10 });
+  assert.ok(existsSync(entry));
 });
 
-test('required tools whose script never appears fail the turn; optional ones do not', async t => {
-  const servers = { tower: { command: '/fixture/node', args: [join(await folder(t), 'missing.js'), '--tower-mcp', '/state'] } };
-  await assert.rejects(awaitToolServers({ servers, required: true }, { timeoutMs: 30, intervalMs: 10 }), /cannot start: .*missing\.js is missing/);
-  await awaitToolServers({ servers, required: false }, { timeoutMs: 30, intervalMs: 10 });
+test('a browser whose script never appears fails no turn, whatever else that turn cannot do without', async t => {
+  const servers = { browser: { command: '/fixture/node', args: [join(await folder(t), 'missing.js'), 'general', '/state'] }, tower_slack: { url: 'http://127.0.0.1:1/mcp/tower_slack', headers: {} } };
+  for (const required of [true, false]) await awaitToolServers({ servers, required }, { timeoutMs: 30, intervalMs: 10 });
 });
 
 test('only absolute script paths are checked, and never a server of the worker\'s own', async () => {
-  await awaitToolServers({ servers: { tower_slack: { command: '/fixture/node', args: ['bridge.mjs', '/state'] } }, required: true }, { timeoutMs: 0 });
+  await awaitToolServers({ servers: { browser: { command: '/fixture/node', args: ['entry.mjs', '/state'] } }, required: true }, { timeoutMs: 0 });
   await awaitToolServers({ servers: { tower: { url: 'http://127.0.0.1:1/mcp/tower', headers: {} } }, required: true }, { timeoutMs: 0 });
   await awaitToolServers({ required: true }, { timeoutMs: 0 });
+});
+
+test('Claude Code and Codex give a server the same time for a call: long, but for a master’s own page tools', async () => {
+  const servers = Object.fromEntries(['tower', 'tower_master', 'tower_secrets', 'tower_todos'].map(name => [name, { url: `http://127.0.0.1:1/mcp/${name}`, headers: {} }]));
+  for (const master of [true, false]) {
+    const config = await privateMcpConfig(servers, master);
+    const claude = JSON.parse(await readFile(config.path, 'utf8')).mcpServers as Record<string, { timeout: number }>;
+    await config.remove();
+    const codex = codexMcpServers(servers, master)!;
+    const expected = { tower: 1800, tower_master: master ? 300 : 1800, tower_secrets: 1800, tower_todos: 1800 };
+    assert.deepEqual(Object.fromEntries(Object.entries(claude).map(([name, { timeout }]) => [name, timeout / 1000])), expected);
+    assert.deepEqual(Object.fromEntries(Object.entries(codex).map(([name, { tool_timeout_sec }]) => [name, tool_timeout_sec])), expected);
+  }
 });
