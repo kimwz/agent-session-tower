@@ -9,7 +9,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { until } from '../../helpers/until.js';
 import { test, type TestContext } from 'node:test';
-import { SlackAutomationManager, type CoordinatorChannel, type SlackAutomationOptions } from '../../../server/slack/automation.js';
+import { SlackAutomationManager, type SlackAutomationOptions } from '../../../server/slack/automation.js';
+import type { CoordinatorChannel } from '../../../server/coordinator/policy.js';
+import { SLACK_CHANNEL } from '../../../server/slack/channel.js';
 import type { SlackMention, SlackRule } from '../../../shared/slack.js';
 import type { AutoPromptJob, AutoPromptRequest, Run } from '../../../shared/types.js';
 
@@ -23,7 +25,7 @@ async function fixture(t: TestContext, expectedCapacityFlushFailure = false) {
   const submitted: AutoPromptRequest[] = [];
   const storage = await externalStorageFixture(t, directory, true, 'normal', false);
   const options: SlackAutomationOptions & { repository: typeof storage.workflows } = {
-    repository: storage.workflows, effectGate: storage.effectGate, stateDir: directory,
+    repository: storage.workflows, effectGate: storage.effectGate, stateDir: directory, channel: SLACK_CHANNEL,
     fetchThread: async () => { fetches++; return [{ user: 'U2', ts: '1.0', text: 'Review PR 5 for Verse8' }]; },
     match: async () => ({ ruleId: 'review', reason: 'PR review request' }),
     submitAutoPrompt: async input => { submissions++; submitted.push(input); job = { id: input.requestId, provider: input.provider, prompt: input.prompt, routerModel: 'test', status: 'completed', createdAt: '', updatedAt: '', runId: run.id, sessionId: run.sessionId }; return job; },
@@ -976,8 +978,9 @@ test('a handoff flush checks actual SQL readiness while stale legacy paths are i
 
 test('the same coordinator serves another channel under its own name, tools and state file', async t => {
   const f = await fixture(t);
-  const channel: CoordinatorChannel = { label: 'GitHub', tools: 'github', file: 'github-automation.json', validReaction: name => ['+1', 'eyes', 'rocket'].includes(name),
-    aliases: ['깃허브', 'GitHub'], mentionGuide: 'To mention someone, write @login.' };
+  const names = '(?:깃허브|GitHub)';
+  const channel: CoordinatorChannel = { key: 'github', label: 'GitHub', korean: '깃허브', names: { any: names, english: names, notify: names }, validReaction: name => ['+1', 'eyes', 'rocket'].includes(name),
+    mentionGuide: 'To mention someone, write @login.', openReplies: false };
   let prompt = '';
   const reacted: string[] = [];
   const options: SlackAutomationOptions = { ...f.options, channel, startConversation: async (_workflow, text, instructions) => { prompt = `${instructions}\n${text}`; return { sessionId: 'gh-session', runId: 'run' }; },

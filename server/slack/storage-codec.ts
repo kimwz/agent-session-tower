@@ -6,16 +6,16 @@ import { canonical, object, type ExternalCodec, type ExternalRow } from '../remo
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 const MAX_RULE_BYTES=100_000, MAX_REACTIONS=20, MAX_FOLLOW_UPS=100, MAX_FOLLOW_UP_TEXT=8_000, MAX_WORKING_MARKS=101;
-const validEmoji = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_+'-]{1,100}$/.test(v);
+export const validEmoji = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_+'-]{1,100}$/.test(v);
 export type WorkflowChannel = 'slack' | 'github';
-export function validateSlackRules(value: unknown): asserts value is SlackRule[] {
+export function validateSlackRules(value: unknown, label = 'Slack'): asserts value is SlackRule[] {
   if (!Array.isArray(value) || value.length > 100 || value.some(rule => !record(rule) || !text(rule.id, 100)
     || !text(rule.name, 200) || typeof rule.enabled !== 'boolean' || !text(rule.condition, 4000)
     || !text(rule.instructions, 8000) || !text(rule.replyInstructions, 4000) || !['claude', 'codex'].includes(String(rule.provider))
     || (rule.model !== undefined && !validModelId(rule.model)) || (rule.autoReply !== undefined && typeof rule.autoReply !== 'boolean')
     || (rule.cwd !== undefined && (typeof rule.cwd !== 'string' || !isAbsolute(rule.cwd) || rule.cwd.includes('\0') || rule.cwd.length > 4096)))
-    || new Set(value.map(rule => rule.id)).size !== value.length) throw new Error('Slack 처리 지침이 올바르지 않습니다.');
-  if (Buffer.byteLength(JSON.stringify(value)) > MAX_RULE_BYTES) throw new Error('Slack 처리 지침은 합계 100 KB 이하여야 합니다.');
+    || new Set(value.map(rule => rule.id)).size !== value.length) throw new Error(`${label} 처리 지침이 올바르지 않습니다.`);
+  if (Buffer.byteLength(JSON.stringify(value)) > MAX_RULE_BYTES) throw new Error(`${label} 처리 지침은 합계 100 KB 이하여야 합니다.`);
 }
 function validMention(value: unknown): value is SlackMention {
   return record(value) && ['id', 'teamId', 'channel', 'user', 'ts', 'threadTs'].every(key => text(value[key], 200)) && text(value.text, 40_000);

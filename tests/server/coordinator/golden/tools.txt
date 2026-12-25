@@ -231,7 +231,7 @@ Unknown Slack session tool.
       "type": "string",
       "minLength": 1,
       "maxLength": 32000,
-      "description": "Concise goal, relevant facts, target repository (owner/repo or its link: Tower works in its folder here, or clones it), actual authorized scope, explicit owner constraints (for example read-only), and expected outcome. Preserve owner requirements; leave implementation methods, commands, and checklists to the project agent. Omit parent conversation mechanics and Slack reply/approval policy unless those are the requested project task."
+      "description": "Concise goal, relevant facts, target repository (owner/repo or its link: Tower works in its folder here, or clones it), actual authorized scope, explicit owner constraints (for example read-only), and expected outcome. Preserve owner requirements; leave implementation methods, commands, and checklists to the project agent. Omit parent conversation mechanics and GitHub reply/approval policy unless those are the requested project task."
      },
      "cwd": {
       "type": "string",

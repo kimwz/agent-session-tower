@@ -275,7 +275,7 @@ No immediate owner send authorization. Ask in Tower chat, not necessarily by but
 전송 결과가 불확실한 댓글은 다시 전송할 수 없습니다.
 
 === approving the same words again
-같은 댓글의 전송 결과가 불확실합니다. Slack에서 확인하세요.
+같은 댓글의 전송 결과가 불확실합니다. GitHub에서 확인하세요.
 
 === delegating
 {
@@ -671,13 +671,13 @@ GitHub conversation not found.
 No immediate owner send authorization. Ask in Tower chat, not necessarily by button.
 
 === a failure of the chat app, through a tool
-repository github_tools of GitHub (GitHub) is archived
+repository slack_tools of Slack (슬랙) is archived
 
 === a failure of the router, through a tool
-repository github_tools of GitHub (GitHub) is archived
+repository slack_tools of Slack (슬랙) is archived
 
 === not begun: a failure of the chat app
-repository github_tools of GitHub (GitHub) is archived
+repository slack_tools of Slack (슬랙) is archived
 
 === not begun: too long a thread
 GitHub 쓰레드가 너무 깁니다.
@@ -686,10 +686,10 @@ GitHub 쓰레드가 너무 깁니다.
 GitHub 처리 지침이 너무 깁니다.
 
 === not taken: a request without an ID
-Slack mention is invalid.
+GitHub mention is invalid.
 
 === not taken: rules that are not rules
-Slack 처리 지침이 올바르지 않습니다.
+GitHub 처리 지침이 올바르지 않습니다.
 
 === sent to the chat app
 [

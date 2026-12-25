@@ -13,6 +13,7 @@ import { remoteRows } from '../../../server/remote/storage-codec.js';
 import { RemoteRequestLedger, requestFingerprint, REMOTE_REQUEST_RETENTION_MS, type RemoteResult } from '../../../server/remote/request-ledger.js';
 import { AutoPromptManager } from '../../../server/auto-prompt/manager.js';
 import { SlackAutomationManager, slackRequestId } from '../../../server/slack/automation.js';
+import { SLACK_CHANNEL } from '../../../server/slack/channel.js';
 import { collectAutomationSettings, guardSlackConnectionRestore } from '../../../server/slack/backup.js';
 import { canonical } from '../../../server/remote/storage-rows.js';
 import type { SlackMention, SlackWorkflow } from '../../../shared/slack.js';
@@ -62,7 +63,7 @@ test('actual Slack/GitHub channel PK, owner settings DTO, retained run/notificat
  assert.deepEqual(await collectAutomationSettings(f.workflows,'slack'),{rules:[]});
  await assert.rejects(guardSlackConnectionRestore(f.workflows,{account:{teamId:'T1',userId:'U1'}},{account:{teamId:'T1',userId:'U2'}}),/Unfinished/);
  await assert.rejects(f.workflows.assertAccountTeam('slack','T2'),/another Slack account/);
- let effects=0;const manager=new SlackAutomationManager({stateDir:dir,repository:f.workflows,effectGate:async()=>{throw new Error('historical held');},fetchThread:async()=>{effects++;return [];},match:async()=>{effects++;return {};},submitAutoPrompt:async()=>{effects++;throw new Error('no');},getAutoPrompt:()=>undefined,getRun:()=>undefined,composeReply:async()=>{effects++;return {};},sendReply:async()=>{effects++;return {ts:'duplicate'};}});
+ let effects=0;const manager=new SlackAutomationManager({channel:SLACK_CHANNEL,stateDir:dir,repository:f.workflows,effectGate:async()=>{throw new Error('historical held');},fetchThread:async()=>{effects++;return [];},match:async()=>{effects++;return {};},submitAutoPrompt:async()=>{effects++;throw new Error('no');},getAutoPrompt:()=>undefined,getRun:()=>undefined,composeReply:async()=>{effects++;return {};},sendReply:async()=>{effects++;return {ts:'duplicate'};}});
  await manager.load();await manager.tick();assert.equal(effects,0);assert.deepEqual(manager.retainedRuns(),['retained-run']);await assert.rejects(manager.startRuntimeEffects(),/held/);assert.equal(effects,0);
  const rule={id:'first',name:'first',enabled:true,condition:'fixture',instructions:'fixture',replyInstructions:'fixture',provider:'codex' as const};
  await f.workflows.replaceRules('slack',[rule,{...rule,id:'second'}]);await f.workflows.replaceRules('slack',[{...rule,id:'second'},rule]);assert.deepEqual((await collectAutomationSettings(f.workflows,'slack')).rules,[{...rule,id:'second'},rule]);
@@ -73,7 +74,7 @@ test('actual SDK historical barrier holds every external owner command and model
  const dir=await folder(t),f=await externalStorageFixture(t,dir);let effects=0;
  const snapshot={sessions:[],runs:[],providers:[],scanning:false,updatedAt:'',hostname:'fixture',version:'test'} as Snapshot;
  const ap=new AutoPromptManager({workspace:undefined,stateDir:dir,repository:f.autoPrompt,effectGate:f.effectGate,snapshot:()=>snapshot,detail:async()=>undefined,refresh:async()=>{},model:async()=>{effects++;return {};},runs:{list:()=>[],create:async()=>{effects++;throw new Error('no');},enqueue:async()=>{effects++;throw new Error('no');}}});
- const automation=new SlackAutomationManager({stateDir:dir,repository:f.workflows,effectGate:f.effectGate,fetchThread:async()=>{effects++;return [];},match:async()=>{effects++;return {};},submitAutoPrompt:async()=>{effects++;throw new Error('no');},getAutoPrompt:()=>undefined,getRun:()=>undefined,composeReply:async()=>{effects++;return {};},sendReply:async()=>{effects++;return {ts:'no'};}});
+ const automation=new SlackAutomationManager({channel:SLACK_CHANNEL,stateDir:dir,repository:f.workflows,effectGate:f.effectGate,fetchThread:async()=>{effects++;return [];},match:async()=>{effects++;return {};},submitAutoPrompt:async()=>{effects++;throw new Error('no');},getAutoPrompt:()=>undefined,getRun:()=>undefined,composeReply:async()=>{effects++;return {};},sendReply:async()=>{effects++;return {ts:'no'};}});
  await ap.load();await automation.load();
  const backup=await f.storage.snapshot();
  await f.captured.storage.recordRecoveryBarrier(dir,{snapshotId:backup.id,reason:'external historical fixture',context:f.storage.context!});
