@@ -101,11 +101,16 @@ import { createNativeRetentionAdapter } from '../sessions/retention/provider.js'
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
 const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
-/** Whether a request only reads. Its reply carries no snapshot, which holds every session: what else changed reaches the web with its next poll. */
-function readsOnly(method: string, args: readonly unknown[]): boolean {
-  if (SNAPSHOT_FREE_OPERATIONS.has(method)) return true;
-  return method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
-}
+/** Whether a request is a Tower operation that only reads. */
+const typedRead = (method: string, args: readonly unknown[]): boolean =>
+  method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
+/**
+ * Whether a reply goes without a snapshot, which holds every session: the caller gets its answer, and what else changed
+ * reaches the web with its next poll. The check of a joined computer's conversation (server/remote/router.ts) reads the
+ * permission requests and then the runs, which must be as they are now.
+ */
+const withoutSnapshot = (method: string, args: readonly unknown[]): boolean =>
+  SNAPSHOT_FREE_OPERATIONS.has(method) || typedRead(method, args) && args[0] !== 'permissions.overview';
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -322,8 +327,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     }
     if (method === 'storageRetry') { if (draining) throw new TowerError('unavailable', 'Worker handoff is underway.'); return options.retryStorage?.(); }
     const storage = options.storage?.();
-    const typedRead = method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && OPERATIONS[args[0] as OperationName].write === false;
-    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !typedRead || typedRead && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
+    const reads = typedRead(method, args);
+    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !reads || reads && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
       throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
     }
     if (storage && !storage.sessionsAvailable && (method === 'sessionHistory' || method === 'sessionSearch')) throw new TowerError('unavailable', storage.reason);
@@ -629,7 +634,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         const code = failure instanceof TowerError && typeof value.code === 'string' && /^[a-z][a-z-]{0,63}$/.test(value.code) ? value.code : undefined;
         Object.assign(reply.error, { ...(value.disposition ? { disposition: value.disposition } : {}), ...(code ? { code } : {}), ...(value.identity ? { admission: value.identity } : {}), ...(value.commitDisposition ? { commitDisposition: value.commitDisposition } : {}) });
       }
-      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !readsOnly(request.method, request.args as unknown[]))) reply.snapshot = snapshot();
+      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !withoutSnapshot(request.method, request.args as unknown[]))) reply.snapshot = snapshot();
     },
   });
   options.runs.on('change', changed);

@@ -881,8 +881,9 @@ test('a scan writes out only sessions whose file changed, and still tells of a s
   const other = join(f.codexHome, 'sessions', `rollout-${childId}.jsonl`);
   await writeFile(f.codex, lines([row('session_meta', { id: rootId, cwd: '/work' }, at()), row('event_msg', { type: 'task_started' }, at()), codexMessage('user', 'Fix the login', at())]));
   await writeFile(other, lines([row('session_meta', { id: childId, cwd: '/work' }, at()), codexMessage('user', 'Something else', at()), row('event_msg', { type: 'task_complete' }, at())]));
-  let open: string[] = [];
-  const service = new SessionService({ codexHome: f.codexHome, claudeHome: f.claudeHome, inspectProcesses: async () => ({ claude: new Map(), codex: new Set(open), providerRunning: { claude: false, codex: open.length > 0 } }) });
+  let open: string[] = [], waits: number | undefined;
+  const terminal = () => new Map(waits ? [[rootId, { status: 'waiting', waitingFor: 'permission prompt', updatedAt: waits, statusUpdatedAt: waits }]] : []);
+  const service = new SessionService({ codexHome: f.codexHome, claudeHome: f.claudeHome, inspectProcesses: async () => ({ claude: terminal(), codex: new Set(open), providerRunning: { claude: false, codex: open.length > 0 } }) });
   t.after(() => service.stop());
   let changes = 0; service.on('change', () => { changes++; });
   const stringify = JSON.stringify;
@@ -905,6 +906,17 @@ test('a scan writes out only sessions whose file changed, and still tells of a s
   open = [rootId]; t.mock.timers.setTime(Date.now() + 9_000);
   assert.deepEqual(await scan(), { told: 1, written: [] }, 'its process appeared');
   assert.equal(service.get(`codex:${rootId}`)?.status, 'working');
+
+  await writeFile(f.claude, lines([{ type: 'user', sessionId: rootId, cwd: '/work', timestamp: at(), message: { role: 'user', content: 'Deploy it' } }]));
+  await scan();
+  waits = Date.now(); t.mock.timers.setTime(Date.now() + 9_000); await scan();
+  const first = service.get(`claude:${rootId}`)?.waiting?.since;
+  assert.ok(first);
+  t.mock.timers.setTime(Date.now() + 9_000);
+  assert.deepEqual(await scan(), { told: 0, written: [] }, 'the same prompt waits on');
+  waits = Date.now(); t.mock.timers.setTime(Date.now() + 9_000);
+  assert.deepEqual(await scan(), { told: 1, written: [] }, 'the next prompt of its terminal, though nothing was recorded between them');
+  assert.notEqual(service.get(`claude:${rootId}`)?.waiting?.since, first);
 });
 
 test('cold inspection failure blocks maintenance while ordinary hot session refresh still succeeds', async t => {

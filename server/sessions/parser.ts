@@ -480,9 +480,10 @@ const WAITS = new Map<string | undefined, NonNullable<Session['waiting']>['for']
 /** Brings the session's status up to its processes and the clock, and says whether that changed anything of it. */
 export function applyStatus(state: RecordState, processes: ProcessSnapshot, now: number): boolean {
   const s = state.session;
-  const { title, status, statusReason, activeProcess } = s;
+  const { title, status, statusReason, activeProcess, waiting } = s;
   setStatus(state, processes, now);
-  return s.title !== title || s.status !== status || s.statusReason !== statusReason || s.activeProcess !== activeProcess;
+  return s.title !== title || s.status !== status || s.statusReason !== statusReason || s.activeProcess !== activeProcess
+    || s.waiting?.for !== waiting?.for || s.waiting?.since !== waiting?.since;
 }
 
 function setStatus(state: RecordState, processes: ProcessSnapshot, now: number): void {

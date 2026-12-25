@@ -1,5 +1,5 @@
 /** How a channel's conversations are found among Tower's runs, and how their turns are admitted. */
-import type { RunOrigin } from '../../shared/types.js';
+import type { Run, RunOrigin } from '../../shared/types.js';
 import type { RunManager } from '../runs/manager.js';
 import type { SlackWorkflow } from '../../shared/slack.js';
 import type { ConversationOptions } from './conversations.js';
@@ -10,8 +10,8 @@ const conversations = (coordinator: Conversations) => coordinator.workflows().fi
 
 /** Every conversation's session, including the one a conversation still waiting to record it was given. */
 export function coordinatorSessionIds(coordinator: Conversations, runs: Runs): string[] {
-  const all = runs.list();
-  return [...new Set(conversations(coordinator).flatMap(item => item.sessionId ? [item.sessionId] : all.filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
+  let all: Run[] | undefined;
+  return [...new Set(conversations(coordinator).flatMap(item => item.sessionId ? [item.sessionId] : (all ??= runs.list()).filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
 }
 
 /** The conversation a session is: its own, or the one whose run made it. */

@@ -166,8 +166,9 @@ export class SessionService extends EventEmitter {
       // A provider whose history could not be listed completely (a folder unreadable or missing) proves no conversation of it is gone.
       const incomplete = new Set<Provider>();
       const coldIdsAtStart = new Set(this.coldIds);
+      const pause = slices();
       const [codex, archived, claude] = await Promise.all([
-        this.folders.codex.find(() => incomplete.add('codex')), this.folders.archived.find(() => incomplete.add('codex')), this.folders.claude.find(() => incomplete.add('claude')),
+        this.folders.codex.find(() => incomplete.add('codex'), pause), this.folders.archived.find(() => incomplete.add('codex'), pause), this.folders.claude.find(() => incomplete.add('claude'), pause),
       ]);
       const observedProviders = new Set([...this.records.values()].map(state => state.session.provider));
       if (Date.now() - this.lastProcesses > 8000) await this.inspect();
@@ -180,7 +181,6 @@ export class SessionService extends EventEmitter {
       let changed = false;
       this.diagnostics = [];
       let cursor = 0;
-      const pause = slices();
       // Limit concurrent giant JSONL records to keep startup memory bounded.
       await Promise.all(Array.from({ length: 3 }, async () => {
         while (cursor < files.length) {

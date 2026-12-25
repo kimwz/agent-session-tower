@@ -16,11 +16,11 @@ interface Listing { ino: number; mtimeMs: number; at: number; settled: boolean; 
 /**
  * Call before each check of a file or folder and await what it returns. The whole history is checked every 1.5 seconds, and
  * nearly always from the file system's memory, where an asynchronous check costs many times the check itself: it is
- * done synchronously, with a turn for everything else in between.
+ * done synchronously, with a turn for everything else in between. All who check at the same time share one, and wait together.
  */
 export function slices(): () => Promise<void> | undefined {
-  let checked = 0;
-  return () => ++checked % SLICE === 0 ? setImmediate() : undefined;
+  let checked = 0, turn: Promise<void> | undefined;
+  return () => turn ?? (++checked % SLICE === 0 ? turn = setImmediate().then(() => { turn = undefined; }) : undefined);
 }
 
 /**
@@ -34,11 +34,10 @@ export class TranscriptFolders {
   constructor(private readonly root: string, private readonly options: { compressed?: boolean } = {}) {}
 
   /** `unreadable` hears of each folder that could not be listed, a missing one included: the files found may be incomplete. */
-  async find(unreadable?: (path: string) => void): Promise<string[]> {
+  async find(unreadable?: (path: string) => void, pause = slices()): Promise<string[]> {
     const files: string[] = [];
     // Only folders that are still there are kept.
     const listings = new Map<string, Listing>();
-    const pause = slices();
     const visit = async (path: string, depth: number): Promise<void> => {
       await pause();
       let listing: Listing;

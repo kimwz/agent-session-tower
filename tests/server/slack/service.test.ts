@@ -306,6 +306,7 @@ test('following a long history of delegated work reads each of its runs alone, a
   const clone = t.mock.method(globalThis, 'structuredClone');
   assert.deepEqual(service.coordinatorSessionIds(), ['chat']);
   assert.equal(service.sessionWorkflow('chat'), workflowId);
+  assert.equal(asked.whole, 0, 'each conversation names its session itself');
   assert.equal(service.linkedSessions().sessionIds.size, 4);
   assert.equal(service.automation.inFlight(), false);
   assert.equal(clone.mock.callCount(), 0);
