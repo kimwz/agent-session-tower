@@ -47,7 +47,7 @@ function update(id: string, state: ComposerState) {
 }
 
 interface KeptChat { prompt: string; model?: string; effort?: string; files?: string[]; sent?: SentMessage }
-const choiceOf = ({ model = '', effort = '' }: ChatDraft) => `${model} ${effort}`;
+const choiceOf = ({ model = '', effort = '' }: Pick<ChatDraft, 'model' | 'effort'>) => `${model} ${effort}`;
 const attachedNames = ({ draft }: ComposerState) => draft.attachments.map(file => file.name);
 const unwritten = (draft: ChatDraft) => !draft.prompt.trim() && !draft.attachments.length;
 /** What a reload brings back: the words and choices, the names of the files, and the request that may be under way. */
@@ -106,7 +106,11 @@ export function startComposerSend(id: string): ChatDraft | undefined {
   update(id, { ...current, stage: current.draft.attachments.some(attachment => attachment.file) ? 'preparing' : 'sending', error: '' });
   return current.draft;
 }
-export function markComposerSending(id: string, sent?: SentMessage) { update(id, { ...getComposerState(id), stage: 'sending', ...(sent ? { sending: sent } : {}) }); }
+export function markComposerSending(id: string, sent?: SentMessage) {
+  const { restored, ...current } = getComposerState(id);
+  // Sent without the files an earlier load lost: from here on the draft is what went out.
+  update(id, { ...current, stage: 'sending', ...(sent ? { sending: sent } : {}), ...(restored ? { restored: sent ? { files: [] } : restored } : {}) });
+}
 /**
  * The headers to send `body`, made from `submitted`, with. The request is kept before it leaves, so a page closed while it
  * is under way knows that it may have arrived.
@@ -142,7 +146,7 @@ function unchanged(state: ComposerState): boolean {
 export function confirmSend(id: string, runs: readonly Run[]): void {
   const { unconfirmed: sent, ...current } = getComposerState(id);
   if (!sent || sent.files.length || current.stage) return;
-  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && !run.attachments?.length
+  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && choiceOf(run) === sent.choice && !run.attachments?.length
     && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after)))) return;
   settleRequest(nodeOf(id), messageKey(id));
   update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
