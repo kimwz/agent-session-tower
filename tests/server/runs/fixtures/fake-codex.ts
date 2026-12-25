@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
+import type { TestContext } from 'node:test';
+import { openCodexStdioRun } from '../../../../server/runs/codex-stdio.js';
+import { foldCodexTurn, prepareCodexTurn } from '../../../../server/runs/codex-turn.js';
+import { addOutput } from '../../../../server/runs/run-records.js';
+import type { SessionMcpServers } from '../../../../server/runs/session-mcp.js';
+import type { LiveTurn, TurnExit, TurnHost } from '../../../../server/runs/turn-host.js';
+import type { JournalItem } from '../../../../server/turns/journal.js';
+import type { OpenPipe, PipeReader } from '../../../../server/turns/pipe.js';
+import type { Run, Session } from '../../../../shared/types.js';
+import { again, answering, goesOnWith, recordedCodex, steps, type CodexJournal } from './recorded-codex.js';
+
+export const ROOT = '10000000-0000-4000-8000-000000000001', CHILD = '10000000-0000-4000-8000-000000000002', TURN = 'turn-0', START = 1_789_516_800;
+export type Frame = { id?: string | number; method?: string; params?: any; result?: any; error?: any };
+/** Lets everything that waits for no timer happen. */
+export const settled = async (): Promise<void> => { for (let turn = 0; turn < 3; turn++) await new Promise(resolve => setImmediate(resolve)); };
+
+/** A Codex app server that says only what a test makes it say. */
+export class FakeCodex {
+  /** What it was sent, and where the journal has that; `answered` once it said something to it. */
+  readonly sent: { frame: Frame; key: string; line: number; answered?: boolean }[] = [];
+  stopped = false;
+  over = false;
+  /** What becomes of the next steps' lines: they do not arrive. */
+  broken = false;
+  private reader!: PipeReader;
+  readonly open: OpenPipe = reader => {
+    this.reader = reader;
+    return { start: async () => 1, step: async ({ key, step }) => {
+      for (const [line, part] of step.entries()) {
+        if ('stop' in part) this.stopped = true;
+        if (!('in' in part) || this.over) continue;
+        if (this.broken) { await Promise.resolve(); this.entry({ failed: { key, line } }); }
+        else this.sent.push({ frame: JSON.parse(part.in), key, line });
+      }
+    } };
+  };
+  private entry(item: JournalItem): void { if (!this.over) this.reader.take({ n: 0, at: Date.now(), ...item }); }
+
+  say(frame: Frame): void { this.entry({ out: JSON.stringify(frame) }); }
+  notice(method: string, params: object): void { this.say({ method, params: { threadId: ROOT, turnId: TURN, ...params } }); }
+  /** What it was asked and has not answered yet. */
+  waiting(method: string) { return this.sent.find(item => item.frame.method === method && !item.answered); }
+  answer(method: string, answer: { result?: unknown; error?: unknown }): void {
+    const asked = this.waiting(method) ?? assert.fail(`Codex was not asked ${method}.`);
+    asked.answered = true;
+    this.say({ id: asked.frame.id, ...answer });
+  }
+  has(method: string): boolean { return this.sent.some(item => item.frame.method === method); }
+  leaves(code: number | null, signal: NodeJS.Signals | null = null): void { this.reader.left(code, signal); }
+  breaks(text: string): void { this.reader.broke(text); }
+  exits(code: number | null, signal: NodeJS.Signals | null = null, stderr = ''): void { this.entry({ exit: { code, signal, stderr } }); this.over = true; }
+
+  /** Up to its confirmation of the turn. */
+  async begins(thread: object = {}): Promise<void> {
+    this.answer('initialize', { result: {} });
+    if (this.waiting('account/read')) this.answer('account/read', { result: { account: { type: 'chatgpt' } } });
+    this.opens(thread);
+    await settled();
+    this.answer('turn/start', { result: { turn: { id: TURN, status: 'inProgress', startedAt: START, items: [] } } });
+  }
+  opens(thread: object = {}): void {
+    this.answer(this.has('thread/start') ? 'thread/start' : 'thread/resume', { result: { thread: { id: ROOT, status: { type: 'idle' } }, modelProvider: 'openai', approvalsReviewer: 'auto_review', ...thread } });
+  }
+  completes(turn: object = {}): void { this.notice('turn/completed', { turn: { id: TURN, status: 'completed', completedAt: START + 9, items: [], ...turn } }); }
+  asks(id: string | number, method = 'item/commandExecution/requestApproval', params: object = { command: 'make deploy', itemId: id }): void { this.say({ id, method, params: { threadId: ROOT, turnId: TURN, ...params } }); }
+}
+
+export interface Setup { run?: Partial<Run>; master?: boolean; creating?: boolean; servers?: SessionMcpServers; mayContinue?: () => boolean; saved?: () => Promise<boolean> }
+export interface Played { codex: FakeCodex; run: Run; session: Session; turn: LiveTurn; exits: TurnExit[]; journal: CodexJournal; check(): Promise<void> }
+
+const FIELDS = ['status', 'output', 'replies', 'repliesTrimmed', 'approvals', 'denied', 'asked', 'startedAt'] as const;
+const written = (run: Run): string => JSON.stringify(FIELDS.map(field => [field, run[field]]));
+const outcome = ({ run: _run, ...exit }: TurnExit) => exit;
+const hostOf = (setup: Setup, session: Session, exits: TurnExit[], more: object = {}): TurnHost => ({
+  options: {}, registry: { confirm: () => true }, attachments: { resolve: async () => [] }, notes: { add: async () => {} },
+  changed() {}, touch() {}, append: addOutput, notifyOutput() {}, runSaved: setup.saved ?? (async () => true), stopping: () => false, updating: () => false,
+  goalMayContinue: setup.mayContinue ?? (() => true), prepareLaunch: async () => {}, refusedAtLaunch: () => false,
+  // As the outcomes do; the turn has nothing more to say then.
+  exited: (exit: TurnExit) => { exits.push(structuredClone(exit)); exit.run.status = (exit as Extract<TurnExit, { kind: 'codex' }>).result.status; },
+  runTools: () => ({ required: false, servers: setup.servers }), executable: async () => '/fixture/codex', getSession: () => session, writtenElsewhere: () => false, masterSession: () => Boolean(setup.master), ...more,
+}) as unknown as TurnHost;
+
+/** Starts a run's turn on a `FakeCodex`. Once it is over, `check` uses only its journal: the turn, its run, and what it goes on to be. */
+export async function playCodex(t: TestContext, setup: Setup = {}): Promise<Played> {
+  const session = { id: `codex:${ROOT}`, nativeId: setup.creating ? '99999999-0000-4000-8000-000000000001' : ROOT, provider: 'codex', cwd: tmpdir(), resumable: true } as Session;
+  const run: Run = { id: 'run', sessionId: session.id, prompt: 'Do the work', status: 'queued', origin: { kind: 'owner' }, createdAt: '', output: '', ...setup.run };
+  const codex = new FakeCodex(), exits: TurnExit[] = [];
+  let recorded!: ReturnType<typeof recordedCodex>;
+  const host = hostOf(setup, session, exits, { options: { openCodexStdio: (options: Parameters<typeof openCodexStdioRun>[0]) => {
+    recorded = recordedCodex({ ...options, openPipe: codex.open }, () => written(run));
+    return openCodexStdioRun(recorded.options);
+  } } });
+  const prepared = await prepareCodexTurn(host, run, session, Boolean(setup.creating));
+  if (prepared.kind !== 'ready') assert.fail(`The turn is ${prepared.kind}.`);
+  const turn = prepared.open();
+  void prepared.start();
+  return { codex, run, session, turn, exits, journal: recorded.journal, check: async () => {
+    if (!codex.over) codex.exits(null, 'SIGTERM');
+    await settled();
+    assert.equal(exits.length, 1, 'its end is told once');
+    await recorded.check(t);
+    await sameRun(t, { setup, session, run, exits, journal: recorded.journal });
+  } };
+}
+
+/** After every step the journal makes the run what it was then; and a turn that goes on from there makes of the saved run what it became. */
+async function sameRun(t: TestContext, { setup, session, run, exits, journal }: { setup: Setup; session: Session; run: Run; exits: TurnExit[]; journal: CodexJournal }): Promise<void> {
+  const order = await journal.entries();
+  for (let count = 1; count <= steps(order).length; count++) {
+    const step = steps(order)[count - 1], next = order.slice(order.indexOf(step) + 1), where = `after ${JSON.stringify(step).slice(0, 300)}`;
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: step.at });
+    try {
+      const turn = await foldCodexTurn(again(order), count);
+      assert.deepEqual(JSON.parse(written(turn.run)), JSON.parse(journal.pictures.get(step.n)!.split('\n')[2]), where);
+      assert.equal(turn.run.prompt, undefined, 'a note says nothing of what was asked');
+      const row: Run = { ...structuredClone(turn.run), prompt: 'Do the work', output: 'What was saved', asked: [{ id: 'old', askedAt: '', questions: [] }], repliesTrimmed: true }, before = written(row);
+      const answers = answering(t, next), told: TurnExit[] = [];
+      let reader!: PipeReader;
+      const goOn = () => turn.goOn(hostOf(setup, session, told, { goalMayContinue: answers.ask }),
+        to => { reader = to; return { start: async () => assert.fail('It runs already.'), step: async () => {} }; }, id => id === row.id ? row : undefined);
+      const at = steps(order).find(({ step }) => step.some(part => 'in' in part && part.in.includes('"method":"turn/start"')));
+      if (!at || at.n > step.n) { assert.throws(goOn, /never got its request/, where); assert.equal(written(row), before, 'the run stays as it was'); continue; }
+      if (steps(order).slice(0, count).some(done => order.some(entry => 'failed' in entry && entry.failed.key === done.key && entry.n < step.n))) continue;
+      goOn();
+      goesOnWith(t, reader, next);
+      assert.equal(written(row), written(run), where);
+      assert.deepEqual(told.map(outcome), exits.map(outcome), where);
+    } finally { t.mock.timers.reset(); }
+  }
+}

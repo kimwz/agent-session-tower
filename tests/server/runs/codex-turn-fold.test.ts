@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { CHILD, playCodex, ROOT, settled, START, TURN, type FakeCodex, type Played } from './fixtures/fake-codex.js';
+import { randomCodex } from './fixtures/random-codex.js';
+import { seeded } from './fixtures/random-turn.js';
+import { noteOf } from './fixtures/recorded-codex.js';
+
+/**
+ * A run of Tower's own Codex is what its turn's journal says, and nothing else: that lets another worker go on with it.
+ * `check` rebuilds the turn and its run after every entry and goes on from there. The adapter's own tests do the same with
+ * every scenario they have (see fixtures/recorded-codex.ts).
+ */
+const SEEDS = 1000;
+const delta = (codex: FakeCodex, itemId: string, text: string): void => codex.notice('item/agentMessage/delta', { itemId, delta: text });
+const completed = (codex: FakeCodex, item: object): void => codex.notice('item/completed', { item });
+const reviewed = (codex: FakeCodex, reviewId: string): void => codex.notice('item/autoApprovalReview/completed', { reviewId, targetItemId: 'item', startedAtMs: 1, completedAtMs: 2, decisionSource: 'agent',
+  review: { status: 'denied', riskLevel: 'high', userAuthorization: 'low', rationale: 'Not asked for.' }, action: { type: 'command', source: 'shell', command: `touch /${reviewId}`, cwd: '/w' } });
+const kinds = async (played: Played): Promise<string[]> => (await played.journal.entries()).map(noteOf).flatMap(note => note ? [note.kind] : []);
+
+test('an owner\'s turn: its text, a question, a request answered, a refusal retried and a message inserted', async t => {
+  const played = await playCodex(t), { codex, run, turn } = played;
+  await codex.begins();
+  delta(codex, 'm1', 'Hello '); completed(codex, { id: 'm1', type: 'agentMessage', text: 'Hello there' });
+  completed(codex, { id: 'q1', type: 'agentMessage', text: 'Which colour?', questions: [{ title: 'Which colour?', options: ['Red'] }] });
+  codex.asks('first'); codex.asks('second');
+  assert.equal(run.approvals?.length, 2);
+  await turn.answer!(run.approvals![0].id, 'allow');
+  reviewed(codex, 'r1'); reviewed(codex, 'r2');
+  const retried = turn.approveDenied!('r1'); codex.answer('thread/approveGuardianDeniedAction', { result: {} }); await retried;
+  const inserted = turn.steer({ id: 'more', prompt: 'And this' }); codex.answer('turn/steer', { result: { turnId: TURN } }); await inserted;
+  completed(codex, { id: 'c1', type: 'commandExecution', command: 'make', aggregatedOutput: 'done' });
+  assert.deepEqual([run.output, run.asked?.map(({ id }) => id), run.approvals?.length, run.denied?.map(({ id, retry }) => [id, retry])],
+    ['Hello there\n\nWhich colour?\n\n$ make\ndone\n', ['q1'], 1, [['r1', 'approved'], ['r2', undefined]]]);
+  assert.equal(run.startedAt, new Date(START * 1000).toISOString());
+  codex.completes(); codex.exits(null, 'SIGTERM');
+  assert.equal(run.status, 'completed'); assert.equal(run.approvals, undefined);
+  await played.check();
+});
+
+test('a master\'s turn has its replies with the times they came at, and takes no goal\'s next turn', async t => {
+  const played = await playCodex(t, { master: true }), { codex, run } = played;
+  await codex.begins();
+  delta(codex, 'm1', 'One '); await new Promise(resolve => setImmediate(resolve)); delta(codex, 'm1', 'moment.'); completed(codex, { id: 'm1', type: 'agentMessage', text: 'One moment.' });
+  completed(codex, { id: 'm2', type: 'agentMessage', text: 'Done.' });
+  codex.notice('thread/goal/updated', { goal: { status: 'active' } });
+  codex.completes(); codex.exits(null, 'SIGTERM');
+  assert.deepEqual(run.replies?.map(({ id, text, done }) => [id, text, done]), [['m1:0', 'One moment.', true], ['m2:0', 'Done.', true]]);
+  assert.ok(run.replies!.every(({ firstAt, completedAt }) => firstAt! <= completedAt!));
+  await played.check();
+});
+
+test('a new conversation gets its message once its identity is saved; a turn whose message never left does not go on', async t => {
+  let save!: (saved: boolean) => void;
+  const played = await playCodex(t, { creating: true, saved: () => new Promise(resolve => { save = resolve; }) }), { codex, session } = played;
+  codex.answer('initialize', { result: {} }); codex.opens(); await settled();
+  assert.equal(session.nativeId, ROOT); assert.equal(codex.has('turn/start'), false);
+  save(true); await settled();
+  codex.answer('turn/start', { result: { turn: { id: TURN, status: 'inProgress', items: [] } } });
+  codex.completes(); codex.exits(0);
+  await played.check();
+  const unsaved = await playCodex(t, { creating: true, saved: async () => { throw new Error('The disk is full.'); } });
+  unsaved.codex.answer('initialize', { result: {} }); unsaved.codex.opens(); await settled();
+  assert.equal(unsaved.codex.has('turn/start'), false);
+  unsaved.codex.exits(null, 'SIGTERM');
+  assert.match(JSON.stringify(unsaved.exits), /Cannot save the new conversation identity, so no message was submitted: The disk is full/);
+  await unsaved.check();
+});
+
+test('a run whose status others changed takes no more text, also when it is rebuilt', async t => {
+  const played = await playCodex(t), { codex, run } = played;
+  await codex.begins();
+  delta(codex, 'm1', 'Before. ');
+  run.status = 'error';
+  delta(codex, 'm1', 'After.'); codex.asks('late');
+  assert.equal(run.output, 'Before. '); assert.equal(run.approvals, undefined);
+  assert.ok((await kinds(played)).includes('status'));
+  await played.check();
+});
+
+test('a goal\'s turns: each next one is taken or not as the runs say, and what was refused before it is over', async t => {
+  const may = [true, true, true, false];
+  const played = await playCodex(t, { mayContinue: () => may.shift()! }), { codex, run } = played;
+  await codex.begins();
+  codex.notice('item/started', { item: { id: 'c0', type: 'commandExecution', command: 'x' } });
+  reviewed(codex, 'r1');
+  codex.notice('thread/goal/updated', { goal: { status: 'active' } }); codex.completes();
+  assert.equal(run.denied?.length, 1);
+  codex.notice('turn/started', { turnId: 'turn-1', turn: { id: 'turn-1', status: 'inProgress', startedAt: START + 10 } });
+  assert.equal(run.denied, undefined);
+  codex.notice('item/completed', { turnId: 'turn-1', item: { id: 'm1', type: 'agentMessage', text: 'Next.' } });
+  codex.notice('turn/completed', { turnId: 'turn-1', turn: { id: 'turn-1', status: 'completed', completedAt: START + 20, items: [] } });
+  codex.notice('turn/started', { turnId: 'turn-2', turn: { id: 'turn-2', status: 'inProgress' } });
+  assert.deepEqual(may, []); assert.ok(codex.stopped);
+  codex.exits(null, 'SIGTERM');
+  assert.deepEqual(played.exits.map(exit => 'result' in exit && exit.result), [{ status: 'completed', finishedAt: new Date((START + 20) * 1000).toISOString() }]);
+  await played.check();
+});
+
+test('a goal whose next turn comes before the submitted one is confirmed is asked about in order', async t => {
+  const played = await playCodex(t), { codex, run } = played;
+  codex.answer('initialize', { result: {} }); codex.opens(); await settled();
+  codex.notice('thread/goal/updated', { goal: { status: 'active' } });
+  completed(codex, { id: 'm0', type: 'agentMessage', text: 'First.' }); codex.completes();
+  codex.notice('turn/started', { turnId: 'turn-1', turn: { id: 'turn-1', status: 'inProgress' } });
+  codex.notice('item/completed', { turnId: 'turn-1', item: { id: 'm1', type: 'agentMessage', text: 'Second.' } });
+  codex.answer('turn/start', { result: { turn: { id: TURN, status: 'completed', items: [] } } });
+  assert.equal(run.output, 'First.\n\nSecond.\n\n');
+  codex.notice('thread/goal/cleared', {});
+  codex.notice('turn/completed', { turnId: 'turn-1', turn: { id: 'turn-1', status: 'completed', items: [] } });
+  await played.check();
+});
+
+test('a child\'s request, looked up while others come, is held for the owner under a name of its own', async t => {
+  const played = await playCodex(t), { codex, run, turn } = played;
+  await codex.begins();
+  codex.say({ id: 7, method: 'item/fileChange/requestApproval', params: { threadId: CHILD, turnId: 'child-turn', itemId: 'patch' } });
+  codex.asks('own');
+  codex.answer('thread/read', { result: { thread: { id: CHILD, parentThreadId: ROOT, agentNickname: 'Faraday' } } });
+  codex.answer('thread/turns/list', { result: { data: [{ id: 'child-turn', status: 'inProgress', startedAt: START + 1 }] } });
+  codex.answer('thread/items/list', { result: { data: [], nextCursor: 'more' } });
+  codex.answer('thread/items/list', { result: { data: [{ turnId: 'child-turn', item: { id: 'patch', type: 'fileChange', changes: [{ path: '/child', diff: '+' }] } }] } });
+  assert.deepEqual(run.approvals?.map(({ toolName, origin }) => [toolName, origin?.agentName]), [['Codex command', undefined], ['Codex file changes', 'Faraday']]);
+  assert.equal(new Set(run.approvals!.map(({ id }) => id)).size, 2);
+  await turn.answer!(run.approvals![1].id, 'deny');
+  assert.deepEqual(codex.sent.find(({ frame }) => frame.id === 7)?.frame.result, { decision: 'decline' });
+  await played.check();
+});
+
+test('a turn the usage limit ended ends once Codex says when that resets', async t => {
+  const played = await playCodex(t), { codex } = played;
+  await codex.begins();
+  codex.completes({ status: 'failed', error: { message: 'Limit reached.', codexErrorInfo: 'usageLimitExceeded' } });
+  assert.equal(codex.stopped, false);
+  codex.answer('account/rateLimits/read', { result: { rateLimits: { primary: { usedPercent: 100, resetsAt: START + 3600 } } } });
+  assert.ok(codex.stopped);
+  await played.check();
+  assert.deepEqual(played.exits.map(exit => 'result' in exit && exit.result.limit), [{ resetsAt: (START + 3600) * 1000, progressed: false }]);
+});
+
+test('no credential of a tool server and no private answer is in the journal, and the turn is rebuilt without them', async t => {
+  const token = 'a-token-of-this-turn-only';
+  const servers = { tower_todos: { url: 'http://127.0.0.1:1/mcp/tower_todos', headers: { Authorization: `Bearer ${token}` } }, tower_browser: { command: '/node', args: ['serve'], env: { KEY: token } } };
+  const played = await playCodex(t, { servers }), { codex, run, turn } = played;
+  codex.answer('initialize', { result: {} });
+  codex.answer('thread/resume', { error: { message: 'url is not supported for stdio\nin `mcp_servers.tower_todos`' } });
+  codex.answer('thread/resume', { error: { message: 'unknown approvals_reviewer' } });
+  const [first, second, third] = codex.sent.filter(({ frame }) => frame.method === 'thread/resume').map(({ frame }) => frame.params);
+  assert.ok(JSON.stringify(first).includes(token)); assert.deepEqual(second.config.mcp_servers.tower_todos_turn, first.config.mcp_servers.tower_todos); assert.equal(third.approvalsReviewer, undefined);
+  codex.opens(); await settled();
+  codex.answer('turn/start', { result: { turn: { id: TURN, status: 'inProgress', items: [] } } });
+  codex.asks('q', 'item/tool/requestUserInput', { itemId: 'q', questions: [{ id: 'pin', header: 'PIN', question: 'The PIN?', isOther: true, isSecret: true, options: null }] });
+  codex.say({ id: 'form', method: 'mcpServer/elicitation/request', params: { threadId: ROOT, turnId: null, mode: 'form', serverName: 'bank', message: 'Your code', requestedSchema: { type: 'object', properties: { code: { type: 'string' } } } } });
+  await assert.rejects(turn.answer!(run.approvals![0].id, 'allow'), { kind: 'invalid' });
+  await turn.answer!(run.approvals![0].id, { answers: { pin: { answers: ['4711-private'] } } });
+  await turn.answer!(run.approvals![0].id, { action: 'accept', content: { code: '0815-private' } });
+  assert.deepEqual(codex.sent.slice(-2).map(({ frame }) => frame.result), [{ answers: { pin: { answers: ['4711-private'] } } }, { action: 'accept', content: { code: '0815-private' }, _meta: null }]);
+  for (const secret of [token, '4711-private', '0815-private']) assert.ok(!played.journal.lines.some(line => line.includes(secret)), secret);
+  assert.equal((await kinds(played)).filter(kind => kind === 'answered').length, 2, 'an answer that is none is not noted');
+  await played.check();
+});
+
+test('a stop interrupts the turn once Codex confirmed it, answers what is open, and waits for its end', async t => {
+  const early = await playCodex(t), { codex } = early;
+  codex.answer('initialize', { result: {} }); codex.opens(); await settled();
+  const stopped = early.turn.stop(); await settled();
+  assert.equal(codex.has('turn/interrupt'), false);
+  codex.answer('turn/start', { result: { turn: { id: TURN, status: 'inProgress', items: [] } } });
+  codex.answer('turn/interrupt', { result: {} }); codex.completes({ status: 'interrupted' }); codex.exits(null, 'SIGTERM');
+  await stopped; assert.equal(early.run.status, 'cancelled');
+  await early.check();
+
+  const asking = await playCodex(t);
+  await asking.codex.begins(); asking.codex.asks('open');
+  const end = assert.rejects(asking.turn.stop(), /no longer/);
+  assert.equal(asking.run.approvals, undefined);
+  assert.deepEqual(asking.codex.sent.slice(-2).map(({ frame }) => frame.result ?? frame.method), [{ decision: 'decline' }, 'turn/interrupt']);
+  asking.codex.answer('turn/interrupt', { error: { message: 'The turn is no longer active.' } }); asking.codex.exits(null, 'SIGTERM');
+  await end; await asking.check();
+
+  const opening = await playCodex(t);
+  void opening.turn.stop(); assert.ok(opening.codex.stopped, 'nothing was submitted');
+  await opening.check(); assert.equal(opening.run.status, 'cancelled');
+});
+
+test('an answer that did not reach Codex is not called given, and the turn ends as it lost its connection', async t => {
+  const played = await playCodex(t), { codex, run, turn } = played;
+  await codex.begins(); codex.asks('open');
+  codex.broken = true;
+  await assert.rejects(turn.answer!(run.approvals![0].id, 'allow'), /ended before it took this answer/);
+  codex.exits(1);
+  assert.match(JSON.stringify(played.exits), /write EPIPE Codex may have received the request/);
+  await played.check();
+  const gone = await playCodex(t);
+  await gone.codex.begins(); gone.codex.asks('open');
+  gone.codex.leaves(1);
+  assert.equal(gone.turn.canSteer(), false);
+  await assert.rejects(gone.turn.answer!(gone.run.approvals![0].id, 'allow'), { kind: 'conflict' });
+  gone.codex.exits(1, null, 'codex: out of memory');
+  assert.match(JSON.stringify(gone.exits), /codex: out of memory Codex may have received the request/);
+  await gone.check();
+});
+
+test('a message that did not leave leaves nothing to go on with', async t => {
+  const played = await playCodex(t), { codex } = played;
+  codex.answer('initialize', { result: {} }); codex.broken = true; codex.opens(); await settled();
+  codex.exits(1);
+  await played.check();
+});
+
+test('Codex gone while something of it holds its output open: its last words are told once it closed', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const played = await playCodex(t), { codex } = played;
+  await codex.begins(); codex.leaves(3); await settled();
+  t.mock.timers.tick(99); assert.equal(codex.stopped, false);
+  delta(codex, 'm1', 'Last words');
+  t.mock.timers.tick(1); assert.ok(codex.stopped, 'what it started is stopped'); assert.equal(played.exits.length, 0);
+  codex.exits(3, null, 'codex: fell over\n');
+  assert.equal(played.run.output, 'Last words');
+  assert.match(JSON.stringify(played.exits), /codex: fell over Codex may have received the request/);
+  await played.check();
+});
+
+test('whatever order things happen in, the journal alone makes the same turn and the same run', async t => {
+  const seen = new Set<string>(), results = new Set<unknown>();
+  for (let seed = 1; seed <= SEEDS; seed++) {
+    try {
+      const played = await randomCodex(t, seeded(seed));
+      t.mock.timers.reset();
+      await played.check();
+      for (const kind of await kinds(played)) seen.add(kind);
+      for (const exit of played.exits) if ('result' in exit) results.add(exit.result.status);
+    } catch (error) { t.mock.timers.reset(); throw new Error(`Seed ${seed}: ${(error as Error).message}`, { cause: error }); }
+  }
+  // `closed` is what the adapter's own tests end with.
+  assert.deepEqual([...seen].sort(), ['answered', 'broke', 'due', 'gone', 'heard', 'inserted', 'retried', 'started', 'status', 'stopped']);
+  assert.deepEqual([...results].sort(), ['cancelled', 'completed', 'error']);
+});

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { errorMessage } from '../runs/run-records.js';
-import type { ProcessSpec } from './host.js';
-import type { JournalEntry, JournalItem, Step } from './journal.js';
+import type { ProcessSpec, StepRequest } from './host.js';
+import type { JournalEntry, JournalItem } from './journal.js';
 
 /** What a turn is told of its process, in the order it happened. After the end nothing more comes. */
 export interface PipeReader {
@@ -22,16 +22,16 @@ export interface TurnPipe {
    * has three seconds to end by itself. Settles once its lines have left, are sure to be written in this order by whoever
    * holds the process, or are lost (`failed`); it never rejects.
    */
-  step(step: Step): Promise<void>;
+  step(step: StepRequest): Promise<void>;
 }
 export type OpenPipe = (reader: PipeReader) => TurnPipe;
 export type SpawnProcess = (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
 
-/** The longest line a turn reads, in characters. */
+/** The longest line a Claude turn reads, in characters. */
 export const MAX_LINE = 2_000_000;
 
 /** The pipe of a process that this one starts itself, and that ends with it. */
-export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => reader => {
+export const directPipe = (spawnProcess: SpawnProcess = spawn, maxLine = MAX_LINE): OpenPipe => reader => {
   let child: ChildProcessWithoutNullStreams | undefined;
   let entries = 0, over = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -47,14 +47,16 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
-      rest += chunk;
-      for (let newline; (newline = rest.indexOf('\n')) >= 0;) {
-        const out = rest.slice(0, newline);
-        rest = rest.slice(newline + 1);
+      // Only the new chunk is searched, so a large message (Codex sends images) that comes in many chunks stays linear.
+      let start = 0;
+      for (let newline; (newline = chunk.indexOf('\n', start)) >= 0; start = newline + 1) {
+        const out = rest + chunk.slice(start, newline);
+        rest = '';
         if (!cut) tell({ out });
         cut = false;
       }
-      if (rest.length > MAX_LINE) { if (!cut) tell({ out: rest.slice(0, 1000), cut: true }); cut = true; rest = ''; }
+      rest += chunk.slice(start);
+      if (rest.length > maxLine) { if (!cut) tell({ out: rest.slice(0, 1000), cut: true }); cut = true; rest = ''; }
     });
     child.stderr.on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-8000); });
     // An input the process closed is told by the line that did not reach it.

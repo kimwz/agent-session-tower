@@ -13,6 +13,7 @@ import type { Run, Session } from '../../../shared/types.js';
 import type { RunApproval } from '../../../shared/types.js';
 import { openCodexStdioRun, type CodexStdioOptions, type CodexStdioResult } from '../../../server/runs/codex-stdio.js';
 import { settle, until } from '../../helpers/until.ts';
+import { recordedCodex } from './fixtures/recorded-codex.js';
 import { SECRET_CONNECTION_INSTRUCTIONS, SECRET_USE_INSTRUCTIONS } from '../../../server/secrets/notices.js';
 import { parseMessages, towerInstructionsBlock } from '../../../server/sessions/parser.js';
 
@@ -129,7 +130,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const cleared: string[] = [];
   const finished: CodexStdioResult[] = [];
   let child!: ChildProcessWithoutNullStreams;
-  const run = await openCodexStdioRun({ executable: '/fixture/codex', cwd: directory, threadId: ID, prompt: 'Exact prompt $(never execute)\n원문',
+  const recorded = recordedCodex({ executable: '/fixture/codex', cwd: directory, threadId: ID, prompt: 'Exact prompt $(never execute)\n원문',
     env: { ...process.env, FIXTURE_MODE: mode },
     spawnProcess(executable, args, options) {
       launches.push({ executable, args, options });
@@ -141,7 +142,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     onSession(id) { sessions.push(id); }, onStarted(turnId, at) { started.push({ turnId, at }); },
     onOutput(text) { output.push(text); }, onApproval(approval) { approvals.push(approval); },
     onApprovalCancelled(id) { cleared.push(id); }, onFinished(result) { finished.push(result); }, ...overrides });
-  t.after(async () => { run.close(); await run.done; await rm(directory, { recursive: true, force: true }); });
+  const run = await openCodexStdioRun(recorded.options);
+  t.after(async () => { run.close(); await run.done; await recorded.check(t); await rm(directory, { recursive: true, force: true }); });
   return { run, sent, launches, sessions, output, started, approvals, cleared, finished, directory, child: () => child };
 }
 
@@ -416,10 +418,10 @@ test('owned processes that ignore termination or leave stdout descendants are re
     const f = await fixture(t, mode);
     await f.run.start();
     if (mode === 'ignore-stop') {
-      // The 2 s grace before SIGKILL runs on a fake clock.
+      // The 3 s grace before SIGKILL runs on a fake clock.
       t.mock.timers.enable({ apis: ['setTimeout'] });
       f.run.close();
-      t.mock.timers.tick(2000);
+      t.mock.timers.tick(3000);
     }
     await f.run.done;
     assert.equal(f.finished[0].status, 'error');

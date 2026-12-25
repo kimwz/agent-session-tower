@@ -8,6 +8,7 @@ import { openCodexStdioRun, type CodexStdioOptions, type CodexStdioResult } from
 import { goalResumption } from '../../../server/runs/codex-turn.js';
 import { asksToKeepOpen, KEEP_OPEN } from '../../../server/triggers/text.js';
 import { until } from '../../helpers/until.ts';
+import { recordedCodex } from './fixtures/recorded-codex.js';
 
 const ID = '10000000-0000-4000-8000-000000000001';
 /** One native turn: whether it did work, the goal Codex reports before it ends, how it ends, and whether Codex starts the next. */
@@ -52,7 +53,7 @@ async function fixture(t: TestContext, turns: Turn[], overrides: Partial<CodexSt
   await writeFile(script, PROVIDER);
   const sent: Array<{ method?: string; params?: Record<string, unknown> }> = [], output: string[] = [], finished: CodexStdioResult[] = [];
   const { resumedGoal, startDelay, setDelay, limits, ...options } = overrides;
-  const run = await openCodexStdioRun({ executable: '/fixture/codex', cwd: directory, threadId: ID, prompt: 'go', continueGoal: () => true, goalFollowMs: 60_000,
+  const recorded = recordedCodex({ executable: '/fixture/codex', cwd: directory, threadId: ID, prompt: 'go', continueGoal: () => true, goalFollowMs: 60_000,
     env: { ...process.env, TURNS: JSON.stringify(turns), RESUMED_GOAL: resumedGoal ?? 'none', START_DELAY: String(startDelay ?? 0), SET_DELAY: String(setDelay ?? 0), LIMITS: limits === 'exit' ? 'exit' : JSON.stringify(limits ?? {}) },
     spawnProcess(_executable, args, spawned) {
       const child = spawn(process.execPath, [script, ...args], spawned);
@@ -61,7 +62,8 @@ async function fixture(t: TestContext, turns: Turn[], overrides: Partial<CodexSt
       return child;
     },
     onSession() {}, onOutput(text) { output.push(text); }, onApproval() {}, onFinished(result) { finished.push(result); }, ...options });
-  t.after(() => run.close());
+  const run = await openCodexStdioRun(recorded.options);
+  t.after(async () => { run.close(); await run.done; await recorded.check(t); });
   await run.start();
   return { run, sent, output, finished, text: () => output.join('') };
 }
