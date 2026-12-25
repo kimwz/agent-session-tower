@@ -21,6 +21,8 @@ export const completes = (turn: Frame = {}): Frame => notice('turn/completed', {
 /** One process of the made-up Codex app server: the same program as the made-up Claude, which says what it is told to. */
 export class HostedCodex extends FakeClaude {
   private readonly answered = new Set<unknown>();
+  /** Only once its test answers. */
+  protected override greet(): void {}
   override say(...frames: Frame[]): void { this.do({ out: frames.map(frame => `${JSON.stringify(frame)}\n`).join('') }); }
   /** Answers the first request of this method that has no answer yet. */
   async answer(method: string, result: Frame): Promise<Record<string, any>> {

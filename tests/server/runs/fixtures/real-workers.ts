@@ -15,7 +15,8 @@ import { todoToolsKey } from '../../../../server/todo/agent-mcp.js';
 import type { Run } from '../../../../shared/types.js';
 import { endTurnHost } from '../../../helpers/turn-host.js';
 import { until } from '../../../helpers/until.js';
-import { init, OWNER, taken, World, type FakeClaude } from './hosted-worker.js';
+import { completes, says as completed, START, TURN } from './hosted-codex.js';
+import { init, OWNER, taken, World, type FakeClaude, type Frame } from './hosted-worker.js';
 
 /** Only bounds a broken test: real processes start slowly on a computer that runs many of these at once. */
 const PATIENCE_MS = 90_000;
@@ -116,6 +117,8 @@ export class RealWorkers {
   /** Waits for what the web shows, or for anything else, as long as it takes here. */
   sees<T>(read: (web: DurableRunManager) => T | undefined | false | Promise<T | undefined | false>): Promise<T> { return until(() => read(this.web), PATIENCE_MS); }
   run(id: string): Run { return this.web.list().find(run => run.id === id)!; }
+  /** Asked again while the worker there is still starting, which it says. */
+  once<T>(ask: () => Promise<T>): Promise<T> { return this.sees(() => ask().catch((error: { disposition?: string }) => { if (error.disposition !== 'not-admitted') throw error; return undefined; })) as Promise<T>; }
   ended(id: string): Promise<Run> { return this.sees(() => ['completed', 'error', 'cancelled'].includes(this.run(id)?.status) && this.run(id)); }
   get runtime(): Promise<string> { return runnerPaths(this.world.stateDir).then(({ runtime }) => runtime); }
 
@@ -133,6 +136,13 @@ export class RealWorkers {
     claude.say(init, taken(`${native}-prompt-${n}`, prompt));
     return claude;
   }
+  /** The first turn of a new Codex conversation. */
+  async codex(thread: string, folder = '.'): Promise<{ run: Run; codex: CodexTurn }> {
+    const cwd = join(this.world.session.cwd, folder), n = this.world.claudes.filter(isTurn).length + 1;
+    await mkdir(cwd, { recursive: true });
+    const { run } = await this.web.create({ provider: 'codex', cwd, prompt: 'Do the work' }, OWNER);
+    return { run, codex: await CodexTurn.take(this, n, thread) };
+  }
   /** A message put into the run's turn. */
   async insert(native: string, target: Run, prompt: string): Promise<Run> {
     const { id } = await this.web.enqueue(`claude:${native}`, prompt, {}, OWNER);
@@ -140,34 +150,36 @@ export class RealWorkers {
   }
 }
 
-const CODEX_THREAD = '60000000-0000-4000-8000-000000000001';
-/** The `n`th turn of the one Codex conversation, up to where Codex works on it. */
+const opens = (line: Record<string, any>) => /^thread\/(start|resume)$/.test(line.method);
+/** Codex is also started for other questions, which nobody answers here. */
+const isTurn = ({ lines }: FakeClaude) => lines.some(opens);
+/** The turn host takes nothing that is started in a folder of this name (see worker-process.mjs): that runs in its worker, and ends with it. */
+export const NO_HOST = 'no-host';
+/** One Codex turn, as its process has it. */
 export class CodexTurn {
-  private constructor(private readonly server: FakeClaude, readonly prompt: string) {}
-  static async take(all: RealWorkers, n = 1): Promise<CodexTurn> {
-    const opens = (line: Record<string, any>) => /^thread\/(start|resume)$/.test(line.method);
-    // Codex is also started for other questions, which nobody answers here.
-    const server = await until(() => all.world.claudes.filter(({ lines }) => lines.some(opens))[n - 1], PATIENCE_MS);
-    const opened = await server.got(opens);
-    answer(server, opened, { thread: { id: CODEX_THREAD, status: { type: 'idle' } }, approvalsReviewer: opened.params.approvalsReviewer });
-    const started = await server.got(line => line.method === 'turn/start');
-    answer(server, started, { turn: { id: 'turn', status: 'inProgress' } });
-    return new CodexTurn(server, started.params.input[0].text);
+  private constructor(readonly process: FakeClaude, private readonly thread: string, readonly tools: Record<string, HttpMcpServer>) {}
+  /** The `n`th turn there was, up to where Codex works on it. */
+  static async take(all: RealWorkers, n: number, thread: string): Promise<CodexTurn> {
+    const codex = await until(() => all.world.claudes.filter(isTurn)[n - 1], PATIENCE_MS), { id, params } = await codex.got(opens);
+    answer(codex, id, { thread: { id: thread, status: { type: 'idle' } }, approvalsReviewer: params.approvalsReviewer });
+    answer(codex, (await codex.got(line => line.method === 'turn/start')).id, { turn: { id: TURN, status: 'inProgress', startedAt: START, items: [] } });
+    return new CodexTurn(codex, thread, Object.fromEntries(Object.entries<{ url: string; http_headers: Record<string, string> }>(params.config.mcp_servers).map(([name, { url, http_headers: headers }]) => [name, { url, headers }])));
   }
+  /** What hosted-codex.ts has Codex say, in this conversation. */
+  say(...frames: Frame[]): void { this.process.do({ out: frames.map(({ params, ...frame }) => `${JSON.stringify({ ...frame, params: { ...params as Frame, threadId: this.thread } })}\n`).join('') }); }
   /** It is told something while it works. */
   async told(): Promise<string> {
-    const steered = await this.server.got(line => line.method === 'turn/steer');
-    answer(this.server, steered, { turnId: 'turn' });
-    return steered.params.input[0].text;
+    const { id, params } = await this.process.got(line => line.method === 'turn/steer');
+    answer(this.process, id, { turnId: TURN });
+    return params.input[0].text;
   }
   async finish(text: string): Promise<void> {
-    for (const [method, value] of [['item/completed', { turnId: 'turn', item: { type: 'agentMessage', id: 'message', text } }], ['turn/completed', { turn: { id: 'turn', status: 'completed' } }]] as const)
-      this.server.do({ out: `${JSON.stringify({ method, params: { threadId: CODEX_THREAD, ...value } })}\n` });
+    this.say(completed('last', text), completes());
     // Tower ends the process then.
-    await until(() => this.server.gone, PATIENCE_MS);
+    await until(() => this.process.gone, PATIENCE_MS);
   }
 }
-const answer = (server: FakeClaude, { id }: Record<string, any>, result: object) => server.do({ out: `${JSON.stringify({ id, result })}\n` });
+const answer = (codex: FakeClaude, id: unknown, result: object) => codex.do({ out: `${JSON.stringify({ id, result })}\n` });
 
 /** Tower's tools as the turn's process reaches them. */
 export function toolsOf(claude: FakeClaude): Record<string, HttpMcpServer> {

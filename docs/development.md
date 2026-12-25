@@ -278,7 +278,7 @@ Inspect `agent-session-tower storage status` and preserve the reported failure, 
 
 #### Going back to a version before the turn host held turns
 
-Such a version does not know the turn host: it would show the turns held there as interrupted while their processes go on working. (1.197 knows it, but not the journals of Codex turns: it shows those as interrupted and closes their input, which ends Codex.) Go back only once the turn host holds no turn: the **Turn host** line of the versions panel shows how many it holds, and the host ends by itself 30 seconds after its last process.
+Such a version does not know the turn host: it would show the turns held there as interrupted while their processes go on working. (1.197 knows it, but not the journals of Codex turns: it shows those as interrupted and closes their input, which ends Codex at once, whatever it is doing.) Go back only once the turn host holds no turn: the **Turn host** line of the versions panel shows how many it holds, and the host ends by itself 30 seconds after its last process.
 
 #### Going back from 1.138 to 1.137.x
 

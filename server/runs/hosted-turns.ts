@@ -214,7 +214,7 @@ export class HostedTurns {
       return { ...found, turn, unasked: !turn.prompted };
     } catch (error) {
       if (hostAbsent(error) || isKind(error, 'gone')) throw error;
-      console.error(`The turn in process ${pid} cannot be taken over; its input is closed, so it ends once it has nothing left to do:`, error);
+      console.error(`The turn in process ${pid} cannot be taken over; its input is closed, so it ends by itself:`, error);
       return { ...found, unasked: false };
     }
   }

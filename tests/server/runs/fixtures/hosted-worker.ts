@@ -48,10 +48,11 @@ export class FakeClaude {
     createInterface({ input: socket }).on('error', () => {}).on('line', text => {
       const said = JSON.parse(text);
       if (said.pid) { this.pid = said.pid; this.args = said.args; } else if (said.line) this.lines.push(said.line); else this.told.push(said);
-      // Started as Codex, it is asked this first by whoever wants something of it.
-      if (said.line?.method === 'initialize') this.do({ out: `${JSON.stringify({ id: said.line.id, result: {} })}\n` });
+      if (said.line?.method === 'initialize') this.greet(said.line.id);
     });
   }
+  /** Started as Codex, it is asked this first by whoever wants something of it. */
+  protected greet(id: unknown): void { this.do({ out: `${JSON.stringify({ id, result: {} })}\n` }); }
   do(what: { out?: string; exit?: number; stubborn?: true; busy?: true; deaf?: true; server?: true }): void { this.said += (what.out ?? '').split('\n').length - 1; this.socket.write(`${JSON.stringify(what)}\n`); }
   /** Lines it writes at once; every frame gets the ID of the conversation it was started for. */
   say(...frames: Frame[]): void { this.do({ out: frames.map(frame => `${JSON.stringify({ session_id: this.args[this.args.indexOf('--resume') + 1], ...frame })}\n`).join('') }); }
