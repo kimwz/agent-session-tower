@@ -8,12 +8,13 @@ import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { generateVapidKeys, sendPush, type PushResult, type PushTarget, type VapidKeys } from './web-push.js';
 import type { TurnAttention, TurnAttentionInput } from './attention.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
 
 export type NotificationKind = keyof NotificationEvents;
 export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval }
 /** What a notification says happened; the page's words for it depend on the device language. */
-export type NotificationVariant = 'done' | 'failed' | 'needsOwner' | 'blocked' | 'question' | 'approval' | 'started';
+export type NotificationVariant = 'done' | 'failed' | 'limit' | 'needsOwner' | 'blocked' | 'question' | 'approval' | 'started';
 /** How the web process describes the work a notification is about. */
 export interface NotificationContext {
   runs(): readonly Run[];
@@ -103,6 +104,9 @@ export function followedUp(run: Run, runs: readonly Run[]): boolean {
     && (other.scheduled?.afterRunId === run.id || later(other)));
 }
 
+/** The continuation of a turn a usage limit ended, however it stands now. */
+const limitContinuation = (run: Run, runs: readonly Run[]) => runs.find(other => other.scheduled?.resume === 'limit' && other.scheduled.afterRunId === run.id);
+
 /** The request a turn works on: a scheduled continuation goes back to the turn that scheduled it, with messages inserted along the way. */
 export function turnRequest(run: Run, runs: readonly Run[]): string {
   const byId = new Map(runs.map(item => [item.id, item]));
@@ -171,9 +175,17 @@ const clip = (value: string, length: number) => {
 };
 
 const TITLES: Record<NotificationVariant, [string, string]> = {
-  done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], needsOwner: ['확인 필요', 'Needs you'],
+  done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], limit: ['사용 한도', 'Usage limit'], needsOwner: ['확인 필요', 'Needs you'],
   blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
 };
+/** When a limited turn goes on, on this computer's clock; the day too when it is not the day the turn ended. */
+function resumesAt(run: Run, ended: number, runs: readonly Run[], ko: boolean): string {
+  const at = new Date(limitContinuation(run, runs)?.scheduled?.at ?? NaN);
+  if (Number.isNaN(at.getTime())) return ko ? '사용 한도로 멈췄습니다' : 'Stopped at the usage limit';
+  const day = at.toDateString() === new Date(ended).toDateString() ? {} : { month: 'short', day: 'numeric' } as const;
+  const time = at.toLocaleString(ko ? 'ko-KR' : 'en-US', { ...day, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return ko ? `사용 한도로 멈췄고 ${time}에 이어갑니다` : `Stopped at the usage limit; continues at ${time}`;
+}
 function waitingDetail(approval: RunApproval): string {
   const interaction = approval.interaction;
   if (interaction?.type === 'questions') return interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / ');
@@ -192,7 +204,7 @@ export function notificationMessage(event: NotificationEvent, context: Notificat
     const name = context.trigger(run.origin!.triggerId!) || (ko ? '트리거' : 'Trigger');
     return { title: `${status} · ${name}`, body: [project, clip(run.prompt, 140)].filter(Boolean).join(' — '), url, tag: event.key };
   }
-  const detail = clip(event.approval ? waitingDetail(event.approval) : run.status === 'error' ? run.error || '' : run.output, 160);
+  const detail = clip(event.approval ? waitingDetail(event.approval) : variant === 'limit' ? resumesAt(run, event.at, context.runs(), ko) : run.status === 'error' ? run.error || '' : run.output, 160);
   // A push with a tag already showing replaces it silently: what waits on the owner keeps a tag of its own, so it is heard.
   return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval ? event.key : `session:${session?.id ?? run.sessionId}` };
 }
@@ -401,6 +413,9 @@ export class NotificationService {
       return now?.status === 'running' && now.approvals?.some(item => item.id === approval.id) ? defaultVariant(event) : undefined;
     }
     const { run } = event;
+    // Tower goes on with it by itself: the owner is told when, or nothing once it did, as that turn is announced in turn.
+    const next = run.status === 'error' ? limitContinuation(run, this.context.runs()) : undefined;
+    if (next) return waitsForLimit(next, this.now()) ? 'limit' : undefined;
     // A failure is always news, even when another message already waits.
     if (run.status === 'error') return 'failed';
     if (followedUp(run, this.context.runs())) return undefined;

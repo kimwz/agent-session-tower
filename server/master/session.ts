@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { continuedRunById } from '../runs/continuations.js';
+import { carriesOn, continuedRunById } from '../runs/continuations.js';
 import { join } from 'node:path';
 import { MASTER_FOLDER, MASTER_MESSAGE_MARK, masterName, masterRequestId, type MasterBinding, type MasterRef, type MasterSpeak, type MasterTaskState, type MasterUnspoken } from '../../shared/master.js';
 import type { AutoPromptJob, ChatMessage, Provider, Run, RunReply, SessionDetail, SessionOutcome, Snapshot } from '../../shared/types.js';
@@ -553,7 +553,7 @@ export class MasterSession {
         // Another master's turn is followed (and reported) when it is this master's, but never calls on its behalf.
         if (!after(item.createdAt) || otherSession(item.sessionId)) continue;
         const id = 'sessionId' in item && 'output' in item ? item.id : (item as AutoPromptJob).runId;
-        const continuation = 'scheduled' in item && (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && callers.has(item.scheduled.afterRunId);
+        const continuation = 'scheduled' in item && carriesOn(item.scheduled) && callers.has(item.scheduled.afterRunId);
         if (id && !callers.has(id) && (ours(item) || continuation)) { callers.add(id); added = true; }
         if (id && callers.has(id) && 'steering' in item && item.steering?.state === 'delivered' && !callers.has(item.steering.targetRunId) && !otherRun(item.steering.targetRunId)) {
           callers.add(item.steering.targetRunId); added = true;
@@ -569,8 +569,8 @@ export class MasterSession {
       changed = true;
     }
     for (const run of snapshot.runs ?? []) {
-      // Tower's continuation after a forced update carries on a run already followed; it is not new work.
-      if (run.scheduled?.resume === 'update' || run.scheduled?.resume === 'permission' || run.permissionNotice || run.permissionRequestIds?.length || run.updateWrapUp || !ours(run) || !after(run.createdAt) || run.sessionId === binding.sessionId || this.file.followed.some(item => item.runId === run.id)) continue;
+      // Tower's continuation carries on a run already followed; it is not new work.
+      if (carriesOn(run.scheduled) || run.permissionNotice || run.permissionRequestIds?.length || run.updateWrapUp || !ours(run) || !after(run.createdAt) || run.sessionId === binding.sessionId || this.file.followed.some(item => item.runId === run.id)) continue;
       this.add({ id: randomUUID(), kind: 'delegated', title: truncate(run.prompt, 80), ...(run.delegation ? { rootRunId: run.delegation.rootRunId } : run.origin?.runId ? { rootRunId: run.origin.runId } : {}), runId: run.id, sessionId: run.sessionId, ...(otherSession(run.sessionId) ? { master: true as const } : {}), prompt: run.prompt, createdAt: run.createdAt, state: 'running' });
       changed = true;
     }

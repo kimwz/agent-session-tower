@@ -5,6 +5,7 @@ import { canonical, type RunDocuments, type RunRow, type RunChange } from './sto
 import type { Run, RunInstructions } from '../../shared/types.js';
 import { nativeContextObservation } from '../sessions/context.js';
 import { attachmentMetadata } from '../stores/attachments.js';
+import { LIMIT_WAIT } from './limit-resume.js';
 import { parseRunOrigin } from './origin.js';
 import { restorePermissionRun } from './permission-continuation.js';
 import { FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, RunError, RunAdmissionUncertain, admissionUncertain } from './run-records.js';
@@ -267,6 +268,8 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
       run.finishedAt = new Date().toISOString();
     } else if (restorePermissionRun(run)) { /* A permission notice or continuation (see permission-continuation.ts). */ }
     else if (run.status === 'queued' && run.scheduled?.resume === 'update') run.output = UPDATE_RESUME_WAIT;
+    // However long this computer was off: the limit has reset all the more, and the work still waits for it.
+    else if (run.status === 'queued' && run.scheduled?.resume === 'limit') run.output = LIMIT_WAIT;
     else if (run.status === 'queued' && run.scheduled && Date.parse(run.scheduled.at) > now - SCHEDULE_GRACE_MS) run.output = SCHEDULED_OUTPUT;
     // Accepted while Tower switched to its new version: it runs here, exactly once.
     else if (run.status === 'queued' && keepQueued && !needsInstructions) carried.push(run.id);

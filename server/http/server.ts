@@ -110,6 +110,8 @@ export interface Backend {
   cancel(id: string): Promise<void>;
   /** `targetRunId` inserts only into that turn, or refuses. */
   steerRun?(id: string, options?: { targetRunId?: string }): Promise<Run>;
+  /** Starts a continuation that waits for a usage limit to reset now. */
+  resumeRun?(id: string): Promise<Run>;
   respondToApproval?(runId: string, approvalId: string, response: RunApprovalResponse): Promise<Run>;
   dismiss?(id: string): Promise<void>;
   subscribe(listener: () => void): () => void;
@@ -1102,6 +1104,12 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (Object.keys(body).length) return json(res, 400, { error: '끼워넣기 요청의 내용은 변경할 수 없습니다.' });
         if (!backend.steerRun) return json(res, 503, { error: '이 실행기는 요청 끼워넣기를 지원하지 않습니다.' });
         return json(res, 200, { run: await backend.steerRun(decodeURIComponent(steerMatch[1])) });
+      }
+      const resumeMatch = path.match(/^\/api\/runs\/([^/]+)\/resume$/);
+      if (req.method === 'POST' && resumeMatch) {
+        await readJson(req);
+        if (!backend.resumeRun) return json(res, 503, { error: '이 실행기는 한도 대기 작업을 지원하지 않습니다.' });
+        return json(res, 200, { run: await backend.resumeRun(decodeURIComponent(resumeMatch[1])) });
       }
       const cancelMatch = path.match(/^\/api\/runs\/([^/]+)\/cancel$/);
       if (req.method === 'POST' && cancelMatch) {

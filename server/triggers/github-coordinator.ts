@@ -7,6 +7,7 @@ import type { AutoPromptManager } from '../auto-prompt/manager.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { resolveModel } from '../models/settings.js';
 import type { RunManager } from '../runs/manager.js';
+import { followedRun } from '../runs/continuations.js';
 import type { WorkflowRepository } from '../slack/storage-repository.js';
 import { SlackAutomationManager, type CoordinatorChannel } from '../slack/automation.js';
 import { SLACK_SESSION_TOOLS } from '../slack/mcp-bridge.js';
@@ -186,7 +187,7 @@ export class GitHubCoordinator extends EventEmitter {
         return options.autoPrompts.submit(request, { origin: origin(workflow), untrustedInput: true, unattended: workflow.approvals === 'auto' });
       },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => options.runs.list().find(run => run.id === id),
+      getRun: id => followedRun(options.runs.list(), id),
       // Posting is the only write; a failure after it may have arrived is uncertain and never retried.
       sendReply: async (mention, text) => {
         const notSent = (error: unknown, known = true) => Object.assign(error instanceof Error ? error : new Error(String(error)), { notSent: known });

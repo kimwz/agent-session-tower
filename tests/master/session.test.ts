@@ -591,3 +591,27 @@ test('start and send failures keep the remote status: uncertain is 503, none is 
   answers.push({ state: 'failed', status: 599, body: { error: 'odd' } });
   assert.deepEqual(await failed(bound.session.spoken({ text: 'b', voiceSession: 'v', key: 'k4' })), { status: 599, message: 'odd' });
 });
+
+test('work a usage limit ended is one task until its continuation ends, whatever that continuation starts', async t => {
+  const h = await harness(t, { bound: true });
+  h.runs.push({ id: 'r1', sessionId: MASTER, prompt: 'x', status: 'running', createdAt: h.tick(), output: '' });
+  await h.session.follow();
+  const origin = { kind: 'agent' as const, runId: 'r1' };
+  const work: Run = { id: 'w1', sessionId: 'codex:work', prompt: 'fix the login bug', status: 'running', createdAt: h.tick(), output: '', origin };
+  h.runs.push(work);
+  await h.session.follow();
+  h.finish(work, '', 'error');
+  const next: Run = { id: 'w2', sessionId: 'codex:work', prompt: 'fix the login bug', status: 'queued', createdAt: h.tick(), output: '', origin, scheduled: { at: h.tick(), afterRunId: 'w1', resume: 'limit' } };
+  h.runs.push(next);
+  await h.session.follow();
+  assert.equal(h.session.activeTasks(), 1, 'the continuation is no work of its own');
+  assert.equal(h.reports().length, 0, 'nothing ended yet');
+  next.status = 'running';
+  const child: Run = { id: 'c1', sessionId: 'codex:child', prompt: 'check it', status: 'running', createdAt: h.tick(), output: '', origin: { kind: 'agent', runId: 'w1' }, delegation: { parentRunId: 'w2', rootRunId: 'r1' } as Run['delegation'] };
+  h.runs.push(child);
+  await h.session.follow();
+  assert.equal(h.session.activeTasks(), 2, 'what the continuation hands out is still the master\'s');
+  h.finish(child, 'Checked.'); h.finish(next, 'Fixed the login bug.');
+  await h.session.follow();
+  assert.match(h.reports().map(report => report.body.prompt).join('\n'), /"fix the login bug" — completed/);
+});

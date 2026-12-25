@@ -6,6 +6,7 @@ import { validateApprovalResponse } from '../../shared/approval-interactions.js'
 import type { CodexApprovalsReviewer, RunApproval, RunApprovalResponse } from '../../shared/types.js';
 import { RequestRefused, stdioClient, type AppServerClient, type RequestId, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
+import { codexUsageLimit, readCodexLimit, type LimitStop } from './limit-resume.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_NAME, APP_TITLE, APP_VERSION } from '../../shared/app-identity.js';
 import type { CodexMcpServers } from './codex-mcp.js';
@@ -15,7 +16,8 @@ import { TowerError } from '../../shared/errors.js';
 // v2 wire shapes verified with Codex CLI 0.153.4 app-server generate-ts --experimental.
 type RecordValue = Record<string, any>;
 type SpawnProcess = (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
-export type CodexStdioResult = { status: 'completed' | 'error' | 'cancelled'; error?: string; finishedAt?: string };
+/** `limit`: the usage limit ended the turn. */
+export type CodexStdioResult = { status: 'completed' | 'error' | 'cancelled'; error?: string; finishedAt?: string; limit?: LimitStop };
 export interface CodexStdioOptions {
   mcpServers?: CodexMcpServers;
   /** Tower's instructions for this turn, sent as a block of their own after the request (see towerInstructionsBlock). */
@@ -43,6 +45,8 @@ export interface CodexStdioOptions {
   goalFollowMs?: number;
   /** The owner asked for the thread's blocked or paused goal to go on. */
   resumeGoal?: boolean;
+  /** The turn goes on after a usage limit, so a goal that limit stopped goes on with it. */
+  afterLimit?: boolean;
   onSession(id: string): void | Promise<void>;
   onStarted?(turnId: string, startedAt?: string): void;
   onOutput(text: string): void;
@@ -81,6 +85,7 @@ const GOAL_IDLE_TURNS = 3;
 const GOAL_MAX_TURNS = 100;
 const NOT_WORK = new Set(['agentMessage', 'reasoning', 'userMessage', 'plan', 'contextCompaction']);
 const RESUMABLE_GOAL = new Set(['blocked', 'paused']);
+const LIMITED_GOAL = 'usageLimited';
 const THREADS_KEPT = 256;
 const approvalError = () => new TowerError('conflict', 'This approval is no longer pending. Refresh the conversation.');
 
@@ -106,6 +111,10 @@ class StdioRun implements CodexStdioRun {
   private codex!: AppServerClient;
   private childClosed = false;
   private result?: CodexStdioResult;
+  /** How the turn ended while Codex is asked when its usage limit resets; the run ends with it whatever comes. */
+  private ending?: CodexStdioResult;
+  /** The run said something or did some work, in any of its turns. */
+  private progressed = false;
   private notified = false;
   private startPromise?: Promise<void>;
   private cancelPromise?: Promise<void>;
@@ -152,7 +161,7 @@ class StdioRun implements CodexStdioRun {
   }
 
   canSteer(): boolean {
-    return !this.result && !this.cancelRequested && !this.steeringPending && !!this.turnId && !this.following;
+    return !this.result && !this.ending && !this.cancelRequested && !this.steeringPending && !!this.turnId && !this.following;
   }
 
   async steer(input: SteeringInput): Promise<void> {
@@ -184,7 +193,7 @@ class StdioRun implements CodexStdioRun {
     this.codex = stdioClient(child, { maxLine: MAX_LINE,
       explain: ({ kind, message }) => kind === 'invalid' ? message : this.connectionError(kind === 'exited' && this.stderr.trim() || message) });
     this.codex.onMethod = frame => this.dispatch(frame);
-    this.codex.onLost = error => this.finish({ status: 'error', error: error.message });
+    this.codex.onLost = error => this.finish(this.ending ?? { status: 'error', error: error.message });
     await this.codex.initialize({ name: APP_NAME, title: APP_TITLE, version: APP_VERSION });
     if (this.result) return;
     if (this.options.subscriptionOnly) {
@@ -237,7 +246,7 @@ class StdioRun implements CodexStdioRun {
     this.threadId = id;
     await this.options.onSession(id);
     if (this.result || this.cancelRequested) { if (!this.result) this.finish({ status: 'cancelled' }); return; }
-    const resumption = this.options.resumeGoal ? await this.goalToResume(id) : undefined;
+    const resumption = this.options.resumeGoal ? await this.goalToResume(id) : this.options.afterLimit ? await this.limitedGoal(id) : undefined;
     if (this.result) return;
     if (resumption === 'none') { this.finish({ status: 'completed' }); return; }
     this.submitted = true;
@@ -253,7 +262,7 @@ class StdioRun implements CodexStdioRun {
     const turnId: string = started.turn.id;
     // Inside the submitted turn, so an idle thread starts no continuation of its own first. Until `turnId` is set,
     // whatever Codex sends waits in `early`, in order; a status it reported before this took effect no longer holds.
-    if (resumption === 'activate' && await this.activateGoal(id)) this.early = this.early.filter(frame => !(frame.method === 'thread/goal/updated' && RESUMABLE_GOAL.has(String((frame.params as RecordValue | undefined)?.goal?.status))));
+    if (resumption === 'activate' && await this.activateGoal(id)) this.early = this.early.filter(frame => !(frame.method === 'thread/goal/updated' && [...RESUMABLE_GOAL, LIMITED_GOAL].includes(String((frame.params as RecordValue | undefined)?.goal?.status))));
     if (this.result) return;
     this.turnId = turnId;
     this.rootStartedAt = typeof started.turn.startedAt === 'number' ? started.turn.startedAt : undefined;
@@ -345,11 +354,12 @@ class StdioRun implements CodexStdioRun {
       // Cache exact identities even when a descendant's metadata has not arrived yet.
       if (this.items.size >= 256 && !this.items.has(key)) throw new Error('Codex sent too many unfinished items.');
       this.items.set(key, params.item);
-      if (threadId === this.threadId && !NOT_WORK.has(String(params.item.type))) this.turnWorked = true;
+      if (threadId === this.threadId && !NOT_WORK.has(String(params.item.type))) this.turnWorked = this.progressed = true;
     } else if (threadId === this.threadId && value.method === 'item/agentMessage/delta' && typeof params.itemId === 'string' && typeof params.delta === 'string') {
       const streamed = (this.streamedText.get(key) || '') + params.delta;
       if (streamed.length > MAX_FRAME || this.streamedText.size >= 256 && !this.streamedText.has(key)) throw new Error('Codex sent too much unfinished message output.');
       this.streamedText.set(key, streamed);
+      this.progressed ||= Boolean(streamed.trim());
       this.options.onOutput(params.delta);
       this.options.onReply?.(`${params.itemId}:0`, params.delta, false);
     } else if (value.method === 'item/completed' && record(params.item)) {
@@ -482,6 +492,7 @@ class StdioRun implements CodexStdioRun {
     const key = scoped(this.threadId!, this.turnId!, item.id);
     if (typeof item.id !== 'string' || this.completedItems.has(key)) return;
     this.completedItems.add(key); this.items.delete(key);
+    this.progressed ||= item.type === 'agentMessage' ? Boolean(String(item.text ?? '').trim()) : !NOT_WORK.has(String(item.type));
     if (item.type === 'agentMessage' && typeof item.text === 'string') {
       const streamed = this.streamedText.get(key) || '';
       this.options.onOutput((item.text.startsWith(streamed) ? item.text.slice(streamed.length) : `\n${item.text}`) + '\n\n');
@@ -497,8 +508,16 @@ class StdioRun implements CodexStdioRun {
     const finishedAt = timestamp(turn.completedAt);
     if (turn.status === 'completed') { if (!this.followGoal(finishedAt)) this.finish({ status: 'completed', finishedAt }); }
     else if (turn.status === 'interrupted') this.finish({ status: 'cancelled', finishedAt });
-    else if (turn.status === 'failed') this.finish({ status: 'error', error: String(turn.error?.message || 'The Codex task failed.'), finishedAt });
+    else if (turn.status === 'failed') this.failTurn(turn, { status: 'error', error: String(turn.error?.message || 'The Codex task failed.'), finishedAt });
     else this.finish({ status: 'error', error: 'Codex did not confirm a terminal turn status.' });
+  }
+
+  /** A turn the usage limit ended first asks this server, which goes with the run, when the limit resets. */
+  private failTurn(turn: RecordValue, result: CodexStdioResult): void {
+    if (this.ending) return;
+    if (!codexUsageLimit(turn) || this.cancelRequested) { this.finish(result); return; }
+    this.ending = result;
+    void readCodexLimit(() => this.codex.request('account/rateLimits/read', {}, false), this.progressed).then(limit => this.finish({ ...result, limit }));
   }
 
   /** With an active goal Codex starts the next turn by itself; the run stays, with its tools, for as long as that goes on. */
@@ -528,7 +547,7 @@ class StdioRun implements CodexStdioRun {
     // The identities are a per-turn cache (read again when needed), and a long goal meets many children.
     for (const id of this.threads.keys()) if (!this.liveTurns.has(id)) this.threads.delete(id);
     this.goalTurns++;
-    this.turnWorked = false;
+    this.turnWorked = false; this.progressed = true;
     this.liveTurns.set(this.threadId!, { id: turnId, startedAt: typeof turn.startedAt === 'number' ? turn.startedAt : undefined, observed: true });
   }
 
@@ -541,6 +560,12 @@ class StdioRun implements CodexStdioRun {
     if (typeof status === 'string' && RESUMABLE_GOAL.has(status)) return 'activate';
     this.options.onOutput(`[Tower] No goal to resume${typeof status === 'string' ? ` (it is ${status})` : ''}. Nothing was sent.\n`);
     return 'none';
+  }
+
+  private async limitedGoal(threadId: string): Promise<'activate' | undefined> {
+    // Without goals (an older Codex) or a readable one, the turn alone goes on.
+    try { const found = await this.codex.request('thread/goal/get', { threadId }, false); return record(found?.goal) && found.goal.status === LIMITED_GOAL ? 'activate' : undefined; }
+    catch { return undefined; } // best-effort: the turn goes on without its goal
   }
 
   private async activateGoal(threadId: string): Promise<boolean> {
@@ -654,6 +679,7 @@ class StdioRun implements CodexStdioRun {
       this.cancelTimer = setTimeout(() => this.finish({ status: 'error', error: 'Could not confirm Codex cancellation. The owned process was stopped; check the native conversation before retrying.' }), 12_000);
       this.cancelTimer.unref();
       if (!this.submitted) this.finish({ status: 'cancelled' });
+      else if (this.ending) this.finish(this.ending);
       else if (this.following) this.stopFollowing('cancelled');
       else {
         await this.startPromise?.catch(() => {});

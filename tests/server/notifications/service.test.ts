@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { approvalNoticeMessage, deviceId, notificationMessage, NotificationService, pendingEvents, secretBlockMessage, withFollowing, type NotificationContext } from '../../../server/notifications/service.js';
 import type { SecretBlockNotice } from '../../../server/runs/runner-protocol.js';
 import type { Run, Session, Snapshot } from '../../../shared/types.js';
+import { until } from '../../helpers/until.js';
 
 const at = (minutes: number) => new Date(Date.parse('2026-09-26T00:00:00Z') + minutes * 60_000).toISOString();
 const run = (id: string, fields: Partial<Run>): Run => ({ id, sessionId: 's1', prompt: 'Fix the login bug', status: 'running', createdAt: at(0), output: '', ...fields });
@@ -288,4 +289,50 @@ test('a trigger this Tower set up on a following computer is announced starting 
   const node = await pushes(t, { runs: () => [started], session: () => session, project: () => 'app', trigger: () => 'Nightly', followedHost: () => HOST });
   await node.settle();
   assert.equal(node.sent.length, 0);
+});
+
+test('a turn the usage limit ended says once when it goes on instead of a failure; a failure Tower does not continue stays one', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-notifications-'));
+  let now = Date.parse(at(0));
+  const sent: string[] = [];
+  const fetcher = (async (url: string | URL | Request) => { sent.push(String(url)); return new Response(null, { status: 201 }); }) as typeof fetch;
+  let runs: Run[] = [];
+  const context: NotificationContext = { runs: () => runs, session: () => session, project: () => 'App', trigger: () => undefined };
+  const service = new NotificationService(dir, context, fetcher, () => now);
+  const variants: Array<[string, string | undefined]> = [];
+  // What the service decides for one event, as it is told to the devices.
+  const inner = service as unknown as { variant(event: { run: Run }): Promise<string | undefined> };
+  const variant = inner.variant.bind(service);
+  inner.variant = async event => { const decided = await variant(event); variants.push([event.run.id, decided]); return decided; };
+  await service.start();
+  t.after(async () => { await service.close(); await rm(dir, { recursive: true, force: true }); });
+  await service.subscribe({ subscription: subscription() });
+  const settle = async () => { service.check(); await until(() => (service as unknown as { processing: Set<unknown> }).processing.size === 0); };
+  const limited = run('limited', { origin: { kind: 'owner' }, status: 'error', finishedAt: at(1), error: 'limit' });
+  const next = run('next', { origin: { kind: 'owner' }, status: 'queued', createdAt: at(1), scheduled: { at: at(90), afterRunId: 'limited', resume: 'limit' } });
+  now = Date.parse(at(1));
+  runs = [limited, next];
+  await settle(); await settle();
+  assert.deepEqual(variants, [['limited', 'limit']]); assert.equal(sent.length, 1);
+  // The page was closed over the reset: the turn already went on, and its own end is what is announced.
+  const late = run('late', { origin: { kind: 'owner' }, status: 'error', finishedAt: at(2), error: 'limit' });
+  now = Date.parse(at(95));
+  runs = [late, { ...next, id: 'late-next', status: 'running', scheduled: { ...next.scheduled!, afterRunId: 'late' } }];
+  await settle();
+  runs = [run('gave-up', { origin: { kind: 'owner' }, status: 'error', finishedAt: at(49), error: 'limit, five times', scheduled: { at: at(48), afterRunId: 'late', resume: 'limit', limits: 4 } })];
+  await settle();
+  assert.deepEqual(variants.slice(1), [['late', undefined], ['gave-up', 'failed']]);
+  assert.equal(sent.length, 2);
+});
+
+test('the limit message names the time on this computer\'s clock, with the day when it is another one', () => {
+  const ended = new Date(2026, 11, 25, 15, 0), later = new Date(2026, 11, 25, 19, 31), otherDay = new Date(2026, 11, 28, 9, 5);
+  const limited = run('limited', { origin: { kind: 'owner' }, status: 'error', finishedAt: ended.toISOString(), error: 'provider words' });
+  const message = (when: Date, language: 'ko' | 'en') => {
+    const context: NotificationContext = { runs: () => [limited, run('next', { status: 'queued', scheduled: { at: when.toISOString(), afterRunId: 'limited', resume: 'limit' } })], session: () => session, project: () => 'App', trigger: () => undefined };
+    return notificationMessage(pendingEvents([limited], 0, new Set())[0], context, language, 'limit');
+  };
+  assert.deepEqual(message(later, 'ko'), { title: 'App · 사용 한도', body: 'Login bug\n사용 한도로 멈췄고 19:31에 이어갑니다', url: '/?session=s1', tag: 'session:s1' });
+  assert.equal(message(later, 'en').body, 'Login bug\nStopped at the usage limit; continues at 19:31');
+  assert.match(message(otherDay, 'ko').body, /12월 28일 09:05에 이어갑니다$/);
 });

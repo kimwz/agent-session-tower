@@ -288,6 +288,30 @@ test('steering requires authentication and preserves queued content and backend 
   assert.equal((await fetch(`${base}/api/runs/stale/steer`, { method: 'POST', headers, body: '{}' })).status, 409);
 });
 
+test('starting a run that waits for a usage limit now takes the page token', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-http-resume-'));
+  const calls: string[] = [];
+  let backend = { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
+    detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: () => () => {} } as Parameters<typeof createMonitorServer>[0]['backend'];
+  backend = { ...backend, resumeRun: async id => {
+    calls.push(id);
+    if (id !== 'limited') throw Object.assign(new Error('This task does not wait for a usage limit any more.'), { statusCode: 409 });
+    return { ...run, id, status: 'queued', scheduled: { at: run.createdAt, afterRunId: 'before', resume: 'limit' } };
+  } };
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { token } = await (await fetch(`${base}/api/bootstrap`)).json();
+  const post = (id: string, headers: Record<string, string> = { 'X-Agent-Monitor-Token': token }) => fetch(`${base}/api/runs/${id}/resume`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' });
+  assert.equal((await post('limited', {})).status, 403);
+  assert.deepEqual(calls, []);
+  const answer = await post('limited');
+  assert.equal(answer.status, 200);
+  assert.equal((await answer.json()).run.id, 'limited');
+  assert.equal((await post('gone')).status, 409);
+});
+
 test('request bodies cannot choose who a run belongs to', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'monitor-http-origin-'));
   const received: unknown[][] = [];

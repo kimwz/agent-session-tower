@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../shared/slack.js';
 import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
-import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
+import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Provider, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
 import type { RunAdmission } from './manager.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
 import { readHandoff } from './handoff.js';
@@ -265,6 +265,13 @@ export class DurableRunManager extends EventEmitter {
   }
   async steer(id: string, options: { targetRunId?: string } = {}): Promise<Run> { return this.call('steer', [id, options]) as Promise<Run>; }
   async cancel(id: string): Promise<void> { await this.call('cancel', [id]); }
+  /** Starts a continuation that waits for a usage limit now. A worker from before them holds none. */
+  async resumeLimited(id: string): Promise<Run> {
+    if (!this.supports('limitResume')) throw new TowerError('unavailable', '이 실행기는 한도 대기 작업을 지원하지 않습니다.');
+    return this.call('resumeLimited', [{ runId: id }]) as Promise<Run>;
+  }
+  /** The same for every one of `provider`'s on this computer, once another account answers for it. */
+  async resumeProviderLimits(provider: Provider): Promise<number> { return this.supports('limitResume') ? await this.call('resumeLimited', [{ provider }]) as number : 0; }
   /** The owner's compaction of a conversation into a new session (server/sessions/compaction/service.ts). */
   async compaction(action: 'start' | 'get' | 'cancel', id: string, input: { title?: string } = {}, internal: RunAdmission = {}): Promise<SessionCompaction | null> {
     if (action === 'get') return await this.call('compactionGet', [id]) as SessionCompaction | null;

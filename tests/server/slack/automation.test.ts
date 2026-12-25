@@ -1,5 +1,6 @@
 import { externalStorageFixture, readWorkflowFixture, writeWorkflowFixture } from '../remote/external-storage-fixture.js';
 import { RunAdmissionUncertain } from '../../../server/runs/run-records.js';
+import { followedRun } from '../../../server/runs/continuations.js';
 /** An owner turn as the agent receives it: the message, then Tower's instructions. */
 const chatText = (turn: { prompt: string; instructions?: string }) => `${turn.prompt}\n\n${turn.instructions ?? ''}`;
 import assert from 'node:assert/strict';
@@ -1327,4 +1328,35 @@ test('unknown admission keeps the Slack claim without a retry or a confirmed err
   await f.manager.tick();
   const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(restarted.list()[0].status,'admission-uncertain'); assert.equal(submissions,1); assert.equal(f.counts().sends,0);
+});
+
+test('a delegated task the usage limit ended is reported only once its continuation ends, and waiting for it does not hold the worker', async t => {
+  const f = await fixture(t);
+  const coordinator: Run = { id: 'coordinator', sessionId: 'owner-chat', prompt: '', status: 'completed', createdAt: '', output: '' };
+  f.options.startConversation = async () => ({ sessionId: coordinator.sessionId, runId: coordinator.id });
+  f.options.getSessionRuns = () => [coordinator];
+  const notices: string[] = [];
+  f.options.resumeConversation = async (_workflow, prompt) => { notices.push(prompt); return { runId: 'notice' }; };
+  await f.manager.ingest(mention); await f.manager.tick(); const id = f.manager.list()[0].id;
+  await f.manager.tool(id, 'tower_auto_prompt', { requestKey: 'deploy', prompt: 'Deploy the fix' });
+  const requestId = f.manager.list()[0].delegatedTasks![0].requestId;
+  const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const runs: Run[] = [
+    { id: 'run', sessionId: 'session', autoPromptId: requestId, prompt: 'Deploy the fix', status: 'error', error: 'limit', createdAt: '', output: '' },
+    { id: 'next', sessionId: 'session', prompt: 'Deploy the fix', status: 'queued', createdAt: '', output: '', scheduled: { at: at(3_600_000), afterRunId: 'run', resume: 'limit' } },
+  ];
+  f.options.getRun = value => followedRun(runs, value);
+  await f.manager.ownerChat('owner-chat', conditionalCommand);
+  await f.manager.tick(); await f.manager.tick();
+  assert.deepEqual(notices, [], 'the work is not over');
+  assert.equal(f.manager.list()[0].ownerConditionalReply?.status, 'pending', 'the owner\'s authorization waits with it');
+  assert.equal(f.manager.inFlight(), false, 'saved, and it may take days');
+  runs[1].scheduled!.at = at(60_000);
+  assert.equal(f.manager.inFlight(), true, 'due soon');
+  Object.assign(runs[1], { status: 'completed', output: 'Deployed.' });
+  await f.manager.tick();
+  assert.equal(notices.length, 1); assert.match(notices[0], /"id":"run","status":"completed","output":"Deployed\."/);
+  const args = { requestId, runId: 'run', outcome: 'succeeded', evidence: 'Deployed and checked.' };
+  await f.manager.tool(id, 'tower_task_complete', args);
+  assert.equal(f.manager.list()[0].ownerConditionalReply?.status, 'sent');
 });

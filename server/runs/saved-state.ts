@@ -3,6 +3,7 @@ import type { Run, RunDelegation, Session } from '../../shared/types.js';
 import { attachmentMetadata } from '../stores/attachments.js';
 import { validEffort, validModelId } from '../providers/models.js';
 import { PROVIDERS } from '../providers/discovery.js';
+import { MAX_LIMITS } from './limit-resume.js';
 import type { SessionOrigin } from './origin.js';
 
 /** Nothing restored from disk is trusted: these guards decide what may re-enter the queue. */
@@ -63,8 +64,10 @@ export function isSavedSchedule(value: unknown, run: Partial<Run>): boolean {
   return typeof scheduled.at === 'string' && Number.isFinite(Date.parse(scheduled.at))
     && typeof scheduled.afterRunId === 'string' && UUID.test(scheduled.afterRunId) && scheduled.afterRunId !== run.id
     && (scheduled.backgroundRecoveryAttempt === undefined || (Number.isInteger(scheduled.backgroundRecoveryAttempt) && scheduled.backgroundRecoveryAttempt >= 1 && scheduled.backgroundRecoveryAttempt <= 3))
-    && (scheduled.resume === undefined || scheduled.resume === 'update' || scheduled.resume === 'permission')
-    && run.steering === undefined && !run.attachments?.length;
+    && (scheduled.resume === undefined || scheduled.resume === 'update' || scheduled.resume === 'permission' || scheduled.resume === 'limit')
+    && (scheduled.limits === undefined || (scheduled.resume === 'limit' && Number.isInteger(scheduled.limits) && scheduled.limits >= 1 && scheduled.limits < MAX_LIMITS))
+    // Only a request sent again as it was, after a usage limit, brings its files.
+    && run.steering === undefined && (scheduled.resume === 'limit' || !run.attachments?.length);
 }
 
 export function isCreatedSession(value: unknown): value is CreatedSession {

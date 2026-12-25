@@ -72,6 +72,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
       calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
       return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
     },
+    resumeRun: async id => { calls.push({ method: 'resumeRun', args: [id] }); return { ...runs.find(run => run.id === id)!, scheduled: { at: now, afterRunId: 'before', resume: 'limit' } }; },
     steerRun: async (id, steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     api: async (operation, input, context) => {
       calls.push({ method: 'api', args: [operation, input, context] });
@@ -170,6 +171,16 @@ test('a controller inserts a message into the one turn it judged it against, and
   }
   assert.equal((await f.call('/api/runs/run-secret/steer', { body: { targetRunId: 'turn-1' } })).status, 404);
   assert.equal(f.calls.length, 2);
+});
+
+test('a controller starts work that waits for a usage limit here now, only in what it may see, and it is recorded', async t => {
+  const f = await fixture(t);
+  const answer = await f.call('/api/runs/run-open/resume', { body: {} });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json.run.scheduled, { at: answer.json.run.scheduled.at, afterRunId: 'before', resume: 'limit' }, 'the other page sees what it waits for');
+  assert.equal((await f.call('/api/runs/run-secret/resume', { body: {} })).status, 404);
+  assert.deepEqual(f.calls.map(call => [call.method, call.args]), [['resumeRun', ['run-open']]]);
+  assert.deepEqual(f.changes().map(change => change.action), ['resume']);
 });
 
 test('a controlling computer uses this computer’s trigger operations as itself, and each change once', async t => {

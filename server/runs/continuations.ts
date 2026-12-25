@@ -1,5 +1,14 @@
 import type { Run } from '../../shared/types.js';
 
+/**
+ * Whether this continuation goes on with the work of the run it comes after, as Tower's own do: after a forced update,
+ * an approved permission or a usage limit. Everything that follows a run follows it into these; an agent's own wakeup
+ * and a background recovery are work of their own.
+ */
+export function carriesOn(scheduled: Run['scheduled']): scheduled is NonNullable<Run['scheduled']> {
+  return scheduled?.resume === 'update' || scheduled?.resume === 'permission' || scheduled?.resume === 'limit';
+}
+
 /** Heartbeat authority follows only this same-session managed work; incomplete ancestry is unknown. */
 export function heartbeatRunLineage(runs: readonly Run[], run: Run): Run[] | undefined {
   const lineage: Run[] = [];
@@ -8,7 +17,7 @@ export function heartbeatRunLineage(runs: readonly Run[], run: Run): Run[] | und
     if (lineage.length >= 32 || lineage.some(item => item.id === current!.id) || current.sessionId !== run.sessionId) return undefined;
     lineage.push(current);
     const parent: string | undefined = current.steering?.state === 'delivered' ? current.steering.targetRunId
-      : current.scheduled?.resume === 'update' || current.scheduled?.resume === 'permission' ? current.scheduled.afterRunId : undefined;
+      : carriesOn(current.scheduled) ? current.scheduled.afterRunId : undefined;
     if (!parent) return lineage;
     current = runs.find(item => item.id === parent);
     if (!current) return undefined;
@@ -23,8 +32,8 @@ export function heartbeatRunProtected(runs: readonly Run[], run: Run | undefined
 }
 
 /**
- * The run that carries on `run`'s work: a turn a forced worker update ended goes on in Tower's continuation for it
- * (`scheduled.resume` is `update` or `permission`), possibly more than once. Watchers that follow one run ID follow this one.
+ * The run that carries on `run`'s work: a turn a forced worker update or a usage limit ended goes on in Tower's
+ * continuation for it (see carriesOn), possibly more than once. Watchers that follow one run ID follow this one.
  */
 export function continuedRun(runs: readonly Run[], run: Run | undefined): Run | undefined {
   const seen = new Set<string>();
@@ -32,13 +41,13 @@ export function continuedRun(runs: readonly Run[], run: Run | undefined): Run | 
   // own record may already have left the history.
   if (run?.steering?.state === 'delivered') {
     const targetId = run.steering.targetRunId;
-    const next = runs.find(item => (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && item.scheduled.afterRunId === targetId);
+    const next = runs.find(item => carriesOn(item.scheduled) && item.scheduled.afterRunId === targetId);
     if (next) run = next;
   }
   while (run && !seen.has(run.id)) {
     seen.add(run.id);
     const id = run.id;
-    const next = runs.find(item => (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && item.scheduled.afterRunId === id);
+    const next = runs.find(item => carriesOn(item.scheduled) && item.scheduled.afterRunId === id);
     if (!next) break;
     run = next;
   }
@@ -48,7 +57,18 @@ export function continuedRun(runs: readonly Run[], run: Run | undefined): Run | 
 /** Like `continuedRun`, from a run ID whose own record may already be pruned. */
 export function continuedRunById(runs: readonly Run[], id: string | undefined): Run | undefined {
   if (!id) return undefined;
-  return continuedRun(runs, runs.find(item => item.id === id) ?? runs.find(item => (item.scheduled?.resume === 'update' || item.scheduled?.resume === 'permission') && item.scheduled.afterRunId === id));
+  return continuedRun(runs, runs.find(item => item.id === id) ?? runs.find(item => carriesOn(item.scheduled) && item.scheduled.afterRunId === id));
+}
+
+/**
+ * A run as one that follows it by ID sees it: its own identity, with the outcome and output of whatever carries it on.
+ * So a workflow that started a run waits while a continuation is queued (`scheduled` says for what), and reads what that
+ * ended with.
+ */
+export function followedRun(runs: readonly Run[], id: string): Run | undefined {
+  const own = runs.find(item => item.id === id), last = continuedRunById(runs, id);
+  if (!last || last.id === id) return own;
+  return { ...last, id, ...(own ? { prompt: own.prompt, createdAt: own.createdAt } : {}), ...(own?.autoPromptId ? { autoPromptId: own.autoPromptId } : {}) };
 }
 
 /**

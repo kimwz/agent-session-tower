@@ -901,3 +901,23 @@ test('a once skip policy uses the admission time after waiting for a commit', as
   assert.equal(service.events({ triggerId: trigger.id })[0].status, 'skipped');
   assert.equal(f.calls.length, 0); assert.ok(service.get(trigger.id).trigger.consumed);
 });
+
+test('work that waits for a usage limit keeps its event open but takes no place from other triggers', async t => {
+  const f = await fixture(t);
+  const service = await f.open();
+  await service.updateSettings({ maxConcurrentRuns: 1 }, OWNER);
+  const first = await service.create(hourly(f.project), OWNER), second = await service.create(hourly(f.project, { name: 'Another' }), OWNER);
+  await service.run(first.id, OWNER); await service.run(second.id, OWNER); await service.tick();
+  assert.equal(f.calls.length, 1, 'one place');
+  const limited = f.runs[0];
+  Object.assign(limited, { status: 'error', error: 'limit' });
+  const next: Run = { ...structuredClone(limited), id: randomUUID(), status: 'queued', error: undefined, scheduled: { at: new Date(Date.now() + HOUR).toISOString(), afterRunId: limited.id, resume: 'limit' } };
+  f.runs.push(next);
+  await service.tick(); await service.tick();
+  assert.equal(f.calls.length, 2, 'the other trigger runs meanwhile');
+  const event = () => service.events().find(item => item.triggerId === first.id)!;
+  assert.deepEqual([event().status, event().dispatch?.runId], ['running', next.id]);
+  Object.assign(next, { status: 'completed', output: 'done' });
+  await service.tick();
+  assert.equal(event().status, 'completed');
+});

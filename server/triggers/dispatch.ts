@@ -1,5 +1,6 @@
 import { admissionUncertain } from '../runs/run-records.js';
 import { continuedRun, continuedRunById } from '../runs/continuations.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
 import type { TriggerEvent } from '../../shared/triggers.js';
 import { refused, GitHubError, type GitHubFetch } from './github.js';
 import { handEvent, type HandoverContext, type TriggerExecutor } from './handover.js';
@@ -81,8 +82,10 @@ export class TriggerDispatch {
 
   async dispatch(): Promise<void> {
     for (;;) {
-      const active = this.store.state.events.filter(event => ACTIVE.has(event.status)).length;
-      if (active >= this.store.state.settings.maxConcurrentRuns) return;
+      const active = this.store.state.events.filter(event => ACTIVE.has(event.status));
+      // Work that waits for a usage limit takes no place meanwhile: it may wait days, and other providers' triggers go on.
+      const places = this.store.state.settings.maxConcurrentRuns;
+      if (active.length >= places && active.length - this.atLimit(active) >= places) return;
       const next = this.store.state.events.find(event => event.status === 'queued' && this.ready(event));
       if (!next) return;
       // The claim is saved before anything is submitted; if the result is lost it is never submitted again.
@@ -105,6 +108,12 @@ export class TriggerDispatch {
         }, 'settle').catch(() => {});
       } finally { this.submitting.delete(claimed.id); }
     }
+  }
+
+  /** How many of these only wait for a usage limit; asked when every place is taken, as it reads the runs. */
+  private atLimit(events: readonly TriggerEvent[]): number {
+    const runs = this.executor.runs();
+    return events.filter(event => event.dispatch?.runId && waitsForLimit(continuedRunById(runs, event.dispatch.runId))).length;
   }
 
   /** Overlap `queue` waits for the previous run; `parallel` does not. */

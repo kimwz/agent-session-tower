@@ -432,6 +432,12 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
+      case 'resumeLimited': {
+        const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
+        if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);
+        if (provider !== 'claude' && provider !== 'codex') throw new TowerError('invalid', 'Invalid task.');
+        return options.runs.resumeProviderLimits(provider);
+      }
       case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
       case 'sessionHistory': return sessionHistory(options.sessions, args);
       case 'compactionStart': case 'compactionGet': case 'compactionCancel': {

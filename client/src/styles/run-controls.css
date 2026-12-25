@@ -249,6 +249,9 @@
   min-width:0;
   color:#7690b0
 }
+/* A date and two actions do not always fit one line on a phone: the actions then take the next one. */
+.run-control.limit-wait .run-control-line { flex-wrap: wrap; }
+.run-control.limit-wait .run-control-preview { flex: 1 1 0; }
 .run-control-actions {
   display:flex;
   align-items:center;
