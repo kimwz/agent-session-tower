@@ -8,6 +8,7 @@ import { proposalReady } from '../../../shared/skills.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
 import { ownerRequests } from '../../../server/skills/advisor.js';
 import { SkillService } from '../../../server/skills/service.js';
+import { until } from '../../helpers/until.js';
 
 const NOW = Date.parse('2026-09-29T12:00:00.000Z');
 const minutes = (value: number) => new Date(NOW - value * 60_000).toISOString();
@@ -40,7 +41,7 @@ async function fixture(t: test.TestContext, answer: (request: AutoPromptModelReq
   await internals.state.update(state => { state.startedAt = minutes(24 * 60); });
   return { service, sessions, runs, histories, calls, project, other, stateDir, tick: () => internals.advisor.tick(),
     /** The next worker's service on the same state, once this one has saved. */
-    next: async () => { await service.flush(); const made = await start(); return { service: made, tick: () => internalsOf(made).advisor.tick() }; }, backfill: (days: number) => internals.advisor.backfill(days) };
+    next: async () => { await service.flush(); const made = await start(); return { service: made, tick: () => internalsOf(made).advisor.tick(), backfill: (days: number) => internalsOf(made).advisor.backfill(days) }; }, backfill: (days: number) => internals.advisor.backfill(days) };
 }
 
 const reflection = (patch: Record<string, unknown> = {}) => ({ note: 'Asked for a design, a Codex review, then implementation.', action: 'new', proposalId: '',
@@ -278,28 +279,100 @@ test('a worker about to leave stops after the session it is reading, and the nex
   assert.deepEqual(read(), ['Session first', 'Session second']);
 });
 
-test('an analysis the owner asked for gives way before the model is asked, and is done by the next worker, once', async t => {
+const historyOf = (service: SkillService) => (service as unknown as { advisor: { deps: { history: (session: Session, limit: number) => Promise<ChatMessage[] | undefined> } } }).advisor.deps;
+const analyses = (calls: AutoPromptModelRequest[]) => calls.filter(call => /The owner's requests over the last/.test(call.prompt)).length;
+/** The advisor's own timer, which the test moves: every other one runs as usual. */
+const pass = async (t: test.TestContext, service: SkillService) => { t.mock.timers.tick(2 * 60_000); await until(() => !service.inFlight()); };
+
+test('an analysis the owner asked for gives way before the model is asked, and the next worker does it, once, also where nothing is read unasked', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const f = await fixture(t, () => ({ proposals: [] }));
   f.sessions.push(session('first', f.project), session('second', f.project));
-  let read = 0;
   for (const item of f.sessions) f.histories.set(item.id, [message('user', 'A request long enough to be worth reading.', 40)]);
-  const { deps } = (f.service as unknown as { advisor: { deps: { history: (session: Session, limit: number) => Promise<ChatMessage[] | undefined> } } }).advisor, history = deps.history;
-  deps.history = async (item, limit) => { read++; f.service.pause(); return history(item, limit); };
-  // It works also while the advisor does nothing by itself.
-  await f.service.mutate('settings', { enabled: false });
+  const deps = historyOf(f.service), history = deps.history, read: string[] = [];
+  deps.history = async (item, limit) => { read.push(item.id); f.service.pause(); return history(item, limit); };
   await f.backfill(12);
-  assert.deepEqual([read, f.calls.length, f.service.inFlight()], [1, 0, false]);
+  assert.deepEqual([read.length, f.calls.length, f.service.inFlight()], [1, 0, false]);
+  assert.equal((await f.service.overview()).advisor.backfill?.running, true, 'to the owner who asked it is still under way');
+  await pass(t, f.service);
+  assert.equal(read.length, 1, 'paused');
   const next = await f.next();
-  await next.tick();
+  assert.equal((await next.service.overview()).advisor.backfill?.running, true);
+  f.service.close();
+  await pass(t, next.service);
   assert.equal(f.calls.length, 1);
   assert.match(f.calls[0]!.prompt, /over the last 12 days/);
-  await next.tick();
-  assert.equal(f.calls.length, 1, 'done, and not again');
-  // Kept by its own worker after all, when that one stays.
-  f.service.resume();
-  deps.history = history;
+  assert.equal((await next.service.overview()).advisor.backfill?.running, false);
+  await pass(t, next.service);
+  assert.equal(f.calls.length, 1, 'done, and not again; and `advise` is off, so nothing else is read');
+});
+
+test('an analysis that gave way to a handover goes on whole in its own worker when that one stays after all', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = await fixture(t, () => ({ proposals: [] }));
+  f.sessions.push(session('first', f.project), session('second', f.project));
+  for (const item of f.sessions) f.histories.set(item.id, [message('user', 'A request long enough to be worth reading.', 40)]);
+  const deps = historyOf(f.service), history = deps.history;
+  // Held only while the first session is read: given up before the analysis is.
+  deps.history = async (item, limit) => { deps.history = history; f.service.pause(); setImmediate(() => f.service.resume()); return history(item, limit); };
+  await f.backfill(7);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.length, 0);
+  await pass(t, f.service);
+  assert.equal(f.calls.length, 1);
+  assert.match(f.calls[0]!.prompt, /Session first[^]*Session second|Session second[^]*Session first/);
+});
+
+test('an analysis is kept until it is over: a worker that ends in the middle leaves it to the next one', async t => {
+  let answer = (): unknown => ({ proposals: [] });
+  const f = await fixture(t, () => answer());
+  f.sessions.push(session('first', f.project));
+  f.histories.set('claude:first', [message('user', 'A request long enough to be worth reading.', 40)]);
+  const never = new Promise<never>(() => {});
+  let reading = () => {};
+  const entered = new Promise<void>(resolve => { reading = resolve; });
+  historyOf(f.service).history = () => { reading(); return never; };
+  void f.backfill(7);
+  await entered;
+  // The first worker is gone while it read, the second while the model answered.
+  const second = await f.next();
+  let asked = () => {};
+  const asking = new Promise<void>(resolve => { asked = resolve; });
+  answer = () => { asked(); return never; };
+  void second.tick();
+  await asking;
+  await second.service.flush();
+  const third = await f.next();
+  answer = () => ({ proposals: [] });
+  await third.tick();
+  assert.equal(analyses(f.calls), 2);
+  await third.tick();
+  // One with nothing to read is over too, and so is one that failed: the owner sees why, and asks again.
+  f.sessions.length = 0;
+  await third.backfill(7);
+  f.sessions.push(session('first', f.project));
+  answer = () => { throw new Error('the model is down'); };
+  await assert.rejects(third.backfill(7), /the model is down/);
+  assert.equal(analyses(f.calls), 3);
+  await (await f.next()).tick();
+  assert.equal(analyses(f.calls), 3);
+});
+
+test('nothing is asked of the model once the worker is about to leave, however late that comes', async t => {
+  const f = await fixture(t, () => ({ ...reflection({ action: 'none' }), proposals: [] }));
+  f.sessions.push(session('first', f.project));
+  f.histories.set('claude:first', [message('user', 'A request long enough to be worth reading.', 40)]);
+  // The last thing either waits for before it asks.
+  const advisor = (f.service as unknown as { advisor: { readable(session: Session): Promise<boolean> } }).advisor, readable = advisor.readable.bind(advisor);
+  let checks = 0;
+  advisor.readable = async item => { const answer = await readable(item); if (++checks % 2 === 0) f.service.pause(); return answer; };
   await f.tick();
-  assert.equal(f.calls.length, 2);
+  assert.deepEqual([checks, f.calls.length], [2, 0]);
+  f.service.resume();
+  await f.backfill(7);
+  assert.deepEqual([checks, f.calls.length], [4, 0]);
+  await (await f.next()).tick();
+  assert.equal(analyses(f.calls), 1);
 });
 
 test('an analysis the model was already asked for finishes in the worker that asked', async t => {

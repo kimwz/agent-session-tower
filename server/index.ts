@@ -92,7 +92,12 @@ async function main(args: string[]): Promise<unknown> {
   }
   const parsed = parseRunOptions(args, defaultStateDir());
   if (parsed.kind === 'help') return console.log(HELP);
-  if (parsed.kind === 'version') return console.log(APP_VERSION);
+  if (parsed.kind === 'version') {
+    // An update, and `service install`, ask a new version for this to know that it starts, before they stop the one that
+    // runs. The helper that asks is the older version's, so the answer itself says that all that will stay running loads.
+    await Promise.all([import('./web.js'), import('./runs/worker.js'), import('./terminals/host.js'), import('./master/host.js'), import('./turns/host.js')]);
+    return console.log(APP_VERSION);
+  }
   return (await import('./web.js')).runWeb(parsed);
 }
 
