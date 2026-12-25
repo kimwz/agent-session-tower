@@ -42,7 +42,6 @@ export class ClaudeOutput {
       if (main && this.replies) this.readPart(this.replies, event.event);
       this.showPart(event.event);
     } else if (event.type === 'assistant') {
-      if (main && !event.isMeta && !event.is_meta && !String(event.message?.model || '').includes('synthetic')) this.measure(event.message);
       this.showMessage(event.message, main ? this.replies : undefined);
     }
   }
@@ -58,7 +57,8 @@ export class ClaudeOutput {
     return { ...context, contextWindow, usedPercent: context.usedTokens / contextWindow * 100, updatedAt: new Date().toISOString() };
   }
 
-  private measure(message: any): void {
+  /** The main conversation's newest reply says how full its context is. */
+  measure(message: any): void {
     const usedTokens = claudeInputTokens(message?.usage);
     this.context = validModelId(message?.model) && usedTokens !== undefined ? { model: message.model, usedTokens } : undefined;
   }

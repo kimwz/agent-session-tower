@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BackgroundTaskTracker } from '../../../server/runs/background-tasks.js';
-import { dueTimes, reduceClaudeTurn, servedRun, setAside, startedTurn, takesNextRun, turnError, turnUnderWay, type Facts, type TurnEffect, type TurnEvent, type TurnTimer } from '../../../server/runs/claude-turn-state.js';
+import { awaitsAnswer, dueTimes, reduceClaudeTurn, servedRun, startedTurn, takesNextRun, turnError, turnUnderWay, type Facts, type TurnEffect, type TurnEvent, type TurnTimer } from '../../../server/runs/claude-turn-state.js';
 import type { Run } from '../../../shared/types.js';
 
 const MS = { grace: 250, followUp: 60_000, waitMax: 7_200_000 };
@@ -115,7 +115,7 @@ function walk(seed: number): void {
     if (run) rule(!failed.has(run) || turnError(state), 'A run\'s failure is forgotten');
     if (run && !faulty) rule(failed.has(run) || !turnError(state), 'A run keeps a failure though Claude took a message since');
     if (!run) rule(!state.failure, 'A failure stays with the process once its run has ended');
-    rule(setAside(state) === (faulty && !run && input === 'open'), 'A process that serves on is set aside, or one that broke is not');
+    if (awaitsAnswer(state)) rule(run?.approvals && !working && input === 'open', 'A turn under way is taken for one that only a request holds');
     if (working || input === 'closed' || state.ended) rule(!isDue, 'Something is due while a turn is under way or after the end');
     if (working && run) rule(!run.backgroundWait, 'A run shows as waiting while Claude works on it');
     if (event.type !== 'due') rule(due.grace === undefined || due.grace === (dueTimes(before).grace ?? now + MS.grace), 'A grace starts anew');
@@ -127,7 +127,7 @@ function walk(seed: number): void {
     // Nothing looks again at a process that is gone while its output is open: known, see the replays marked suspicious.
     if (gone || stopping || state.ended || message || answering) return;
     if (phase.at === 'over' && run?.status === 'running') {
-      rule(isDue || saving || run.approvals, 'A run whose turn is over has nothing that will end it');
+      rule(isDue || !faulty && (saving || run.approvals), 'A run whose turn is over has nothing that will end it');
       if (failed.has(run) && !faulty) rule(due.grace || notice, 'A failed run waits for its background work');
       else if (!faulty && tasks.unreadCount && !notice) rule(due.notice, 'Nobody will tell Claude what it did not take');
     }

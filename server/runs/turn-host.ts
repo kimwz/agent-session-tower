@@ -20,8 +20,8 @@ export interface OwnedProcess {
   killTimer?: ReturnType<typeof setTimeout>;
   claude?: ClaudeControl;
   finishInput?: () => void;
-  /** It broke, takes no further run and runs on only for its background work: the conversation's next run starts beside it. */
-  setAside?: true;
+  /** Whether its run's turn is over while the owner is still asked something (see claude-turn-state.ts). */
+  awaitsAnswer?: () => boolean;
   /** Whether `adopt` would take a run now. */
   canAdopt?: () => boolean;
   /**

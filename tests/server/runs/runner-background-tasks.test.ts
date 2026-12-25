@@ -461,6 +461,8 @@ test('requests asked for a run whose message Claude never took are refused with 
   t.after(cleanup);
   const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
   await settled(manager, first.id);
+  // A save under way would keep its real timer: the fake clock cannot clear it, and the process lives on for two minutes.
+  await (manager as unknown as { flush(): Promise<void> }).flush();
   fakeClock(t);
   const next = await manager.enqueue(SESSION, 'Try again', {}, { origin: { kind: 'owner' } });
   await until(() => find(manager, next.id).approvals?.length === 8);

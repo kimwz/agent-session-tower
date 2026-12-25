@@ -36,6 +36,8 @@ function questionInteraction(input: Message): RunApproval['interaction'] {
 
 interface ClaudeControlOptions {
   write(message: Message): Promise<void>;
+  /** Whether Claude's input is there to write to; without it no message is taken, so it stays queued. */
+  open?(): boolean;
   onApproval(approval: RunApproval): void;
   onCancelled(id: string): void;
   /** A request was settled: its answer is written, or Claude took it back. */
@@ -214,7 +216,7 @@ export class ClaudeControl {
     this.options.onSettled?.();
   }
 
-  canSteer(): boolean { return this.initialized && !this.input && !this.closed; }
+  canSteer(): boolean { return this.initialized && !this.input && !this.closed && this.options.open?.() !== false; }
 
   hasPendingSteers(): boolean { return this.steers.size > 0; }
 

@@ -43,10 +43,10 @@ type Phase =
   /** A kept process was given the next run's message and has not taken it. */
   | { readonly at: 'handed'; readonly served: Served }
   /**
-   * The run's turn is over, answered or failed. The run is once nothing holds it: `waiting`, for its background work;
-   * `forIdentity`, for the save of a new conversation's identity. A request the owner has not answered holds an answered one too.
+   * The run's turn is over, answered or failed. The run is once nothing holds it: `waiting`, for its background work. An
+   * answered one is held by a request the owner has not answered, too, and by the save of a new conversation's identity.
    */
-  | { readonly at: 'over'; readonly served: Served; readonly due: Due; readonly waiting?: true; readonly forIdentity?: true }
+  | { readonly at: 'over'; readonly served: Served; readonly due: Due; readonly waiting?: true }
   /** No run is served: the process runs on for background work no run waits for. */
   | { readonly at: 'kept'; readonly due: Due }
   /** Tower closed the input, so only the exit is left; Claude may still be `speaking`. */
@@ -129,10 +129,12 @@ export const turnUnderWay = ({ phase }: TurnState): boolean => phase.at === 'wor
 export const dueTimes = ({ phase, ended }: TurnState): Due => !ended && 'due' in phase ? phase.due : {};
 /** Why the run fails, unless something changes. */
 export const turnError = ({ failure, fault }: Pick<TurnState, 'failure' | 'fault'>): TurnError | undefined => fault === undefined ? failure : { text: fault, limit: failure?.limit };
-/** Whether the process may take the conversation's next run now. */
+/** Whether the process may take the conversation's next run now; one that broke never does, its message would be lost. */
 export const takesNextRun = (state: TurnState, gone: boolean): boolean => state.phase.at === 'kept' && state.fault === undefined && !state.ended && !gone;
-/** Whether the process broke and, unless it is being stopped, runs on only for its background work: the next run starts without it. */
-export const setAside = (state: TurnState): boolean => state.fault !== undefined && !servedRun(state) && state.phase.at !== 'closed';
+/** Whether the turn under way only takes the notices an earlier process left: what it reports is not the run's. */
+export const takesEarlierNotices = ({ phase }: TurnState): boolean => phase.at === 'working' && phase.prompt === 'after notices';
+/** Whether the run's turn is over and the owner is still asked something: Claude may take no message before the answer. */
+export const awaitsAnswer = ({ phase }: TurnState): boolean => phase.at === 'over' && Boolean(phase.served.run.approvals?.length);
 
 /**
  * Whoever reads a run's result as "done" (an agent, a master, a trigger, Slack) also waits for the long-lived services it
@@ -196,7 +198,7 @@ export function reduceClaudeTurn(state: TurnState, event: TurnEvent, facts: Fact
       notice: due.notice ?? (tasks.unreadCount ? now + ms.followUp : undefined), limit: due.limit ?? Math.max(now, deadline) } };
   };
 
-  /** The grace after a turn is over. What it must not cut off is looked at once for an answered and a failed one; `settled` judges again. */
+  /** The grace after a turn is over. What it must not cut off is looked at once for an answered and a failed one; its end judges again. */
   const graceOver = (): void => {
     if (facts.sending) return;
     if (phase.at === 'kept') {
@@ -208,12 +210,9 @@ export function reduceClaudeTurn(state: TurnState, event: TurnEvent, facts: Fact
     if (phase.at !== 'over' || phase.served.run.status !== 'running') return;
     const { served } = phase, { run } = served, why = turnError({ failure, fault });
     if (holding(served)) { judge(); return; }
-    if (!why) {
-      // A request is the owner's to answer, though nothing the run waits for asks it: an agent an earlier run left, or a teammate.
-      if (facts.gone || run.approvals?.length) return;
-      // A run succeeds only once a new conversation's identity is saved, as at an exit.
-      if (saving) { phase = { ...phase, forIdentity: true }; return; }
-    }
+    // A request is the owner's to answer, though nothing the run waits for asks it: an agent an earlier run left, or a
+    // teammate. And a run succeeds only once a new conversation's identity is saved, as at an exit.
+    if (!why && (facts.gone || run.approvals?.length || saving)) return;
     // Claude does not end while background work runs. What a run others read started ends with its failed turn; the
     // owner's, services no run waits for and what an earlier run left go on, and the process is kept for them.
     if (!tasks.runningCount && !tasks.detachedCount) { effects.push({ do: 'wait', run }); close(); }
@@ -287,10 +286,10 @@ export function reduceClaudeTurn(state: TurnState, event: TurnEvent, facts: Fact
       if ('served' in phase && phase.served?.notice === event.id) phase = { ...phase, served: { ...phase.served, notice: undefined } };
       break;
     case 'result':
-      if (phase.at === 'working' && phase.prompt === 'after notices') {
+      if (takesEarlierNotices(state)) {
         // The run's own turn comes next, with input still open. A result after it with no new notice is the run's own,
         // even if Claude never replayed the prompt.
-        phase = { ...phase, prompt: 'waiting' };
+        phase = { at: 'working', ...('served' in phase ? { served: phase.served } : {}), prompt: 'waiting' };
         tasks.observeTurnStart();
         effects.push({ do: 'turn', fresh: true }, { do: 'note', run: last, text: '\n[Tower] Claude first took notices its previous process left; this request comes next.\n' });
         break;
@@ -320,13 +319,11 @@ export function reduceClaudeTurn(state: TurnState, event: TurnEvent, facts: Fact
       else limitDue();
       break;
     case 'saving': saving = true; break;
-    case 'saved':
-      saving = false;
-      if (phase.at === 'over' && phase.forIdentity) { phase = { ...phase, forIdentity: undefined }; judge(); }
-      break;
+    case 'saved': saving = false; judge(); break;
     case 'broken':
-      if (event.stop) effects.push({ do: 'stop' });
       fault = event.text;
+      // Nothing holds a run any more once it cannot be answered or told; what Tower ends is judged at its exit.
+      if (event.stop) effects.push({ do: 'stop' }); else judge();
       break;
     case 'adopted':
       effects.push({ do: 'wait', run: last }, { do: 'turn', fresh: true });
