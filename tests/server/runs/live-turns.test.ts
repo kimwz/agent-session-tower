@@ -28,7 +28,7 @@ interface Turn { told: string[]; takes(): void; loses(): void; asks(): void; sto
 function waiting() { let settle!: (error?: Error) => void; const promise = new Promise<void>((resolve, reject) => { settle = error => error ? reject(error) : resolve(); }); return { promise, settle }; }
 
 /** A Codex adapter, Tower's own or the app's: it confirms an insert and a stop itself. */
-function codexTurn(config: { onStarted?(id: string): void; onFinished(result: { status: 'completed' | 'cancelled' | 'error'; error?: string }): void; onApproval?(approval: { id: string; toolName: string; input: Record<string, unknown> }): void; onSession?(id: string): void | Promise<void> }) {
+function codexTurn(config: { onStarted?(id: string, startedAt: string): void; onFinished(result: { status: 'completed' | 'cancelled' | 'error'; error?: string }): void; onApproval?(approval: { id: string; toolName: string; input: Record<string, unknown> }): void; onSession?(id: string): void | Promise<void> }) {
   const told: string[] = [], insert = waiting(), stop = waiting(), done = waiting();
   let live = true;
   const end = (status: 'completed' | 'cancelled' | 'error', error?: string) => { if (!live) return; live = false; config.onFinished({ status, error }); done.settle(); };
@@ -38,7 +38,7 @@ function codexTurn(config: { onStarted?(id: string): void; onFinished(result: { 
     // Both adapters give up on it: the turn is reported as over, then the stop is refused.
     doesNotStop: () => { end('error', NOT_STOPPED); stop.settle(new Error(NOT_STOPPED)); } };
   const adapter = { done: done.promise, close: () => end('cancelled'), canSteer: () => live,
-    start: async () => { await config.onSession?.(NATIVE); config.onStarted?.('turn'); },
+    start: async () => { await config.onSession?.(NATIVE); config.onStarted?.('turn', new Date().toISOString()); },
     steer: (input: SteeringInput) => { told.push(`insert ${input.prompt}`); return insert.promise; },
     cancel: () => { told.push('stop'); return stop.promise; },
     respondToApproval: async (_id: string, decision: unknown) => { told.push(`answer ${decision}`); } };

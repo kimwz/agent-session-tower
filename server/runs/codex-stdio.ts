@@ -64,12 +64,12 @@ export interface CodexStdioEvents {
   onStatus?(status: string): void;
   /** Asked when a turn ends with the thread's goal active: true keeps the run for the turn Codex starts next. */
   continueGoal?(): boolean;
-  onStarted?(turnId: string, startedAt?: string): void;
+  onStarted?(turnId: string, startedAt: string): void;
   onOutput(text: string): void;
   /** The agent's words by message, as they stream (`done` once the message is complete). */
-  onReply?(id: string, text: string, done: boolean, at?: number): void;
+  onReply?(id: string, text: string, done: boolean, at: number): void;
   /** A completed message asks the owner something while the turn goes on; `questions` is as Codex sent it. */
-  onQuestions?(id: string, questions: unknown, at?: number): void;
+  onQuestions?(id: string, questions: unknown, at: number): void;
   onApproval(approval: RunApproval): void;
   onApprovalCancelled?(id: string): void;
   /** Codex's own reviewer refused an action; the turn goes on without it. */
@@ -99,6 +99,8 @@ const MAX_FRAME = 2_000_000;
 export const CODEX_MAX_LINE = 64_000_000;
 /** Something Codex started may keep its output open after it ended: its last messages get a moment, not forever. */
 const LAST_WORDS_MS = 100;
+/** A turn may be over when Codex confirms it: what it said and its own end, which are on their way then, get this long. */
+const ENDED_MS = 1000;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const record = (value: unknown): value is RecordValue => !!value && typeof value === 'object' && !Array.isArray(value);
 const requestId = (value: unknown): value is RequestId => typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
@@ -140,7 +142,7 @@ export function foldCodexStdioRun(journal: AsyncIterator<JournalEntry>, steps: n
   return foldJournal(journal, steps, note => {
     const { kind, options } = note as Extract<CodexNote, { kind: 'started' }>;
     if (kind !== 'started') throw new Error('A turn journal does not begin with its start.');
-    // The rest of the options is in the lines that left.
+    // The rest of the options made the lines that left, and none of them is made again.
     return new StdioRun({ ...options, ...events(options.turn), turn: undefined, onSession: () => {}, executable: '', prompt: '' }, false);
   });
 }
@@ -181,6 +183,8 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   private result?: CodexStdioResult;
   /** That Codex ended is why the run did. */
   private quit?: Fault;
+  /** The turn was over when Codex confirmed it. That counts once Codex told its end, or had the time to. */
+  private ended?: { turn: RecordValue; leave(): void };
   /** How the turn ended while Codex is asked when its usage limit resets; the run ends with it whatever comes. */
   private ending?: CodexStdioResult;
   /** The run said something or did some work, in any of its turns. */
@@ -242,7 +246,12 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     this.codex = new AppServerClient(text => this.send(text), { later: (name, ms, act) => this.later(name, ms, act),
       explain: fault => { if (fault.kind === 'exited') this.quit = fault; return this.explain(fault); } });
     this.codex.onMethod = frame => this.dispatch(frame);
-    this.codex.onLost = error => this.finish(this.ending ?? { status: 'error', error: error.message });
+    this.codex.onLost = error => {
+      if (!this.ended) { this.finish(this.ending ?? { status: 'error', error: error.message }); return; }
+      // No more is said of a turn that is over, and its goal gets no next one here.
+      this.goalStatus = this.quit = undefined;
+      this.finishTurn(this.ended.turn);
+    };
   }
 
   // The turn as the rest of the runner uses it.
@@ -257,9 +266,9 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     return this.tell({ kind: 'started', options: deciding(this.options) });
   }
 
-  canSteer(): boolean {
-    return !this.result && !this.ending && !this.cancelRequested && !this.steeringPending && !!this.turnId && !this.following && !this.gone;
-  }
+  /** Codex still works on the turn, so the owner may have a say in it. */
+  private get working(): boolean { return !!this.turnId && !this.result && !this.gone && !this.cancelRequested && !this.ended && !this.ending && !this.following; }
+  canSteer(): boolean { return this.working && !this.steeringPending; }
   async steer(input: SteeringInput): Promise<void> { await this.tell({ kind: 'inserted', id: input.id }, input); }
 
   async respondToApproval(id: string, response: RunApprovalResponse): Promise<void> {
@@ -272,7 +281,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
 
   canApproveDenied(id: string): boolean {
     const denial = this.refused.get(id);
-    return !!denial?.event && !this.result && !this.gone && !this.cancelRequested && !this.following && this.liveTurns.get(denial.threadId)?.id === denial.turnId;
+    return !!denial?.event && this.working && this.liveTurns.get(denial.threadId)?.id === denial.turnId;
   }
   async approveDenied(id: string): Promise<void> { await this.tell({ kind: 'retried', id }); }
 
@@ -410,8 +419,8 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     this.rootStartedAt = typeof started.turn.startedAt === 'number' ? started.turn.startedAt : undefined;
     this.liveTurns.set(id, { id: turnId, startedAt: this.rootStartedAt, observed: true });
     options.onStarted?.(turnId, timestamp(started.turn.startedAt) ?? this.time());
+    if (['completed', 'failed', 'interrupted'].includes(started.turn.status)) this.ended = { turn: started.turn, leave: this.later('ended', ENDED_MS, () => this.finishTurn(started.turn)) };
     this.catchUp();
-    if (!this.result && !this.question && ['completed', 'failed', 'interrupted'].includes(started.turn.status)) this.finishTurn(started.turn);
     if (!this.result && this.cancelRequested) this.interrupt();
   }
   private *openThread(): Procedure<any> {
@@ -687,6 +696,8 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   }
 
   private finishTurn(turn: RecordValue): void {
+    this.ended?.leave();
+    this.ended = undefined;
     if (Array.isArray(turn.items)) for (const item of turn.items) if (record(item)) this.completeItem(item);
     const finishedAt = timestamp(turn.completedAt);
     if (turn.status === 'completed') this.followGoal(finishedAt);
@@ -897,6 +908,8 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     else if (this.turnId) this.interrupt();
   }
   private interrupt(): void {
+    // Codex refuses to interrupt a turn that is over; its end is on its way.
+    if (this.ended) return;
     // Pending approval callbacks must not hold interruption open.
     if (!this.gone) for (const id of [...this.approvals.keys()]) this.answer(id);
     this.codex.ask('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { resolve: () => {}, reject: error => this.finish({ status: 'error', error: message(error) }) });

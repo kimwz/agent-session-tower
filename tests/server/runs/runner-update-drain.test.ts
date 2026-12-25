@@ -316,7 +316,7 @@ async function codexFixture(onCancel: (finish: (result: { status: 'completed' | 
       let finished = false;
       const finish = (result: { status: 'completed' | 'error' | 'cancelled'; error?: string }) => { if (finished) return; finished = true; options.onFinished({ ...result, finishedAt: new Date().toISOString() } as never); };
       return { done: Promise.resolve(), close: () => {}, respondToApproval: async () => {},
-        start: async () => { options.onStarted?.('turn-1'); },
+        start: async () => { options.onStarted?.('turn-1', new Date().toISOString()); },
         canSteer: () => !finished,
         steer: async () => { steers++; if (reject) throw new SteeringError('The turn did not take it.', 'rejected'); },
         cancel: async () => { cancels++; onCancel(finish); } };

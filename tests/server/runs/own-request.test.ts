@@ -52,7 +52,7 @@ async function worker(t: TestContext) {
     return { done, close: over, cancel: async () => end(), respondToApproval: async () => {}, start: async () => {
       await options.onSession?.(options.threadId ?? randomUUID());
       prompts.push(options.prompt);
-      if (says) options.onStarted?.('turn');
+      if (says) options.onStarted?.('turn', new Date().toISOString());
     } };
   };
   /** Messages whose Slack approval was read; each time could send something. */

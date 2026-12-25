@@ -72,7 +72,7 @@ test('only the attached Codex master observes reply timing while its turn is sti
         const done = new Promise<void>(r => { resolve = r; });
         let finished = false;
         const finish = () => { if (!finished) { finished = true; config.onFinished({ status: 'cancelled' }); resolve(); } };
-        return { done, start: async () => { await config.onSession(nativeId); config.onStarted?.('fixture-turn'); },
+        return { done, start: async () => { await config.onSession(nativeId); config.onStarted?.('fixture-turn', new Date().toISOString()); },
           cancel: async () => finish(), close: finish, respondToApproval: async () => {} };
       } });
     await manager.start();
@@ -86,16 +86,16 @@ test('only the attached Codex master observes reply timing while its turn is sti
       return;
     }
     const before = Date.now();
-    config.onReply!('message:0', 'A first sentence.', false);
+    config.onReply!('message:0', 'A first sentence.', false, Date.now());
     const firstAt = read().replies![0].firstAt!;
     assert.ok(firstAt >= before && firstAt <= Date.now());
     assert.equal(read().replies![0].completedAt, undefined);
-    config.onReply!('message:0', '', true);
+    config.onReply!('message:0', '', true, Date.now());
     const completed = read().replies![0];
     assert.equal(completed.firstAt, firstAt);
     assert.ok(completed.completedAt! >= firstAt && completed.completedAt! <= Date.now());
     assert.equal(read().status, 'running', 'reply completion does not end the native turn');
-    config.onReply!('message:0', 'Late duplicate', true);
+    config.onReply!('message:0', 'Late duplicate', true, Date.now());
     assert.deepEqual(read().replies![0], completed);
   });
 });

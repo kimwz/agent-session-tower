@@ -268,11 +268,8 @@ export class RunManager extends EventEmitter {
     const turn = this.live.get(runId);
     if (!turn?.approveDenied || !this.denials(run).some(denial => denial.id === denialId && denial.retry === 'open')) throw retryClosed();
     try { await turn.approveDenied(denialId); }
-    // Its one use is gone either way, so the page is told.
+    // Its one use is gone either way, so the page is told; that Codex took it, the turn tells.
     catch (error) { this.table.changed(run); throw error; }
-    // Gone when a goal's next turn began meanwhile.
-    if (run.denied) run.denied = run.denied.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
-    this.table.changed(run);
     return this.view.get(runId)!;
   }
 

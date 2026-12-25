@@ -178,7 +178,7 @@ test('cancel admission blocks stale allow responses before native interruption c
   assert.deepEqual(f.sent.find(frame => frame.id === 'pending')?.result, { decision: 'cancel' });
 });
 
-test('cancellation still interrupts when another concurrent approval resolves during denial', async t => {
+test('cancellation refuses all that is open and interrupts, also when Codex settles one of the requests itself meanwhile', async t => {
   const f = await fixture(t, { onRequest(frame, f) {
     if (frame.id === 'first' && frame.result) {
       f.notice('serverRequest/resolved', { threadId: CHILD, requestId: 'second' });
@@ -194,6 +194,7 @@ test('cancellation still interrupts when another concurrent approval resolves du
   f.request('first'); f.thread(CHILD, ROOT); f.turn(CHILD, CHILD_TURN); f.request('second', CHILD, CHILD_TURN); await flush();
   assert.equal(f.approvals.length, 2);
   await f.run.cancel();
+  assert.deepEqual(['first', 'second'].map(id => f.sent.find(frame => frame.id === id)?.result), [{ decision: 'cancel' }, { decision: 'cancel' }]);
   assert.equal(f.sent.filter(frame => frame.method === 'turn/interrupt').length, 1);
   assert.equal(f.finished[0].status, 'cancelled');
 });

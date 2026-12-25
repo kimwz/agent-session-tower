@@ -72,10 +72,14 @@ export interface Played { codex: FakeCodex; run: Run; session: Session; turn: Li
 
 const FIELDS = ['status', 'output', 'replies', 'repliesTrimmed', 'approvals', 'denied', 'asked', 'startedAt'] as const;
 const written = (run: Run): string => JSON.stringify(FIELDS.map(field => [field, run[field]]));
+/** What the page and the store last heard of a run, but for its status, which is not the turn's to tell. */
+const heard = new WeakMap<Run, string>();
+const hearable = (run: Run): string => written({ ...run, status: 'running' });
+const hear = (run: Run): void => { heard.set(run, hearable(run)); };
 const outcome = ({ run: _run, ...exit }: TurnExit) => exit;
 const hostOf = (setup: Setup, session: Session, exits: TurnExit[], more: object = {}): TurnHost => ({
   options: {}, registry: { confirm: () => true }, attachments: { resolve: async () => [] }, notes: { add: async () => {} },
-  changed() {}, touch() {}, append: addOutput, notifyOutput() {}, runSaved: setup.saved ?? (async () => true), stopping: () => false, updating: () => false,
+  changed: hear, touch() {}, append: (run: Run, text: string) => { addOutput(run, text); hear(run); }, notifyOutput: hear, runSaved: setup.saved ?? (async () => true), stopping: () => false, updating: () => false,
   goalMayContinue: setup.mayContinue ?? (() => true), prepareLaunch: async () => {}, refusedAtLaunch: () => false,
   // As the outcomes do; the turn has nothing more to say then.
   exited: (exit: TurnExit) => { exits.push(structuredClone(exit)); exit.run.status = (exit as Extract<TurnExit, { kind: 'codex' }>).result.status; },
@@ -86,10 +90,10 @@ const hostOf = (setup: Setup, session: Session, exits: TurnExit[], more: object 
 export async function playCodex(t: TestContext, setup: Setup = {}): Promise<Played> {
   const session = { id: `codex:${ROOT}`, nativeId: setup.creating ? '99999999-0000-4000-8000-000000000001' : ROOT, provider: 'codex', cwd: tmpdir(), resumable: true } as Session;
   const run: Run = { id: 'run', sessionId: session.id, prompt: 'Do the work', status: 'queued', origin: { kind: 'owner' }, createdAt: '', output: '', ...setup.run };
-  const codex = new FakeCodex(), exits: TurnExit[] = [];
+  const codex = new FakeCodex(), exits: TurnExit[] = [], untold: string[] = [];
   let recorded!: ReturnType<typeof recordedCodex>;
   const host = hostOf(setup, session, exits, { options: { openCodexStdio: (options: Parameters<typeof openCodexStdioRun>[0]) => {
-    recorded = recordedCodex({ ...options, openPipe: codex.open }, () => written(run));
+    recorded = recordedCodex({ ...options, openPipe: codex.open }, () => { if (heard.has(run) && heard.get(run) !== hearable(run)) untold.push(hearable(run)); return written(run); });
     return openCodexStdioRun(recorded.options);
   } } });
   const prepared = await prepareCodexTurn(host, run, session, Boolean(setup.creating));
@@ -100,6 +104,7 @@ export async function playCodex(t: TestContext, setup: Setup = {}): Promise<Play
     if (!codex.over) codex.exits(null, 'SIGTERM');
     await settled();
     assert.equal(exits.length, 1, 'its end is told once');
+    assert.deepEqual(untold, [], 'whatever it writes on its run is told at once');
     await recorded.check(t);
     await sameRun(t, { setup, session, run, exits, journal: recorded.journal });
   } };

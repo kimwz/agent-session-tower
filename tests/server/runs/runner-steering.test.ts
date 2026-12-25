@@ -44,7 +44,7 @@ async function fixture(t: TestContext, options: { external?: boolean; onSteer?: 
       };
       controls.push({ finish });
       await options.onOpen?.(controls.length);
-      return { start: async () => { nativeStarts++; await config.onSession(ID); active = true; config.onStarted?.('fixture-turn'); },
+      return { start: async () => { nativeStarts++; await config.onSession(ID); active = true; config.onStarted?.('fixture-turn', new Date().toISOString()); },
         done: done.promise, close: () => finish({ status: 'cancelled' }), cancel: async () => finish({ status: 'cancelled' }),
         respondToApproval: async () => {}, canSteer: () => active && !inserting,
         // Like the Codex adapters, one insert at a time.

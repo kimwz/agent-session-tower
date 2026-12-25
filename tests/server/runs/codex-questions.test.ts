@@ -60,10 +60,10 @@ test('a question asked in Tower\'s own Codex turn is on its run while the turn g
     const done = new Promise<void>(r => { resolve = r; });
     let finished = false;
     const finish = () => { if (!finished) { finished = true; config.onFinished({ status: 'cancelled' }); resolve(); } };
-    return { done, start: async () => { await config.onSession(nativeId); config.onStarted?.('fixture-turn'); }, cancel: async () => finish(), close: finish, respondToApproval: async () => {} };
+    return { done, start: async () => { await config.onSession(nativeId); config.onStarted?.('fixture-turn', new Date().toISOString()); }, cancel: async () => finish(), close: finish, respondToApproval: async () => {} };
   } });
   await until(() => f.current().startedAt);
-  config.onQuestions!('call_abc', questions);
+  config.onQuestions!('call_abc', questions, Date.now());
   assert.equal(f.current().status, 'running');
   assert.deepEqual(f.current().asked?.map(asked => [asked.id, asked.questions]), [['call_abc', kept]]);
   assert.ok(Number.isFinite(Date.parse(f.current().asked![0].askedAt)));

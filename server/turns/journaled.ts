@@ -36,7 +36,7 @@ export abstract class JournaledTurn<Note extends { kind: string }> implements Pi
   private sent?: Promise<void>;
   private readonly timers = new Map<string, { at: number; handle: ReturnType<typeof setTimeout> }>();
 
-  /** `lives`: false while it is only being rebuilt. Nobody is told then, and nothing is sent or timed. */
+  /** `lives`: false while it is only being rebuilt. Nothing is sent or timed then, and `attend` is not called. */
   constructor(protected lives: boolean) {}
 
   protected abstract hear(entry: Heard): void;

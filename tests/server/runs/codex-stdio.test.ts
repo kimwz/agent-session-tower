@@ -327,6 +327,8 @@ test('the owner reads why the connection to Codex ended, and that a request alre
     ['badframe', 'Could not read the Codex protocol: Invalid protocol frame.'],
   ] as const) await t.test(mode, async t => {
     const f = await fixture(t, mode);
+    // Its moment for last messages never passes on the fake clock, however slow this computer is: what it wrote to stderr comes first.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await assert.rejects(f.run.start(), { message: error });
     await f.run.done;
     assert.deepEqual(f.finished, [{ status: 'error', error }]);

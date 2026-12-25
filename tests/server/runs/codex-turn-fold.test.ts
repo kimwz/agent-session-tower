@@ -110,6 +110,54 @@ test('a goal whose next turn comes before the submitted one is confirmed is aske
   await played.check();
 });
 
+test('what follows the confirmation of a turn that is over already is part of it, and its own end says how it ended', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const over = async (turn: object = { status: 'completed' }): Promise<Played> => {
+    const played = await playCodex(t), { codex } = played;
+    codex.answer('initialize', { result: {} }); codex.opens(); await settled();
+    codex.notice('thread/goal/updated', { goal: { status: 'active' } });
+    codex.answer('turn/start', { result: { turn: { id: TURN, items: [], ...turn } } });
+    return played;
+  };
+  const ends = async ({ codex, run, exits, check }: Played, result: object, output: string): Promise<void> => {
+    if (!codex.over) codex.exits(null, 'SIGTERM');
+    assert.deepEqual(exits.map(exit => 'result' in exit && exit.result), [result]); assert.equal(run.output, output);
+    await check();
+  };
+  const told = await over();
+  assert.equal(told.turn.canSteer(), false, 'nothing goes into it any more');
+  completed(told.codex, { id: 'm1', type: 'agentMessage', text: 'Done.' });
+  told.codex.notice('thread/goal/cleared', {}); told.codex.completes();
+  assert.ok(told.codex.stopped, 'its own end is not waited for twice');
+  await ends(told, { status: 'completed', finishedAt: new Date((START + 9) * 1000).toISOString() }, 'Done.\n\n');
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const next = await over();
+  next.codex.completes(); next.codex.notice('turn/started', { turnId: 'turn-1', turn: { id: 'turn-1', status: 'inProgress' } });
+  t.mock.timers.tick(5000);
+  assert.deepEqual([next.codex.stopped, next.turn.canSteer()], [false, true], 'its goal goes on in another turn');
+  next.codex.notice('thread/goal/cleared', {}); next.codex.notice('turn/completed', { turnId: 'turn-1', turn: { id: 'turn-1', status: 'completed', items: [] } });
+  await ends(next, { status: 'completed', finishedAt: undefined }, '');
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const untold = await over();
+  untold.codex.notice('thread/goal/cleared', {});
+  const stopped = untold.turn.stop(); await settled();
+  assert.equal(untold.codex.has('turn/interrupt'), false, 'there is nothing to interrupt');
+  t.mock.timers.tick(999); completed(untold.codex, { id: 'm1', type: 'agentMessage', text: 'At last.' }); assert.equal(untold.codex.stopped, false);
+  t.mock.timers.tick(1); assert.ok(untold.codex.stopped, 'and none that never comes for long');
+  const end = ends(untold, { status: 'completed', finishedAt: undefined }, 'At last.\n\n');
+  await stopped; await end;
+
+  // No more can come of one that is gone, nor another turn of its goal.
+  for (const [turn, result] of [[{ status: 'completed' }, { status: 'completed', finishedAt: undefined }],
+    [{ status: 'failed', error: { message: 'Limit.', codexErrorInfo: 'usageLimitExceeded' } }, { status: 'error', error: 'Limit.', finishedAt: undefined, limit: { progressed: false } }]] as const) {
+    const gone = await over(turn);
+    gone.codex.exits(0, null, 'a warning');
+    await ends(gone, result, '');
+  }
+});
+
 test('a child\'s request, looked up while others come, is held for the owner under a name of its own', async t => {
   const played = await playCodex(t), { codex, run, turn } = played;
   await codex.begins();
@@ -191,9 +239,10 @@ test('an answer that did not reach Codex is not called given, and the turn ends 
   assert.match(JSON.stringify(played.exits), /write EPIPE Codex may have received the request/);
   await played.check();
   const gone = await playCodex(t);
-  await gone.codex.begins(); gone.codex.asks('open');
+  await gone.codex.begins(); gone.codex.asks('open'); reviewed(gone.codex, 'r1');
+  assert.deepEqual([gone.turn.canSteer(), gone.turn.canApproveDenied!('r1')], [true, true]);
   gone.codex.leaves(1);
-  assert.equal(gone.turn.canSteer(), false);
+  assert.deepEqual([gone.turn.canSteer(), gone.turn.canApproveDenied!('r1')], [false, false]);
   await assert.rejects(gone.turn.answer!(gone.run.approvals![0].id, 'allow'), { kind: 'conflict' });
   gone.codex.exits(1, null, 'codex: out of memory');
   assert.match(JSON.stringify(gone.exits), /codex: out of memory Codex may have received the request/);

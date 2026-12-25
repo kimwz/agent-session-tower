@@ -35,11 +35,11 @@ function runEvents(served: Served): CodexStdioEvents {
     ...(!served.master ? { continueGoal: () => served.host!.goalMayContinue(served.run) } : {}),
     onStarted: (_turnId, startedAt) => {
       if (over()) return;
-      served.started = true; served.run.startedAt = startedAt ?? new Date().toISOString(); changed();
+      served.started = true; served.run.startedAt = startedAt; changed();
     },
     onOutput: text => { if (over()) return; if (served.host) served.host.append(served.run, text); else addOutput(served.run, text); },
-    ...(served.master ? { onReply: (id: string, text: string, done: boolean, at = Date.now()) => { if (!over() && new ReplyLog(served.run, () => at).add(id, text, done)) served.host?.notifyOutput(served.run); } } : {}),
-    onQuestions: (id, questions, at = Date.now()) => { if (!over() && addAsked(served.run, id, questions, () => at)) changed(); },
+    ...(served.master ? { onReply: (id: string, text: string, done: boolean, at: number) => { if (!over() && new ReplyLog(served.run, () => at).add(id, text, done)) served.host?.notifyOutput(served.run); } } : {}),
+    onQuestions: (id, questions, at) => { if (!over() && addAsked(served.run, id, questions, () => at)) changed(); },
     onApproval: approval => { if (served.run.status === 'running') { served.run.approvals = [...(served.run.approvals || []), approval]; changed(); } },
     onApprovalCancelled: id => {
       const { run } = served;
@@ -49,7 +49,8 @@ function runEvents(served: Served): CodexStdioEvents {
       changed();
     },
     onDenied: denial => { if (!over() && recordDenial(served.run, denial)) changed(); },
-    onRetried: id => { if (served.run.denied) served.run.denied = served.run.denied.map(denial => denial.id === id ? { ...denial, retry: 'approved' as const } : denial); },
+    // Nothing is left to mark when a goal's next turn began meanwhile.
+    onRetried: id => { if (served.run.denied) { served.run.denied = served.run.denied.map(denial => denial.id === id ? { ...denial, retry: 'approved' as const } : denial); changed(); } },
     onContinued: () => { if (!over() && served.run.denied) { delete served.run.denied; changed(); } },
     // The adapter reports completion once, only after its native child has closed.
     // A run that completes without a turn (`/goal resume` with nothing to lift) has settled too.
