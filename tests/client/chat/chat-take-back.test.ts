@@ -17,6 +17,12 @@ const show = (page: Page, id = HERE) => { page.subscribeComposer(id, () => {}); 
 const fails = (status?: number, disposition?: string) => async () => { throw Object.assign(new Error(`failed ${status}`), { status, disposition }); };
 const accepts = async () => {};
 const CONFLICT = fails(409);
+/** Sends what the composer holds and hears no answer: it stays there, and may have arrived. Returns the request's ID. */
+const lose = (page: Page, id: string, known: Run[] = []) => {
+  const submitted = page.startComposerSend(id)!, headers = page.sendingHeaders(id, submitted, JSON.stringify({ prompt: submitted.prompt }), known, {});
+  page.finishComposerSend(id, submitted, 'lost', { status: 502, disposition: 'uncertain' });
+  return headers['X-Tower-Request-Id'];
+};
 
 test('a waiting message joins what the composer holds: its words first, all files, as it was to be sent', async () => {
   const page = open().load();
@@ -128,6 +134,7 @@ test('what does not fit is said before anything is asked, and nothing changes', 
 test('a message still in the composer because its answer was lost is not doubled', async () => {
   const page = open().load();
   page.setComposerDraft(HERE, { prompt: 'fix the tset ', attachments: [{ ...picked, name: 'shot.png' }] });
+  lose(page, HERE);
   page.startTakeBack(HERE, waiting({ attachments: [attachment('shot')] }));
   assert.deepEqual(page.getComposerState(HERE).draft, { prompt: 'fix the tset', attachments: [saved('shot')] });
   await page.takeBack(HERE, CONFLICT);
@@ -137,16 +144,42 @@ test('a message still in the composer because its answer was lost is not doubled
   assert.deepEqual(page.getComposerState(HERE).draft, { prompt: 'fix the tset\n\nfix the tset', attachments: [saved('shot'), saved('other')] }, 'other files are another message');
 });
 
+test('a file that is not known to have gone with the waiting message stays, whatever its name and words', () => {
+  // A pasted image has the same name each time.
+  const pasted = (key: string) => ({ ...picked, key, name: 'shot.png' }), run = (prompt: string) => waiting({ prompt, attachments: [attachment('shot')] });
+  const held: Record<string, (page: Page, prompt: string) => void> = {
+    'never sent': (page, prompt) => page.setComposerDraft(HERE, { prompt, attachments: [pasted('a')] }),
+    'added after the send': (page, prompt) => {
+      page.setComposerDraft(HERE, { prompt, attachments: [pasted('a')] });
+      lose(page, HERE);
+      page.setComposerDraft(HERE, { prompt, attachments: [pasted('a'), pasted('b')] });
+    },
+    'sent under another name': (page, prompt) => {
+      page.setComposerDraft(HERE, { prompt, attachments: [picked] });
+      lose(page, HERE);
+    },
+    'sent when that message already waited': (page, prompt) => {
+      page.setComposerDraft(HERE, { prompt, attachments: [pasted('a')] });
+      lose(page, HERE, [run(prompt)]);
+    },
+  };
+  for (const [how, hold] of Object.entries(held)) for (const prompt of ['', 'fix the tset']) {
+    const page = open().load();
+    hold(page, prompt);
+    const { attachments } = page.getComposerState(HERE).draft;
+    page.startTakeBack(HERE, run(prompt));
+    assert.deepEqual(page.getComposerState(HERE).draft.attachments, [saved('shot'), ...attachments], `${how}: "${prompt}"`);
+  }
+});
+
 test('sent again it is a new request, also on a joined computer that would repeat its answer to the old one', async () => {
   const page = open().load(), prompt = 'fix the tset';
-  const send = () => { const submitted = page.startComposerSend(THERE)!; return { submitted, id: page.sendingHeaders(THERE, submitted, JSON.stringify({ prompt }), [], {})['X-Tower-Request-Id'] }; };
   page.setComposerDraft(THERE, { prompt, attachments: [] });
-  const first = send();
-  page.finishComposerSend(THERE, first.submitted, 'lost', { status: 502, disposition: 'uncertain' });
+  const first = lose(page, THERE);
   page.startTakeBack(THERE, waiting({ sessionId: THERE }));
   await page.takeBack(THERE, accepts);
   assert.equal(page.getComposerState(THERE).draft.prompt, prompt);
-  assert.notEqual(send().id, first.id);
+  assert.notEqual(lose(page, THERE), first);
 });
 
 test('while a message is on its way none is taken back', () => {

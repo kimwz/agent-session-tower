@@ -57,24 +57,29 @@ test('수정 puts the waiting message into the composer, kept before it is asked
 });
 
 test('when its turn has begun the composer is as it was, and the page says why', async t => {
-  const f = await panel(t, () => refused('이미 시작한 메시지라 고칠 수 없습니다.', 409), { draft: 'mine' });
+  const f = await panel(t, () => refused('이미 시작했거나 취소된 메시지라 고칠 수 없습니다.', 409), { draft: 'mine' });
   await page.press('수정');
   await page.settle();
   assert.deepEqual([f.composer().value, f.composer().disabled], ['mine', false]);
-  assert.match(page.text(), /이미 시작한 메시지라 고칠 수 없습니다/);
+  assert.match(page.text(), /이미 시작했거나 취소된 메시지라 고칠 수 없습니다/);
   await f.server.pass(10_000);
   assert.equal(f.asks().length, 1);
 });
 
-test('an answer that was lost is asked for again until there is one, on a joined computer too', async t => {
+test('an answer that was lost is asked for again until there is one, less and less often, on a joined computer too', async t => {
   let answers = 0;
-  const f = await panel(t, () => { if (++answers < 3) throw new TypeError('Failed to fetch'); return { run: {} }; }, { node: NODE });
+  const f = await panel(t, () => { if (++answers < 8) throw new TypeError('Failed to fetch'); return { run: {} }; }, { node: NODE });
   await page.press('수정');
   await page.settle();
   assert.deepEqual([f.composer().value, f.composer().disabled, f.asks().length], ['fix the tset', true, 1]);
-  await f.server.pass(5000);
+  for (const [index, seconds] of [2, 4, 8, 16, 30, 30, 30].entries()) {
+    await f.server.pass(seconds * 1000 - 100);
+    assert.deepEqual([f.composer().disabled, f.asks().length], [true, index + 1], `not before ${seconds} s`);
+    await f.server.pass(100);
+    assert.equal(f.asks().length, index + 2, `after ${seconds} s`);
+  }
   assert.deepEqual([f.composer().value, f.composer().disabled], ['fix the tset', false]);
-  assert.deepEqual(f.asks(), Array(3).fill(`/api/nodes/${NODE}/runs/waiting/take-back`));
+  assert.deepEqual(new Set(f.asks()), new Set([`/api/nodes/${NODE}/runs/waiting/take-back`]));
 });
 
 test('a page opened again goes on where the last one was closed, once the computer can be reached', async t => {

@@ -6,6 +6,7 @@ import { statusOf } from '../../../shared/errors.js';
 import type { Run, Session } from '../../../shared/types.js';
 import type { RunAdmission } from '../../../server/runs/manager.js';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
+import { savedRows } from '../../helpers/row-writes.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
 import { until } from '../../helpers/until.js';
 import { fixtureDocuments, RunManager } from './sql-fixture.js';
@@ -15,13 +16,13 @@ const conflict = (error: unknown) => statusOf(error) === 409 && (error as { disp
 function gate() { let open!: () => void; const wait = new Promise<void>(resolve => { open = resolve; }); return { open, wait }; }
 
 /** A manager over a real database whose Codex is a fake: `opening` holds a turn back while it is prepared, `inserting` an insert on its way. */
-async function fixture(t: TestContext, { app = false } = {}) {
+async function fixture(t: TestContext, { app = false, pollMs = 10 } = {}) {
   const directory = await temporaryFixture('tower-take-back-');
   const session: Session = { id: `codex:${ID}`, nativeId: ID, provider: 'codex', title: 'fixture', cwd: directory, project: 'fixture', status: 'completed', statusReason: '', createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-01T00:00:00.000Z', lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
   const prompts: string[] = [], inserted: string[] = [], turns: { finish(status?: 'completed' | 'cancelled'): void }[] = [], stopped: string[] = [];
   const hold: { opening?: Promise<void>; inserting?: Promise<void>; opened?: number } = {};
-  const manager = new RunManager({ stateDir: `${directory}/state`, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 10, findExecutable: async () => '/fixture/codex',
+  const manager = new RunManager({ stateDir: `${directory}/state`, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs, findExecutable: async () => '/fixture/codex',
     spawnProcess: () => { throw new Error('No process starts in this fixture.'); },
     // The Codex app takes the message and says nothing yet.
     ...(app ? { openCodexBridge: async options => ({ start: async () => { prompts.push(options.prompt); }, cancel: async () => { stopped.push(options.prompt); }, close: () => {}, canSteer: () => false }) as never } : {}),
@@ -71,6 +72,10 @@ test('an answer that was lost is given again, for as long as nothing else became
   await f.manager.cancel(running.id);
   await until(() => f.read(running.id).status === 'cancelled');
   await assert.rejects(f.manager.takeBack(running.id), conflict, 'one stopped after it began was never taken back');
+  await f.busy();
+  const dropped = await f.send('words');
+  await f.manager.cancel(dropped.id);
+  await assert.rejects(f.manager.takeBack(dropped.id), conflict, 'nor was one cancelled while it waited');
   await assert.rejects(f.manager.takeBack('unknown'), error => statusOf(error) === 404);
 });
 
@@ -170,12 +175,15 @@ test('the first message of a conversation stays: without it there is nothing to 
 });
 
 test('one whose save failed is saved when it is asked again', async t => {
-  const f = await fixture(t);
+  // No poll comes by to save it meanwhile.
+  const f = await fixture(t, { pollMs: 3_600_000 });
   await f.busy();
-  const waiting = await f.send('words'), internals = f.manager as unknown as { flush(): Promise<void> }, flush = internals.flush.bind(f.manager);
-  let refusals = 1;
-  internals.flush = async () => { if (refusals-- > 0) throw new Error('The disk is full.'); await flush(); };
+  const waiting = await f.send('words'), client = f.manager.sqlFixture(), write = client.write.bind(client);
+  await until(() => !(f.manager as unknown as { pumping: boolean }).pumping);
+  let full = true;
+  client.write = async (...args) => { if (full && savedRows(args).length) throw new Error('The disk is full.'); return write(...args); };
   await assert.rejects(f.manager.takeBack(waiting.id), /disk is full/);
-  await f.manager.takeBack(waiting.id);
+  full = false;
+  assert.equal((await f.manager.takeBack(waiting.id)).status, 'cancelled');
   assert.equal((await fixtureDocuments(f.manager)).runs.find(run => run.id === waiting.id)?.status, 'cancelled');
 });

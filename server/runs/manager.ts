@@ -1050,8 +1050,8 @@ export class RunManager extends EventEmitter {
   async takeBack(runId: string): Promise<Run> {
     const run = this.runs.get(runId);
     if (!run) throw new RunError('Task not found.', 'not-found');
-    if (this.takeable(run)) { run.status = 'cancelled'; run.finishedAt = new Date().toISOString(); }
-    else if (run.status !== 'cancelled' || run.startedAt || run.request?.handed) throw new RunError('이미 시작한 메시지라 고칠 수 없습니다.', 'conflict');
+    if (this.takeable(run)) { run.status = 'cancelled'; run.takenBack = true; run.finishedAt = new Date().toISOString(); }
+    else if (!run.takenBack) throw new RunError('이미 시작했거나 취소된 메시지라 고칠 수 없습니다.', 'conflict');
     this.changed(run);
     await this.flush();
     return this.list(run.sessionId).find(item => item.id === runId)!;

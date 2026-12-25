@@ -337,6 +337,8 @@ export interface Run {
   permissionRequestedAt?: string;
   /** Durable evidence of an explicit owner stop, distinct from provider/update cancellation. */
   ownerStopped?: true;
+  /** The owner took it back to change it, with this `cancelled`: its words are in a composer, and its request is answered. */
+  takenBack?: true;
   /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
   handedToApp?: true;
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;

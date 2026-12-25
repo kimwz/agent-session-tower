@@ -40,7 +40,8 @@ import { SecretComposer, SecretChips, SecretComposerProvider } from '../secrets/
 import { RemoteContent } from '../remote/remote-content';
 
 const emptyMessages: readonly ChatMessage[] = [];
-const TAKE_BACK_RETRY_MS = 2000;
+/** A message is asked back again after this long, twice as long each time up to the most. */
+const TAKE_BACK_RETRY_MS = 2000, TAKE_BACK_RETRY_MOST_MS = 30_000;
 
 export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = [], provider, host, compactionReady = true, runs, token, connected, onClose, onNavigate, onSnapshotRefresh, onSessionUpdate, onSessionClose, onAcknowledgeOutcome, sessionClosed = false, changingClosed = false, readRevision = '', onRead, contextBanner, widthProperty, place, onLeavePlace }: { contextBanner?: ReactNode;
   /** The message a search opened this conversation at: it stays there, whatever is said meanwhile, until it is left for the latest. */
@@ -206,9 +207,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   useEffect(() => {
     if (!taking || !token || !reachable) return;
     let timer: number | undefined, left = false;
-    const ask = async () => {
+    const ask = async (wait = TAKE_BACK_RETRY_MS) => {
       const known = await takeBack(sessionId, id => sendAction('runs.takeBack', id, token));
-      if (!known && !left) timer = window.setTimeout(() => { void ask(); }, TAKE_BACK_RETRY_MS);
+      if (!known && !left) timer = window.setTimeout(() => { void ask(Math.min(wait * 2, TAKE_BACK_RETRY_MOST_MS)); }, wait);
     };
     void ask();
     return () => { left = true; window.clearTimeout(timer); };

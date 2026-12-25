@@ -124,10 +124,11 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     entry.stream.close();
   };
 
+  const workerNotReady = () => Object.assign(httpError(503, '그 컴퓨터의 실행 작업자가 업데이트를 기다리고 있습니다. 잠시 후 다시 시도하세요.'), { disposition: 'not-admitted' });
   const scope = (): RemoteScope => {
     const coordinators = backend.coordinators?.();
     // A worker that cannot name its coordinator conversations cannot keep them private; serve nothing.
-    if (!coordinators) throw Object.assign(httpError(503, '그 컴퓨터의 실행 작업자가 업데이트를 기다리고 있습니다. 잠시 후 다시 시도하세요.'), { disposition: 'not-admitted' });
+    if (!coordinators) throw workerNotReady();
     return { matcher: exclusions.matcher(), coordinators };
   };
   const view = (principal: RemotePrincipal) => remoteSnapshot(publicSnapshot(backend.snapshot()), scope(), principal.controllerId);
@@ -161,6 +162,8 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     const current = scope();
     const snapshot = backend.snapshot();
     const found = snapshot.runs.find(item => item.id === id);
+    // Until the worker has restored its runs, one that is missing may still be there.
+    if (!found && snapshot.scanning) throw workerNotReady();
     if (!found || !remoteSessionIds(snapshot.sessions, current).has(found.sessionId)) throw notFound();
     return found;
   };

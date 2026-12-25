@@ -1337,7 +1337,7 @@ export const english: Record<string, string> = {
   '대기 취소': 'Cancel queued request',
   '가져오는 중': 'Taking back',
   '입력칸에 쓰던 내용과 합치면 {0}자나 파일 {1}개를 넘습니다. 입력칸을 비운 뒤 다시 눌러 주세요.': 'Together with what is in the composer this would be over {0} characters or {1} files. Empty the composer, then try again.',
-  '이미 시작한 메시지라 고칠 수 없습니다.': 'This message has already started, so it cannot be changed.',
+  '이미 시작했거나 취소된 메시지라 고칠 수 없습니다.': 'This message has already started or was cancelled, so it cannot be changed.',
   '대기 메시지는 소유자만 고칠 수 있습니다.': 'Only the owner can change a queued message.',
   '이 실행기는 대기 메시지 수정을 지원하지 않습니다.': 'This runner does not support changing a queued message.',
   '대기 메시지 되돌림': 'Took a queued message back',

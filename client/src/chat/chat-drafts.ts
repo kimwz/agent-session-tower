@@ -167,6 +167,8 @@ function unchanged(state: ComposerState): boolean {
   const { draft, unconfirmed } = state;
   return !!unconfirmed && requestFingerprint(draft.prompt.trim()) === unconfirmed.text && sameFiles(fileNames(state), unconfirmed.files);
 }
+/** Whether `run` can be what was sent: its words and choice, made since. */
+const madeBy = (run: Run, sent: SentMessage) => requestFingerprint(run.prompt.trim()) === sent.text && choiceOf(run) === sent.choice && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after));
 /**
  * The conversation shows the request whose answer never came: it was accepted, so its copy leaves the composer before it
  * is sent a second time. A draft changed since stays, and so does one with files: another tab may have sent the same words
@@ -175,8 +177,7 @@ function unchanged(state: ComposerState): boolean {
 export function confirmSend(id: string, runs: readonly Run[]): void {
   const { unconfirmed: sent, ...current } = getComposerState(id);
   if (!sent || sent.files.length || current.stage) return;
-  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && choiceOf(run) === sent.choice && !run.attachments?.length
-    && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after)))) return;
+  if (!runs.some(run => run.sessionId === id && madeBy(run, sent) && !run.attachments?.length)) return;
   settleRequest(nodeOf(id), messageKey(id));
   update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
 }
@@ -189,8 +190,9 @@ export function startTakeBack(id: string, run: Run): void {
   const { stage, ...held } = getComposerState(id), before: ComposerState = { ...held, error: '' };
   if (stage) return;
   const taken = draftFromRun(run);
-  // Left there by a send whose answer was lost, it is this very message.
-  const again = before.draft.prompt.trim() === run.prompt.trim() && sameFiles(fileNames(before), taken.attachments.map(file => file.name));
+  // Left there by a send whose answer was lost, it is this very message. Anything else is another, however alike it looks.
+  const again = unchanged(before) && madeBy(run, before.unconfirmed!) && sameFiles(before.unconfirmed!.files, taken.attachments.map(file => file.name))
+    && before.draft.attachments.length <= taken.attachments.length;
   const written = again ? emptyDraft() : before.draft;
   const prompt = [taken.prompt, written.prompt].filter(words => words.trim()).join('\n\n');
   const attachments = [...taken.attachments, ...written.attachments.filter(file => !taken.attachments.some(item => item.key === file.key))];
