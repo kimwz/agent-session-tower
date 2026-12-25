@@ -1,18 +1,17 @@
-import { readdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { APP_VERSION } from '../../shared/app-identity.js';
 import { fromStatus, statusOf, TowerError } from '../../shared/errors.js';
 import { HostConnection, hostAbsent, type HostFailure } from '../ipc/client.js';
 import { hostCommand, launchHost } from '../ipc/launch.js';
 import { MAX_RPC_BYTES, RUNNER_PROTOCOL } from '../runs/runner-protocol.js';
-import { TURN_HOST_REVISION, turnHostPaths, type HeldProcess, type ProcessSpec, type StepRequest, type TurnHostReply } from './host.js';
+import { TURN_HOST_REVISION, turnHostPaths, turnHostRevisions, type HeldProcess, type ProcessSpec, type StepRequest, type TurnHostReply, type TurnHostStatus } from './host.js';
 import { journalEntries, type JournalEntry } from './journal.js';
 
 interface Options {
   stateDir: string;
   /** This worker, for as long as it runs. The host serves the last one that attached and never one before it again. */
   instance: string;
-  /** Of a host an earlier release left with its processes; it is never started. */
+  /** Of a host an earlier release left with its processes; this build cannot start it. */
   revision?: number;
   hostEntry?: string;
   startupTimeoutMs?: number;
@@ -26,20 +25,22 @@ export interface Attached { toolPort: number }
 /**
  * The worker's side of the turn host. Every call may be sent again, and is, until the host answers, has ended or
  * `patienceMs` is over: the host starts a process and takes a step only once. What fails then says whether the host may
- * have taken it all the same (`uncertain`) or surely has not (`not-admitted`); `hostAbsent` tells that the host is
- * gone, and every process with it. A `gone` failure means that another worker has the turns now.
+ * have taken it all the same (`uncertain`) or surely has not (`not-admitted`). `hostAbsent` tells that no host runs:
+ * its journals are lost, and its processes lost their pipes. Most end by that, but one may go on for a while, in a
+ * group of its own. A `gone` failure means that another worker has the turns now.
  */
 export class TurnHostClient {
   private readonly host: HostConnection<Awaited<ReturnType<typeof turnHostPaths>>>;
   private served?: number | null;
   private opening?: Promise<Attached>;
-  private lastStep: Promise<unknown> = Promise.resolve();
+  /** The last step of each process that is still being sent. */
+  private readonly steps = new Map<string, Promise<void>>();
   constructor(private readonly options: Options) {
     this.host = new HostConnection({ label: 'Turn', host: 'turn host', absent: 'The turn host is not running.', away: 'The turn host cannot be reached at the moment; its turns go on.', timedOut: 'Turn host response timed out.' },
       () => turnHostPaths(options.stateDir, options.revision), MAX_RPC_BYTES);
   }
 
-  /** Takes over the processes the running host holds; undefined when none runs, and there are none. */
+  /** Takes over the processes the running host holds; undefined when none runs, so nobody holds any. */
   async attach(): Promise<Attached | undefined> {
     try { return await this.call<Attached>('attach'); }
     catch (error) { if (hostAbsent(error)) return undefined; throw error; }
@@ -52,8 +53,8 @@ export class TurnHostClient {
   private async attachOrLaunch(): Promise<Attached> {
     let attached = await this.attach();
     if (!attached) {
-      await launchHost(hostCommand('--turn-host', (await this.host.files()).stateDir, this.options.hostEntry), {
-        ask: async () => { attached = await this.call('attach'); }, wait: error => statusOf(error) === 503, timeoutMs: this.options.startupTimeoutMs ?? 30_000 });
+      await launchHost(hostCommand('--turn-host', (await this.host.files()).stateDir, this.options.hostEntry, String(this.options.revision ?? TURN_HOST_REVISION)), {
+        unable: 'This build of Tower cannot start the turn host.', ask: async () => { attached = await this.call('attach'); }, wait: error => statusOf(error) === 503, timeoutMs: this.options.startupTimeoutMs ?? 30_000 });
     }
     // One started since then does not know where the tools are.
     if (this.served !== undefined) await this.call('serve', [this.served]);
@@ -61,16 +62,18 @@ export class TurnHostClient {
   }
 
   /** Starts a process under the ID of its turn. Refused as `not-admitted`, there is none. */
-  start(id: string, spec: ProcessSpec): Promise<{ pid: number; already?: true }> { return this.call('start', [id, spec]); }
+  start(id: string, spec: ProcessSpec): Promise<{ pid: number; already?: true }> { return this.call('start', [id, spec, APP_VERSION]); }
 
   /**
    * One step of a turn: noted as a whole, then carried out in order, once. That it was taken does not say its lines
    * were read: one that could not be written comes back as `failed` in the journal.
    */
   record(id: string, step: StepRequest): Promise<void> {
-    // One after the other: over connections of their own, two steps could arrive the other way round.
-    const taken = this.lastStep.then(() => this.call<void>('record', [id, step]));
-    this.lastStep = taken.catch(() => { /* best-effort: told to its own caller; the next step has its own outcome */ });
+    // One after the other: over connections of their own, two steps of a process could arrive the other way round.
+    const taken = (this.steps.get(id) ?? Promise.resolve()).then(() => this.call<void>('record', [id, step]));
+    const over = taken.catch(() => { /* best-effort: told to its own caller; the next step has its own outcome */ })
+      .then(() => { if (this.steps.get(id) === over) this.steps.delete(id); });
+    this.steps.set(id, over);
     return taken;
   }
 
@@ -114,8 +117,8 @@ export class TurnHostClient {
   }
 
   /** What runs, for display and for keeping its files; null when nothing does. Asking does not keep a host that holds nothing. */
-  async status(): Promise<{ version: string; processes: number; memory: number } | null> {
-    try { const { version, result } = await this.exchange('ping'); return { version, ...result as { processes: number; memory: number } }; }
+  async status(): Promise<TurnHostStatus | null> {
+    try { return (await this.exchange('ping')).result as TurnHostStatus; }
     catch (error) { if (hostAbsent(error)) return null; throw error; }
   }
 
@@ -150,12 +153,14 @@ export class TurnHostClient {
 
 const pause = () => new Promise<void>(resolve => { setTimeout(resolve, 50); });
 
-/** The releases of the turn hosts that run here, whatever their revision; their files must stay. One that cannot be asked is an error. */
+/**
+ * The releases that the turn hosts here, whatever their revision, and the processes they hold were started from: their
+ * files must stay. A host that cannot be asked is an error.
+ */
 export async function turnHostVersions(stateDir: string): Promise<string[]> {
-  const revisions = await readdir(dirname((await turnHostPaths(stateDir)).runtime)).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; return []; });
-  const found = await Promise.all(revisions.filter(name => /^\d+$/.test(name)).map(async name => {
-    const client = new TurnHostClient({ stateDir, instance: '', revision: Number(name) });
-    try { return (await client.status())?.version; } finally { client.dispose(); }
+  const found = await Promise.all((await turnHostRevisions(stateDir)).map(async revision => {
+    const client = new TurnHostClient({ stateDir, instance: '', revision });
+    try { return (await client.status())?.versions ?? []; } finally { client.dispose(); }
   }));
-  return found.filter(version => version !== undefined);
+  return found.flat();
 }

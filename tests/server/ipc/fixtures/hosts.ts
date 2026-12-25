@@ -13,7 +13,7 @@ import type { SessionService } from '../../../../server/sessions/service.js';
 import { TerminalHostClient } from '../../../../server/terminals/client.js';
 import { runTerminalHost, startTerminalHost } from '../../../../server/terminals/host.js';
 import { TurnHostClient } from '../../../../server/turns/client.js';
-import { runTurnHost, startTurnHost } from '../../../../server/turns/host.js';
+import { runTurnHost, startTurnHost, TURN_HOST_REVISION } from '../../../../server/turns/host.js';
 import { WorkspaceTerminals } from '../../../../server/workspace-terminals.js';
 import { RunManager } from '../../runs/sql-fixture.js';
 
@@ -72,7 +72,7 @@ export const HOSTS: HostKind[] = [{
 }, {
   name: 'turn host', files: { socket: 'turns-1.sock', token: 'turns-1-token' }, runtime: join('turn-runtime', '1'), sent: { method: 'list', args: [], instance: 'worker' }, absent: 503,
   start: stateDir => startTurnHost({ stateDir }),
-  run: runTurnHost, asked: { method: 'attach', args: [], instance: 'worker' }, answers: { protocol: 1, revision: 1 },
+  run: stateDir => runTurnHost(stateDir, String(TURN_HOST_REVISION)), asked: { method: 'attach', args: [], instance: 'worker' }, answers: { protocol: 1, revision: 1 },
   web(stateDir) {
     const client = new TurnHostClient({ stateDir, instance: 'worker', hostEntry: '/nonexistent/must-not-spawn.js', patienceMs: 0 });
     return { ask: () => client.list(), close: () => client.dispose() };

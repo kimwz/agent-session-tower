@@ -205,8 +205,8 @@ async function main() {
     return;
   }
   if (args[0] === '--turn-host') {
-    if (args.length !== 2 || !args[1]) throw new Error('Turn host requires a state directory.');
-    await runTurnHost(resolve(args[1]));
+    if (args.length !== 3 || !args[1]) throw new Error('Turn host requires a state directory and a revision.');
+    await runTurnHost(resolve(args[1]), args[2]);
     return;
   }
   if (args[0] === '--master-query') {

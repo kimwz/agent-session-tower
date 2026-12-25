@@ -63,6 +63,19 @@ test('a worker that ended without a word: new calls wait, the one it had is cut 
   assert.deepEqual((await waits).body, { by: 'next' });
 });
 
+test('a connection still being made to a worker that does not serve any more is dropped, and nothing was sent over it', async t => {
+  const { tools, call } = await opened(t);
+  const before = await worker(t, 'before'), after = await worker(t, 'after');
+  const held = call(1);
+  await until(() => tools.waiting() === 1);
+  tools.serve(before.port);
+  tools.serve(after.port);
+  await until(() => before.calls.length + after.calls.length === 1);
+  after.answer(0);
+  assert.deepEqual((await held).body, { by: 'after' });
+  assert.equal(before.calls.length, 0);
+});
+
 test('past the limit a call is answered 503, and one whose caller left is never done', async t => {
   const short = await opened(t, 1);
   assert.equal((await short.call(1)).status, 503);

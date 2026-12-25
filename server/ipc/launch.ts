@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
+import { TowerError } from '../../shared/errors.js';
 import { acquireStateLock, MonitorAlreadyRunning } from '../instance/state-lock.js';
 
 /** How to start this build's own entry. After an update replaced its files, a process still in service starts the new ones. */
@@ -10,22 +11,25 @@ export function thisBuild(entry = fileURLToPath(new URL(import.meta.url.endsWith
 
 export interface HostCommand { execPath: string; args: string[] }
 
-export function hostCommand(flag: '--runner-worker' | '--terminal-host' | '--master-host' | '--turn-host', stateDir: string, entry?: string): HostCommand {
+export function hostCommand(flag: '--runner-worker' | '--terminal-host' | '--master-host' | '--turn-host', stateDir: string, entry?: string, ...more: string[]): HostCommand {
   const { command, args } = thisBuild(entry);
-  return { execPath: command, args: [...args, flag, stateDir] };
+  return { execPath: command, args: [...args, flag, stateDir, ...more] };
 }
 
 /**
  * Starts a host as a process of its own, which this one's end does not touch, and waits until `ask` is answered.
  * Several webs may start one at the same time: the host's lock lets one of them stay, the others leave at once, and
- * every web finds the one that stayed. `wait` says whether a failed ask only means that no host answers yet.
+ * every web finds the one that stayed. `wait` says whether a failed ask only means that no host answers yet. With
+ * `unable`, a process that ends with a failure is not waited for: this is said at once.
  */
-export async function launchHost(command: HostCommand, options: { ask: () => Promise<unknown>; wait: (error: unknown) => boolean; timeoutMs: number; spawn?: (command: HostCommand) => void }): Promise<void> {
+export async function launchHost(command: HostCommand, options: { ask: () => Promise<unknown>; wait: (error: unknown) => boolean; timeoutMs: number; unable?: string; spawn?: (command: HostCommand) => void }): Promise<void> {
   let failed: Error | undefined;
   if (options.spawn) options.spawn(command);
   else {
     const child = spawn(command.execPath, command.args, { detached: true, stdio: 'ignore', env: process.env });
     child.on('error', error => { failed = error; });
+    const { unable } = options;
+    if (unable) child.on('exit', code => { if (code !== 0) failed = new TowerError('unavailable', unable, { disposition: 'not-admitted' }); });
     child.unref();
   }
   const deadline = Date.now() + options.timeoutMs;
