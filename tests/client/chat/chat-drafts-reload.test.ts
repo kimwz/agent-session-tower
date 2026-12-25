@@ -157,6 +157,31 @@ test('on this computer the same words sent again after a lost answer are the sam
   assert.notEqual(send(after, HERE), again, 'the same words after an answer are a new request');
 });
 
+test('a composer emptied by hand forgets the message whose answer is missing: the same words later are a new request', () => {
+  for (const id of [HERE, THERE]) {
+    const page = open().tab().load();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    const first = send(page, id, [], { status: 0 });
+    page.setComposerDraft(id, { prompt: '', attachments: [] });
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    assert.notEqual(send(page, id), first, id);
+  }
+});
+
+test('writing a failed request again is a new request, on the same page and after a reload', () => {
+  for (const id of [HERE, THERE]) {
+    const tab = open().tab(), page = tab.load(), failed = run(id, 'read this', time(1), { status: 'error', attachments: [{ id: 'f', name: file.name, mimeType: 'application/pdf', size: 10 }] });
+    page.setComposerDraft(id, { prompt: 'read this', attachments: [file] });
+    const first = send(page, id, [], { status: 0 });
+    page.writeAgain(id, failed);
+    assert.deepEqual([page.getComposerState(id).draft.prompt, page.getComposerState(id).draft.attachments.map(item => item.name)], ['read this', [file.name]]);
+    const after = tab.load();
+    assert.deepEqual(after.restoredNotice(id, show(after, id)), { files: [file.name] }, 'nothing is said to be under way');
+    assert.notEqual(send(after, id), first, id);
+    assert.notEqual(send(page, id), first, id);
+  }
+});
+
 test('words sent without the files a reload lost are cleared like any other once the conversation shows them', t => {
   clock(t);
   const tab = open().tab(), page = tab.load();

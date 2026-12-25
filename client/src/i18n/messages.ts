@@ -1039,6 +1039,8 @@ export const english: Record<string, string> = {
   '지시문 또는 첨부 파일이 필요하며 지시문은 32,000자 이하여야 합니다.': 'Add an instruction or attachment. Instructions must be 32,000 characters or shorter.',
   '목록에 있는 작업 폴더를 선택하세요.': 'Choose a working folder from the list.',
   '같은 요청 ID에 다른 지시문을 사용할 수 없습니다.': 'The same request ID cannot be used for a different instruction.',
+  '같은 요청 ID에 다른 내용을 보낼 수 없습니다.': 'The same request ID cannot be used for different content.',
+  '이전 요청의 처리 여부가 확실하지 않습니다. 대화 상태를 확인한 뒤 필요하면 새로 보내세요.': 'The outcome of the earlier request is not certain. Check the conversation, then send it anew if needed.',
   'Auto Prompt 대기열이 가득 찼습니다. 진행 중인 라우팅을 기다려 주세요.': 'The Auto Prompt queue is full. Wait for the current routing requests to finish.',
   '라우팅할 작업 폴더가 없습니다. 먼저 프로젝트 폴더를 추가하세요.': 'No working folder is available for routing. Add a project folder first.',
   'Auto Prompt가 종료되고 있습니다.': 'Auto Prompt is shutting down.',

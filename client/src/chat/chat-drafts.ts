@@ -1,6 +1,6 @@
 import type { Run } from '../../../shared/types';
 import { clearDrafts, dropDraft, readDraft, saveDraft } from '../common/draft-storage';
-import { nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
+import { forgetRequest, nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
 import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
@@ -89,15 +89,20 @@ export function restoreComposerEffort(id: string, runs: Run[], supported: (effor
 }
 export function setComposerDraft(id: string, draft: ChatDraft) {
   const { restored, unconfirmed, ...current } = getComposerState(id);
-  // Once emptied, the composer has nothing left to say about what it held.
+  // Once emptied, the composer has nothing left to say about what it held, and the same words later are a new request.
   const emptied = unwritten(draft) && !unwritten(current.draft);
+  if (emptied) forgetRequest(nodeOf(id), messageKey(id));
   update(id, { ...current, draft, ...(restored && !emptied ? { restored } : {}), ...(unconfirmed && !emptied ? { unconfirmed } : {}) });
 }
 export function setComposerError(id: string, error: string) { update(id, { ...getComposerState(id), error }); }
 
-/** Retrying restores the submitted model and effort, including the absence of an override. */
-export function draftFromRun(run: Run): ChatDraft {
-  return { prompt: run.prompt, attachments: (run.attachments || []).map(savedAttachmentDraft), ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) };
+/**
+ * Puts what `run` asked back in the composer, with its model and effort or the absence of a choice. It is asked anew:
+ * whatever was sent before, also this very request, is not what is sent next.
+ */
+export function writeAgain(id: string, run: Run) {
+  forgetRequest(nodeOf(id), messageKey(id));
+  update(id, { draft: { prompt: run.prompt, attachments: (run.attachments || []).map(savedAttachmentDraft), ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) }, error: '' });
 }
 
 export function startComposerSend(id: string): ChatDraft | undefined {

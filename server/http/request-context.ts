@@ -4,7 +4,7 @@ import type { RunOrigin, RunSender, RunSenderMaster } from '../../shared/types.j
 /**
  * Who is asking, set by the entry point that authenticated the request and never read from its body.
  * A remote controller's requests carry its origin and a request ID that makes a retry run only once; this computer's own
- * pages send one too with what starts work (server/runs/own-requests.ts).
+ * pages send one too, with messages and new sessions only (server/runs/own-requests.ts).
  */
 export interface RequestContext {
   heartbeat?: HeartbeatAdmission;

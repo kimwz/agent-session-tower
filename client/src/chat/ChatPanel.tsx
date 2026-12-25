@@ -25,7 +25,7 @@ import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutRe
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
-import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
+import { confirmSend, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, writeAgain, type ChatDraft } from './chat-drafts';
 import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
 import { withAsked } from './chat-questions';
@@ -321,8 +321,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   }, [reachable, onSnapshotRefresh, setSendError, token]);
   const retryPrompt = useCallback((run: Run) => {
     if (getComposerState(sessionId).stage) return;
-    const next = draftFromRun(run);
-    setComposerDraft(sessionId, next); setComposerError(sessionId, ''); composer.current?.focus();
+    writeAgain(sessionId, run); composer.current?.focus();
   }, [sessionId]);
 
   let composerHint: ReactNode = <><kbd>⌘</kbd><kbd>Enter</kbd><span>{t("전송")}</span></>;

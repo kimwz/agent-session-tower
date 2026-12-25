@@ -11,15 +11,17 @@ export function noteHanded(run: Run): void {
 }
 
 /**
- * The run a request made, for the same request sent again: the latest one, while it waits, runs or has started. One that
- * ended before it reached its provider did nothing, so the request is a new one. Where nobody can tell, the owner looks.
+ * The run a request made, for the same request sent again: the latest one, while it waits or runs and once it completed.
+ * One that ended before it was handed to its provider did nothing, so the request is a new one. One that failed or was
+ * stopped after that may have done part of it, so the owner looks first; a turn Codex refused to start is among those,
+ * as its run does not tell it apart.
  */
 export function requestedRun(runs: Iterable<Run>, id: string, unsaved: (runId: string) => boolean): Run | undefined {
   let run: Run | undefined;
   for (const item of runs) if (item.request?.id === id) run = item;
   if (!run) return undefined;
   if (unsaved(run.id) || run.steering?.state === 'uncertain') throw uncertain();
-  if (!FINISHED.has(run.status) || run.status === 'completed' || run.startedAt) return run;
+  if (!FINISHED.has(run.status) || run.status === 'completed') return run;
   if (run.request!.handed) throw uncertain();
   return undefined;
 }
