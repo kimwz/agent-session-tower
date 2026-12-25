@@ -86,7 +86,8 @@ export async function startFakeModel(): Promise<FakeModel> {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname;
     const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(chunk as Buffer);
+    try { for await (const chunk of request) chunks.push(chunk as Buffer); }
+    catch { return; } // best-effort: the CLI ended while it was asking; the check sees that end itself.
     const responses = path.endsWith('/responses');
     if (request.method !== 'POST' || !responses && !path.endsWith('/messages')) {
       model.other.add(`${request.method} ${path}`);

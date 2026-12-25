@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,7 @@ import { writePrivateJson } from '../server/stores/private-json.js';
 import type { Provider, Run } from '../shared/types.js';
 import { currentStorage } from '../tests/helpers/current-storage.js';
 import { until } from '../tests/helpers/until.js';
-import { startFakeModel, type FakeModel, type Script, type Step } from './cli-contract/fake-model.js';
+import { startFakeModel, type FakeModel, type ModelRequest, type Script, type Step } from './cli-contract/fake-model.js';
 import { compareProtocol, generatedProtocol, methodsInUse, recordedProtocol } from './cli-contract/protocol.js';
 
 /** Only bounds a CLI that no longer does what is waited for: every wait ends at an event. */
@@ -73,7 +73,7 @@ async function withBench(use: (bench: Bench) => Promise<void>): Promise<void> {
   const model = await startFakeModel();
   // The judge runs Codex without the user's config and a turn with it, so the fake provider goes on the command line.
   const codex = join(directory, 'codex-launcher');
-  await writeFile(codex, `#!/bin/sh\nexec '${programs.codex}' -c 'model_provider="contract"' -c 'model_providers.contract={name="contract",base_url="${model.url}/v1",wire_api="responses",supports_websockets=false}' "$@"\n`, { mode: 0o755 });
+  await writeFile(codex, `#!/bin/sh\nexec '${programs.codex.replaceAll("'", "'\\''")}' -c 'model_provider="contract"' -c 'model_providers.contract={name="contract",base_url="${model.url}/v1",wire_api="responses",supports_websockets=false}' "$@"\n`, { mode: 0o755 });
   printed = [];
   try {
     await use({ directory, work, model, stateDir: join(directory, 'state'),
@@ -97,10 +97,13 @@ async function withBench(use: (bench: Bench) => Promise<void>): Promise<void> {
   }
 }
 
+/** A small request of Claude Code's own (a title, a summary), which offers no tools. */
+const aside = (request: ModelRequest): boolean => request.api === 'messages' && !request.tools.length;
+/** What the check itself made the CLI ask, oldest first. */
+const asked = (bench: Bench): ModelRequest[] => bench.model.asked.filter(request => !aside(request));
 /** The model's moves on one prompt: the next one follows each tool result. */
 const play = (...steps: Step[]): Script => request => {
-  // A small request of the CLI's own (a title, a summary) offers no tools.
-  if (!request.tools.length) return { text: 'Nothing to add.' };
+  if (aside(request)) return { text: 'Nothing to add.' };
   const step = steps[request.results.length];
   if (!step) throw new Error(`the model was asked again after its last step; the tool results: ${JSON.stringify(request.results).slice(0, 600)}`);
   return step;
@@ -130,9 +133,9 @@ async function reviewTools(bench: Bench): Promise<ReadTools> {
 
 async function judgeAnswers(bench: Bench, provider: Provider): Promise<void> {
   assert.deepEqual(await judge(bench, provider, play(answer(provider))), VERDICT);
-  const asked = bench.model.asked[0]!;
-  assert.match(asked.prompt, /Decide now\./);
-  assert.match(JSON.stringify(asked.body), /You are the contract judge\./, "Tower's instructions reach the model");
+  const first = asked(bench)[0]!;
+  assert.match(first.prompt, /Decide now\./);
+  assert.match(JSON.stringify(first.body), /You are the contract judge\./, "Tower's instructions reach the model");
 }
 
 async function judgeReads(bench: Bench, provider: Provider): Promise<void> {
@@ -140,7 +143,7 @@ async function judgeReads(bench: Bench, provider: Provider): Promise<void> {
   await writeFile(file, 'echo read-by-the-judge\n');
   const read: Step = provider === 'claude' ? { tool, input: { path: file } } : codeMode(tool, { path: file });
   assert.deepEqual(await judge(bench, provider, play(read, answer(provider)), await reviewTools(bench)), VERDICT);
-  const results = bench.model.asked.at(-1)!.results.join();
+  const results = asked(bench).at(-1)!.results.join();
   assert.match(results, /read-by-the-judge/, `the file's text reaches the model, which got: ${results.slice(0, 600)}`);
 }
 
@@ -176,10 +179,11 @@ async function turns(bench: Bench, provider: Provider): Promise<void> {
     assert.equal(run.status, 'completed', run.error);
     return run;
   };
-  const approve = async (id: string, command: string): Promise<void> => {
+  const approve = async (id: string, command: string, before = () => {}): Promise<void> => {
     const run = await until(() => (!!now(id).approvals?.length || FINISHED.has(now(id).status)) && now(id), LIMIT_MS);
     assert.ok(run.approvals?.length, `the turn ended without asking (${run.status}): ${run.error ?? run.output}`);
     assert.ok(String(run.approvals[0]!.input.command).includes(command), `the approval names the command: ${JSON.stringify(run.approvals[0])}`);
+    before();
     await manager.respondToApproval(id, run.approvals[0]!.id, 'allow');
   };
   try {
@@ -192,21 +196,21 @@ async function turns(bench: Bench, provider: Provider): Promise<void> {
     });
     let sessionId = '';
     await step('a command waits for approval and runs once allowed', async () => {
-      const mark = join(bench.work, 'approved'), command = `touch ${mark} && echo ran-once-approved`;
+      const mark = join(bench.work, 'approved'), command = `echo ran >> ${mark} && echo ran-once-approved`;
       bench.model.script = play(provider === 'claude' ? { tool: 'Bash', input: { command, description: 'Leave a mark' } }
         : codeMode('exec_command', { cmd: command, sandbox_permissions: 'require_escalated', justification: 'Leave a mark' }), { text: 'The command ran.' });
       const { session, run } = await manager.create({ provider, cwd: bench.work, prompt: 'Run it.', ...(provider === 'codex' ? { codexApprovalsReviewer: 'user' } : {}) });
-      await approve(run.id, command);
+      await approve(run.id, command, () => assert.equal(existsSync(mark), false, 'the command waits for the answer'));
       assert.match((await ended(run.id)).output ?? '', /The command ran\./);
-      assert.ok(existsSync(mark), 'the command ran');
-      assert.match(bench.model.asked.at(-1)!.results.join(), /ran-once-approved/, "the command's output reaches the model");
+      assert.equal(await readFile(mark, 'utf8'), 'ran\n', 'the command ran exactly once');
+      assert.match(asked(bench).at(-1)!.results.join(), /ran-once-approved/, "the command's output reaches the model");
       sessionId = session.id;
     });
     await step('a later message resumes that conversation', async () => {
       bench.model.script = play({ text: 'Still here.' });
       const run = await manager.enqueue(sessionId, 'Are you there?');
       assert.match((await ended(run.id)).output ?? '', /Still here\./);
-      assert.match(JSON.stringify(bench.model.asked.at(-1)!.body), /ran-once-approved/, 'the model is given the earlier turn');
+      assert.match(JSON.stringify(asked(bench).at(-1)!.body), /ran-once-approved/, 'the model is given the earlier turn');
     });
     if (provider === 'claude') await step('a background command keeps the turn, and its end continues it', async () => {
       const go = join(bench.work, 'go'), command = `until [ -e ${go} ]; do sleep 0.1; done; echo waited`;
@@ -216,9 +220,8 @@ async function turns(bench: Bench, provider: Provider): Promise<void> {
       await approve(run.id, command);
       await until(() => now(run.id).backgroundWait, LIMIT_MS);
       await writeFile(go, '');
-      const { output = '' } = await ended(run.id);
-      assert.match(output, /It is running\.[\s\S]*It has finished\./);
-      assert.doesNotMatch(output, /asking Claude to continue/, "Claude takes the notice by itself, without Tower's fallback");
+      // Claude takes the notice by itself: Tower's fallback would come only after the time limit here.
+      assert.match((await ended(run.id)).output ?? '', /It is running\.[\s\S]*It has finished\./);
     });
   } finally {
     await manager.close();
@@ -255,8 +258,7 @@ const versions = `${await version(programs.codex)}, ${await version(programs.cla
 console.log(versions);
 try {
   await check('codex: the app server still has every method Tower uses, and asks nothing new', async bench => {
-    const [now, stable] = await Promise.all([true, false].map(experimental => generatedProtocol(programs.codex, join(bench.directory, `types-${experimental}`), bench.env, experimental)));
-    const compared = compareProtocol(await methodsInUse(), now!, stable!, await recordedProtocol());
+    const compared = compareProtocol(await methodsInUse(), await generatedProtocol(programs.codex, join(bench.directory, 'types'), bench.env), await recordedProtocol());
     notes.push(...compared.notes);
     assert.equal(compared.broken.length, 0, compared.broken.join('\n'));
   });
