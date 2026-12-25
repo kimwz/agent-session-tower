@@ -146,6 +146,29 @@ createInterface({input:process.stdin}).on('line', line => {
   assert.deepEqual(requests.map(request => request.method), ['initialize', 'initialized', 'account/rateLimits/read', 'account/read', 'model/list', 'model/list', 'config/read']);
 });
 
+test('what a Codex that cannot be read prints is no reason; only its own refusal of a request is', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tower-capabilities-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const read = async (name: string, onRequest: string) => {
+    const executable = join(directory, name);
+    await writeFile(executable, `#!${process.execPath}
+import {createInterface} from 'node:readline';
+const send = value => process.stdout.write((typeof value === 'string' ? value : JSON.stringify(value)) + '\\n');
+createInterface({input:process.stdin}).on('line', line => { const r=JSON.parse(line); if (!r.id) return; ${onRequest} });
+`);
+    await chmod(executable, 0o700);
+    return readCodexCapabilities(executable, process.env, signal());
+  };
+  assert.deepEqual(await read('chatty', "send('Not logged in');"), { usage: { status: 'error', windows: [], reason: 'unreachable' } });
+  assert.deepEqual((await read('long-winded', "send('Not logged in'.repeat(200_000));")).usage?.reason, 'unreachable');
+  const refused = await read('signed-out', `send(r.method === 'account/rateLimits/read' ? {id:r.id,error:{message:'Not logged in'}} : {id:r.id,result:r.method === 'model/list' ? {data:[{model:'one'}]} : {}});`);
+  assert.equal(refused.usage?.reason, 'not_signed_in');
+  assert.deepEqual(refused.models?.map(model => model.id), ['one'], 'one refusal leaves the other readings');
+  // A request of the server's own that happens to carry the same number is not the answer.
+  const asking = await read('asking', `send({id:r.id,method:'some/request',params:{}}); send({id:r.id,result:r.method === 'model/list' ? {data:[{model:'one'}]} : {}});`);
+  assert.deepEqual(asking.models?.map(model => model.id), ['one']);
+});
+
 test('aborting an unresponsive Codex reader force-kills its child a second after SIGTERM when SIGTERM is ignored', { timeout: 60_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'tower-capability-abort-'));
   const executable = join(directory, 'codex');

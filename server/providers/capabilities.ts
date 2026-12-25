@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ModelOption, Provider, ProviderAccount, ProviderHealth, ProviderUsage, UsageWindow } from '../../shared/types.js';
 import { CLAUDE_EFFORT_LEVELS, validEffort, validModelId } from './models.js';
+import { RequestRefused, stdioClient } from './codex-app-server.js';
 import { CLAUDE_ALIASES, CLAUDE_EFFORTS, ClaudeModelCatalog, type readClaudeModels } from './claude-models.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
@@ -236,7 +237,8 @@ export async function readClaudeUsage(options: CredentialReaderOptions & { fetch
 }
 
 function rpcReason(error: unknown): Reason {
-  const message = error instanceof Error ? error.message : '';
+  // Only Codex's own refusal says something about the account; a broken connection quotes whatever was printed.
+  const message = error instanceof RequestRefused ? error.message : '';
   if (/unauthenticated|unauthorized|not.*logged|not.*signed|authentication|401/i.test(message)) return 'not_signed_in';
   if (/rate.limit|429/i.test(message)) return 'rate_limited';
   if (/unsupported|not.support|method.not.found|not.available.*account|requires.*ChatGPT/i.test(message)) return 'not_supported';
@@ -249,54 +251,23 @@ export async function readCodexCapabilities(executable: string, env: NodeJS.Proc
   if (signal.aborted) return { usage: unavailable('unreachable') };
   const child = spawn(executable, ['app-server', '--stdio'], { env, stdio: 'pipe', shell: false });
   child.stderr.resume(); // Native diagnostics can contain private account details.
-  let id = 0;
-  let buffer = '';
-  let stopped = false;
-  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
-  const fail = (error: Error) => { stopped = true; for (const entry of pending.values()) entry.reject(error); pending.clear(); };
-  const aborted = () => { fail(new Error('unreachable')); child.kill('SIGTERM'); };
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  const codex = stdioClient(child, { maxLine: MAX_JSON });
+  const aborted = () => codex.close(new Error('unreachable'));
   signal.addEventListener('abort', aborted, { once: true });
-  child.once('error', () => fail(new Error('unreachable')));
-  const closed = new Promise<void>(resolve => child.once('close', () => { fail(new Error('unreachable')); resolve(); }));
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (data: string) => {
-    buffer += data;
-    if (buffer.length > MAX_JSON) { fail(new Error('unreachable')); child.kill(); return; }
-    let end: number;
-    while ((end = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-      if (!line.trim()) continue;
-      try {
-        const value = object(JSON.parse(line));
-        const entry = typeof value?.id === 'number' ? pending.get(value.id) : undefined;
-        if (!entry || !value) continue;
-        pending.delete(value.id as number);
-        if (value.error) entry.reject(new Error(String(object(value.error)?.message || 'unreachable')));
-        else entry.resolve(value.result);
-      } catch { fail(new Error('unreachable')); child.kill(); return; }
-    }
-  });
-  const request = (method: string, params: object) => new Promise<unknown>((resolve, reject) => {
-    if (stopped || signal.aborted) { reject(new Error('unreachable')); return; }
-    const requestId = ++id;
-    pending.set(requestId, { resolve, reject });
-    child.stdin.write(JSON.stringify({ id: requestId, method, params }) + '\n', error => { if (error) fail(new Error('unreachable')); });
-  });
-  child.stdin.on('error', () => fail(new Error('unreachable')));
   try {
-    await request('initialize', { clientInfo: { name: LEGACY_APP_NAME, title: APP_TITLE, version: APP_VERSION }, capabilities: { experimentalApi: true, requestAttestation: false } });
-    child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
+    await codex.initialize({ name: LEGACY_APP_NAME, title: APP_TITLE, version: APP_VERSION });
     const [usage, account, models] = await Promise.all([
-      request('account/rateLimits/read', {}).then(parseCodexUsage).catch(error => unavailable(rpcReason(error))),
+      codex.request('account/rateLimits/read', {}).then(parseCodexUsage).catch(error => unavailable(rpcReason(error))),
       // Without refreshToken: reading the account never refreshes the sign-in.
       // best-effort: a Codex without account/read only leaves the account out.
-      request('account/read', {}).then(parseCodexAccount).catch(() => undefined),
+      codex.request('account/read', {}).then(parseCodexAccount).catch(() => undefined),
       (async () => {
         const data: unknown[] = [];
         let cursor: string | undefined;
         const cursors = new Set<string>();
         for (let page = 0; page < 5; page++) {
-          const result = object(await request('model/list', { includeHidden: false, limit: 100, ...(cursor ? { cursor } : {}) }));
+          const result = object(await codex.request('model/list', { includeHidden: false, limit: 100, ...(cursor ? { cursor } : {}) }));
           if (!Array.isArray(result?.data)) throw new Error('unreachable');
           data.push(...result.data);
           cursor = typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
@@ -306,7 +277,7 @@ export async function readCodexCapabilities(executable: string, env: NodeJS.Proc
         return parseCodexModels({ data });
       })().catch(() => ({})),
     ]);
-    const config = await request('config/read', {}).then(parseCodexConfig).catch(() => ({}));
+    const config = await codex.request('config/read', {}).then(parseCodexConfig).catch(() => ({}));
     return { usage, ...(account ? { account } : {}), ...models, ...config };
   } catch (error) { return { usage: unavailable(rpcReason(error)) }; }
   finally {

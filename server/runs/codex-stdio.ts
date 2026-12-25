@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { validateApprovalResponse } from '../../shared/approval-interactions.js';
 import type { CodexApprovalsReviewer, RunApproval, RunApprovalResponse } from '../../shared/types.js';
+import { RequestRefused, stdioClient, type AppServerClient, type RequestId, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_NAME, APP_TITLE, APP_VERSION } from '../../shared/app-identity.js';
@@ -12,7 +13,6 @@ import { checkCodexAccount, checkCodexProvider, CODEX_SUBSCRIPTION_CONFIG } from
 import { TowerError } from '../../shared/errors.js';
 
 // v2 wire shapes verified with Codex CLI 0.153.4 app-server generate-ts --experimental.
-type RequestId = string | number;
 type RecordValue = Record<string, any>;
 type SpawnProcess = (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
 export type CodexStdioResult = { status: 'completed' | 'error' | 'cancelled'; error?: string; finishedAt?: string };
@@ -91,7 +91,6 @@ export async function openCodexStdioRun(options: CodexStdioOptions): Promise<Cod
   return new StdioRun(options);
 }
 
-type PendingRpc = { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 type PendingApproval = { rpcId: RequestId; method: string; threadId: string; turnId: string; request: RunApproval; permissions?: RecordValue; denial: 'decline' | 'cancel' };
 type LiveTurn = { id: string; startedAt?: number; observed: boolean };
 type IncomingRequest = { rpcId: RequestId; method: string; params: RecordValue; resolved: boolean };
@@ -101,6 +100,8 @@ class StdioRun implements CodexStdioRun {
   readonly done: Promise<void>;
   private resolveDone!: () => void;
   private child?: ChildProcessWithoutNullStreams;
+  /** Set together with `child`; everything that sends runs after that. */
+  private codex!: AppServerClient;
   private childClosed = false;
   private result?: CodexStdioResult;
   private notified = false;
@@ -111,15 +112,11 @@ class StdioRun implements CodexStdioRun {
   private submitted = false;
   private threadId?: string;
   private turnId?: string;
-  private nextId = 0;
-  private buffer = '';
   private stderr = '';
   private killTimer?: ReturnType<typeof setTimeout>;
-  private exitTimer?: ReturnType<typeof setTimeout>;
   private cancelTimer?: ReturnType<typeof setTimeout>;
-  private pending = new Map<RequestId, PendingRpc>();
   private approvals = new Map<string, PendingApproval>();
-  private early: RecordValue[] = [];
+  private early: ServerFrame[] = [];
   private earlyBytes = 0;
   private items = new Map<string, RecordValue>();
   private streamedText = new Map<string, string>();
@@ -161,14 +158,14 @@ class StdioRun implements CodexStdioRun {
     const turnId = this.turnId!;
     this.steeringPending = true;
     try {
-      const result = await this.request('turn/steer', {
+      const result = await this.codex.request('turn/steer', {
         threadId: this.threadId, expectedTurnId: turnId, clientUserMessageId: input.id,
         input: [{ type: 'text', text: input.prompt, text_elements: [] }, ...(input.imagePaths || []).map(path => ({ type: 'localImage', path }))],
       }, false);
       if (!result || (result as { turnId?: unknown }).turnId !== turnId) throw new SteeringError('Codex did not confirm the expected turn. The message was not resent.', 'uncertain');
     } catch (error) {
       if (error instanceof SteeringError) throw error;
-      throw new SteeringError(message(error), (error as { rpcRejected?: boolean })?.rpcRejected ? 'rejected' : 'uncertain');
+      throw new SteeringError(message(error), error instanceof RequestRefused ? 'rejected' : 'uncertain');
     } finally { this.steeringPending = false; }
   }
 
@@ -178,36 +175,21 @@ class StdioRun implements CodexStdioRun {
       cwd: this.options.cwd, env: this.options.env, detached: true, stdio: 'pipe', shell: false,
     });
     const child = this.child;
-    child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => this.read(chunk));
     child.stderr.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-8000); });
-    child.stdin.on('error', error => { if (!this.result) this.finish({ status: 'error', error: this.connectionError(message(error)) }); });
-    child.on('error', error => this.finish({ status: 'error', error: this.connectionError(message(error)) }));
-    child.on('exit', (code, signal) => {
-      // A descendant may keep stdout open after the server exits. Drain any final
-      // frames briefly, then reap the owned process group rather than waiting forever.
-      if (!this.result) {
-        this.exitTimer = setTimeout(() => {
-          if (!this.result) this.finish({ status: 'error', error: this.connectionError(this.stderr.trim() || `Codex exited ${signal ? `with signal ${signal}` : `with code ${code ?? 'unknown'}`}.`) });
-        }, 100);
-        this.exitTimer.unref();
-      }
-    });
-    child.on('close', (code, signal) => {
-      this.childClosed = true;
-      if (this.buffer.trim() && !this.result) this.read('\n');
-      if (!this.result) this.finish({ status: 'error', error: this.connectionError(this.stderr.trim() || `Codex exited ${signal ? `with signal ${signal}` : `with code ${code ?? 'unknown'}`}.`) });
-      this.complete();
-    });
-    await this.request('initialize', { clientInfo: { name: APP_NAME, title: APP_TITLE, version: APP_VERSION }, capabilities: { experimentalApi: true, requestAttestation: false } });
+    // Before the client's own listener: a run that ends only because its process did has nothing left to stop.
+    child.once('close', () => { this.childClosed = true; this.complete(); });
+    this.codex = stdioClient(child, { maxLine: MAX_LINE,
+      explain: ({ kind, message }) => kind === 'invalid' ? message : this.connectionError(kind === 'exited' && this.stderr.trim() || message) });
+    this.codex.onMethod = frame => this.dispatch(frame);
+    this.codex.onLost = error => this.finish({ status: 'error', error: error.message });
+    await this.codex.initialize({ name: APP_NAME, title: APP_TITLE, version: APP_VERSION });
     if (this.result) return;
-    this.write({ method: 'initialized' });
     if (this.options.subscriptionOnly) {
-      checkCodexAccount(await this.request('account/read', { refreshToken: false }));
+      checkCodexAccount(await this.codex.request('account/read', { refreshToken: false }));
       if (this.result) return;
     }
-    const open = (approvalsReviewer?: CodexApprovalsReviewer) => this.request(this.options.threadId ? 'thread/resume' : 'thread/start', {
+    const open = (approvalsReviewer?: CodexApprovalsReviewer) => this.codex.request(this.options.threadId ? 'thread/resume' : 'thread/start', {
       ...(this.options.mcpServers ? { config: { mcp_servers: this.options.mcpServers } } : {}),
       ...(this.options.threadId ? { threadId: this.options.threadId, excludeTurns: true }
         : { cwd: this.options.cwd }),
@@ -218,7 +200,7 @@ class StdioRun implements CodexStdioRun {
     try { resumed = await open(this.options.approvalsReviewer); }
     catch (error) {
       // A Codex that refuses the reviewer itself opened nothing, so the owner's turn opens the thread again without it.
-      if (!this.options.approvalsReviewerPreferred || !(error as { rpcRejected?: boolean }).rpcRejected || !REVIEWER_REFUSAL.test(message(error))) throw error;
+      if (!this.options.approvalsReviewerPreferred || !(error instanceof RequestRefused) || !REVIEWER_REFUSAL.test(message(error))) throw error;
       if (this.result) return;
       resumed = await open();
     }
@@ -243,7 +225,7 @@ class StdioRun implements CodexStdioRun {
     if (this.result) return;
     if (resumption === 'none') { this.finish({ status: 'completed' }); return; }
     this.submitted = true;
-    const started = await this.request('turn/start', {
+    const started = await this.codex.request('turn/start', {
       threadId: id,
       input: [{ type: 'text', text: this.options.prompt, text_elements: [] },
         ...(this.options.instructions ? [{ type: 'text', text: towerInstructionsBlock(this.options.instructions), text_elements: [] }] : []),
@@ -272,62 +254,13 @@ class StdioRun implements CodexStdioRun {
     return `${detail}${this.submitted ? ' Codex may have received the request. It was not resent automatically; check the native conversation before retrying.' : ''}`;
   }
 
-  private write(value: object): void {
-    if (!this.child || this.childClosed || this.result) throw new Error('The Codex connection is closed.');
-    this.child.stdin.write(JSON.stringify(value) + '\n');
-  }
-
-  private request(method: string, params: object, fatal = true): Promise<any> {
-    if (this.result) return Promise.reject(new Error('The Codex connection is closed.'));
-    const id = `tower-${++this.nextId}`;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const error = new Error(this.connectionError(`Codex did not acknowledge ${method} within 15 seconds.`));
-        if (fatal) this.finish({ status: 'error', error: error.message });
-        else { this.pending.delete(id); reject(error); }
-      }, 15_000);
-      timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
-      try { this.write({ id, method, params }); }
-      catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
-    });
-  }
-
-  private read(chunk: string): void {
+  private dispatch(value: ServerFrame): void {
     if (this.result) return;
-    // Scan only the new chunk so a large frame arriving in many chunks stays linear.
-    let start = 0, newline: number;
-    while (!this.result && (newline = chunk.indexOf('\n', start)) >= 0) {
-      const line = this.buffer + chunk.slice(start, newline); this.buffer = ''; start = newline + 1;
-      if (!line.trim()) continue;
-      if (line.length > MAX_LINE) { this.finish({ status: 'error', error: 'Codex emitted an oversized protocol message.' }); break; }
-      try {
-        const value = JSON.parse(line);
-        if (!record(value)) throw new Error('Invalid protocol frame.');
-        this.dispatch(value);
-      } catch (error) { this.finish({ status: 'error', error: `Could not read the Codex protocol: ${message(error)}` }); }
-    }
-    if (this.result) return;
-    this.buffer += chunk.slice(start);
-    if (this.buffer.length > MAX_LINE) this.finish({ status: 'error', error: 'Codex emitted an oversized protocol message.' });
-  }
-
-  private dispatch(value: RecordValue): void {
-    if (this.result) return;
-    if (typeof value.method !== 'string') {
-      if (!requestId(value.id)) return;
-      const pending = this.pending.get(value.id);
-      if (!pending) return;
-      this.pending.delete(value.id); clearTimeout(pending.timer);
-      if (value.error) pending.reject(Object.assign(new Error(String(value.error.message || 'Codex request failed.')), { rpcRejected: true }));
-      else if (Object.hasOwn(value, 'result')) pending.resolve(value.result);
-      else pending.reject(new Error('Codex sent a response without a result.'));
-      return;
-    }
     if (!record(value.params)) throw new Error('Codex sent a method without parameters.');
     const params = value.params;
+    // Codex up to 0.170 asks for it when the user's configuration takes the time from the client.
     if (requestId(value.id) && value.method === 'currentTime/read') {
-      this.write({ id: value.id, result: { currentTimeAt: Math.floor(Date.now() / 1000) } }); return;
+      this.codex.respond(value.id, { result: { currentTimeAt: Math.floor(Date.now() / 1000) } }); return;
     }
     // Include child events: their approval or patch may precede the root acknowledgement.
     if (this.submitted && !this.turnId) {
@@ -444,13 +377,13 @@ class StdioRun implements CodexStdioRun {
     const key = scoped(threadId, String(includeTurns), version);
     const prior = this.threadReads.get(key);
     if (prior) return prior;
-    const reading = this.request('thread/read', { threadId, includeTurns: false }, false).then(async result => {
+    const reading = this.codex.request('thread/read', { threadId, includeTurns: false }, false).then(async result => {
       if (this.result) throw approvalError();
       if (!record(result?.thread) || result.thread.id !== threadId) throw new Error('Codex returned a different child identity.');
       this.rememberThread(result.thread);
       if (includeTurns && version === (this.turnVersions.get(threadId) || 0)) {
         // Read only the latest summary; reused agents can have very large histories.
-        const page = await this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'summary' }, false);
+        const page = await this.codex.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'summary' }, false);
         if (this.result) throw approvalError();
         const turn = Array.isArray(page?.data) && page.data.length === 1 ? page.data[0] : undefined;
         const reopened = !wasClosed || result.thread.status?.type === 'active' && record(turn) && typeof turn.startedAt === 'number' && this.rootStartedAt !== undefined && turn.startedAt >= this.rootStartedAt;
@@ -515,7 +448,7 @@ class StdioRun implements CodexStdioRun {
       // A resumed child may already be waiting on an item whose start was not replayed.
       let cursor: string | undefined;
       for (let page = 0; page < 4; page++) {
-        const result = await this.request('thread/items/list', { threadId: params.threadId, turnId, limit: 32, sortDirection: 'desc', ...(cursor ? { cursor } : {}) }, false);
+        const result = await this.codex.request('thread/items/list', { threadId: params.threadId, turnId, limit: 32, sortDirection: 'desc', ...(cursor ? { cursor } : {}) }, false);
         if (this.result || incoming.resolved || this.cancelRequested || this.liveTurns.get(params.threadId)?.id !== turnId) return;
         const entry = Array.isArray(result?.data) ? result.data.find((entry: RecordValue) => entry.turnId === turnId && entry.item?.id === params.itemId) : undefined;
         if (record(entry?.item)) { this.items.set(scoped(params.threadId, turnId, params.itemId), entry.item); break; }
@@ -527,7 +460,7 @@ class StdioRun implements CodexStdioRun {
   }
 
   private rejectRequest(id: RequestId, method: string, detail: string): void {
-    this.write({ id, error: { code: -32602, message: `Agent Session Tower cannot handle ${method}. ${detail}` } });
+    this.codex.respond(id, { error: { code: -32602, message: `Agent Session Tower cannot handle ${method}. ${detail}` } });
   }
 
   private completeItem(item: RecordValue): void {
@@ -587,7 +520,7 @@ class StdioRun implements CodexStdioRun {
   /** The owner's explicit `/goal resume`: what stopped the goal is theirs to lift. Nothing to lift means no turn at all. */
   private async goalToResume(threadId: string): Promise<'activate' | 'keep' | 'none'> {
     let status: unknown;
-    try { const found = await this.request('thread/goal/get', { threadId }, false); status = record(found?.goal) ? found.goal.status : undefined; }
+    try { const found = await this.codex.request('thread/goal/get', { threadId }, false); status = record(found?.goal) ? found.goal.status : undefined; }
     catch (error) { this.options.onOutput(`[Tower] The goal could not be read: ${message(error)}\n`); return 'none'; }
     if (status === 'active') return 'keep';
     if (typeof status === 'string' && RESUMABLE_GOAL.has(status)) return 'activate';
@@ -596,7 +529,7 @@ class StdioRun implements CodexStdioRun {
   }
 
   private async activateGoal(threadId: string): Promise<boolean> {
-    try { await this.request('thread/goal/set', { threadId, status: 'active' }, false); this.goalStatus = 'active'; return true; }
+    try { await this.codex.request('thread/goal/set', { threadId, status: 'active' }, false); this.goalStatus = 'active'; return true; }
     catch (error) { this.options.onOutput(`[Tower] The goal could not be resumed: ${message(error)}\n`); return false; }
   }
 
@@ -671,7 +604,7 @@ class StdioRun implements CodexStdioRun {
   }
 
   private unsupported(id: RequestId, method: string, detail: string): void {
-    this.write({ id, error: { code: -32601, message: `Agent Session Tower cannot handle ${method}. ${detail}` } });
+    this.codex.respond(id, { error: { code: -32601, message: `Agent Session Tower cannot handle ${method}. ${detail}` } });
     // Unsupported child interactions must not tear down a valid parent turn.
     const request = [...this.incoming.values()].find(request => request.rpcId === id);
     if (request?.params.threadId === this.threadId) this.finish({ status: 'error', error: `Codex requested an unsupported interaction (${method}). ${detail}` });
@@ -687,7 +620,7 @@ class StdioRun implements CodexStdioRun {
     else result = approval.method === 'item/permissions/requestApproval'
       ? { permissions: decision === 'allow' ? approval.permissions : {}, scope: 'turn' }
       : { decision: decision === 'allow' ? 'accept' : approval.denial };
-    this.write({ id: approval.rpcId, result });
+    this.codex.respond(approval.rpcId, { result });
     this.clearApproval(id);
   }
 
@@ -716,7 +649,7 @@ class StdioRun implements CodexStdioRun {
             // A previous denial can resolve another child's pending callback.
             if (this.approvals.has(id)) await this.respondToApproval(id, 'deny');
           }
-          if (!this.result) await this.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }).catch(error => this.finish({ status: 'error', error: message(error) }));
+          if (!this.result) await this.codex.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }).catch(error => this.finish({ status: 'error', error: message(error) }));
         }
       }
     }
@@ -733,9 +666,7 @@ class StdioRun implements CodexStdioRun {
     this.result = result;
     if (this.following) { clearTimeout(this.following.timer); this.following = undefined; }
     if (this.cancelTimer) clearTimeout(this.cancelTimer);
-    if (this.exitTimer) clearTimeout(this.exitTimer);
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error(result.error || 'The Codex run ended.')); }
-    this.pending.clear();
+    this.codex?.close(new Error(result.error || 'The Codex run ended.'));
     for (const id of [...this.approvals.keys()]) this.clearApproval(id);
     this.early = []; this.items.clear(); this.streamedText.clear(); this.liveTurns.clear(); this.incoming.clear();
     if (!this.child || this.childClosed) { this.complete(); return; }
@@ -757,7 +688,6 @@ class StdioRun implements CodexStdioRun {
     if (!this.result || this.notified) return;
     this.notified = true;
     if (this.killTimer) clearTimeout(this.killTimer);
-    if (this.exitTimer) clearTimeout(this.exitTimer);
     try { this.options.onFinished(this.result); }
     finally { this.resolveDone(); }
   }
