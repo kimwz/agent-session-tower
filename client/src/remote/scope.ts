@@ -98,6 +98,8 @@ export function settleRequest(node: string | undefined, key: string, error?: unk
 }
 /** Forgets a request's ID: the next send is a new request. */
 export function forgetRequest(node: string | undefined, key: string): void { attempts.delete(attemptKey(node, key)); }
+/** Forgets every request's ID, for a page whose owner signs out without leaving it. */
+export function forgetRequests(): void { attempts.clear(); }
 /** Whether an error says the request was not accepted, so a new one may be sent. */
 export function refusedBeforeRunning(error: unknown): boolean {
   const { disposition, status = 0 } = (error ?? {}) as { disposition?: string; status?: number };
