@@ -20,8 +20,9 @@ export interface TurnPipe {
   /** Asks for the process; steps may follow at once. Answers its PID, or nothing when there is none: the reader is told why. */
   start(spec: ProcessSpec): Promise<number | undefined>;
   /**
-   * Carries out one step as a whole, after those before it: writes its lines, ends the input, or stops the process, which
-   * has three seconds to end by itself. What becomes of the lines is told as entries (`failed`, `sent`).
+   * Carries out one step as a whole: writes its lines and ends the input, after those of the steps before it, or stops
+   * the process at once, which has three seconds to end by itself. What becomes of the lines is told as entries
+   * (`failed`, `sent`).
    */
   step(step: Step): void;
   /** The process goes on without this worker, and another one can go on with it. */
@@ -40,8 +41,8 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   const tell = (item: JournalItem): void => { if (!over) reader.take({ n: ++entries, at: Date.now(), ...item }); };
   const broke = (error: Error): void => { if (!over) reader.broke(errorMessage(error)); };
-  const lines = new LinesOut(tell);
-  const end = (code: number | null, signal: NodeJS.Signals | null, stderr: string): void => { lines.end(); tell({ exit: { code, signal, stderr } }); over = true; clearTimeout(killTimer); };
+  let lines: LinesOut | undefined;
+  const end = (code: number | null, signal: NodeJS.Signals | null, stderr: string): void => { lines?.over(); tell({ exit: { code, signal, stderr } }); over = true; clearTimeout(killTimer); };
 
   const listen = (child: ChildProcessWithoutNullStreams): void => {
     let rest = '', cut = false, stderr = '';
@@ -83,18 +84,14 @@ export const directPipe = (spawnProcess: SpawnProcess = spawn): OpenPipe => read
         end(null, null, '');
         return undefined;
       }
+      lines = new LinesOut(child.stdin, tell);
       listen(child);
       return child.pid;
     },
     step({ key, step }) {
-      if (!child || over) return;
-      const { stdin } = child;
-      lines.begin(key, step);
-      for (const [line, part] of step.entries()) {
-        if ('in' in part) stdin.write(`${part.in}\n`, error => lines.over(key, line, Boolean(error)));
-        else if ('end' in part) { if (!stdin.writableEnded) stdin.end(); }
-        else if ('stop' in part) { signal('SIGTERM'); killTimer ??= setTimeout(() => signal('SIGKILL'), 3000).unref(); }
-      }
+      if (!lines || over) return;
+      lines.step(key, step);
+      if (step.some(part => 'stop' in part)) { signal('SIGTERM'); killTimer ??= setTimeout(() => signal('SIGKILL'), 3000).unref(); }
     },
   };
 };

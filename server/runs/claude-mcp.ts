@@ -1,5 +1,5 @@
-import { chmod, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { createPrivateTemporary } from '../temporary/directories.js';
 import { toolTimeoutSeconds, type SessionMcpServers } from './session-mcp.js';
 
@@ -24,3 +24,6 @@ export async function privateMcpConfig(servers: SessionMcpServers, master: boole
     return { path, bindConsumer: pid => temporary.bindConsumer(pid), remove };
   } catch (error) { await remove(); throw error; }
 }
+
+/** For a turn an earlier worker started; that worker's record of the folder goes with the next collection (see TemporaryCollector). */
+export const removeMcpConfig = (path: string): Promise<void> => rm(dirname(path), { recursive: true, force: true });

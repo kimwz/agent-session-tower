@@ -137,8 +137,8 @@ export interface TurnHost {
    * through `exited`, for the last run it served.
    */
   answered(run: Run, error?: string, limit?: LimitStop): void;
-  /** Where the run's process is to run; undefined while that cannot be said, and the run waits. */
-  placeFor(run: Run): Promise<TurnPlace | undefined>;
+  /** Where the run's process is to run. */
+  placeFor(run: Run): Promise<TurnPlace>;
   runTools(run: Run, session: Session, toolPort?: number): RunTools;
   executable(provider: Provider): Promise<string | undefined>;
   getSession(id: string): Session | undefined;

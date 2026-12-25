@@ -13,7 +13,7 @@ const MAX_LISTED = 20;
 export type TaskRequest = { subtype: 'stop_task' | 'get_task_output'; task_id: string };
 export const taskGone = (): TowerError => notFound('이미 끝났거나 이 요청에 없는 작업입니다.');
 
-/** The background tasks of one Claude process, as the owner's page lists, stops and reads them. Nothing is kept. */
+/** The background tasks of one Claude process, as the owner's page lists, stops and reads them. Kept nowhere but in the turn's journal, which goes with the process. */
 export class ClaudeTasks {
   private readonly stops = new Map<string, Promise<void>>();
   /** `over`: the process has ended, and what it ran with it. `ask` notes a request in the turn's journal and passes it to `send`. */

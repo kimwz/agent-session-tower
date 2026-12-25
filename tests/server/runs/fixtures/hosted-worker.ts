@@ -41,6 +41,8 @@ export class FakeClaude {
   readonly lines: Record<string, any>[] = [];
   readonly told: Record<string, any>[] = [];
   gone = false;
+  /** How many lines the test had it write. */
+  said = 0;
   constructor(private readonly socket: Socket) {
     socket.on('error', () => {}).on('close', () => { this.gone = true; });
     createInterface({ input: socket }).on('error', () => {}).on('line', text => {
@@ -48,7 +50,7 @@ export class FakeClaude {
       if (said.pid) { this.pid = said.pid; this.args = said.args; } else if (said.line) this.lines.push(said.line); else this.told.push(said);
     });
   }
-  do(what: { out?: string; exit?: number; stubborn?: true; busy?: true; deaf?: true; server?: true }): void { this.socket.write(`${JSON.stringify(what)}\n`); }
+  do(what: { out?: string; exit?: number; stubborn?: true; busy?: true; deaf?: true; server?: true }): void { this.said += (what.out ?? '').split('\n').length - 1; this.socket.write(`${JSON.stringify(what)}\n`); }
   /** Lines it writes at once; every frame gets the conversation's ID unless it has one. */
   say(...frames: Frame[]): void { this.do({ out: frames.map(frame => `${JSON.stringify({ session_id: NATIVE, ...frame })}\n`).join('') }); }
   exit(code = 0): void { this.do({ exit: code }); }
@@ -73,10 +75,13 @@ export interface Cut { after: number; saved: boolean }
 class WatchedClient extends TurnHostClient {
   /** The last entry of each process that was handled. */
   readonly handled = new Map<string, number>();
+  /** How many lines of each process were read. */
+  readonly heard = new Map<string, number>();
   worker!: Worker;
   override async *read(id: string, from = 0): AsyncGenerator<JournalEntry> {
     for await (const entry of super.read(id, from)) {
       this.nears(entry.n);
+      if ('out' in entry) this.heard.set(id, (this.heard.get(id) ?? 0) + 1);
       // The last entry ends the reading.
       try { yield entry; }
       finally {
@@ -86,10 +91,10 @@ class WatchedClient extends TurnHostClient {
     }
   }
   // The run of a process that never got its request has another one under the same ID, with a journal of its own.
-  override start(...args: Parameters<TurnHostClient['start']>): ReturnType<TurnHostClient['start']> { this.handled.delete(args[0]); return super.start(...args); }
+  override start(...args: Parameters<TurnHostClient['start']>): ReturnType<TurnHostClient['start']> { this.handled.delete(args[0]); this.heard.delete(args[0]); return super.start(...args); }
   override record(id: string, step: StepRequest): Promise<void> {
     // Nobody reads what follows in the journal of a process that is let go of.
-    if (step.key !== 'let-go') this.nears((this.handled.get(id) ?? 0) + 1);
+    if (!step.key.startsWith('let-go')) this.nears((this.handled.get(id) ?? 0) + 1);
     return super.record(id, step);
   }
   private nears(entry: number): void { const { cut } = this.worker; if (cut && !cut.saved && entry === cut.after) this.worker.saves = false; }
@@ -233,8 +238,8 @@ export class World {
   /** What the host holds, as the worker there is now is told. */
   held(): Promise<HeldProcess[]> { return this.now.client.list(); }
   forgotten(): Promise<unknown> { return until(async () => !(await this.held()).length); }
-  /** The `n`th process, once it runs. */
-  claude(n = 1): Promise<FakeClaude> { return until(() => this.claudes[n - 1]?.pid ? this.claudes[n - 1] : undefined); }
+  /** The `n`th process, once it runs: that may take a busy computer long. */
+  claude(n = 1): Promise<FakeClaude> { return until(() => this.claudes[n - 1]?.pid ? this.claudes[n - 1] : undefined, 60_000); }
   /** A run as another worker saved it. */
   put(run: Run): void {
     const { rows } = this.storage, row = rows.find(item => item.kind === 'run' && item.id === run.id), json = canonical(run);
@@ -244,14 +249,14 @@ export class World {
   saved(id: string): Run | undefined { const row = this.storage.rows.find(item => item.kind === 'run' && item.id === id); return row && JSON.parse(row.json); }
   /** Waits until the worker that is there then shows it. */
   reached<T>(read: (manager: RunManager) => T | undefined | false): Promise<T> { return until(() => { const { alive, manager } = this.now; return alive && manager['table'].started ? read(manager) : undefined; }); }
-  /** What the worker there is now did is in the host's journals, and it has handled everything they have. */
+  /** What the worker there is now did is in the host's journals, and it has handled everything they have and every line a Claude was told to write. */
   async caughtUp(): Promise<void> {
     await until(async () => {
       const { now: worker } = this;
       if (!worker.alive || !worker.manager['table'].started) return false;
       await worker.manager['hosted'].recorded();
       const held = await worker.client.list().catch(() => undefined);
-      return worker === this.now && worker.alive && held?.every(({ id, entries }) => worker.client.handled.get(id) === entries);
+      return worker === this.now && worker.alive && held?.every(({ id, pid, entries }) => worker.client.handled.get(id) === entries && (worker.client.heard.get(id) ?? 0) === this.claudes.find(claude => claude.pid === pid)?.said);
     });
   }
 }

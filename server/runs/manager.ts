@@ -158,6 +158,8 @@ export class RunManager extends EventEmitter {
     await this.hosted.attach(waiting);
     // Without a worker to load the automations later, the retained runs are whatever they report from now on.
     await this.table.start(!this.queue.ready, this.hosted);
+    // Whoever hears that this worker is ready takes what it shows for the state of things: an approval must not be missing.
+    await this.hosted.caughtUp();
     if (this.queue.ready) this.hosted.openTools();
     this.queue.start(this.options.pollMs ?? 1500);
     this.resumeAttachmentCleanup();
@@ -247,8 +249,9 @@ export class RunManager extends EventEmitter {
     const run = this.table.find(runId);
     const turn = this.live.get(runId);
     // A run that ended at its answer while its process was kept for background work: Stop ends that work. The run
-    // keeps its outcome.
-    if (FINISHED.has(run.status)) { await turn?.stop(); return; }
+    // keeps its outcome. Answered once the turn host has it, so that no worker's end undoes it; the save of a run that
+    // is stopped waits for that by itself.
+    if (FINISHED.has(run.status)) { await turn?.stop(); await this.hosted.recorded(); return; }
     if (run.steering) throw new RunError('An inserted instruction belongs to the active turn. Stop the active turn instead.', 'conflict');
     // Stopped by the owner, not by the update's deadline: the update does not bring the work back.
     if (!reason) { run.ownerStopped = true; this.table.changed(run); }
@@ -292,7 +295,7 @@ export class RunManager extends EventEmitter {
 
   /** The owner stops one background task of the run's Claude process, also once another run took the process over. Whose request this is, the web decides (`ownerPage`). */
   async stopTask(runId: string, taskId: string): Promise<void> { await this.tasksOf(runId).stop(taskId); }
-  /** The end of such a task's log, for the owner's page alone: it is kept nowhere. */
+  /** The end of such a task's log, for the owner's page alone: kept nowhere but in the turn's journal, which goes with the process. */
   async taskOutput(runId: string, taskId: string): Promise<TaskOutput> { return this.tasksOf(runId).output(taskId); }
   private tasksOf(runId: string): ClaudeTasks {
     const tasks = this.live.get(this.live.served(runId))?.tasks;

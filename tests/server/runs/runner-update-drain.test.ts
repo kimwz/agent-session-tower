@@ -148,6 +148,19 @@ test('a forced update that cannot hand off lets queued turns start again', async
   assert.notEqual(f.run(later.id)?.status, 'cancelled');
 });
 
+test('a scheduled continuation keeps to its time again once the switch did not happen; a message accepted meanwhile stays accepted', async t => {
+  const f = await fixture();
+  t.after(f.cleanup);
+  const at = new Date(Date.now() + 60_000).toISOString();
+  const marked = async () => { await f.manager.flushState(); return ((await fixtureDocuments(f.manager)).runs as unknown as Record<string, unknown>[]).flatMap(run => run.keepQueued ? [run.prompt] : []); };
+  f.manager.beginUpdateDrain(Date.now() + 60_000, () => false);
+  await f.manager.enqueue(f.session.id, 'while updating', {}, { origin: owner });
+  f.manager['table'].add({ id: 'later', sessionId: f.session.id, prompt: 'Look again', output: '', status: 'queued', createdAt: at, origin: owner, scheduled: { at, afterRunId: f.first.id } });
+  assert.deepEqual((await marked()).sort(), ['Look again', 'while updating']);
+  f.manager.endUpdateDrain();
+  assert.deepEqual(await marked(), ['while updating']);
+});
+
 test('after a forced update gave up, a turn the owner stops is still not brought back', async t => {
   const f = await fixture(); t.after(f.cleanup);
   f.manager.beginUpdateDrain(Date.now() + 60_000, () => false);

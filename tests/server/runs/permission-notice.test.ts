@@ -40,8 +40,12 @@ test('a refusal notice Claude takes after more than 30 s counts as told, not as 
   await settle();
   t.mock.timers.tick(30_000);
   assert.equal((await receipt).error, undefined);
+  // A worker that left now could not tell whether it fails later.
+  await settle();
+  assert.equal(f.continuations.deciding, 1);
   f.end('delivered');
   await settle();
+  assert.equal(f.continuations.deciding, 0);
   assert.equal(undelivered, 0);
   assert.equal(f.runs.get('request-1')!.error, undefined);
   assert.equal(f.events.listenerCount('change'), 0);
@@ -55,8 +59,9 @@ test('a notice counted as told that the turn ends without taking fails its recei
   t.mock.timers.tick(30_000);
   await receipt;
   f.end('uncertain');
+  assert.equal(f.continuations.deciding, 1, 'the owner is still to be asked');
   await settle();
-  assert.equal(undelivered, 1);
+  assert.deepEqual([undelivered, f.continuations.deciding], [1, 0]);
   assert.match(f.runs.get('request-1')!.error ?? '', /could not be delivered/);
   assert.equal(f.events.listenerCount('change'), 0);
   // The owner, asked instead, allows it: the work continues in a fresh turn.

@@ -199,6 +199,9 @@ export class RunTable {
     });
   }
 
+  /** No other worker takes over now, so a scheduled continuation keeps to its time again: marked, it would start however late (see restoreRuns). */
+  uncarry(): void { for (const run of this.runs.values()) if (run.scheduled && this.history.carried.delete(run.id)) this.touch(run.id); }
+
   /** Waits for every change so far to reach disk; one that did not refuses. */
   flush(): Promise<void> { return this.history.flush(); }
 

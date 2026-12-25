@@ -111,12 +111,14 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const services = new WorkerServices();
   services.add('runs', runs);
   let host: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
+  /** What the start waits for when that is not the storage, which is ready by then. */
+  let waitsFor: string | undefined;
   const storage = new WorkerStorage({ stateDir, bundle, build: storageBuildContext(bundle), runs, sessions, services, serve: () => serveHeld(), changed: () => host?.changed() });
   const { requireEffects } = storage;
   // Every host has it, the diagnostic one too: pages know what the owner closed only from the worker.
   const closedSessions = new ClosedSessionStore(stateDir);
   const everyHost: RunnerHostOptions = { ...testing, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
-    storage: () => storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(), restoreWaits: () => workerRestoreWaits(stateDir),
+    storage: () => waitsFor && storage.status.state === 'ready' ? { ...storage.status, reason: waitsFor } : storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(), restoreWaits: () => workerRestoreWaits(stateDir),
     busy: exit => exit === 'storage' && storage.busy() || services.busy(exit), hold: reason => { void services.hold(reason); }, release: reason => services.release(reason) };
   /** The diagnostic host: pages see why the start waits or failed, and the owner can retry, recover or hand over. */
   const serveHeld = async () => {
@@ -228,7 +230,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     await tools?.start(autoUpdateEnabled());
     await storage.startupGate();
     // What the turn host still runs is taken over first; while that does not answer, pages see why this start waits.
-    await runs.start({ waiting: serveHeld });
+    await runs.start({ waiting: () => { waitsFor = 'Tower waits for its turn host, which does not answer at the moment. The tasks it runs go on.'; return serveHeld(); } });
+    waitsFor = undefined;
     // runs.start() saved the restore (its flush throws otherwise): the queued runs it cancelled stay cancelled.
     if (runsRetirements.length) await settleRunsRetirements(runsRetirements.filter(path => path !== '(unlisted)')).catch(error => console.error(`Retired runs stage evidence stays unsettled: ${error instanceof Error ? error.message : String(error)}`));
     // The web process saves the remote-sharing exclusion list; this copy follows it on every refresh.
