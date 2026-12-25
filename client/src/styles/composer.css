@@ -60,6 +60,12 @@
   line-height:1.6;
   padding-left:3px
 }
+/* Keys that do not fit beside the pickers wrap onto a line that is not shown, instead of lying over them. */
+.composer-hint:has(>kbd) {
+  flex-wrap:wrap;
+  height:16px;
+  overflow:hidden
+}
 .composer-hint kbd {
   font-size:8px;
   border-color:#354f72;

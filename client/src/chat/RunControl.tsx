@@ -55,6 +55,16 @@ export function withoutResumed(runs: readonly Run[]): Run[] {
   });
 }
 
+/**
+ * The runs of a conversation that have something to act on, or a failure to read. What asks the owner comes first, then the
+ * turn at work: a phone shows only the first lines, and stopping the turn must not need scrolling past what waits behind it.
+ */
+export function controlledRuns(runs: readonly Run[]): Run[] {
+  const rank = (run: Run) => run.approvals?.length ? 0 : run.status === 'running' && !run.steering ? 1 : 2;
+  return withoutResumed(runs).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait))
+    .sort((a, b) => rank(a) - rank(b));
+}
+
 /** A message already inserted into the running turn: it has nothing left to act on, only to be read. */
 export function deliveredSteer(run: Run): boolean {
   return run.steering?.state === 'delivered' && (run.status === 'running' || run.status === 'queued') && !run.approvals?.length;

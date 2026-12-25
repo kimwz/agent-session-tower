@@ -22,7 +22,7 @@ import { SessionTasks } from './SessionTasks';
 import { TerminalWaitNote } from './TerminalWaitNote';
 import { WorktreeCleanupNote } from './WorktreeCleanupNote';
 import { DeniedActions, refusedTurn } from './DeniedActions';
-import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from './RunControl';
+import { controlledRuns, DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl } from './RunControl';
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
@@ -222,7 +222,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (takenIn.current === sessionId && !taking) { composer.current?.focus(); onSnapshotRefresh(); }
     takenIn.current = taking ? sessionId : '';
   }, [sessionId, taking, onSnapshotRefresh]);
-  const controlRuns = useMemo(() => withoutResumed(currentRuns).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
+  const controlRuns = useMemo(() => controlledRuns(currentRuns), [currentRuns]);
   const approvalKey = controlRuns.flatMap(run => run.status === 'error' ? [] : run.approvals?.map(approval => `${run.id}:${approval.id}`) || []).join('|');
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
   const refused = useMemo(() => refusedTurn(currentRuns), [currentRuns]);
