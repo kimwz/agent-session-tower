@@ -129,3 +129,53 @@
 
 .workspace-document[hidden] { display:none; }
 .workspace-page.terminal-maximized .workspace-terminal-pane { height:auto; min-height:0; flex:1; border-top:0; }
+
+/* What changed in the folder: a list of files, each opening its diff below itself. */
+.workspace-changes { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
+.workspace-changes-scroll { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; }
+.workspace-changes ins, .workspace-changes del { font-variant-numeric:tabular-nums; text-decoration:none; white-space:nowrap; }
+.workspace-changes ins { color:#8fd6a8; }
+.workspace-changes del { color:#f0a3a0; }
+.workspace-changes .workspace-changes-total { display:flex; gap:7px; padding-left:6px; color:#a8bed8; }
+.workspace-changes-about { padding:10px 14px; border-bottom:1px solid #223349; color:#8da5c2; font-size:11.5px; line-height:1.55; }
+.workspace-changes-about p { margin:0; overflow-wrap:anywhere; }
+.workspace-changes-about p + p { margin-top:4px; }
+.workspace-changes-about .is-notice { color:#e6c98f; }
+.workspace-change-list { margin:0; padding:0; list-style:none; }
+.workspace-change-list>li { border-bottom:1px solid #1d2c40; }
+.workspace-page .workspace-change-row { display:flex; width:100%; min-height:44px; justify-content:flex-start; gap:8px; padding:6px 12px 6px 10px; border-radius:0; background:#0e1724; color:#cbdcf1; text-align:left; }
+.workspace-page .workspace-change-row:hover:enabled { background:#17263a; }
+.workspace-page .workspace-change-row:focus-visible { outline-offset:-2px; }
+.workspace-change-list .is-open>.workspace-change-row { position:sticky; z-index:1; top:0; border-bottom:1px solid #2b3d54; background:#17263a; }
+.workspace-change-row>svg { flex-shrink:0; }
+.workspace-change-name { display:grid; flex:1; gap:2px; min-width:0; }
+.workspace-change-name>span { display:flex; align-items:center; gap:6px; min-width:0; }
+.workspace-change-name strong { min-width:0; overflow:hidden; font-weight:500; text-overflow:ellipsis; white-space:nowrap; }
+.workspace-change-name small { overflow:hidden; color:#7f97b4; font-size:10.5px; text-overflow:ellipsis; white-space:nowrap; }
+.workspace-change-mine { flex-shrink:0; padding:1px 5px; border-radius:4px; background:#24405f; color:#b9d8ff; font-size:10px; font-style:normal; line-height:1.5; }
+.workspace-change-status { flex-shrink:0; color:#a9bdd6; font-size:11px; }
+.workspace-change-status.is-added, .workspace-change-status.is-untracked { color:#8fd6a8; }
+.workspace-change-status.is-deleted { color:#f0a3a0; }
+.workspace-change-status.is-renamed { color:#e6c98f; }
+.workspace-change-lines { display:flex; flex-shrink:0; justify-content:flex-end; gap:6px; min-width:64px; font-size:11px; }
+.workspace-change-lines small { color:#8199b5; font-size:11px; }
+.workspace-change-detail { background:#0b131e; }
+.workspace-page .workspace-change-open { margin:6px 8px; border-color:#31465f; font-size:11.5px; }
+.workspace-change-note { display:flex; align-items:center; gap:6px; margin:0; padding:9px 14px; color:#91a7bf; font-size:12px; line-height:1.5; }
+.workspace-change-note.is-error { color:#ffb8ad; }
+.workspace-diff { padding-bottom:6px; font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; }
+.workspace-diff-line { display:flex; min-width:0; color:#c0d0e4; }
+.workspace-diff-line>span { flex:0 0 auto; min-width:4.2ch; padding-right:6px; color:#5d7390; text-align:right; user-select:none; }
+.workspace-diff-line>i { flex:0 0 1.4ch; font-style:normal; user-select:none; }
+.workspace-diff-line>code { flex:1; min-width:0; padding-right:10px; font:inherit; overflow-wrap:anywhere; tab-size:2; white-space:pre-wrap; }
+.workspace-diff-line em { color:#e6c98f; font-style:normal; }
+.workspace-diff-line.is-added { background:#12321f; color:#d3f0dc; }
+.workspace-diff-line.is-added>span, .workspace-diff-line.is-added>i { color:#79b98f; }
+.workspace-diff-line.is-removed { background:#3a1f25; color:#f6d5d3; }
+.workspace-diff-line.is-removed>span, .workspace-diff-line.is-removed>i { color:#cc8a88; }
+.workspace-diff-line.is-hunk { margin-top:4px; background:#142235; color:#7d95b2; }
+.workspace-diff-line.is-note { color:#8199b5; }
+.workspace-page .workspace-diff-more { width:100%; padding:11px; border-radius:0; background:#142235; }
+/* On a phone the chat gives way while changes are read: half a screen shows too few lines. */
+.workspace-overlay.is-stacked:has(.workspace-changes) { bottom:0; }
+@container (max-width:540px) { .workspace-header-label { display:none; } }

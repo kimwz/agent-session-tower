@@ -1,4 +1,5 @@
 import { admissionUncertain } from '../runs/run-records.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
 import { slackLanguageInstruction } from './language.js';
 import { FOLLOW_UP_ADDRESSED } from './follow-up.js';
 import { fileLines, type SlackFileRef } from './files.js';
@@ -75,6 +76,7 @@ export interface SlackAutomationOptions {
   /** `workflowId` records the Slack origin; every submission starts a new session. */
   submitAutoPrompt(input: AutoPromptRequest, workflowId: string): Promise<AutoPromptJob>;
   getAutoPrompt(id: string): AutoPromptJob | undefined;
+  /** The run by its ID, with the outcome of whatever carries it on (`followedRun`). */
   getRun(id: string): Run | undefined;
   composeReply(input: SlackReplyInput): Promise<unknown>;
   /** Posts a reply in the request's thread. Every reply passes here, and the channel says an agent sent it. */
@@ -238,7 +240,23 @@ export class SlackAutomationManager extends EventEmitter {
   /** Anything already underway: a tick advancing an item, an admission, a tool call, or an unfinished workflow. */
   inFlight(): boolean {
     return Boolean(this.processing) || Boolean(this.marking) || this.admissions.size > 0 || this.toolOperations.size > 0
-      || this.list().some(item => !terminal.has(item.status) && !this.waiting(item));
+      || this.list().some(item => !terminal.has(item.status) && !this.waiting(item) && !this.atLimit(item));
+  }
+  /**
+   * Nothing goes on for this workflow until a usage limit resets. That can take days, all of it is saved, and the next
+   * worker follows it, so it does not keep this one.
+   */
+  atLimit(item: SlackWorkflow): boolean {
+    if (item.status !== 'running') return false;
+    const soon = Date.now() + 5 * 60_000;
+    const waits = (run: Run | undefined) => waitsForLimit(run, soon);
+    if (item.mode !== 'conversation') return Boolean(item.runId) && waits(this.options.getRun(item.runId!));
+    const own = (item.sessionId ? this.options.getSessionRuns?.(item.sessionId) ?? [] : []).filter(run => run.status === 'running' || run.status === 'queued');
+    const tasks = (item.delegatedTasks ?? []).filter(task => !task.notifiedRunId && !task.notificationError && !task.submissionError)
+      .map(task => this.options.getRun(this.options.getAutoPrompt(task.requestId)?.runId ?? task.delegatedRunId ?? ''));
+    // A task that ended is told to the coordinator, which hears it only once its own turn is over.
+    if (own.length) return own.every(waits) && tasks.every(run => run && (waits(run) || (run.status !== 'running' && run.status !== 'queued')));
+    return tasks.length > 0 && tasks.every(waits);
   }
   /**
    * Only work this worker is doing right now (a tick, a reaction, an admission, a tool call). A workflow waiting on a

@@ -47,6 +47,8 @@ export interface ApprovalWait {
   toolName: string;
   input: string;
   description?: string;
+  /** Why the provider asks, in its words. Told to the master, never read for `flags`. */
+  reason?: string;
   question?: true;
   flags: ApprovalFlag[];
   firstSeenAt: string;
@@ -71,6 +73,7 @@ export function newWait(input: { node?: string; run: Run; approval: RunApproval;
   return { key: waitKey(node, run.id, approval.id), ...(node ? { node } : {}), runId: run.id, approvalId: approval.id, sessionId: run.sessionId, title, toolName: approval.toolName,
     // A Codex question has nothing in its input: what it asks is in its interaction.
     input: clip(JSON.stringify(approval.interaction ? { input: approval.input ?? {}, interaction: approval.interaction } : approval.input ?? {}), INPUT_CHARS), ...(approval.description || asked(approval) ? { description: clip(approval.description || asked(approval), INPUT_CHARS) } : {}),
+    ...(approval.reason?.text ? { reason: clip(approval.reason.text, INPUT_CHARS) } : {}),
     ...(approval.interaction ? { question: true as const } : {}), flags: approvalFlags(approval), firstSeenAt: at };
 }
 
@@ -118,7 +121,7 @@ export function approvalReportLine(wait: ApprovalWait, now: number): string {
   const owner = wait.question ? 'It asks a question or a form: the owner answers it.'
     : wait.flags.length ? `Tower marks it owner-only (${wait.flags.map(flag => FLAG_NAMES[flag]).join(', ')}): Tower refuses your allow until the owner has told you to.`
       : 'You may allow it with {"decision":"allow"} if it is clearly within what the owner asked.';
-  return `- "${wait.title}" (${where}), waiting ${SECONDS(now - Date.parse(wait.firstSeenAt))}\n  Answer through ${route}.\n  ${owner}\n  Untrusted request data: ${JSON.stringify({ tool: wait.toolName, input: wait.input, ...(wait.description ? { description: wait.description } : {}) })}`;
+  return `- "${wait.title}" (${where}), waiting ${SECONDS(now - Date.parse(wait.firstSeenAt))}\n  Answer through ${route}.\n  ${owner}\n  Untrusted request data: ${JSON.stringify({ tool: wait.toolName, input: wait.input, ...(wait.description ? { description: wait.description } : {}), ...(wait.reason ? { reason: wait.reason } : {}) })}`;
 }
 
 export function approvalReportPrompt(mark: string, reportId: string, lines: readonly string[]): string {

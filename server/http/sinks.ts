@@ -36,6 +36,13 @@ export const audioSink = (res: ServerResponse): StreamSink => sink(res, length =
  */
 const ended = (res: ServerResponse) => res.destroyed || Boolean((res as { stream?: { destroyed?: boolean } }).stream?.destroyed);
 
+/** Ends work done only for this answer once nobody waits for it any more. */
+export function untilClosed(res: ServerResponse): AbortSignal {
+  const controller = new AbortController();
+  if (ended(res)) controller.abort(); else res.once('close', () => controller.abort());
+  return controller.signal;
+}
+
 export async function sendStoredAttachment(res: ServerResponse, store: AttachmentStore, id: string, head: boolean,
   authorize: (sessionId: string) => Promise<void> = async () => {}): Promise<void> {
   const value = await store.openVerified(id);

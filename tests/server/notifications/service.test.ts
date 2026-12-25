@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { approvalNoticeMessage, deviceId, notificationMessage, NotificationService, pendingEvents, secretBlockMessage, withFollowing, type NotificationContext } from '../../../server/notifications/service.js';
 import type { SecretBlockNotice } from '../../../server/runs/runner-protocol.js';
 import type { Run, Session, Snapshot } from '../../../shared/types.js';
+import { until } from '../../helpers/until.js';
 
 const at = (minutes: number) => new Date(Date.parse('2026-09-26T00:00:00Z') + minutes * 60_000).toISOString();
 const run = (id: string, fields: Partial<Run>): Run => ({ id, sessionId: 's1', prompt: 'Fix the login bug', status: 'running', createdAt: at(0), output: '', ...fields });
@@ -209,6 +210,7 @@ test('a master\'s word that an approval still waits reaches devices that hear wh
   // A joined computer's session is named by what the master sent, and opens by the id this page gives it.
   assert.deepEqual(approvalNoticeMessage({ ...notice, sessionId: `@${'a'.repeat(32)}/w` }, context, 'ko'), { title: '승인을 기다립니다', body: 'work\nReads the password', url: `/?session=${encodeURIComponent(`@${'a'.repeat(32)}/w`)}`, tag: 'approval-notice::r1:a1' });
   assert.throws(() => service.approvalNotice({ key: 'x' }), { kind: 'invalid' });
+  assert.throws(() => service.approvalNotice({ ...notice, reason: 7 }), { kind: 'invalid' });
   service.approvalNotice(notice); service.approvalNotice(notice);
   await new Promise(resolve => setTimeout(resolve, 20));
   service.approvalNotice(notice);
@@ -224,6 +226,18 @@ test('a master\'s word that an approval still waits reaches devices that hear wh
   const [wait] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Bash', input: {} }] })], 0, new Set());
   const [done] = pendingEvents([run('r2', { origin: { kind: 'owner' }, status: 'completed', finishedAt: at(1) })], 0, new Set());
   assert.equal(notificationMessage(wait!, context, 'ko').tag, 'wait:r1:a1');
+  assert.match(notificationMessage(wait!, context, 'ko').body, /Bash$/);
+  const [why] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Read', input: {}, reason: { text: 'Path is outside the folder', type: 'workingDir' } }] })], 0, new Set());
+  assert.match(notificationMessage(why!, context, 'ko').body, /Read — Path is outside the folder$/);
+  // A long description leaves the reason its share, and a long reason leaves the description its own.
+  const about = (description: string, reason: string) => {
+    const [event] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Bash', input: {}, description, reason: { text: reason } }] })], 0, new Set());
+    return [notificationMessage(event!, context, 'ko').body, approvalNoticeMessage({ key: 'k', sessionId: 's1', title: 'work', detail: description, reason }, context, 'ko').body].map(body => body.split('\n').at(-1)!);
+  };
+  for (const line of about('d'.repeat(900), 'Outside the folder')) { assert.match(line, /^d{100,}… — Outside the folder$/); assert.equal(line.length, 160); }
+  for (const line of about('d'.repeat(900), 'r'.repeat(900))) { assert.match(line, /^d{70,}… — r{70,}…$/); assert.equal(line.length, 160); }
+  for (const line of about('Reads a file', 'r'.repeat(900))) { assert.match(line, /^Reads a file — r{120,}…$/); assert.equal(line.length, 160); }
+  for (const line of about('Reads a file', '> **')) assert.equal(line, 'Reads a file', 'a reason with nothing to read adds nothing');
   assert.equal(notificationMessage(done!, context, 'ko').tag, 'session:s1');
 });
 
@@ -288,4 +302,50 @@ test('a trigger this Tower set up on a following computer is announced starting 
   const node = await pushes(t, { runs: () => [started], session: () => session, project: () => 'app', trigger: () => 'Nightly', followedHost: () => HOST });
   await node.settle();
   assert.equal(node.sent.length, 0);
+});
+
+test('a turn the usage limit ended says once when it goes on instead of a failure; a failure Tower does not continue stays one', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-notifications-'));
+  let now = Date.parse(at(0));
+  const sent: string[] = [];
+  const fetcher = (async (url: string | URL | Request) => { sent.push(String(url)); return new Response(null, { status: 201 }); }) as typeof fetch;
+  let runs: Run[] = [];
+  const context: NotificationContext = { runs: () => runs, session: () => session, project: () => 'App', trigger: () => undefined };
+  const service = new NotificationService(dir, context, fetcher, () => now);
+  const variants: Array<[string, string | undefined]> = [];
+  // What the service decides for one event, as it is told to the devices.
+  const inner = service as unknown as { variant(event: { run: Run }): Promise<string | undefined> };
+  const variant = inner.variant.bind(service);
+  inner.variant = async event => { const decided = await variant(event); variants.push([event.run.id, decided]); return decided; };
+  await service.start();
+  t.after(async () => { await service.close(); await rm(dir, { recursive: true, force: true }); });
+  await service.subscribe({ subscription: subscription() });
+  const settle = async () => { service.check(); await until(() => (service as unknown as { processing: Set<unknown> }).processing.size === 0); };
+  const limited = run('limited', { origin: { kind: 'owner' }, status: 'error', finishedAt: at(1), error: 'limit' });
+  const next = run('next', { origin: { kind: 'owner' }, status: 'queued', createdAt: at(1), scheduled: { at: at(90), afterRunId: 'limited', resume: 'limit' } });
+  now = Date.parse(at(1));
+  runs = [limited, next];
+  await settle(); await settle();
+  assert.deepEqual(variants, [['limited', 'limit']]); assert.equal(sent.length, 1);
+  // The page was closed over the reset: the turn already went on, and its own end is what is announced.
+  const late = run('late', { origin: { kind: 'owner' }, status: 'error', finishedAt: at(2), error: 'limit' });
+  now = Date.parse(at(95));
+  runs = [late, { ...next, id: 'late-next', status: 'running', scheduled: { ...next.scheduled!, afterRunId: 'late' } }];
+  await settle();
+  runs = [run('gave-up', { origin: { kind: 'owner' }, status: 'error', finishedAt: at(49), error: 'limit, five times', scheduled: { at: at(48), afterRunId: 'late', resume: 'limit', limits: 4 } })];
+  await settle();
+  assert.deepEqual(variants.slice(1), [['late', undefined], ['gave-up', 'failed']]);
+  assert.equal(sent.length, 2);
+});
+
+test('the limit message names the time on this computer\'s clock, with the day when it is another one', () => {
+  const ended = new Date(2026, 11, 25, 15, 0), later = new Date(2026, 11, 25, 19, 31), otherDay = new Date(2026, 11, 28, 9, 5);
+  const limited = run('limited', { origin: { kind: 'owner' }, status: 'error', finishedAt: ended.toISOString(), error: 'provider words' });
+  const message = (when: Date, language: 'ko' | 'en') => {
+    const context: NotificationContext = { runs: () => [limited, run('next', { status: 'queued', scheduled: { at: when.toISOString(), afterRunId: 'limited', resume: 'limit' } })], session: () => session, project: () => 'App', trigger: () => undefined };
+    return notificationMessage(pendingEvents([limited], 0, new Set())[0], context, language, 'limit');
+  };
+  assert.deepEqual(message(later, 'ko'), { title: 'App · 사용 한도', body: 'Login bug\n사용 한도로 멈췄고 19:31에 이어갑니다', url: '/?session=s1', tag: 'session:s1' });
+  assert.equal(message(later, 'en').body, 'Login bug\nStopped at the usage limit; continues at 19:31');
+  assert.match(message(otherDay, 'ko').body, /12월 28일 09:05에 이어갑니다$/);
 });

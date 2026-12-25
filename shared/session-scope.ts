@@ -104,7 +104,7 @@ function aliasIndex(sessions: Session[]): Map<string, Session> {
  * With them go the records the page uses: every running or queued turn, the turns of the sessions it holds, and
  * turns of sessions not known yet. A chat shows the prompts of its turns at work or failed (and restores a failed
  * one for retry), and matches its other turns against its messages; so a completed or cancelled turn outside the
- * focused family carries a preview. Every Auto Prompt job is listed, without its routing context and,
+ * focused family carries a preview, and no ended turn there its refused actions, which only a chat shows. Every Auto Prompt job is listed, without its routing context and,
  * once settled, with a preview of its prompt; the page reads neither.
  */
 export function pageSelector(snapshot: Pick<Snapshot, 'sessions' | 'runs' | 'autoPrompts'>, now: number): (scope: SessionScope) => PageRecords {
@@ -159,7 +159,7 @@ export function pageSelector(snapshot: Pick<Snapshot, 'sessions' | 'runs' | 'aut
       const owner = aliases.get(run.sessionId);
       if (owner && !sent.has(owner.id)) continue;
       const focused = owner ? focusRoot !== undefined && roots.get(owner.id) === focusRoot : run.sessionId === scope.focus;
-      runs.push(MATCHED_ONLY.has(run.status) && !focused ? withPreview(run) : run);
+      runs.push(focused ? run : unopened(run));
     }
     return { sessions: result, runs, ...(autoPrompts ? { autoPrompts } : {}) };
   };
@@ -180,6 +180,13 @@ function preview(text: string): string {
 
 function withPreview<T extends { prompt: string }>(item: T): T {
   return typeof item.prompt === 'string' && item.prompt.length > PROMPT_PREVIEW ? { ...item, prompt: preview(item.prompt) } : item;
+}
+
+/** An ended turn of a chat that is not open. */
+function unopened(run: Run): Run {
+  let listed = run;
+  if (run.denied) { const { denied: _denied, ...rest } = run; listed = rest; }
+  return MATCHED_ONLY.has(run.status) ? withPreview(listed) : listed;
 }
 
 function listedJob(job: AutoPromptJob): AutoPromptJob {

@@ -13,8 +13,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWebAsset } from './web-assets.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
-import { CLAUDE_ACCOUNTS_CHECKED } from '../../shared/link.js';
-import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
+import { CLAUDE_ACCOUNTS_CHECKED, DENIED_RETRY_PATH, OWNER_PAGE_CHECKED } from '../../shared/link.js';
+import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, DENIED_RETRY_OWNER_ONLY, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
 import { MAX_SKILL_BUNDLE_BYTES } from '../../shared/skills.js';
 import type { RequestContext } from './request-context.js';
@@ -26,6 +26,7 @@ import { proxyToNode } from '../link/proxy.js';
 import { normalizeProjectGroupPatch } from '../stores/project-groups.js';
 import { todoRoute, TODO_OPS_PATH, type TodoBackend } from './todo-routes.js';
 import { TODO_TOOLS_PATH } from '../todo/agent-tools.js';
+import type { SessionSearchPage, SessionSearchRequest } from '../../shared/session-search.js';
 import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, ProjectGroup, ProjectGroupPatch, Snapshot, Session, SessionCompaction, SessionDetail, Run, RunApprovalResponse } from '../../shared/types.js';
 import { acceptedEncoding, compressedEventStream, isBuildAsset, sendBody, StaticCompression } from './compression.js';
 import { SseClient } from './sse-client.js';
@@ -35,6 +36,8 @@ import { sessionActivityAt } from '../../shared/session-activity.js';
 import { SnapshotStream, type FrameFormat } from './snapshot-stream.js';
 import { APP_VERSION, HEALTH_APPLICATION_ID, REQUEST_TOKEN_HEADER } from '../../shared/app-identity.js';
 import { assertWorkspace, listWorkspaceTree, readWorkspaceFile, saveWorkspaceFile, createWorkspaceDirectory, retentionWorkspacePath, openWorkspaceMedia, MAX_WORKSPACE_FILE_BYTES } from '../workspace-files.js';
+import { editsInWorkspace, workspaceChanges, workspaceFileChange } from '../workspace-changes.js';
+import { conversationEdits, withSubagents } from '../sessions/edited-files.js';
 import { WorkspaceTerminals, type WorkspaceTerminalBackend } from '../workspace-terminals.js';
 import { localRelay, nodeRelay, serveTerminalSocket, MAX_SOCKET_MESSAGE, type TerminalRelay } from './terminal-socket.js';
 import { sessionKey, type AuthStore } from '../auth/store.js';
@@ -51,7 +54,7 @@ import type { BackupOverview, BackupPreview, RemoteBackup, RestoreReport } from 
 import { MAX_BACKUP_FILE_BYTES } from '../../shared/backup.js';
 import type { AutoPromptSuggestionRequest, AutoPromptSuggestionResponse, DecisionOverview } from '../../shared/decisions.js';
 import { TowerError, statusOf } from '../../shared/errors.js';
-import { sendStoredAttachment, sendWorkspaceMedia, sseSink } from './sinks.js';
+import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from './sinks.js';
 import { REMOTE_MCP_KEY_HEADER, type RemoteMcpKeyView, type RemoteMcpOverview } from '../../shared/remote-mcp.js';
 import type { RemoteMcpKeys } from '../remote-mcp/keys.js';
 
@@ -86,7 +89,10 @@ export interface Backend {
     importPlan(bundle: unknown): Promise<SkillImportPlan>;
   };
   snapshot(): Snapshot;
-  detail(id: string, before?: number, limit?: number): Promise<SessionDetail | undefined>;
+  /** The page before `before`, the one going on from `after`, or the newest. */
+  detail(id: string, before?: number, limit?: number, after?: number): Promise<SessionDetail | undefined>;
+  /** The owner's search of what this computer's conversations say. */
+  sessionSearch?(input: SessionSearchRequest): Promise<SessionSearchPage>;
   setTitle?(id: string, title: string): Promise<Session | undefined>;
   setClosed?(id: string, closed: boolean): Promise<Session | undefined>;
   retention?(action: string, value?: string, extra?: string): Promise<unknown>;
@@ -110,7 +116,11 @@ export interface Backend {
   cancel(id: string): Promise<void>;
   /** `targetRunId` inserts only into that turn, or refuses. */
   steerRun?(id: string, options?: { targetRunId?: string }): Promise<Run>;
+  /** Starts a continuation that waits for a usage limit to reset now. */
+  resumeRun?(id: string): Promise<Run>;
   respondToApproval?(runId: string, approvalId: string, response: RunApprovalResponse): Promise<Run>;
+  /** One retry of an action Codex's reviewer refused; only ever called for the owner's own page. */
+  approveDenied?(runId: string, denialId: string): Promise<Run>;
   dismiss?(id: string): Promise<void>;
   subscribe(listener: () => void): () => void;
 }
@@ -734,7 +744,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!backend.storageRetry) throw new TowerError('unavailable', 'Storage recovery is unavailable.');
         return json(res, 200, await backend.storageRetry());
       }
-      if (req.method === 'GET' && (path === '/api/snapshot' || path.startsWith('/api/sessions/')) && backend.storageStatus?.()?.sessionsAvailable === false) throw new TowerError('unavailable', backend.storageStatus?.()?.reason ?? 'Sessions are unavailable.');
+      if (req.method === 'GET' && (path === '/api/snapshot' || path === '/api/session-search' || path.startsWith('/api/sessions/')) && backend.storageStatus?.()?.sessionsAvailable === false) throw new TowerError('unavailable', backend.storageStatus?.()?.reason ?? 'Sessions are unavailable.');
       if (req.method === 'GET' && path === '/api/bootstrap') return json(res, 200, { token });
       if (req.method === 'GET' && path === '/api/snapshot') {
         const scope = scopeFromParams(url.searchParams);
@@ -789,6 +799,20 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!identity.local) trackStream(sessionId, res, () => res.destroy());
         const media = await openWorkspaceMedia(url.searchParams.get('cwd'), url.searchParams.get('path'), backend.snapshot());
         return await sendWorkspaceMedia(res, media, req.headers.range, req.method === 'HEAD');
+      }
+      if (req.method === 'GET' && path === '/api/workspace/changes') {
+        return json(res, 200, await workspaceChanges(url.searchParams.get('cwd'), backend.snapshot(), { signal: untilClosed(res) }));
+      }
+      if (req.method === 'GET' && path === '/api/workspace/changes/file') {
+        return json(res, 200, await workspaceFileChange(url.searchParams.get('cwd'), { path: url.searchParams.get('path'), from: url.searchParams.get('from'), base: url.searchParams.get('base') }, backend.snapshot(), { signal: untilClosed(res) }));
+      }
+      if (req.method === 'GET' && path === '/api/workspace/changes/edited') {
+        const snapshot = backend.snapshot();
+        const conversation = withSubagents(snapshot.sessions, url.searchParams.get('session') ?? '');
+        if (!conversation.length) return json(res, 404, { error: '세션을 찾을 수 없습니다.' });
+        const cwd = url.searchParams.get('cwd');
+        await assertWorkspace(cwd, snapshot);
+        return json(res, 200, await editsInWorkspace(cwd, await conversationEdits(conversation, backend.detail, { signal: untilClosed(res) }), backend.snapshot()));
       }
       if (req.method === 'POST' && path === '/api/workspace/file') {
         return json(res, 200, await saveWorkspaceFile(await readJson(req, 6 * MAX_WORKSPACE_FILE_BYTES + 16 * 1024), backend.snapshot()));
@@ -941,6 +965,11 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!nodes.known(nodeRoute[1])) return json(res, 404, { error: '연결된 컴퓨터가 아닙니다.' });
         // Only this server says a request passed the owner check; whatever the browser sent under that name is dropped first.
         delete req.headers[CLAUDE_ACCOUNTS_CHECKED];
+        delete req.headers[OWNER_PAGE_CHECKED];
+        if (DENIED_RETRY_PATH.test(`/api/${nodeRoute[2]}`)) {
+          if (!ownerPage) return json(res, 403, { error: DENIED_RETRY_OWNER_ONLY });
+          req.headers[OWNER_PAGE_CHECKED] = '1';
+        }
         if (claudeAccountRequest(req.method, `/api/${nodeRoute[2]}`) !== undefined) {
           if (!accountsAllowed) return json(res, 403, { error: 'Claude 계정 관리는 소유자의 화면에서만 할 수 있습니다.' });
           req.headers[CLAUDE_ACCOUNTS_CHECKED] = '1';
@@ -1036,15 +1065,24 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const compaction = await backend.compaction(compactionMatch[2] ? 'cancel' : 'start', compactionMatch[1]);
         return json(res, compactionMatch[2] ? 200 : 202, { compaction });
       }
+      if (req.method === 'GET' && path === '/api/session-search') {
+        // Agents have `sessions.search`, which answers in their own shape and with their own budget.
+        if (agentAsking) return json(res, 403, { error: '화면의 대화 본문 검색은 소유자만 쓸 수 있습니다. 에이전트는 sessions.search를 쓰세요.' });
+        if (!backend.sessionSearch) return json(res, 503, { error: '대화 본문을 검색할 수 없습니다.' });
+        // The worker checks the values (page-search.ts).
+        const given = (name: keyof SessionSearchRequest) => { const value = url.searchParams.get(name); return value === null ? {} : { [name]: name === 'days' ? Number(value) : value }; };
+        return json(res, 200, await backend.sessionSearch({ query: url.searchParams.get('q') ?? '', ...given('days'), ...given('provider'), ...given('cwd'), ...given('cursor') }));
+      }
       const detailMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === 'GET' && detailMatch) {
-        const beforeValue = url.searchParams.get('before');
-        const before = beforeValue === null ? undefined : Number(beforeValue);
+        const position = (name: string) => { const value = url.searchParams.get(name); return value === null ? undefined : Number(value); };
+        const [before, after] = [position('before'), position('after')];
         const limit = Number(url.searchParams.get('limit') || 100);
-        if ((before !== undefined && (!Number.isSafeInteger(before) || before < 0)) || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+        if ([before, after].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0)) || (before !== undefined && after !== undefined)
+          || !Number.isInteger(limit) || limit < 1 || limit > 200) {
           return json(res, 400, { error: '올바르지 않은 페이지 요청입니다.' });
         }
-        const detail = await backend.detail(detailMatch[1], before, limit);
+        const detail = await backend.detail(detailMatch[1], before, limit, after);
         if (!detail) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
         return json(res, 200, { ...withChatImages(detail), session: publicSession(detail.session) });
       }
@@ -1096,12 +1134,26 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const run = await backend.respondToApproval(decodeURIComponent(approvalMatch[1]), decodeURIComponent(approvalMatch[2]), response);
         return json(res, 200, { run });
       }
+      // The provider's reviewer said no: only the owner overrules it, never the master, an agent or a program on this computer.
+      const deniedMatch = url.pathname.match(DENIED_RETRY_PATH);
+      if (req.method === 'POST' && deniedMatch) {
+        if (!ownerPage) return json(res, 403, { error: DENIED_RETRY_OWNER_ONLY });
+        if (Object.keys(await readJson(req)).length) return json(res, 400, { error: '재시도 승인 요청의 본문은 비워 두세요.' });
+        if (!backend.approveDenied) return json(res, 503, { error: '이 실행기의 승인 요청을 처리할 수 없습니다.' });
+        return json(res, 200, { run: await backend.approveDenied(decodeURIComponent(deniedMatch[1]), decodeURIComponent(deniedMatch[2])) });
+      }
       const steerMatch = path.match(/^\/api\/runs\/([^/]+)\/steer$/);
       if (req.method === 'POST' && steerMatch) {
         const body = await readJson(req);
         if (Object.keys(body).length) return json(res, 400, { error: '끼워넣기 요청의 내용은 변경할 수 없습니다.' });
         if (!backend.steerRun) return json(res, 503, { error: '이 실행기는 요청 끼워넣기를 지원하지 않습니다.' });
         return json(res, 200, { run: await backend.steerRun(decodeURIComponent(steerMatch[1])) });
+      }
+      const resumeMatch = path.match(/^\/api\/runs\/([^/]+)\/resume$/);
+      if (req.method === 'POST' && resumeMatch) {
+        await readJson(req);
+        if (!backend.resumeRun) return json(res, 503, { error: '이 실행기는 한도 대기 작업을 지원하지 않습니다.' });
+        return json(res, 200, { run: await backend.resumeRun(decodeURIComponent(resumeMatch[1])) });
       }
       const cancelMatch = path.match(/^\/api\/runs\/([^/]+)\/cancel$/);
       if (req.method === 'POST' && cancelMatch) {

@@ -74,9 +74,9 @@ async function fixture(t: test.TestContext) {
   const { items, keychain, lock } = fakeKeychain();
   const anthropic = fakeAnthropic();
   let changes = 0;
-  const meter: number[] = [];
+  const meter: number[] = [], switched: Array<string | undefined> = [];
   const accounts = new ClaudeAccounts({ stateDir: join(root, 'state'), env, platform: 'darwin', keychain, fetch: anthropic.fetch, now: () => NOW, home,
-    onChange: () => { changes++; }, refreshMeter: () => { meter.push(1); } });
+    onChange: () => { changes++; }, refreshMeter: () => { meter.push(1); }, onSwitched: () => { switched.push(accounts.list().find(item => item.active)?.email); } });
   stops.push(() => accounts.stop());
   const store = { env, platform: 'darwin', keychain };
   const signIn = async (name: string, uuid: string, email: string, expiresAt?: number) => {
@@ -94,7 +94,7 @@ async function fixture(t: test.TestContext) {
     const { credentialOf } = await import('../../../server/providers/capabilities.js');
     accounts.observe(credentialOf(record, NOW), { status: 'available', windows: [{ id: 'five_hour', usedPercent: 90, windowMinutes: 300 }], updatedAt: new Date(NOW).toISOString() });
   };
-  return { root, stops, home, env, items, keychain, lock, anthropic, accounts, store, signIn, active, observe, meter, changes: () => changes };
+  return { root, stops, home, env, items, keychain, lock, anthropic, accounts, store, signIn, active, observe, meter, switched, changes: () => changes };
 }
 
 test('only the claudeAiOauth record is replaced; other sign-ins in the store and the file fallback stay', async t => {
@@ -174,6 +174,7 @@ test('switching saves the account in use first, then signs Claude Code in with t
   const config = JSON.parse(await readFile(join(f.env.CLAUDE_CONFIG_DIR, '.claude.json'), 'utf8'));
   assert.equal(config.oauthAccount.emailAddress, 'alpha@example.com');
   assert.equal(f.meter.length, 1);
+  assert.deepEqual(f.switched, ['alpha@example.com'], 'told once, with the new account in use');
 });
 
 test('an inactive account is renewed by Tower, and the rotated token is kept before its usage is read', async t => {
@@ -209,6 +210,7 @@ test('a refused saved sign-in asks for a new sign-in and is not switched to', as
   await writeClaudeOAuth(oauth('alpha', NOW - 1), { env: f.accounts.accountEnv(alpha.id), platform: 'darwin', keychain: f.keychain });
   f.anthropic.rejected.add('refresh-alpha');
   await assert.rejects(f.accounts.switchTo(alpha.id), /다시 로그인/);
+  assert.deepEqual(f.switched, []);
   assert.equal(await f.active(), 'refresh-beta');
   assert.equal(f.accounts.list().find(item => item.id === alpha.id)?.problem, 'sign_in_again');
 });

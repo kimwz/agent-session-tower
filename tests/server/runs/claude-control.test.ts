@@ -347,3 +347,24 @@ test('malformed or ambiguous questions cannot fall back to a generic allow butto
     assert.equal(f.approvals.length, 0); assert.equal(f.errors.length, 1); assert.equal(f.written.length, 2);
   }
 });
+
+test('an approval carries why Claude asks when it says so, and is as before when it does not', t => {
+  const f = fixture(); t.after(() => f.control.close()); f.initialize();
+  f.ask();
+  assert.equal('reason' in f.approvals[0], false);
+  f.control.handle({ type: 'control_request', request_id: 'permission-2', request: { subtype: 'can_use_tool', tool_name: 'Read', tool_use_id: 'tool-2', input: { file_path: '/etc/hosts' },
+    decision_reason: `Path is outside\u001b[2J ${'x'.repeat(900)}`, decision_reason_type: 'workingDir', blocked_path: '/etc/hosts' } });
+  assert.equal(f.approvals[1].reason!.type, 'workingDir'); assert.equal(f.approvals[1].reason!.path, '/etc/hosts');
+  assert.match(f.approvals[1].reason!.text!, /^Path is outside \[2J x+…$/); assert.equal(f.approvals[1].reason!.text!.length, 500);
+});
+
+test('Tower remembers which tool calls were refused through it, and says why only for its own refusals', async t => {
+  const f = fixture(); t.after(() => f.control.close()); f.initialize();
+  f.ask(); await f.control.respond('permission-1', 'deny');
+  f.control.handle({ type: 'control_request', request_id: 'large', request: { subtype: 'can_use_tool', tool_name: 'Write', tool_use_id: 'tool-large', input: { text: 'x'.repeat(64_001) } } });
+  f.control.handle({ type: 'control_request', request_id: 'allowed', request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tool-allowed', input: { command: 'ls' } } });
+  await f.control.respond('allowed', 'allow');
+  assert.deepEqual(f.control.refused('tool-1'), {});
+  assert.match(f.control.refused('tool-large')!.reason!, /cannot show the owner a request larger/);
+  assert.equal(f.control.refused('tool-allowed'), undefined); assert.equal(f.control.refused('other'), undefined);
+});

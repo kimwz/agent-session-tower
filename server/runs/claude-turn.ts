@@ -12,6 +12,8 @@ import { automaticApprovals, claudeStartMode } from './approval-policy.js';
 import { BackgroundTaskTracker, messageText, type FinishedTask } from './background-tasks.js';
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
+import { ClaudeDenials } from './denials.js';
+import { ClaudeLimitWatch, type LimitStop } from './limit-resume.js';
 import { ReplyLog } from './replies.js';
 import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
@@ -156,10 +158,14 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
   /** A new conversation's identity is being saved: no run of it may succeed before that is durable. */
   let identitySaving = false;
   const wakeups = new WakeupTracker(MAX_PROMPT);
+  const denials = new ClaudeDenials(id => owned.claude?.refused(id));
   // A turn ends at its result, but background work it started keeps running in this process. Input stays open while
   // it runs; the run itself stays until the work it waits for has ended and Claude has taken each notice in a
   // follow-up turn of this same run.
   const tasks = new BackgroundTaskTracker();
+  const limits = new ClaudeLimitWatch();
+  /** The usage limit is why the current run's turn failed; goes with `streamError`. */
+  let limited: LimitStop | undefined;
   // Whoever reads a run's result as "done" (an agent, a master, a trigger, Slack) also waits for the long-lived services
   // it started. The owner reads the conversation: a dev server keeps running after the owner's run, which ends.
   const waitsForServices = (served: Run) => served.origin?.kind !== 'owner' || served.sender === 'master' || Boolean(served.delegation);
@@ -275,7 +281,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       if (count) served.backgroundWait = { since: new Date().toISOString(), tasks: count, work: tasks.detachedWorkCount };
       else delete served.backgroundWait;
       if (count) host.append(served, `\n[Tower] ${error ? 'Stopped waiting' : 'Turn finished'}; ${count} background task${count === 1 ? '' : 's'} keep${count === 1 ? 's' : ''} running in this conversation's Claude process.\n`);
-      host.answered(served, owned, error);
+      host.answered(served, owned, error, error ? limited : undefined);
     };
     // Claude normally takes a finished task's notice by itself. If it has not, Tower hands it over as a message.
     const followUp = () => {
@@ -410,6 +416,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       clearFinishTimer(); clearWaitTimers();
       if (last.backgroundWait) { delete last.backgroundWait; host.changed(last); }
       current = last = next;
+      limits.begin(); limited = undefined;
       resetTurn(); waitTimedOut = false; waitDeadline = undefined;
       replies = masterReplies(next);
       return owned.claude.steer(turnMessage(next, session, attachments, next.id));
@@ -478,6 +485,8 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       if (mainContext && event.type === 'system' && event.subtype === 'compact_boundary') contextInput = undefined;
       if (event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded === false && (event.session_id === undefined || event.session_id === session.nativeId)) owned.claude?.foregroundStarted();
       if (mainContext) wakeups.observe(event);
+      if (current && (event.session_id === undefined || event.session_id === session.nativeId) && denials.observe(current, event)) host.changed(current);
+      limits.observe(event);
       if (mainContext && event.type === 'stream_event' && event.event?.type === 'message_start') tasks.observeReply(event.event.message?.id);
       if (mainContext && event.type === 'assistant' && !event.isMeta && !event.is_meta) {
         const model = event.message?.model;
@@ -518,7 +527,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         // The turn that took an earlier process's notices: the run's own turn comes next, with input still open. A
         // result after it with no new notice is the run's own, even if Claude never replayed the prompt.
         // The run's own turn starts after it, as any turn does: its reply and completion are its own.
-        ownTurnFirst = false; resetTurn(); tasks.observeTurnStart();
+        ownTurnFirst = false; resetTurn(); limits.begin(); tasks.observeTurnStart();
         note('\n[Tower] Claude first took notices its previous process left; this request comes next.\n');
       } else if (event.type === 'result' && mainContext) {
         // The run's answer: its prompt was taken, whether or not Claude replayed it (a later notice is the run's own).
@@ -535,9 +544,10 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         // A turn Claude started by itself in a kept process has no run to fail.
         // A failure without any description still fails (an empty message would read as success).
         if (event.is_error && current) streamError = (event.errors ?? [event.result ?? '']).join('\n').trim() || 'Claude Code could not complete this turn.';
+        limited = current && limits.ended(event);
         // A denied tool call (by the user or the auto mode classifier) is part of a turn that
         // still finished; Claude's own reply explains it. Only a failed turn is reported.
-        if (event.is_error && current && event.permission_denials?.length) {
+        if (event.is_error && current && !limited && event.permission_denials?.length) {
           const denied = [...new Set(event.permission_denials.map((denial: any) => denial.tool_name ?? 'tool'))].join(', ');
           streamError = `Permission was denied for: ${denied}. The instruction could not complete with the current permissions.`;
           show(`\n${streamError}\n`);
@@ -579,7 +589,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       reported = true;
       host.exited({ kind: 'claude', run: last, session, owned, finish, summary: { code, signal, streamError, stderr, sawCompletion, sawSessionId, waitTimedOut, inputClosedByTower,
         outstanding: tasks.outstanding, noticePending: Boolean(noticeId), runningTasks: tasks.runningCount, unreadTasks: tasks.unreadCount,
-        pendingApproval, pendingSteer: Boolean(pendingSteer), wakeup: wakeups.pending } });
+        pendingApproval, pendingSteer: Boolean(pendingSteer), wakeup: wakeups.pending, limit: streamError ? limited : undefined } });
     });
     host.changed(run);
     owned.claude.start(input);

@@ -4,6 +4,7 @@ import { createServer, request } from 'node:http';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { OWNER_PAGE_CHECKED } from '../../../shared/link.js';
 import type { AutoPromptJob, Run, Session, Snapshot } from '../../../shared/types.js';
 import type { Backend } from '../../../server/http/server.js';
 import type { RequestContext } from '../../../server/http/request-context.js';
@@ -20,6 +21,7 @@ const now = new Date().toISOString();
 
 async function fixture(t: TestContext, options: { coordinators?: string[] | null; beforeDetail?: () => Promise<void>; job?: (job: AutoPromptJob) => AutoPromptJob; beforeCancel?: () => Promise<void>; repositories?: boolean;
   whileCreating?: () => Promise<void>; pull?: boolean; protection?: unknown; beforeProtection?: () => Promise<void>; historySkipped?: number } = {}) {
+  const pages: unknown[][] = [];
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-remote-router-')));
   const open = join(root, 'open'), secret = join(root, 'secret');
   await mkdir(join(secret, 'deep'), { recursive: true });
@@ -48,7 +50,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
   const lookup = (id: string) => sessions.find(item => item.id === id || `${item.provider}:${item.nativeId}` === id);
   const backend: Backend = {
     snapshot, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    detail: async id => { await options.beforeDetail?.(); const found = lookup(id); return found ? { session: found, messages: [{ id: 'm', role: 'user', text: `hello from ${found.cwd}`, timestamp: now }], hasMore: false, ...(options.historySkipped !== undefined ? { skipped: options.historySkipped } : {}) } : undefined; },
+    detail: async (id, ...page) => { pages.push(page); await options.beforeDetail?.(); const found = lookup(id); return found ? { session: found, messages: [{ id: 'm', role: 'user', text: `hello from ${found.cwd}`, timestamp: now }], hasMore: false, ...(page[2] !== undefined ? { nextAfter: page[2] + 1 } : {}), ...(options.historySkipped !== undefined ? { skipped: options.historySkipped } : {}) } : undefined; },
     session: lookup,
     coordinators: () => coordinatorIds === null ? undefined : new Set(coordinatorIds ?? ['codex:coordinator']),
     enqueue: async (id, prompt, attachments, context) => { calls.push({ method: 'enqueue', args: [id, prompt, attachments, context] }); return { ...runs[0], id: 'run-new', sessionId: id, prompt }; },
@@ -73,6 +75,8 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
       calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
       return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
     },
+    approveDenied: async (id, denialId) => { calls.push({ method: 'approveDenied', args: [id, denialId] }); return { ...runs.find(run => run.id === id)!, denied: [{ id: denialId, tool: 'Codex command', at: now, retry: 'approved' }] }; },
+    resumeRun: async id => { calls.push({ method: 'resumeRun', args: [id] }); return { ...runs.find(run => run.id === id)!, scheduled: { at: now, afterRunId: 'before', resume: 'limit' } }; },
     steerRun: async (id, steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     api: async (operation, input, context) => {
       calls.push({ method: 'api', args: [operation, input, context] });
@@ -111,7 +115,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     let json: any; try { json = JSON.parse(text); } catch { json = undefined; }
     return { status: response.status, json, text, headers: response.headers };
   };
-  return { root, open, secret, runs, exclusions, attach, calls, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
+  return { root, open, secret, runs, exclusions, attach, calls, pages, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
 }
 
 test('a remote controller reads sessions, conversations and attachments only outside excluded folders', async t => {
@@ -172,6 +176,28 @@ test('a controller inserts a message into the one turn it judged it against, and
   }
   assert.equal((await f.call('/api/runs/run-secret/steer', { body: { targetRunId: 'turn-1' } })).status, 404);
   assert.equal(f.calls.length, 2);
+});
+
+test('a retry of a refused action crosses the link only as a controller’s owner approved it, for a shared run, and is recorded', async t => {
+  const f = await fixture(t);
+  const approve = (id: string, headers: Record<string, string> = { [OWNER_PAGE_CHECKED]: '1' }, body: unknown = {}) => f.call(`/api/runs/${id}/denials/r1/approve`, { body, headers });
+  assert.equal((await approve('run-open', {})).status, 403, 'an agent there, or a Tower without the owner check');
+  assert.equal((await approve('run-secret')).status, 404);
+  assert.equal((await approve('run-open', undefined, { other: 1 })).status, 400);
+  assert.deepEqual(f.calls.filter(call => call.method === 'approveDenied'), []); assert.deepEqual(f.changes(), []);
+  const answer = await approve('run-open');
+  assert.equal(answer.status, 200); assert.equal(answer.json.run.denied[0].retry, 'approved');
+  assert.deepEqual(f.changes(), [{ controllerId: CONTROLLER, action: 'approval', session: 'codex:open', target: f.open, detail: 'retry' }]);
+});
+
+test('a controller starts work that waits for a usage limit here now, only in what it may see, and it is recorded', async t => {
+  const f = await fixture(t);
+  const answer = await f.call('/api/runs/run-open/resume', { body: {} });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json.run.scheduled, { at: answer.json.run.scheduled.at, afterRunId: 'before', resume: 'limit' }, 'the other page sees what it waits for');
+  assert.equal((await f.call('/api/runs/run-secret/resume', { body: {} })).status, 404);
+  assert.deepEqual(f.calls.map(call => [call.method, call.args]), [['resumeRun', ['run-open']]]);
+  assert.deepEqual(f.changes().map(change => change.action), ['resume']);
 });
 
 test('a controlling computer uses this computer’s trigger operations as itself, and each change once', async t => {
@@ -450,6 +476,14 @@ test('remote heartbeat protection includes current native approval and latest ow
     const response = await f.call('/api/sessions/codex:open/heartbeat-protection'); assert.deepEqual(response.json, { protected: true });
     assert.doesNotMatch(response.text, /private|ownerStopped|approval|input/);
   }
+});
+test('a remote conversation is read before or after a place, never both', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.call('/api/sessions/codex:open?after=42&limit=30')).json.nextAfter, 43);
+  assert.equal('nextAfter' in (await f.call('/api/sessions/codex:open?before=42')).json, false);
+  assert.deepEqual(f.pages, [[undefined, 30, 42], [42, 100, undefined]]);
+  for (const query of ['after=-1', 'after=x', 'before=1&after=2']) assert.equal((await f.call(`/api/sessions/codex:open?${query}`)).status, 400, query);
+  assert.equal(f.pages.length, 2);
 });
 test('remote conversation pages preserve unread skipped count for bounded request matching', async t => {
   const f = await fixture(t, { historySkipped: 4 });

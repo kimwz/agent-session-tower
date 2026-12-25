@@ -235,7 +235,7 @@ export class SkillAdvisor {
       budget -= text.length;
       kept.unshift(`[${request.timestamp}] ${text}`);
     }
-    const lastReply = [...messages].reverse().find(message => message.role === 'assistant' && message.text.trim());
+    const lastReply = [...messages].reverse().find(message => message.role === 'assistant' && !message.questions && message.text.trim());
     return [
       await this.context(session.cwd),
       `Session "${session.customTitle || session.title}" in ${session.cwd}${session.master ? ' (the owner talks to Tower\'s master agent here, often by voice)' : ''}.`,

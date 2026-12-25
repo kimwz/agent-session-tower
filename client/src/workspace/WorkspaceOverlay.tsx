@@ -1,20 +1,32 @@
-import { createContext, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { workspaceMinimumWidth as minimumWidth, workspaceOverlayLayout } from './overlay-layout';
 import { translate as t } from '../i18n/i18n';
 import { AreaBoundary } from '../common/AreaBoundary';
 import { lazyPart } from '../common/lazy-part';
 
 const WorkspacePage = lazyPart(() => import('./WorkspacePage').then(module => ({ default: module.WorkspacePage })));
-type Tool = 'editor' | 'terminal';
+type Tool = 'editor' | 'terminal' | 'changes';
 /**
  * Opens a folder's workspace; `machine` names the joined computer a scoped folder belongs to, and `file`, a path
  * inside the folder, is opened in the editor.
  */
 export const WorkspaceContext = createContext<((cwd: string, tool: Tool, machine?: string, file?: string) => void) | null>(null);
 export const useOpenWorkspace = () => useContext(WorkspaceContext);
+const ConversationContext = createContext<((session: string) => () => void) | null>(null);
+/** Tells the workspace that this conversation is open next to it: "this chat" there is the one the owner sees now. */
+export function useWorkspaceConversation(session: string): void {
+  const show = useContext(ConversationContext);
+  useEffect(() => show?.(session), [show, session]);
+}
 
 export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) {
   const [workspace, setWorkspace] = useState<{ cwd: string; tool: Tool; machine?: string; file?: string; request: number } | null>(null);
+  // More than one can be open (the master's over an issue's); the latest is on top.
+  const [conversations, setConversations] = useState<readonly string[]>([]);
+  const showConversation = useCallback((session: string) => {
+    setConversations(open => [...open, session]);
+    return () => setConversations(open => open.filter((_, index) => index !== open.lastIndexOf(session)));
+  }, []);
   const [preferredWidth, setPreferredWidth] = useState(() => {
     try { const saved = Number(localStorage.getItem('agent-monitor.workspace-width')); return saved >= minimumWidth && Number.isFinite(saved) ? saved : 640; } catch { return 640; }
   });
@@ -52,12 +64,12 @@ export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) 
     const next = Math.max(minimumWidth, Math.min(value, maxWidth)); setPreferredWidth(next);
     try { localStorage.setItem('agent-monitor.workspace-width', String(next)); } catch { /* Resizing works without storage. */ }
   };
-  return <WorkspaceContext.Provider value={open}>{children}{workspace && <aside className={`workspace-overlay ${stacked ? 'is-stacked' : ''}`} aria-label={t('브라우저 작업 공간')} style={{ width, right }}>
+  return <WorkspaceContext.Provider value={open}><ConversationContext.Provider value={showConversation}>{children}</ConversationContext.Provider>{workspace && <aside className={`workspace-overlay ${stacked ? 'is-stacked' : ''}`} aria-label={t('브라우저 작업 공간')} style={{ width, right }}>
     {!stacked && <div className="workspace-resize-handle" role="separator" tabIndex={0} aria-label={t('작업 공간 너비 조절')} aria-orientation="vertical" aria-valuemin={minWidth} aria-valuemax={maxWidth} aria-valuenow={width}
       onPointerDown={event => { if (event.button !== 0) return; event.preventDefault(); dragging.current = { x: event.clientX, width }; event.currentTarget.setPointerCapture(event.pointerId); }}
       onPointerMove={event => { if (dragging.current) changeWidth(dragging.current.width + dragging.current.x - event.clientX); }}
       onPointerUp={event => { dragging.current = null; if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onPointerCancel={() => { dragging.current = null; }} onLostPointerCapture={() => { dragging.current = null; }}
       onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); changeWidth(width + (event.key === 'ArrowLeft' ? 20 : -20)); } }} />}
-    <AreaBoundary area={t('작업 공간')} showing={`${workspace.cwd} ${workspace.request}`} onClose={close}><Suspense fallback={<div className="chat-loading">{t('브라우저 작업 공간')}<button onClick={close}>{t('닫기')}</button></div>}><WorkspacePage key={workspace.cwd} cwd={workspace.cwd} machine={workspace.machine} initialTool={workspace.tool} file={workspace.file} toolRequest={workspace.request} onClose={close} registerGuard={registerGuard} /></Suspense></AreaBoundary>
+    <AreaBoundary area={t('작업 공간')} showing={`${workspace.cwd} ${workspace.request}`} onClose={close}><Suspense fallback={<div className="chat-loading">{t('브라우저 작업 공간')}<button onClick={close}>{t('닫기')}</button></div>}><WorkspacePage key={workspace.cwd} cwd={workspace.cwd} machine={workspace.machine} initialTool={workspace.tool} file={workspace.file} session={conversations.at(-1)} toolRequest={workspace.request} onClose={close} registerGuard={registerGuard} /></Suspense></AreaBoundary>
   </aside>}</WorkspaceContext.Provider>;
 }

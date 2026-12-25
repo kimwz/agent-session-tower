@@ -8,7 +8,8 @@ import { issueRequest } from '../../shared/issues.js';
 const ROUTES = `
 State
 - GET /api/snapshot — everything the canvas shows: sessions (id, provider, cwd, title, status, lastMessage), runs (status, prompt; no output), autoPrompts, groups, repositories, triggers overview, providers.
-- GET /api/sessions/{id}?limit=&before= — a conversation's messages (newest last) and the session.
+- GET /api/sessions/{id}?limit=&before=|after= — a conversation's messages (newest last) and the session: the newest page, the one ending at \`before\`, or the one going on from \`after\` (a joined computer on an older version ignores \`after\` and answers the newest page).
+- GET /api/session-search?q=&days=&provider=&cwd=&cursor= — the owner's sidebar search of what conversations say; agents are refused and use sessions.search.
 - GET /api/attachments/{id} · GET /api/chat-images/{id} — a file attached to a message, an image shown in a conversation.
 
 Sessions and work
@@ -18,6 +19,7 @@ Sessions and work
 - GET /api/sessions/{id}/compaction — the conversation's latest compaction (state, progress, newSessionId, the new session's model/effort) or null. POST /api/sessions/{id}/compaction {} and POST /api/sessions/{id}/compaction/cancel {} are the owner's compact button only; master, local agents and run-capability callers are refused.
 - POST /api/runs/{runId}/cancel {} — stop a running request. Only when the owner asked to stop it.
 - POST /api/runs/{runId}/steer {} — insert a queued message into the running turn now.
+- POST /api/runs/{runId}/resume {} — a queued run with scheduled.resume "limit" waits for the provider's usage limit to reset (scheduled.at); start it now, only when the owner asked. Cancel takes it back.
 - POST /api/runs/{runId}/dismiss {} — hide a failed run.
 - POST /api/runs/{runId}/approvals/{approvalId} {decision:"allow"|"deny"} or {answers:{[question]:{answers:[...]}}} or {action:"accept"|"decline"|"cancel", content} — the approval id as the run gives it, URL-encoded.
 - POST /api/auto-prompts {requestId(uuid), provider, prompt, cwd?, sessionMode?:"new", targetSessionId?, model?, effort?, modelRole?:"master.worker"} — with modelRole, provider may be omitted; role model defaults apply only to new sessions. Let Tower route a task to the right project/session. GET /api/auto-prompts/{id} · POST /api/auto-prompts/{id}/cancel {}
@@ -27,6 +29,7 @@ Folders, git, files, terminals
 - POST /api/groups {cwd, title?, pinned?, hidden?} — folder name, pin, hide.
 - POST /api/repositories {cwd, action:"refresh"|"pull"|"push"}
 - GET /api/workspace/tree?cwd=&path= · GET /api/workspace/file?cwd=&path= · GET /api/workspace/media?cwd=&path= (image, video or audio bytes; Range) · POST /api/workspace/file {cwd, path, content, revision|null} · POST /api/workspace/directory {cwd, path}
+- GET /api/workspace/changes?cwd= — the files the folder's git repository says changed since its branch left the base (upstream or default branch), untracked ones included. GET /api/workspace/changes/file?cwd=&path=&from=&base= — one file's unified diff (from: a renamed file's old path, base: the list's base commit, both as listed). GET /api/workspace/changes/edited?cwd=&session= — which files in the folder that conversation changed with its edit tools.
 - GET /api/workspace/terminals?cwd= · GET /api/workspace/terminals/all (every shell open on this computer, with its folder) · POST /api/workspace/terminals {cwd, cols, rows} · POST /api/workspace/terminals/{id}/input {data} · POST /api/workspace/terminals/{id}/resize {cols, rows} · POST /api/workspace/terminals/{id}/close {} (read a terminal's recent output with terminal_read)
 
 Skills and guidance
