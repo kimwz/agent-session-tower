@@ -137,6 +137,26 @@ test('what a failed call says: surely not taken, or unknown', async t => {
   assert.equal(await client.attach(), undefined);
 });
 
+test('a start whose host ended is not done by the next one, where nothing is known of a first process', async t => {
+  const f = await fixture(t), client = await f.worker('w');
+  const inner = client as unknown as { exchange(...args: unknown[]): Promise<{ result: { pid: number } }> }, exchange = inner.exchange.bind(client);
+  let next: Awaited<ReturnType<typeof startTurnHost>> | undefined;
+  inner.exchange = async (...args) => {
+    inner.exchange = exchange;
+    f.pids.add((await exchange(...args)).result.pid);
+    await until(() => existsSync(join(f.paths.journals, 'run.jsonl')));
+    await f.host.close();
+    next = await startTurnHost({ stateDir: f.stateDir });
+    // Another turn of this worker attached meanwhile.
+    await client.attach();
+    throw Object.assign(new Error('socket hang up'), { sent: true });
+  };
+  t.after(() => next?.close());
+  assert.deepEqual(await failure(client.start('run', SPEC)), { status: 404, disposition: 'uncertain' });
+  assert.deepEqual(await client.list(), []);
+  await f.start(client, 'run');
+});
+
 test('lines that no longer reach the process come back as failed, with those behind them, before its end', async t => {
   const f = await fixture(t), client = await f.worker('w');
   await f.start(client, 'run');

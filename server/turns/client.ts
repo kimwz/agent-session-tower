@@ -33,6 +33,8 @@ export class TurnHostClient {
   private readonly host: HostConnection<Awaited<ReturnType<typeof turnHostPaths>>>;
   private served?: number | null;
   private opening?: Promise<Attached>;
+  /** The host that answered the last `attach`. */
+  private holder?: string;
   /** The last step of each process that is still being sent. */
   private readonly steps = new Map<string, Promise<void>>();
   constructor(private readonly options: Options) {
@@ -42,8 +44,13 @@ export class TurnHostClient {
 
   /** Takes over the processes the running host holds; undefined when none runs, so nobody holds any. */
   async attach(): Promise<Attached | undefined> {
-    try { return await this.call<Attached>('attach'); }
+    try { return await this.take(); }
     catch (error) { if (hostAbsent(error)) return undefined; throw error; }
+  }
+  private async take(): Promise<Attached> {
+    const { instance, result } = await this.ask('attach');
+    this.holder = instance;
+    return result as Attached;
   }
 
   /** As `attach`, but starts a host when none runs. For right before a `start`: one that holds nothing ends after a while. */
@@ -54,15 +61,18 @@ export class TurnHostClient {
     let attached = await this.attach();
     if (!attached) {
       await launchHost(hostCommand('--turn-host', (await this.host.files()).stateDir, this.options.hostEntry, String(this.options.revision ?? TURN_HOST_REVISION)), {
-        unable: 'This build of Tower cannot start the turn host.', ask: async () => { attached = await this.call('attach'); }, wait: error => statusOf(error) === 503, timeoutMs: this.options.startupTimeoutMs ?? 30_000 });
+        unable: 'This build of Tower cannot start the turn host.', ask: async () => { attached = await this.take(); }, wait: error => statusOf(error) === 503, timeoutMs: this.options.startupTimeoutMs ?? 30_000 });
     }
     // One started since then does not know where the tools are.
     if (this.served !== undefined) await this.call('serve', [this.served]);
     return attached!;
   }
 
-  /** Starts a process under the ID of its turn. Refused as `not-admitted`, there is none. */
-  start(id: string, spec: ProcessSpec): Promise<{ pid: number; already?: true }> { return this.call('start', [id, spec, APP_VERSION]); }
+  /**
+   * Starts a process under the ID of its turn. Refused as `not-admitted`, there is none. Only the host that was attached
+   * when this was called starts it: sent again, it would find nothing of a first process in a host started since then.
+   */
+  start(id: string, spec: ProcessSpec): Promise<{ pid: number; already?: true }> { return this.call('start', [id, spec, APP_VERSION, this.holder]); }
 
   /**
    * One step of a turn: noted as a whole, then carried out in order, once. That it was taken does not say its lines
@@ -128,7 +138,8 @@ export class TurnHostClient {
   private deadline() { return performance.now() + (this.options.patienceMs ?? 20_000); }
   private mayAskAgain(error: unknown, until: number) { return !this.host.closed && !hostAbsent(error) && performance.now() < until; }
 
-  private async call<T>(method: string, args: unknown[] = []): Promise<T> {
+  private async call<T>(method: string, args?: unknown[]): Promise<T> { return (await this.ask(method, args)).result as T; }
+  private async ask(method: string, args: unknown[] = []): Promise<TurnHostReply> {
     const until = this.deadline();
     for (let sent = false; ; await pause()) {
       const outcome = () => ({ disposition: sent ? 'uncertain' : 'not-admitted' } as const);
@@ -140,7 +151,7 @@ export class TurnHostClient {
         throw Object.assign(error as Error, outcome());
       }
       if (reply.error) throw fromStatus(reply.error.statusCode, reply.error.message, outcome());
-      return reply.result as T;
+      return reply;
     }
   }
 

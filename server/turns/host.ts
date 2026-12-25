@@ -165,8 +165,9 @@ export async function startTurnHost(options: TurnHostOptions) {
     return { toolPort: tools.port };
   };
 
+  const self = randomUUID();
   const host = localHost<TurnHostReply>({
-    label: 'Turn', files: paths, identity: { protocol: RUNNER_PROTOCOL, stateDir: paths.stateDir, instance: randomUUID(), version: APP_VERSION, revision },
+    label: 'Turn', files: paths, identity: { protocol: RUNNER_PROTOCOL, stateDir: paths.stateDir, instance: self, version: APP_VERSION, revision },
     maxBytes: MAX_RPC_BYTES, refusing: () => closing, accepts: request => Array.isArray(request.args),
     stream: (req, res) => {
       const url = new URL(req.url ?? '', 'http://host'), id = req.method === 'GET' && /^\/journals\/([\w-]+)$/.exec(url.pathname)?.[1];
@@ -179,7 +180,7 @@ export async function startTurnHost(options: TurnHostOptions) {
       return true;
     },
     run: async ({ method, args, instance }) => {
-      const [id, input, version] = args as [string, unknown, string];
+      const [id, input, version, holder] = args as [string, unknown, string, string];
       // Whoever asks what runs here does not use it.
       if (method === 'ping') return { versions: [...new Set([APP_VERSION, ...[...held.values()].map(turn => turn.version)])], processes: held.size, memory: process.memoryUsage.rss() } satisfies TurnHostStatus;
       lastUse = Date.now();
@@ -189,7 +190,9 @@ export async function startTurnHost(options: TurnHostOptions) {
       if (worker === undefined) throw new TowerError('not-found', 'No execution worker has attached to this turn host yet.');
       if (instance !== worker) throw new TowerError('gone', REPLACED);
       switch (method) {
-        case 'start': return start(id, input as ProcessSpec, version);
+        case 'start':
+          if (holder !== self) throw new TowerError('not-found', 'The turn host this process was to start in has ended.');
+          return start(id, input as ProcessSpec, version);
         case 'record': record(id, input as StepRequest); return null;
         case 'list': return list();
         case 'forget': forget(id); return null;
