@@ -1,6 +1,6 @@
 import type { Run } from '../../../shared/types';
 import { clearDrafts, dropDraft, readDraft, saveDraft } from '../common/draft-storage';
-import { forgetRequest, nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
+import { forgetRequest, forgetRequests, nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
 import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
@@ -66,9 +66,10 @@ function restore(id: string) {
   const sent = stillUnconfirmed(saved.sent);
   show(id, { draft, error: '', restored: { files }, ...(sent ? { unconfirmed: sent } : {}) });
 }
-/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back. */
+/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back; the same words later are a new request. */
 export function forgetDrafts(): void {
   clearDrafts();
+  forgetRequests();
   states.clear();
   for (const subscribers of listeners.values()) subscribers.forEach(listener => listener());
 }

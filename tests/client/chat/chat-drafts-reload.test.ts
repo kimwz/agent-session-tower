@@ -274,6 +274,17 @@ test('signing out leaves no words behind, and the page does not write them back'
   assert.equal(page.getComposerState(HERE).draft.prompt, '');
 });
 
+test('after signing out and in again on the same page, the same words are a new request, here and on a joined computer', () => {
+  for (const id of [HERE, THERE]) {
+    const page = open().tab().load();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    const lost = send(page, id, [], { status: 0 });
+    page.forgetDrafts();
+    page.setComposerDraft(id, { prompt: 'go on', attachments: [] });
+    assert.notEqual(send(page, id), lost, id);
+  }
+});
+
 test('the note above a restored composer says what the owner has to know', t => {
   t.after(() => setLanguage('ko'));
   const note = (notice: NonNullable<ReturnType<typeof restoredNotice>>) => {
