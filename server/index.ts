@@ -142,11 +142,6 @@ Native histories are read directly; tasks use the existing Codex app server or C
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args[0] === '--slack-mcp') {
-    if (args.length !== 3) throw new Error('Slack MCP requires a state directory and workflow ID.');
-    await startSlackMcp(resolve(args[1]), args[2]);
-    return;
-  }
   if (args[0] === '--sessions-mcp') {
     if (args.length !== 2) throw new Error('The session tools require a state directory.');
     await startSessionsMcp(resolve(args[1]));
@@ -157,6 +152,8 @@ async function main() {
     await startTodosMcp(resolve(args[1]));
     return;
   }
+  // A turn's own tools are served by the worker (see api/turn-tools.ts). A worker of 1.190 or earlier, still in service after
+  // an update replaced its files, starts these four from the new ones; they go once no such worker is left to serve.
   if (args[0] === '--tower-mcp') {
     if (args.length !== 2) throw new Error('Tower MCP requires a state directory.');
     await startTowerMcp(resolve(args[1]));
@@ -165,6 +162,15 @@ async function main() {
   if (args[0] === '--secrets-mcp') {
     if (args.length !== 2 || !args[1]) throw new Error('Secrets MCP requires a state directory.');
     await startSecretsMcp(resolve(args[1])); return;
+  }
+  if (args[0] === '--slack-mcp') {
+    if (args.length !== 3) throw new Error('Slack MCP requires a state directory and workflow ID.');
+    await startSlackMcp(resolve(args[1]), args[2]);
+    return;
+  }
+  if (args[0] === '--master-mcp') {
+    await runMasterMcp(args.slice(1));
+    return;
   }
   if (args[0] === 'secrets') { await runSecretsCommand(args.slice(1)); return; }
   if (args[0] === '--runner-worker') {
@@ -199,10 +205,6 @@ async function main() {
   if (args[0] === '--review-files-mcp') {
     if (args.length !== 2 || !args[1]) throw new Error('The review file tools require a scope file.');
     await startReviewFilesMcp(resolve(args[1]));
-    return;
-  }
-  if (args[0] === '--master-mcp') {
-    await runMasterMcp(args.slice(1));
     return;
   }
   if (args[0] === '--master-host') {

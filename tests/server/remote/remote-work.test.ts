@@ -18,6 +18,7 @@ import { RemoteRequestLedger } from '../../../server/remote/request-ledger.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { AutoPromptManager } from '../../../server/auto-prompt/manager.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import type { SlackService } from '../../../server/slack/service.js';
 import type { Session } from '../../../shared/types.js';
@@ -44,11 +45,11 @@ test('remote work is inserted only into remote work from the same controller', (
 
 test('remote turns get Tower’s tools like the owner’s own, but never a coordinator’s, whatever conversation they reach', () => {
   const session = { id: 'codex:coordinator' } as Session;
-  const slack = { sessionMcp: () => ({ tower_slack: { command: 'x', args: ['--slack-mcp', 'state', '10000000-0000-4000-8000-000000000001'], env: {} } }), sessionThread: () => undefined } as unknown as Pick<SlackService, 'sessionMcp' | 'sessionThread'>;
-  const resolve = runToolResolver({ stateDir: '/state', runs: { sessionOrigin: () => ({ kind: 'owner', untrustedInput: false }) }, slack, capabilities: new CapabilityRegistry(() => true), browsers: () => ({ playwright: true, claudeInChrome: false }) });
+  const slack = { sessionWorkflow: () => '10000000-0000-4000-8000-000000000001', sessionThread: () => undefined };
+  const resolve = runToolResolver({ stateDir: '/state', runs: { sessionOrigin: () => ({ kind: 'owner', untrustedInput: false }) }, slack, endpoint: NO_ENDPOINT, capabilities: new CapabilityRegistry(() => true), browsers: () => ({ playwright: true, claudeInChrome: false }) });
   const tools = resolve({ id: 'run', sessionId: session.id, origin: remote, prompt: 'x', status: 'queued', createdAt: '', output: '' }, session);
   assert.deepEqual([tools.required, tools.towerTools, Object.keys(tools.servers ?? {}).sort()], [false, 'remote', ['browser', 'browser_light', 'tower_todos']], 'browsers and this computer\'s todo tools, never the coordinator\'s tools');
-  const plain = runToolResolver({ stateDir: '/state', runs: { sessionOrigin: () => ({ kind: 'owner', untrustedInput: false, controllerId: CONTROLLER }) }, capabilities: new CapabilityRegistry(() => true) });
+  const plain = runToolResolver({ stateDir: '/state', runs: { sessionOrigin: () => ({ kind: 'owner', untrustedInput: false, controllerId: CONTROLLER }) }, endpoint: NO_ENDPOINT, capabilities: new CapabilityRegistry(() => true) });
   const owned = plain({ id: 'run', sessionId: 'codex:plain', origin: remote, prompt: 'x', status: 'queued', createdAt: '', output: '' }, { id: 'codex:plain' } as Session);
   assert.equal(owned.towerTools, 'attached', 'the owner at a controlling computer is the owner; what the tools show is filtered');
   assert.ok(owned.servers?.tower);
@@ -93,7 +94,7 @@ async function worker(t: TestContext, coordinators: string[] = []) {
   const ledger = new RemoteRequestLedger(stateDir, Date.now, undefined, sql.remote, sql.effectGate);
   ledgerForClose = ledger;
   await ledger.start();
-  const slack = { sessionMcp: () => undefined, coordinatorSessionIds: () => coordinators, ownerChat: async (_id: string, message: string) => message } as unknown as SlackService;
+  const slack = { sessionWorkflow: () => undefined, coordinatorSessionIds: () => coordinators, ownerChat: async (_id: string, message: string) => message } as unknown as SlackService;
   const compactions = new SessionCompactions({ stateDir, session: value => runs.getSession(value), runs: () => runs.list(), history: async () => undefined,
     model: async () => { throw new Error('No model runs in this fixture.'); }, create: async () => { throw new Error('Nothing is created in this fixture.'); },
     refuse: value => coordinators.includes(value.id) ? 'coordinator' : undefined });

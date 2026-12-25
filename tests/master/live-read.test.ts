@@ -101,6 +101,25 @@ test('a query is cut at 500 rows, and one that runs too long is stopped without 
   assert.equal((await db.query('SELECT count(*) AS n FROM sessions', 'many', many)).rows[0].n, 600, 'a fresh thread rebuilds and answers');
 });
 
+test('a lookup process kept for occasional lookups ends once unused, and the next lookup starts it again', { skip: noLookups }, async t => {
+  const db = new ReadDatabase({ entry: QUERY_ENTRY, idleMs: 60_000 });
+  t.after(() => db.close());
+  const child = () => (db as unknown as { child?: { killed: boolean } }).child;
+  const count = async () => (await db.query('SELECT count(*) AS n FROM sessions', 'v', () => tablesFrom(snapshot([session('a', 'idle')]), new Map(), text => text))).rows[0].n;
+  // Only the idle time runs on a fake clock: a lookup's own deadline is set and cleared within each answer.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(await count(), 1);
+  const first = child()!;
+  t.mock.timers.tick(59_000);
+  assert.equal(await count(), 1);
+  t.mock.timers.tick(59_000);
+  assert.equal(child(), first, 'each lookup starts the time anew');
+  t.mock.timers.tick(1_000);
+  assert.deepEqual([child(), first.killed], [undefined, true]);
+  assert.equal(await count(), 1);
+  t.mock.timers.reset();
+});
+
 test('a first look waits a moment for joined computers, and says which ones have not arrived', async t => {
   const events = await eventServer(t);
   const live = new LiveState((path, signal) => events.client.stream(path, signal));

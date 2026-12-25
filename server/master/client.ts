@@ -29,7 +29,7 @@ export interface MasterClientOptions {
   startupTimeoutMs?: number;
   /** How often the web says hello to the host, and brings back one that is gone (15 s). */
   helloMs?: number;
-  /** Only talk to a running host, never start or replace one (the master session's tool server, of the worker's build). */
+  /** Only talk to a running host, never start or replace one (the worker, for the master session's tools). */
   attachOnly?: boolean;
   /** Whether the web knows an open issue master, which needs the host even before the host has seen it. */
   issueMastersOpen?: () => boolean | Promise<boolean>;

@@ -25,7 +25,8 @@ test('required tools whose script never appears fail the turn; optional ones do 
   await awaitToolServers({ servers, required: false }, { timeoutMs: 30, intervalMs: 10 });
 });
 
-test('only absolute script paths are checked', async () => {
+test('only absolute script paths are checked, and never a server of the worker\'s own', async () => {
   await awaitToolServers({ servers: { tower_slack: { command: '/fixture/node', args: ['bridge.mjs', '/state'] } }, required: true }, { timeoutMs: 0 });
+  await awaitToolServers({ servers: { tower: { url: 'http://127.0.0.1:1/mcp/tower', headers: {} } }, required: true }, { timeoutMs: 0 });
   await awaitToolServers({ required: true }, { timeoutMs: 0 });
 });

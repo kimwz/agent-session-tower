@@ -54,6 +54,8 @@ import { sessionToolsKey } from '../api/session-tools.js';
 import { DecisionService } from '../decisions/service.js';
 import { relatedSessionNotes } from '../sessions/related.js';
 import { runToolResolver, sessionBrowsers, thisBuild } from '../api/run-tools.js';
+import { heldByTurn, turnTools } from '../api/turn-tools.js';
+import { openToolEndpoint, type ToolEndpoint } from '../mcp/endpoint.js';
 import { browserNote } from '../browser/tools.js';
 import { RemoteExclusionStore } from '../remote/exclusions.js';
 import { FollowedHostStore } from '../link/follow.js';
@@ -209,7 +211,6 @@ const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment'
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
 export async function startRunnerHost(options: RunnerHostOptions) {
   let capabilities = options.capabilities ?? new CapabilityRegistry();
-  options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
   const paths = await runnerPaths(options.stateDir);
   const release = options.releaseStateLock ?? await acquireStateLock(paths.runtime, 0);
   let context: Awaited<ReturnType<typeof runnerContext>> | undefined;
@@ -568,25 +569,32 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined,
     heartbeatAllowed: (run: Run) => { const origin = options.runs.sessionOrigin(run.sessionId); return !origin?.untrustedInput && (!origin || origin.kind === 'owner'); },
     run: (runId: string) => options.runs.servingRun(runId) };
+  /** One tool request answered with a credential: a turn's own (over the endpoint) or a tool server process's (over the socket). */
+  const answerTool = async (credential: string, body: { method?: unknown; name?: unknown; arguments?: unknown }): Promise<unknown> => {
+    pending++; lastRequest = Date.now();
+    try {
+      const storage = options.storage?.();
+      if (storage && !storage.admissionOpen && body.method !== 'tools/list') {
+        const operation = typeof body.name === 'string' ? (Object.keys(OPERATIONS) as OperationName[]).find(name => name.replace('.', '_') === body.name) : undefined;
+        if (!operation || OPERATIONS[operation].write || !storage.sessionsAvailable && operation.startsWith('sessions.')) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
+      }
+      return await handleMcpRequest(mcp, credential, body) ?? null;
+    } finally { pending--; }
+  };
+  const tools = turnTools({ stateDir: options.stateDir, context: mcp, ask: answerTool });
+  let toolEndpoint: ToolEndpoint | undefined;
+  const giveTools = (endpoint: ToolEndpoint) => options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, endpoint, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
   const server = createServer(async (req, res) => {
-    // Tool servers attached to provider turns hold a capability, not the worker credential; it opens only /mcp.
+    // A tool server process holds a capability, not the worker credential; it opens only /mcp.
     const capability = req.headers.authorization?.match(/^Capability ([a-f\d]{64})$/)?.[1];
     if (capability) {
       if (closing || draining || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(closing || draining ? 503 : 404); res.end(); return; }
-      pending++; lastRequest = Date.now();
       let reply: { result?: unknown; error?: { message: string } };
       try {
         const chunks: Buffer[] = []; let bytes = 0;
         for await (const chunk of req) { bytes += chunk.length; if (bytes > 1_000_000) throw new Error('Tool request too large.'); chunks.push(chunk); }
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { method?: unknown; name?: unknown; arguments?: unknown };
-        const storage = options.storage?.();
-        if (storage && !storage.admissionOpen && body.method !== 'tools/list') {
-          const operation = typeof body.name === 'string' ? (Object.keys(OPERATIONS) as OperationName[]).find(name => name.replace('.', '_') === body.name) : undefined;
-          if (!operation || OPERATIONS[operation].write || !storage.sessionsAvailable && operation.startsWith('sessions.')) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
-        }
-        reply = { result: await handleMcpRequest(mcp, capability, body) ?? null };
+        reply = { result: await answerTool(capability, JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) };
       } catch (error) { reply = { error: { message: error instanceof Error ? error.message : 'Tool failed.' } }; }
-      finally { pending--; }
       if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(reply)); }
       return;
     }
@@ -710,6 +718,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       options.runs.off('change', changed); options.sessions.off('change', changed); options.autoPrompts?.off('change', changed); options.triggers?.off('change', changed); options.publicAgents?.off('change', changed);
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
+      await toolEndpoint?.close();
+      tools.close();
       await unlink(paths.socket).catch(() => {});
       await unlink(paths.token).catch(() => {});
       await release();
@@ -724,6 +734,10 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     await unlink(paths.socket).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     await unlink(paths.token).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     await writeFile(paths.token, token, { flag: 'wx', mode: 0o600 });
+    // Before this worker takes any run. One that cannot open it does not start, as without its socket: its turns would miss
+    // their tools without a word, while every page shows that there is no worker.
+    const endpoint = toolEndpoint = await openToolEndpoint(tools.open);
+    giveTools(endpoint);
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(paths.socket, () => { server.off('error', reject); resolve(); }); });
     await chmod(paths.socket, 0o600);
     stopKeeping = keepEndpoint({ socket: paths.socket, token: paths.token, value: token });
@@ -760,7 +774,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         secretTool: options.secrets ? (capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>) => options.secrets!.tool(capability, name, args) : undefined,
         slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
         githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined });
-      options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
+      giveTools(endpoint);
       options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed);
       changed();
     } };
@@ -1221,12 +1235,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     coordinators = () => new Set([...slack.coordinatorSessionIds(), ...github.coordinatorSessionIds()]);
     // A delegated task's run stays until its coordinator has finished with it, across pruning and restarts.
     runs.setRetained(() => [...slack.automation.retainedRuns(), ...github.automation.retainedRuns()]);
-    const capabilities = new CapabilityRegistry(capability => {
-      if (capability.kind !== 'owner-run' && capability.kind !== 'caller-run' && capability.kind !== 'secret-run') return true;
-      const run = runs.servingRun(capability.runId);
-      // A process kept for background work keeps its credentials for the run it takes next.
-      return run?.status === 'running' || run?.status === 'queued' || runs.holdsProcess(capability.runId);
-    });
+    const capabilities = new CapabilityRegistry(heldByTurn(runs));
     capabilities.grant(await sessionToolsKey(stateDir), { kind: 'session-reader' });
     const secretService = new SecretService({ stateDir });
     await secretService.start();
@@ -1247,7 +1256,6 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       isClosed: async id => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds().has(id); },
       migrate: () => secretStore.migrate(), pendingImports: () => listPendingSecretImports(stateDir),
       importPending: (id, password) => importPendingSecret(stateDir, id, password, secretService, { openLegacy: openLegacyImport, restoreTriggers: async backup => { if (!triggerEngine) throw new Error('Triggers are still starting.'); await triggerEngine.restoreBackup(backup); } }) });
-    runs.setRunToolResolver(runToolResolver({ stateDir, runs, slack, github, capabilities, secrets }));
     // The previous worker's open vault: turns restored below find it as the owner left it.
     if (carry) await secrets.adopt(carry).catch(() => { console.error('The vault handed over by the previous worker did not open; it stays locked until unlocked.'); }).finally(() => { carry?.fill(0); carry = undefined; });
     // A computer that follows a host opens its vault by itself (made first when it has none).

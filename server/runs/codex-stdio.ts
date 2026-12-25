@@ -72,6 +72,10 @@ const requestId = (value: unknown): value is RequestId => typeof value === 'stri
 const timestamp = (seconds: unknown): string | undefined => typeof seconds === 'number' && Number.isFinite(seconds) && Math.abs(seconds) < 8_640_000_000_000 ? new Date(seconds * 1000).toISOString() : undefined;
 /** How Codex names the setting when it refuses a reviewer it does not know. */
 const REVIEWER_REFUSAL = /approvals_?reviewer|auto_review/i;
+/** How it refuses a server of Tower's when the user's own configuration names a program under the same name. */
+const SERVER_CLASH = /is not supported for stdio\s+in `mcp_servers\.([\w-]+)`/;
+/** Those the user may have registered too, for sessions Tower does not start; theirs then answers, without this turn's own binding. */
+const REGISTRABLE: ReadonlySet<string> = new Set(['tower_local', 'tower_sessions', 'tower_todos']);
 /** How long a finished turn waits for Codex to start the next turn of an active goal; it starts at once when it does. */
 const GOAL_FOLLOW_MS = 5000;
 /** Codex keeps an active goal going even when a turn only talks: this many such turns in a row end the run. */
@@ -207,13 +211,25 @@ class StdioRun implements CodexStdioRun {
       checkCodexAccount(await this.request('account/read', { refreshToken: false }));
       if (this.result) return;
     }
-    const open = (approvalsReviewer?: CodexApprovalsReviewer) => this.request(this.options.threadId ? 'thread/resume' : 'thread/start', {
-      ...(this.options.mcpServers ? { config: { mcp_servers: this.options.mcpServers } } : {}),
+    let servers: Record<string, object> | undefined = this.options.mcpServers;
+    const request = (approvalsReviewer?: CodexApprovalsReviewer) => this.request(this.options.threadId ? 'thread/resume' : 'thread/start', {
+      ...(servers ? { config: { mcp_servers: servers } } : {}),
       ...(this.options.threadId ? { threadId: this.options.threadId, excludeTurns: true }
         : { cwd: this.options.cwd }),
       ...(approvalsReviewer ? { approvalsReviewer } : {}),
       ...(this.options.model ? { model: this.options.model } : {}),
     });
+    const open = async (approvalsReviewer?: CodexApprovalsReviewer): Promise<any> => {
+      try { return await request(approvalsReviewer); }
+      catch (error) {
+        // Codex merges the two entries and then refuses the whole thread: the user's stands, with Tower's approvals only.
+        const name = (error as { rpcRejected?: boolean }).rpcRejected ? SERVER_CLASH.exec(message(error))?.[1] : undefined;
+        if (!name || !REGISTRABLE.has(name) || this.result || !servers || !('url' in servers[name]!)) throw error;
+        servers = { ...servers, [name]: { tools: this.options.mcpServers![name]!.tools ?? {} } };
+        this.options.onOutput(`[Tower] This turn uses the ${name} tools from your Codex configuration.\n`);
+        return open(approvalsReviewer);
+      }
+    };
     let resumed: any;
     try { resumed = await open(this.options.approvalsReviewer); }
     catch (error) {

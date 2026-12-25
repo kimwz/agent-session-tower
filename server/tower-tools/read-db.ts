@@ -56,18 +56,26 @@ export class ReadDatabase {
   private readonly pending = new Map<number, { child: ChildProcessWithoutNullStreams; done: (reply: Reply) => void }>();
   /** One lookup at a time: tables built for one asker are never queried by another (each master has its own). */
   private queue: Promise<unknown> = Promise.resolve();
+  private idle?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly options: { entry?: string; cpuLimitSeconds?: number } = {}) {}
+  /** `idleMs`: how long the process stays after the last lookup; the next one starts it again. Forever unless given. */
+  constructor(private readonly options: { entry?: string; cpuLimitSeconds?: number; idleMs?: number } = {}) {}
   private get entry() { return this.options.entry ?? fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url)); }
 
   /** `version` tells whether the tables changed since the last build. */
   query(sql: string, version: string, tables: () => Table[]): Promise<QueryResult> {
     const next = this.queue.then(() => this.queryNow(sql, version, tables));
-    this.queue = next.catch(() => {}); // best-effort: the caller gets the error; the next lookup goes on.
+    const settled = next.catch(() => {}); // best-effort: the caller gets the error; the next lookup goes on.
+    this.queue = settled;
+    if (this.options.idleMs !== undefined) void settled.then(() => {
+      clearTimeout(this.idle);
+      if (this.queue === settled && this.child) this.idle = setTimeout(() => this.stop(), this.options.idleMs).unref();
+    });
     return next;
   }
 
   private async queryNow(sql: string, version: string, tables: () => Table[]): Promise<QueryResult> {
+    clearTimeout(this.idle);
     if (typeof sql !== 'string' || !sql.trim() || sql.length > 20_000) throw new TowerError('invalid', 'SQL을 한 문장으로 주세요.');
     if (!this.child || this.builtFrom !== version) {
       const built = await this.send({ type: 'rebuild', tables: tables() }, 10_000);

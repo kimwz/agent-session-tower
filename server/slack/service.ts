@@ -4,9 +4,6 @@ import { slackLanguageInstruction } from './language.js';
 import { EventEmitter } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { isSea } from 'node:sea';
-import type { SessionMcpServers } from '../runs/session-mcp.js';
 import type { AutoPromptManager } from '../auto-prompt/manager.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { resolveModel } from '../models/settings.js';
@@ -250,12 +247,7 @@ export class SlackService extends EventEmitter {
     const runs = this.options.runs.list(sessionId);
     return this.automation.list().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)));
   }
-  sessionMcp(sessionId: string): SessionMcpServers | undefined {
-    const item = this.conversationOf(sessionId);
-    if (!item) return undefined;
-    return { tower_slack: { command: process.execPath, args: isSea() ? ['--slack-mcp', this.options.stateDir, item.id]
-      : [fileURLToPath(new URL('../index.js', import.meta.url)), '--slack-mcp', this.options.stateDir, item.id] } };
-  }
+  sessionWorkflow(sessionId: string): string | undefined { return this.conversationOf(sessionId)?.id; }
   /** The Slack thread a session's conversation is in, for the todos its turns add (todo/agent-mcp.ts). */
   sessionThread(sessionId: string): TodoSlackThread | undefined {
     const mention = this.conversationOf(sessionId)?.mention;

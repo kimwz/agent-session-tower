@@ -129,9 +129,9 @@ test('owner HTTP tools forward reporting credentials and distinguish linked, unl
     res.writeHead(202, { 'Content-Type': 'application/json' }).end(JSON.stringify({ run: { id: 'child', ...(linked ? { delegation: { parentRunId: 'parent', rootRunId: 'master' } } : {}) } }));
     return true;
   });
-  const tools = new OwnerTools('/unused', { ports: async () => [web.port], callerCapability: credential });
+  const tools = new OwnerTools('/unused', { ports: async () => [web.port] });
   t.after(() => tools.close());
-  const call = (id: string) => tools.call('tower_api', { method: 'POST', path: `/api/sessions/${id}/messages`, body: { prompt: 'work' } }) as Promise<{ state: string; tracking?: { state: string; note?: string } }>;
+  const call = (id: string) => tools.call('tower_api', { method: 'POST', path: `/api/sessions/${id}/messages`, body: { prompt: 'work' } }, credential) as Promise<{ state: string; tracking?: { state: string; note?: string } }>;
   assert.equal((await call('linked')).tracking?.state, 'linked');
   const unlinked = await call('unlinked');
   assert.equal(unlinked.tracking?.state, 'unlinked');

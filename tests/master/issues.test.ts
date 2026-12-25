@@ -16,8 +16,7 @@ import { MasterScreen, MasterTools } from '../../server/master/tools.js';
 import { masterPaths } from '../../server/master/paths.js';
 import type { ReadDatabase } from '../../server/tower-tools/read-db.js';
 import { startMasterHost } from '../../server/master/host.js';
-import { startMasterMcp, type MasterMcpInstance } from '../../server/master/mcp.js';
-import { PassThrough } from 'node:stream';
+import { masterBridge } from '../../server/master/mcp.js';
 import { temporaryFixture, removeTemporaryFixture } from '../helpers/temporary.js';
 import { until } from '../helpers/until.js';
 import { TowerClient } from '../../server/tower-tools/tower-client.js';
@@ -303,28 +302,13 @@ test('through the host, an issue master\'s tool server names its todo and calls 
   const page = new MasterClient({ stateDir, credentials: () => ({ port: (web.address() as { port: number }).port, token: 'a'.repeat(64), callerSecret: 'b'.repeat(64) }) });
   cleanup.push(() => page.dispose());
   await page.call('hello');
-  const mcp = async (instance?: MasterMcpInstance) => {
-    const input = new PassThrough(), output = new PassThrough();
-    const lines: Array<Record<string, any>> = [];
-    let buffer = '';
-    output.on('data', chunk => { buffer += String(chunk); for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) { lines.push(JSON.parse(buffer.slice(0, end))); buffer = buffer.slice(end + 1); } });
-    const serving = startMasterMcp(stateDir, input, output, undefined, instance);
-    cleanup.push(async () => { input.end(); await serving; });
-    let id = 0;
-    return async (name: string, args: Record<string, unknown>) => {
-      const ask = ++id;
-      input.write(JSON.stringify({ jsonrpc: '2.0', id: ask, method: 'tools/call', params: { name, arguments: args } }) + '\n');
-      return until(() => lines.find(line => line.id === ask));
-    };
-  };
-  const issueTools = await mcp({ id: 'todo:task-h' });
-  const reply = await issueTools('tower_api', { method: 'POST', path: '/api/sessions', body: { cwd: '/work', prompt: 'fix it' } });
-  assert.equal(reply.result.isError, undefined);
+  const turn = new MasterClient({ stateDir, credentials: () => undefined, attachOnly: true });
+  cleanup.push(() => turn.dispose());
+  await masterBridge(turn, { instance: 'todo:task-h' }).callTool('tower_api', { method: 'POST', path: '/api/sessions', body: { cwd: '/work', prompt: 'fix it' } });
   assert.deepEqual(seen.at(-1), { path: '/api/sessions', master: 'b'.repeat(64), issue: 'task-h', sender: 'todo:task-h' });
   assert.deepEqual(host.issues!.get('task-h')!.delegatedTable().rows.map(row => row[3]), ['codex:new'], 'the issue master follows what it started');
   assert.match(await readFile(join(stateDir, 'todo-masters', 'task-h', 'CLAUDE.md'), 'utf8'), /`task-h`/);
-  const mainTools = await mcp();
-  await mainTools('tower_api', { method: 'POST', path: '/api/sessions/codex:new/messages', body: { prompt: 'more' } });
+  await masterBridge(turn).callTool('tower_api', { method: 'POST', path: '/api/sessions/codex:new/messages', body: { prompt: 'more' } });
   assert.deepEqual(seen.at(-1), { path: '/api/sessions/codex:new/messages', master: 'b'.repeat(64), sender: 'main' }, 'the main master\'s own calls name it');
   assert.equal(host.session!.delegatedTable().rows.length, 1, 'the main master follows its own call');
   // A tool server that names no proper todo is refused.

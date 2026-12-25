@@ -15,7 +15,8 @@ import { ClaudeControl } from './claude-control.js';
 import { ReplyLog } from './replies.js';
 import { errorMessage, MAX_PROMPT, RunError } from './run-records.js';
 import { UUID } from './saved-state.js';
-import { awaitToolServers, privateMcpConfig } from './session-mcp.js';
+import { privateMcpConfig } from './claude-mcp.js';
+import { awaitToolServers } from './session-mcp.js';
 import { checkClaudeSubscription, MASTER_APPROVED_TOOLS, MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
 import { turnEnv } from './turn-env.js';
 import type { OwnedProcess, Prepared, TurnHost } from './turn-host.js';
@@ -84,9 +85,8 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
     await host.prepareLaunch(run);
     if (run.status !== 'queued' || host.stopping() || host.refusedAtLaunch(run, session)) { host.release(session.id); return { kind: 'refused' }; }
   }
-  // A capability in a tool server's environment would be visible in the process list as an argument (see privateMcpConfig).
-  const privateConfig = mcpServers && Object.values(mcpServers).some(server => server.env) ? await privateMcpConfig(mcpServers) : undefined;
-  if (mcpServers) args.push('--mcp-config', privateConfig?.path ?? JSON.stringify({ mcpServers }));
+  const privateConfig = mcpServers && await privateMcpConfig(mcpServers, master);
+  if (privateConfig) args.push('--mcp-config', privateConfig.path);
   // Writing the file yielded; nothing may have stopped the run in the meantime. The manager looks once more after this.
   if (privateConfig || run.permissionRequestIds?.length) {
     try { await host.prepareLaunch(run); } catch (error) { await privateConfig?.remove(); throw error; }

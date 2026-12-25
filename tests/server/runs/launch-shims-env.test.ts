@@ -52,6 +52,17 @@ test('a turn keeps long background commands and other accounts\' conversations g
   assert.equal(turnEnv({ BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: '60000' }, false, tools, undefined).BASH_DEFAULT_BACKGROUND_TIMEOUT_MS, '60000');
 });
 
+test('a turn reaches the worker\'s own tool servers past the owner\'s proxy, and keeps the owner\'s own exceptions', () => {
+  const served = { servers: { tower: { url: 'http://127.0.0.1:1/mcp/tower', headers: {} } }, required: false }, program = { servers: { browser: { command: 'x', args: [] } }, required: false };
+  const exceptions = (base: NodeJS.ProcessEnv, tools: RunTools = served) => { const env = turnEnv({ NO_PROXY: undefined, no_proxy: undefined, ...base }, false, tools, undefined); return [env.NO_PROXY, env.no_proxy].filter(value => value !== undefined); };
+  assert.deepEqual(exceptions({}), ['127.0.0.1']);
+  assert.deepEqual(exceptions({ NO_PROXY: 'corp.example, 10.0.0.0/8' }), ['corp.example,10.0.0.0/8,127.0.0.1']);
+  assert.deepEqual(exceptions({ no_proxy: 'corp.example' }), ['corp.example,127.0.0.1', 'corp.example,127.0.0.1']);
+  assert.deepEqual(exceptions({ NO_PROXY: 'a', no_proxy: 'b' }), ['a,127.0.0.1', 'b,127.0.0.1']);
+  assert.deepEqual([exceptions({ NO_PROXY: '*' }), exceptions({ NO_PROXY: 'localhost,127.0.0.1' })], [['*'], ['localhost,127.0.0.1']]);
+  assert.deepEqual(exceptions({ NO_PROXY: 'corp.example' }, program), ['corp.example'], 'a turn without such servers is left as it is');
+});
+
 test('a command Tower runs for a conversation gets the shims and the conversation’s bare native id', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'tower-shim-env-'));
   const stateDir = join(directory, 'state');

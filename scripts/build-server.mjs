@@ -1,7 +1,7 @@
 // Compiles the server into a fresh folder and swaps it into dist/, so outputs of sources that moved or disappeared
 // (tsc never deletes them, and dist/ is what gets packaged) are gone, while dist/server/index.js is never missing.
-// A running worker starts every turn's tool servers from that file; a build that emptied dist/ first left turns
-// starting in that window without their tools. A failed build leaves the previous one in place.
+// A running worker starts the browser servers of its turns, and one of 1.190 or earlier all their tool servers, from there;
+// a build that emptied dist/ first left turns starting in that window without their tools. A failed build leaves the previous one in place.
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rename, rm, rmdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';

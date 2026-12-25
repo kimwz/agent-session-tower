@@ -58,7 +58,7 @@ export const EDGE: ReadonlyMap<string, string> = new Map([
   ['server/link/secret-relay.ts', 'link client of the secret relay'], ['server/link/secret-routes.ts', 'link routes of the secret relay'],
   ['server/link/transport.ts', 'link transport'],
   ['server/master/client.ts', 'web side of the master host wire'], ['server/master/host.ts', 'master host listener and wire'], ['server/master/routes.ts', 'master routes'],
-  ['server/mcp/stdio.ts', 'MCP stdio bridge to Tower over HTTP'], ['server/owner-mcp/tools.ts', 'owner MCP client of Tower over HTTP'],
+  ['server/mcp/endpoint.ts', "the execution worker's listener for its turns' tools"], ['server/mcp/stdio.ts', 'MCP stdio bridge to Tower over HTTP'], ['server/owner-mcp/tools.ts', 'owner MCP client of Tower over HTTP'],
   ['server/public-agents/listener.ts', 'public agent listener'],
   ['server/remote/router.ts', 'remote HTTP router'],
   ['server/runs/durable-runner.ts', 'web side of the runner wire'], ['server/runs/runner-protocol.ts', 'runner wire format'], ['server/runs/worker.ts', 'worker socket listener and wire'],
