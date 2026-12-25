@@ -22,7 +22,8 @@ export function plainText(value: unknown, max: number): string | undefined {
 }
 /** The same for a command or its like, which keeps its lines and spaces: they decide what it does. */
 function actionText(value: unknown): string | undefined {
-  return text(value) ? cut(value.slice(0, MAX_TEXT * 4).replace(REORDERING, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim(), MAX_TEXT) : undefined;
+  const plain = text(value) ? value.slice(0, MAX_TEXT * 4).replace(REORDERING, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '') : '';
+  return plain.trim() ? cut(plain, MAX_TEXT) : undefined;
 }
 const REORDERING = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const cut = (plain: string, max: number) => plain.length <= max ? plain || undefined : `${plain.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…`;
@@ -153,7 +154,7 @@ export function guardianDenialEvent(params: Fields, denial: RunDenial): Fields |
   // Nothing is offered that the owner would see only a part of, or not as it is.
   if (!record(params.action) || (denial.cwd && denial.cwd !== params.action.cwd)) return undefined;
   const [, what] = codexAction(params.action);
-  if (!text(what) || denial.detail !== what.trim()) return undefined;
+  if (!text(what) || denial.detail !== what) return undefined;
   if (!action || !record(review) || review.status !== 'denied') return undefined;
   return { id: params.reviewId, target_item_id: params.targetItemId ?? null, turn_id: params.turnId, started_at_ms: params.startedAtMs, completed_at_ms: params.completedAtMs,
     status: 'denied', risk_level: review.riskLevel ?? null, user_authorization: review.userAuthorization ?? null, rationale: review.rationale ?? null, decision_source: params.decisionSource, action };
