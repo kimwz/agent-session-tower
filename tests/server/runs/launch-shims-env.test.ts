@@ -5,6 +5,8 @@ import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { RunManager } from './sql-fixture.js';
 import type { CodexStdioOptions } from '../../../server/runs/codex-stdio.js';
+import type { RunTools } from '../../../server/runs/session-mcp.js';
+import { turnEnv } from '../../../server/runs/turn-env.js';
 
 test('every Claude and Codex turn finds the launch shims first in its PATH and knows where their marks go', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'tower-shim-env-'));
@@ -32,6 +34,16 @@ test('every Claude and Codex turn finds the launch shims first in its PATH and k
     assert.equal(env.TOWER_LAUNCH_MARKS, launchMarks.marks);
     assert.equal(env.CLAUDE_CODE_SESSION_ID, undefined, 'a turn never claims to be started by whatever started Tower');
   }
+});
+
+test('a turn keeps long background commands and other accounts\' conversations going, unless the owner set otherwise', () => {
+  const tools = { env: {} } as unknown as RunTools;
+  const env = turnEnv({}, false, tools, undefined);
+  assert.equal(env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS, '7200000');
+  assert.equal(env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, '1');
+  assert.equal(env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR, '1');
+  assert.equal(turnEnv({}, true, tools, undefined).BASH_DEFAULT_BACKGROUND_TIMEOUT_MS, '7200000', 'the master\'s turns too');
+  assert.equal(turnEnv({ BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: '60000' }, false, tools, undefined).BASH_DEFAULT_BACKGROUND_TIMEOUT_MS, '60000');
 });
 
 test('a command Tower runs for a conversation gets the shims and the conversation’s bare native id', async t => {
