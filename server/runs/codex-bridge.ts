@@ -171,12 +171,10 @@ class BridgeRun implements CodexBridgeRun {
   private previousTurnIds = new Set<string>();
   /** Shown once the turn has started, since starting clears the run's output. */
   private reviewerNotice?: string;
-  /** What was told of turns before it was known which one is this request's; `lost`: it became too much, and what came then is not there. */
+  /** What was told of turns before it was known which one is this request's, and of that one while `missed`; `lost`: it became too much, and what came then is not there. */
   private early = new Map<string, { events: ServerFrame[]; size: number; lost: boolean }>();
-  /** Some of what the turn did was lost that way, and is still to be read from its history. */
+  /** Some of what the turn did was lost that way, and is still to be read from its history. What it does meanwhile waits, so everything is told in its order. */
   private missed = false;
-  /** The end the turn was told to have, while what was missed is read. */
-  private told?: Turn;
   private output = new Map<string, string>();
   /** Items told here from their beginning. A message that was not is shown once it is complete, never from the middle. */
   private seen = new Set<string>();
@@ -435,13 +433,14 @@ class BridgeRun implements CodexBridgeRun {
   }
 
   private async readTurn(): Promise<void> {
-    const turn = this.told ?? await this.findTurn(this.turnId!), over = turn?.status !== 'inProgress';
+    const turn = await this.findTurn(this.turnId!), over = turn?.status !== 'inProgress';
     if (!turn || !over && !this.missed) return;
     const entries = await this.readItems(turn.id);
-    // Nothing is lost of a turn that is known, so that was all.
-    this.missed = false;
     for (const entry of entries) if (over || complete(entry)) this.itemComplete(entry.item);
-    this.acceptTurn(this.told ?? turn);
+    if (this.missed) { this.missed = false; this.goOn(); }
+    // It was over before its history was read: that has everything.
+    if (over) this.missed = false;
+    this.acceptTurn(turn);
   }
 
   private async findTurn(id: string): Promise<Turn | undefined> {
@@ -475,8 +474,8 @@ class BridgeRun implements CodexBridgeRun {
     // One that was under way before is bound with what it did until now (see catchUp).
     if (this.whole && (params.item?.type === 'userMessage' && params.item.clientId === this.options.runId
       || params.turn?.items?.some(item => item.type === 'userMessage' && item.clientId === this.options.runId))) this.bindTurn(turnId);
-    if (this.settled) return;
-    if (!this.turnId) {
+    if (this.settled || this.turnId && turnId !== this.turnId) return;
+    if (!this.turnId || this.missed) {
       if (!this.early.has(turnId) && this.early.size >= 8) this.early.delete(this.early.keys().next().value!);
       const early = this.early.get(turnId) || { events: [], size: 0, lost: false };
       const size = (params.delta?.length || 0) + (params.item?.text?.length || 0)
@@ -488,7 +487,6 @@ class BridgeRun implements CodexBridgeRun {
       this.early.set(turnId, early);
       return;
     }
-    if (turnId !== this.turnId) return;
     if (method === 'item/started' && params.item) {
       const { id, type, text } = params.item;
       this.seen.add(id);
@@ -517,7 +515,12 @@ class BridgeRun implements CodexBridgeRun {
     this.options.onStarted(id);
     if (this.reviewerNotice) this.options.onOutput(this.reviewerNotice);
     for (const item of items) this.itemComplete(item);
-    const { events, lost } = this.early.get(id) ?? { events: [], lost: false };
+    this.goOn();
+  }
+
+  /** Tells what the turn did since its history was read. */
+  private goOn(): void {
+    const { events, lost } = this.early.get(this.turnId!) ?? { events: [], lost: false };
     this.early.clear();
     for (const event of events) this.notice(event);
     // A message that was under way then goes on where nobody knows how: it is shown once it is complete.
@@ -529,8 +532,8 @@ class BridgeRun implements CodexBridgeRun {
     // queue/start can return the preceding turn's snapshot before the queued
     // input starts. Only its persisted client ID proves ownership of a new turn.
     if (turn.items?.some(item => item.type === 'userMessage' && item.clientId === this.options.runId)) this.bindTurn(turn.id);
-    if (this.settled || this.ending || this.turnId !== turn.id) return;
-    if (this.missed && turn.status !== 'inProgress') { this.told = turn; this.schedule(0); return; }
+    // Its end is told after what was missed.
+    if (this.settled || this.ending || this.turnId !== turn.id || this.missed) return;
     if (turn.status !== 'inProgress') for (const item of turn.items || []) this.itemComplete(item);
     if (turn.status === 'completed') this.finish({ status: 'completed' });
     else if (turn.status === 'interrupted') this.finish({ status: 'cancelled' });

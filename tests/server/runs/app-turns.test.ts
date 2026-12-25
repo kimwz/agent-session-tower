@@ -6,7 +6,7 @@ import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns } from '../../../server/runs/r
 import type { Run } from '../../../shared/types.js';
 import { settle, tickUntil, until } from '../../helpers/until.js';
 import { openFakeApp, type FakeTurn, type Hook, type Request } from './fixtures/codex-app.js';
-import { FINISHED, OWNER, World } from './fixtures/hosted-worker.js';
+import { FINISHED, OWNER, World, type WorkerOptions } from './fixtures/hosted-worker.js';
 
 const NATIVE = '60000000-0000-4000-8000-000000000001', SESSION = `codex:${NATIVE}`;
 const REFUSED = '[Tower] The Codex app did not accept Auto approval review. Approval requests will wait for you in the Codex app.\n';
@@ -16,7 +16,7 @@ async function open(t: TestContext, hook?: Hook) {
   const world = await World.open(t, { host: false }), app = await openFakeApp(t, hook, NATIVE);
   Object.assign(world.session, { id: SESSION, nativeId: NATIVE, provider: 'codex', activeProcess: true });
   const known = new Set([SESSION]);
-  const worker = () => world.worker({ turnHost: undefined, getSession: id => known.has(id) ? world.session : undefined,
+  const worker = (options: WorkerOptions = {}) => world.worker({ turnHost: undefined, getSession: id => known.has(id) ? world.session : undefined, ...options,
     openCodexBridge: config => openCodexBridgeRun({ codexHome: app.codexHome, ...config }) });
   /** The worker is gone at once, and its connections with it. */
   const die = () => { world.now.kill(); app.drop(); };
@@ -573,6 +573,21 @@ test('a message behind a request the app has waits also while the next worker do
   app.complete(turn, 'Done.');
   app.complete(await f.turnOf(behind), 'That too.');
   assert.deepEqual([(await f.over(run)).status, (await f.over(behind)).status], ['completed', 'completed']);
+});
+
+test('a message behind a request that was over when the worker died, and that had not gone out yet, goes out with the next worker', async t => {
+  const f = await open(t), { world, app } = f;
+  let looks: (() => void) | undefined;
+  await f.worker({ refreshSessions: () => looks ? new Promise(() => looks!()) : Promise.resolve() });
+  const { run, turn } = await f.running(), behind = await f.send('And after that');
+  // The queue looks at the sessions before it starts anything, which takes this worker too long.
+  await new Promise<void>(resolve => { looks = resolve; });
+  app.complete(turn, 'Done.');
+  await until(() => world.saved(run.id)!.status === 'completed');
+  f.die();
+  await f.worker();
+  app.complete(await f.turnOf(behind), 'That too.');
+  assert.deepEqual([(await f.over(behind)).status, app.asked('thread/queue/add').length], ['completed', 2]);
 });
 
 // ---- Other builds ----------------------------------------------------------------------------------------------------

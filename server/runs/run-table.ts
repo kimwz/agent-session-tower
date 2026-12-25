@@ -199,6 +199,14 @@ export class RunTable {
     });
   }
 
+  /**
+   * The turn before them in the conversation, which would have gone on without this worker, is over: messages that wait
+   * there are still started if this worker ends before it starts them, by the next one (see restoreRuns).
+   */
+  keepWaiting(sessionId: string): void {
+    for (const run of this.runs.values()) if (run.sessionId === sessionId && run.status === 'queued' && !run.scheduled && !run.updateWrapUp) { this.history.carried.add(run.id); this.touch(run.id); }
+  }
+
   /** Once no other worker is to take over, a scheduled continuation keeps to its time again: marked, it would start however late (see restoreRuns). */
   uncarry(): void {
     const again = this.all().filter(run => run.scheduled && !this.hooks.carried(run) && this.history.carried.delete(run.id));

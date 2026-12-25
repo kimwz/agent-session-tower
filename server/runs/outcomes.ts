@@ -49,6 +49,7 @@ export class Outcomes {
     }
     // Saved with the outcome, so no later worker tells this end again. Of one that was lost nobody has seen the end yet.
     if (run.turn && !this.live.lingering.has(run.id)) run.turn = { ...run.turn, ended: true };
+    if (run.turn || run.app) this.table.keepWaiting(run.sessionId);
     if (exit.kind === 'claude') this.claudeEnded(run, exit.summary);
     else this.codexEnded(exit);
     // What waits for the conversation starts once its native history says the turn is over.

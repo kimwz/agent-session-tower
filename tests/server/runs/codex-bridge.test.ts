@@ -670,13 +670,14 @@ test('a turn under way is told anew from its history with what came since: nothi
   assert.deepEqual(fake.requests.filter(request => /queue|steer|interrupt/.test(request.method)), []);
 });
 
-/** A turn under way that is connected to; whatever `meanwhile` tells is told while its history is being read. */
-async function attached(t: Parameters<typeof fixture>[0], meanwhile: (fake: Fake, turn: FakeTurn) => void) {
+/** A turn under way that is connected to; whatever `meanwhile` tells is told while its history is being read, and whatever `then` tells once that is asked for again. */
+async function attached(t: Parameters<typeof fixture>[0], meanwhile: (fake: Fake, turn: FakeTurn) => void, then?: (fake: Fake, turn: FakeTurn) => void) {
   const turn: FakeTurn = { id: 'turn', status: 'inProgress', items: [{ type: 'userMessage', id: 'user', clientId: 'monitor-run' }] }, denied: string[] = [];
-  let read = false;
+  let reads = 0;
   const fake = await fixture(t, (request, fake) => {
-    if (request.method !== 'thread/items/list' || read) return;
-    read = true;
+    if (request.method !== 'thread/items/list') return;
+    if (++reads === 2) then?.(fake, turn);
+    if (reads > 1) return;
     // The history as it was before any of that.
     const data = turn.items.map(item => ({ turnId: turn.id, item }));
     meanwhile(fake, turn);
@@ -719,6 +720,24 @@ test('a message part of which was too much to keep is not told on from its middl
   await run.bridge.done;
   assert.equal(run.output.join(''), `${words.join('')}and on\n\nNext.\n\n`);
   assert.deepEqual([denied, run.finished], [['refused'], [{ status: 'completed' }]]);
+});
+
+for (const [name, more] of [['little', 1], ['too much again', 300]] as const) test(`what comes while the rest is read from the history is told after it, ${name}`, async t => {
+  const words = Array.from({ length: 300 }, (_, index) => `${index} `), next = Array.from({ length: more }, (_, index) => `next ${index} `);
+  const { run, fake, turn } = await attached(t, (fake, turn) => {
+    fake.begins(turn, 'long', '');
+    for (const word of words) fake.delta(turn, 'long', word);
+    fake.completeItem(turn, { type: 'agentMessage', id: 'long', text: words.join('') });
+  }, (fake, turn) => {
+    fake.begins(turn, 'next', '');
+    for (const word of next) fake.delta(turn, 'next', word);
+  });
+  await until(() => fake.asked('thread/items/list').length > (more > 1 ? 2 : 1));
+  fake.completeItem(turn, { type: 'agentMessage', id: 'next', text: next.join('') });
+  fake.end(turn);
+  await run.bridge.done;
+  assert.equal(run.output.join(''), `${words.join('')}\n\n${next.join('')}\n\n`);
+  assert.deepEqual(run.finished, [{ status: 'completed' }]);
 });
 
 test('a request looked for again is not taken for the turn before it, which can show its ID for a moment', async t => {

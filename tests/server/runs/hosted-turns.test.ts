@@ -271,6 +271,25 @@ test('a message accepted before the request had reached Claude waits behind it i
   assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status, world.manager.get(behind.id)!.status], [[[], ['Do the work'], ['And this']], 'completed', 'running']);
 });
 
+test('a message whose turn before it was over when the worker died, and that had not started yet, is started by the next worker, once', async t => {
+  const world = await World.open(t);
+  let looks: (() => void) | undefined;
+  await world.worker({ refreshSessions: () => looks ? new Promise(() => looks!()) : Promise.resolve() });
+  const { run, claude } = await world.working(), behind = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  const later = await world.manager.enqueue(SESSION, 'Then this', {}, OWNER);
+  // The queue looks at the sessions before it starts anything, which takes this worker too long.
+  await new Promise<void>(resolve => { looks = resolve; });
+  claude.say(says('Done.'), result());
+  claude.exit();
+  await until(() => world.saved(run.id)!.turn?.ended);
+  world.now.kill();
+  await world.worker();
+  const next = await world.claude(2);
+  await next.open();
+  assert.deepEqual([run, behind, later].map(({ id }) => world.manager.get(id)!.status), ['completed', 'running', 'queued']);
+  assert.deepEqual(world.claudes.map(item => item.messages()), [['Do the work'], ['And this']]);
+});
+
 test('a run whose process nobody can name any more holds up nothing after its host is gone', async t => {
   const world = await World.open(t, { host: false });
   const at = new Date().toISOString();
