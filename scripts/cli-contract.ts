@@ -196,7 +196,7 @@ async function turns(bench: Bench, provider: Provider): Promise<void> {
     });
     let sessionId = '';
     await step('a command waits for approval and runs once allowed', async () => {
-      const mark = join(bench.work, 'approved'), command = `echo ran >> ${mark} && echo ran-once-approved`;
+      const mark = join(bench.work, 'approved'), command = 'echo ran >> approved && echo ran-once-approved';
       bench.model.script = play(provider === 'claude' ? { tool: 'Bash', input: { command, description: 'Leave a mark' } }
         : codeMode('exec_command', { cmd: command, sandbox_permissions: 'require_escalated', justification: 'Leave a mark' }), { text: 'The command ran.' });
       const { session, run } = await manager.create({ provider, cwd: bench.work, prompt: 'Run it.', ...(provider === 'codex' ? { codexApprovalsReviewer: 'user' } : {}) });
@@ -213,7 +213,7 @@ async function turns(bench: Bench, provider: Provider): Promise<void> {
       assert.match(JSON.stringify(asked(bench).at(-1)!.body), /ran-once-approved/, 'the model is given the earlier turn');
     });
     if (provider === 'claude') await step('a background command keeps the turn, and its end continues it', async () => {
-      const go = join(bench.work, 'go'), command = `until [ -e ${go} ]; do sleep 0.1; done; echo waited`;
+      const go = join(bench.work, 'go'), command = 'until [ -e go ]; do sleep 0.1; done; echo waited';
       const start = play({ tool: 'Bash', input: { command, description: 'Wait', run_in_background: true } }, { text: 'It is running.' });
       bench.model.script = request => request.prompt.includes('<task-notification>') ? { text: 'It has finished.' } : start(request);
       const run = await manager.enqueue(sessionId, 'Wait for it.');
