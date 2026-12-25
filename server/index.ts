@@ -384,7 +384,7 @@ async function main() {
   const claudeAccounts = new ClaudeAccounts({ stateDir, onChange: changed, refreshMeter: () => { void capabilities.refresh(); } });
   const claudeLogin = new ClaudeLogin({ directory: claudeAccounts.directory, adopt: directory => claudeAccounts.adopt(directory), onChange: changed });
   const claudeAccountRoutes: ClaudeAccountRoutes = { accounts: claudeAccounts, login: claudeLogin, unavailable: () => claudeAccountsOff };
-  // The Codex probe starts the CLI, so it never runs while this account's Codex is being updated.
+  // The probes start the CLIs, so they never run while this account's CLI is being updated.
   const capabilities = new ProviderCapabilities(providers, { health: getProviderHealth, onChange: changed, stateDir, unlessUpdating: (provider, read) => unlessUpdating(stateDir, provider, read),
     ...(claudeAccountsOff ? {} : { onClaudeReading: (credential: ClaudeCredential, usage: ProviderUsage) => claudeAccounts.observe(credential, usage) }) });
   // This Tower keeps itself current when it runs as the service; its worker keeps Claude Code and Codex current.

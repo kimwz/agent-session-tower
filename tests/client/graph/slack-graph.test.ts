@@ -6,9 +6,11 @@ import { ReactFlowProvider } from '@xyflow/react';
 import { parseSlackPosition, visibleSlackMentions, SLACK_PAGE_SIZE, slackMentionLayout } from '../../../client/src/graph/slack-graph.js';
 import { SlackMentionNode } from '../../../client/src/graph/SlackGraphNodes.js';
 import { TriggerMonitorNode } from '../../../client/src/graph/TriggerGraphNodes.js';
+import { monitorTabs } from '../../../client/src/triggers/trigger-monitor.js';
 import type { SlackFollowUp, SlackWorkflow } from '../../../shared/slack.js';
 import { slackActivityAt } from '../../../client/src/slack/slack-monitor.js';
 const event = (id: string, status: SlackWorkflow['status'] = 'running'): SlackWorkflow => ({ id, status, createdAt: `2026-09-${id.padStart(2, '0')}T00:00:00Z`, updatedAt: '2026-09-22T00:00:00Z', rules: [], mention: { id, teamId: 'team', channel: 'channel', user: 'user', ts: '1', threadTs: '1', text: 'Please review this PR' } });
+const lane = (mentions: SlackWorkflow[] = [], values: Partial<Parameters<typeof monitorTabs>[0]> = {}) => { const tabs = monitorTabs({ mentions, runs: [], triggers: [], more: false, ...values }); return { tabs, tab: tabs[0], onTab() {}, enabledTriggers: 0, remaining: 0, onMore() {} }; };
 const node = (component: unknown, data: unknown) => renderToStaticMarkup(createElement(ReactFlowProvider, null, createElement(component as FunctionComponent<{ data: unknown }>, { data })));
 test('Slack position accepts finite coordinates and ignores corrupt storage', () => {
   assert.deepEqual(parseSlackPosition('{"x":-55,"y":90}'), { x: -55, y: 90 });
@@ -33,6 +35,7 @@ test('compact mention list pages five newest conversations and expands without l
   for (let index = 1; index < layout.positions.length; index++) assert.equal(layout.positions[index].y - layout.positions[index - 1].y, 78);
   assert.ok(layout.positions.at(-1)!.y + 70 < layout.height - 30, 'last card leaves room for the More button');
   assert.ok(slackMentionLayout(0, false).height >= 190, 'empty state retains usable canvas space');
+  assert.equal(slackMentionLayout(1, true, 5).height, slackMentionLayout(5, true, 5).height, 'showing a shorter tab keeps the lane’s size');
 });
 const followUp = (status: SlackFollowUp['status'], receivedAt: string): SlackFollowUp => ({ ts: receivedAt, user: 'other', text: 'And this?', status, receivedAt });
 test('conversations are ordered by their latest activity: a later message they took up moves them to the front', () => {
@@ -63,7 +66,7 @@ test('conversations are ordered by their latest activity: a later message they t
   assert.match(markup, /dateTime="2026-09-30T00:00:00Z"/);
 });
 test('the trigger monitor offers a draggable header, overview and empty state even with no sessions', () => {
-  const markup = node(TriggerMonitorNode, { enabledTriggers: 0, count: 0, active: 0, remaining: 0, more: false, onMore() {} });
+  const markup = node(TriggerMonitorNode, lane());
   assert.match(markup, /slack-monitor-drag-handle/);
   assert.match(markup, /트리거 모니터 열기/);
   assert.match(markup, /slack-monitor-empty/);
@@ -71,7 +74,7 @@ test('the trigger monitor offers a draggable header, overview and empty state ev
   assert.doesNotMatch(markup, /agent-activity-border/);
 });
 test('an active monitor and working mention cards reuse the session activity border', () => {
-  assert.match(node(TriggerMonitorNode, { enabledTriggers: 1, count: 1, active: 1, remaining: 0, more: false, onMore() {} }), /agent-activity-border/);
+  assert.match(node(TriggerMonitorNode, lane([event('1')])), /agent-activity-border/);
   for (const status of ['received', 'matching', 'dispatching', 'running', 'composing', 'sending'] as const) assert.match(node(SlackMentionNode, { event: event('1', status), selected: false }), /agent-activity-border/);
   for (const status of ['ignored', 'completed', 'error', 'reply-uncertain'] as const) assert.doesNotMatch(node(SlackMentionNode, { event: event('1', status), selected: false }), /agent-activity-border/);
 });
@@ -84,7 +87,7 @@ test('a mention answered in Slack is marked beside its title, not by a working-s
 });
 
 test('with Slack connected, the monitor distinguishes transport failure and reconnecting from healthy waiting', () => {
-  const base = { enabledTriggers: 2, count: 0, active: 0, remaining: 0, more: false, onMore() {} };
+  const base = { ...lane(), enabledTriggers: 2 };
   const slack = { name: 'Team', enabled: true };
   const failed = node(TriggerMonitorNode, { ...base, slack: { ...slack, status: 'error', error: 'Socket disconnected' } });
   assert.match(failed, /Slack 연결 오류/);
@@ -95,8 +98,10 @@ test('with Slack connected, the monitor distinguishes transport failure and reco
   assert.match(reconnecting, /Slack 연결 중/);
   assert.doesNotMatch(reconnecting, /멘션을 기다리는 중/);
   assert.match(node(TriggerMonitorNode, { ...base, slack: { ...slack, status: 'connected' } }), /멘션을 기다리는 중/);
-  const activeFailure = node(TriggerMonitorNode, { ...base, active: 1, slack: { ...slack, status: 'error' } });
+  const activeFailure = node(TriggerMonitorNode, { ...base, ...lane([event('1')]), slack: { ...slack, status: 'error' } });
   assert.match(activeFailure, /1개 작업 중/);
   assert.match(activeFailure, /Slack 연결 오류/);
-  assert.match(node(TriggerMonitorNode, { ...base, more: true }), /더 표시</);
+  const older = lane([], { more: true });
+  assert.match(node(TriggerMonitorNode, { ...older, tab: older.tabs[1] }), /더 표시</, 'older runs load from the tabs of runs');
+  assert.doesNotMatch(node(TriggerMonitorNode, older), /더 표시/, 'Slack holds all its mentions already');
 });

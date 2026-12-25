@@ -52,6 +52,7 @@ export function validEntry(value: unknown): value is Entry {
     && ['queued', 'routing', 'dispatching', 'completed', 'error', 'cancelled', 'uncertain'].includes(String(job.status))
     && (job.cwd === undefined || typeof job.cwd === 'string' && isAbsolute(job.cwd) && job.cwd.length <= 4096)
     && (job.codexApprovalsReviewer === undefined || ['user', 'auto_review'].includes(String(job.codexApprovalsReviewer)))
+    && (job.routerReason === undefined || typeof job.routerReason === 'string' && job.routerReason.length <= 1500)
     && (job.exclusionRevision === undefined || Number.isSafeInteger(job.exclusionRevision));
 }
 

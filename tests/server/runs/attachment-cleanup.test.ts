@@ -37,7 +37,7 @@ async function fixture(t: TestContext, executable?: () => Promise<string>) {
   const runs = new RunManager({ storage: owners.storage, stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, maxConcurrent: 0, findExecutable: executable ?? (async () => '/fixture/codex'), spawnProcess: () => { throw new Error('No native provider allowed'); } });
   await runs.start();
   const snapshot = (): Snapshot => ({ sessions: [session], runs: runs.list(), providers: [{ provider: 'codex', available: true, sessionCount: 1 }], scanning: false, updatedAt: session.updatedAt, hostname: 'fixture', version: 'test' });
-  const auto = new AutoPromptManager({ repository: owners.autoPrompt, effectGate: owners.effectGate, stateDir: directory, snapshot, detail: async () => undefined, refresh: async () => {}, runs, model: async () => { throw new Error('No native router allowed'); } }); await auto.start(); await auto.startRuntimeEffects();
+  const auto = new AutoPromptManager({ workspace: undefined, repository: owners.autoPrompt, effectGate: owners.effectGate, stateDir: directory, snapshot, detail: async () => undefined, refresh: async () => {}, runs, model: async () => { throw new Error('No native router allowed'); } }); await auto.start(); await auto.startRuntimeEffects();
   const drains: Array<() => void> = [];
   t.after(async () => { for (const drain of drains) drain(); await auto.close(); await runs.close(); await owners.storage.close(); await removeTemporaryFixture(directory); });
   return { directory, session, runs, auto, snapshot, drains, storage: owners.storage, autoRepository: owners.autoPrompt, captured: owners.captured };

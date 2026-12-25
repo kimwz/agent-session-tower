@@ -22,7 +22,7 @@ async function sources(): Promise<Map<string, string>> {
 }
 
 test('model names are written only where the roles and the catalog are defined', async () => {
-  const allowed = new Set(['shared/models.ts', 'server/providers/capabilities.ts', 'server/models/settings.ts']);
+  const allowed = new Set(['shared/models.ts', 'server/providers/claude-models.ts', 'server/models/settings.ts']);
   const found = [...(await sources())].filter(([path, text]) => !allowed.has(path) && /['"`](opus|sonnet|haiku|fable|gpt-\d[\w.-]*)['"`]/.test(text)).map(([path]) => path);
   assert.deepEqual(found, [], 'take the model from resolveModel(role) (server/models/settings.ts) and add the role to shared/models.ts');
 });

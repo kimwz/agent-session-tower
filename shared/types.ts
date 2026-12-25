@@ -468,6 +468,8 @@ export interface AutoPromptJob {
   sessionId?: string;
   runId?: string;
   error?: string;
+  /** Why the router chose no project, in its own words. It may name any project here, so it stays on this computer. */
+  routerReason?: string;
 }
 export interface ProjectGroup {
   cwd: string;

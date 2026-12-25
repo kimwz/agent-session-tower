@@ -71,7 +71,7 @@ test('the Claude account fingerprint tells sign-ins apart without revealing thei
   const other = await read({ accessToken: 'other-access-token', refreshToken: 'other-refresh-token' });
   assert.notEqual(other.account, first.account);
   const expired = await read({ accessToken: 'other-access-token', refreshToken: 'other-refresh-token', expiresAt: 1 });
-  assert.deepEqual(expired, { reason: 'not_signed_in', account: other.account, stored: true }); // an expired new sign-in is still told apart
+  assert.deepEqual(expired, { reason: 'not_signed_in', account: other.account, stored: true, renews: true }); // an expired new sign-in is still told apart
   assert.doesNotMatch(JSON.stringify([first, other, expired].map(item => item.account)), /private|other|token/);
 });
 
