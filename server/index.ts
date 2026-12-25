@@ -30,6 +30,8 @@ import { runRunnerWorker } from './runs/worker.js';
 import { sessionDetails } from './runs/session-detail.js';
 import { runTerminalHost } from './terminals/host.js';
 import { TerminalHostClient } from './terminals/client.js';
+import { turnHostVersions } from './turns/client.js';
+import { runTurnHost } from './turns/host.js';
 import { runMasterHost } from './master/host.js';
 import { runMasterMcp } from './master/mcp.js';
 import { startReviewFilesMcp } from './permissions/inspect.js';
@@ -200,6 +202,11 @@ async function main() {
   if (args[0] === '--terminal-host') {
     if (args.length !== 2 || !args[1]) throw new Error('Terminal host requires a state directory.');
     await runTerminalHost(resolve(args[1]));
+    return;
+  }
+  if (args[0] === '--turn-host') {
+    if (args.length !== 2 || !args[1]) throw new Error('Turn host requires a state directory.');
+    await runTurnHost(resolve(args[1]));
     return;
   }
   if (args[0] === '--master-query') {
@@ -921,12 +928,12 @@ async function main() {
   console.log('  Reading local Claude Code and Codex sessions…\n  Press Ctrl+C to stop the web server. Agent work continues independently.\n');
   if (open) openBrowser(access.browserUrl);
   let closing = false;
-  // Versions an update left behind go once neither the worker nor the terminal or master host runs them.
+  // Versions an update left behind go once neither the worker nor the terminal, master or a turn host runs them.
   // A version is in use while one of them runs it; when any cannot be asked, nothing is removed.
   const prune = async () => {
     const worker = runs.runnerVersion();
     if (!worker || worker === 'legacy') return;
-    await updates.prune(async () => [worker, await workspaceTerminals.hostVersion(), await master.hostVersion()]);
+    await updates.prune(async () => [worker, await workspaceTerminals.hostVersion(), await master.hostVersion(), ...await turnHostVersions(stateDir)]);
   };
   const pruneLater = () => { void prune().catch(error => console.error(`Old versions were not removed: ${error instanceof Error ? error.message : String(error)}`)); };
   const pruning = [setTimeout(pruneLater, 60_000), setInterval(pruneLater, 60 * 60_000),

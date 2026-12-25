@@ -12,12 +12,14 @@ import { startRunnerHost } from '../../../../server/runs/worker-host.js';
 import type { SessionService } from '../../../../server/sessions/service.js';
 import { TerminalHostClient } from '../../../../server/terminals/client.js';
 import { runTerminalHost, startTerminalHost } from '../../../../server/terminals/host.js';
+import { TurnHostClient } from '../../../../server/turns/client.js';
+import { runTurnHost, startTurnHost } from '../../../../server/turns/host.js';
 import { WorkspaceTerminals } from '../../../../server/workspace-terminals.js';
 import { RunManager } from '../../runs/sql-fixture.js';
 
 export const WEB = { port: 1, token: 'a'.repeat(64), callerSecret: 'b'.repeat(64) };
 
-/** One of the three local hosts, as this build starts it and as its web side reaches it. */
+/** One of the local hosts, as this build starts it and as its web side reaches it. */
 export interface HostKind {
   name: string;
   /** Files in the hosts' shared folder, and the folder of its lock below the state directory. */
@@ -26,7 +28,7 @@ export interface HostKind {
   /** The host's own process, in this one: returns at once when another process has its lock. */
   run(stateDir: string): Promise<void>;
   /** A request any build of this host answers, as its web sends it, and what the reply to it always says. */
-  asked: { method: string; args: unknown }; answers: Record<string, unknown>;
+  asked: { method: string; args: unknown; instance?: string }; answers: Record<string, unknown>;
   /** One request of this build's web side, and how it lets go; it never starts a host. */
   web(stateDir: string): { ask(): Promise<unknown>; close(): unknown };
   /** What that request is on the wire, and the status its caller gets when no host runs. */
@@ -66,6 +68,14 @@ export const HOSTS: HostKind[] = [{
   web(stateDir) {
     const client = new MasterClient({ stateDir, credentials: () => WEB, attachOnly: true });
     return { ask: () => client.call('ping'), close: () => client.dispose() };
+  },
+}, {
+  name: 'turn host', files: { socket: 'turns-1.sock', token: 'turns-1-token' }, runtime: join('turn-runtime', '1'), sent: { method: 'list', args: [], instance: 'worker' }, absent: 503,
+  start: stateDir => startTurnHost({ stateDir }),
+  run: runTurnHost, asked: { method: 'attach', args: [], instance: 'worker' }, answers: { protocol: 1, revision: 1 },
+  web(stateDir) {
+    const client = new TurnHostClient({ stateDir, instance: 'worker', hostEntry: '/nonexistent/must-not-spawn.js', patienceMs: 0 });
+    return { ask: () => client.list(), close: () => client.dispose() };
   },
 }];
 

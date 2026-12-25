@@ -12,13 +12,14 @@ import { MasterClient } from '../../../server/master/client.js';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { TerminalHostClient } from '../../../server/terminals/client.js';
 import { startTerminalHost } from '../../../server/terminals/host.js';
+import { TurnHostClient } from '../../../server/turns/client.js';
 import { WorkspaceTerminals } from '../../../server/workspace-terminals.js';
 import { ownChild, readLines } from '../../helpers/child-processes.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
 import { until } from '../../helpers/until.ts';
 import { filesOf, follow, HOSTS, send, vanish, WEB } from './fixtures/hosts.ts';
 
-/** The three hosts as processes of their own, started by this build's web side: no Claude Code, Codex or account is reached. */
+/** The hosts as processes of their own, started by this build's web side: no Claude Code, Codex or account is reached. */
 const SERVER = fileURLToPath(new URL('../../../server/index.ts', import.meta.url));
 /** The product worker with nothing of it replaced, and one whose turn runs a fake provider. */
 const WORKER = fileURLToPath(new URL('../runs/fixtures/storage-diagnostic-worker.ts', import.meta.url));
@@ -68,6 +69,12 @@ async function machine(t: TestContext, workerEntry = WORKER) {
       const host = async () => (await client.call('checkpoint') as MasterCheckpoint).epoch;
       return { client, start: host, host };
     },
+    'turn host': () => {
+      // Two starts of the same worker, as the turns of one are: the tool port tells one host from another.
+      const client = new TurnHostClient({ stateDir, instance: 'worker', hostEntry: SERVER, startupTimeoutMs: LIMIT }); lets.push(() => client.dispose());
+      const host = async () => String((await client.open()).toolPort);
+      return { client, start: host, host };
+    },
   };
   return { directory, stateDir, children, web, running: () => children.filter(child => child.exitCode === null && child.signalCode === null) };
 }
@@ -85,9 +92,11 @@ for (const { name } of HOSTS) {
   });
 }
 
+/** Those a page works with; the turn host keeps its files by the same code. */
+const PAGE_HOSTS = HOSTS.slice(0, 3);
 test('all three open again after their sockets or their whole folder are deleted, and their work goes on', { timeout: 2 * LIMIT }, async t => {
   const f = await machine(t, TURN_WORKER);
-  const files = await Promise.all(HOSTS.map(host => filesOf(host, f.stateDir)));
+  const files = await Promise.all(PAGE_HOSTS.map(host => filesOf(host, f.stateDir)));
   // Work underway in each: a turn that waits for an approval, a shell being watched, and a page following the master.
   const worker = f.web['execution worker'](), shells = f.web['terminal host'](), master = f.web['master host']();
   const instance = await worker.start(); await shells.start();
@@ -114,7 +123,7 @@ test('all three open again after their sockets or their whole folder are deleted
     for (const [index, { directory, socket, token }] of files.entries()) {
       await until(async () => await there(socket) && await there(token), LIMIT);
       assert.equal(await readFile(token, 'utf8'), credentials[index]);
-      const { asked, answers } = HOSTS[index];
+      const { asked, answers } = PAGE_HOSTS[index];
       const reply = await send(socket, `Bearer ${credentials[index]}`, { protocol: 1, ...asked, ...(index === 2 ? { web: WEB } : {}) });
       assert.equal(reply.status, 200);
       assert.equal(JSON.parse(reply.text).protocol, answers.protocol);

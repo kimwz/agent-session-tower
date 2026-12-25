@@ -10,7 +10,7 @@ export function thisBuild(entry = fileURLToPath(new URL(import.meta.url.endsWith
 
 export interface HostCommand { execPath: string; args: string[] }
 
-export function hostCommand(flag: '--runner-worker' | '--terminal-host' | '--master-host', stateDir: string, entry?: string): HostCommand {
+export function hostCommand(flag: '--runner-worker' | '--terminal-host' | '--master-host' | '--turn-host', stateDir: string, entry?: string): HostCommand {
   const { command, args } = thisBuild(entry);
   return { execPath: command, args: [...args, flag, stateDir] };
 }
