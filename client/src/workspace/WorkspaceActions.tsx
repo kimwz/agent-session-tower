@@ -4,11 +4,10 @@ import { translate as t, useI18n } from '../i18n/i18n';
 import { localPart } from '../remote/scope';
 
 /**
- * `machine` names the joined computer a scoped folder belongs to, and `session` the conversation the folder is opened
- * from. `note` says why the tools are unavailable when
+ * `machine` names the joined computer a scoped folder belongs to. `note` says why the tools are unavailable when
  * the reason is not plain from the page; the buttons then stay reachable so it can be read.
  */
-export function WorkspaceActions({ cwd, token, disabled = false, note, machine, session }: { cwd: string; token: string; disabled?: boolean; note?: string; machine?: string; session?: string }) {
+export function WorkspaceActions({ cwd, token, disabled = false, note, machine }: { cwd: string; token: string; disabled?: boolean; note?: string; machine?: string }) {
   useI18n();
   const openWorkspace = useOpenWorkspace();
   const unavailable = disabled || !token || !localPart(cwd).startsWith('/');
@@ -20,7 +19,7 @@ export function WorkspaceActions({ cwd, token, disabled = false, note, machine, 
   ] as const;
   return <div className="workspace-actions nodrag nopan" onClick={event => event.stopPropagation()}>
     <div className="workspace-action-buttons" role="group" aria-label={t('폴더 도구')}>
-      {tools.map(({ tool, Icon, label, title }) => <button type="button" key={tool} className={`project-group-action ${unavailable ? 'is-disabled' : ''}`} disabled={(unavailable && !note) || !openWorkspace} onClick={() => { if (!unavailable) openWorkspace?.(cwd, tool, machine, undefined, session); }} aria-disabled={unavailable} aria-description={unavailable ? note : undefined} tabIndex={unavailable && !note ? -1 : undefined} aria-label={label} title={unavailable && note ? note : title}><Icon size={15} /></button>)}
+      {tools.map(({ tool, Icon, label, title }) => <button type="button" key={tool} className={`project-group-action ${unavailable ? 'is-disabled' : ''}`} disabled={(unavailable && !note) || !openWorkspace} onClick={() => { if (!unavailable) openWorkspace?.(cwd, tool, machine); }} aria-disabled={unavailable} aria-description={unavailable ? note : undefined} tabIndex={unavailable && !note ? -1 : undefined} aria-label={label} title={unavailable && note ? note : title}><Icon size={15} /></button>)}
     </div>
   </div>;
 }

@@ -802,7 +802,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         return json(res, 200, await workspaceChanges(url.searchParams.get('cwd'), backend.snapshot(), { signal: untilClosed(res) }));
       }
       if (req.method === 'GET' && path === '/api/workspace/changes/file') {
-        return json(res, 200, await workspaceFileChange(url.searchParams.get('cwd'), url.searchParams.get('path'), url.searchParams.get('from'), backend.snapshot(), { signal: untilClosed(res) }));
+        return json(res, 200, await workspaceFileChange(url.searchParams.get('cwd'), { path: url.searchParams.get('path'), from: url.searchParams.get('from'), base: url.searchParams.get('base') }, backend.snapshot(), { signal: untilClosed(res) }));
       }
       if (req.method === 'GET' && path === '/api/workspace/changes/edited') {
         const snapshot = backend.snapshot();
@@ -810,7 +810,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!conversation.length) return json(res, 404, { error: '세션을 찾을 수 없습니다.' });
         const cwd = url.searchParams.get('cwd');
         await assertWorkspace(cwd, snapshot);
-        return json(res, 200, await editsInWorkspace(cwd, await conversationEdits(conversation, backend.detail), backend.snapshot()));
+        return json(res, 200, await editsInWorkspace(cwd, await conversationEdits(conversation, backend.detail, { signal: untilClosed(res) }), backend.snapshot()));
       }
       if (req.method === 'POST' && path === '/api/workspace/file') {
         return json(res, 200, await saveWorkspaceFile(await readJson(req, 6 * MAX_WORKSPACE_FILE_BYTES + 16 * 1024), backend.snapshot()));

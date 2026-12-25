@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, opendir, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Snapshot } from '../shared/types.js';
 import { TowerError, isTyped, type ErrorKind } from '../shared/errors.js';
 import { workspaceMedia } from '../shared/workspace-media.js';
@@ -52,51 +52,39 @@ export function inside(root: string, path: string): boolean {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 
-/** Disallow symlinks at every component, including parent directories on writes. */
-async function checkedPath(root: string, path: string, missingLeaf = false): Promise<string> {
-  let current = root;
+/**
+ * Disallow symlinks at every component, including parent directories on writes. `missing` says what may not be there: the
+ * path itself (`leaf`), or its folders too (`any`), of which only what is there is then checked.
+ */
+async function checkedPath(root: string, path: string, missing: 'none' | 'leaf' | 'any' = 'none'): Promise<string> {
+  let found = root;
   const parts = path ? path.split('/') : [];
   for (let index = 0; index < parts.length; index++) {
-    current = resolve(current, parts[index]);
-    try {
-      const info = await lstat(current);
-      if (info.isSymbolicLink()) throw failure('Symbolic links are not supported in the workspace editor.', 'forbidden');
-      if (index < parts.length - 1 && !info.isDirectory()) throw failure('Parent path is not a directory.');
-    } catch (error) {
-      if (missingLeaf && index === parts.length - 1 && (error as NodeJS.ErrnoException).code === 'ENOENT') break;
+    const current = resolve(found, parts[index]!), last = index === parts.length - 1;
+    const info = await lstat(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' && (missing === 'any' || (missing === 'leaf' && last))) return undefined;
       throw error;
-    }
+    });
+    if (!info) break;
+    if (info.isSymbolicLink()) throw failure('Symbolic links are not supported in the workspace editor.', 'forbidden');
+    found = current;
+    if (last || info.isDirectory()) continue;
+    // A folder that a file took the place of: what was in it is gone.
+    if (missing === 'any') break;
+    throw failure('Parent path is not a directory.');
   }
-  const parent = path ? dirname(current) : current;
-  if (!inside(root, await realpath(parent))) throw failure('Path leaves the workspace directory.', 'forbidden');
-  if (!missingLeaf && !inside(root, await realpath(current))) throw failure('Path leaves the workspace directory.', 'forbidden');
-  return current;
+  if (!inside(root, await realpath(found))) throw failure('Path leaves the workspace directory.', 'forbidden');
+  return resolve(root, path);
 }
 
 /** Cold bundle directories share the editor's traversal and symlink boundary. No directory is created here. */
 export async function retentionWorkspacePath(root: string, path: unknown, missingLeaf: boolean): Promise<string> {
-  return checkedPath(root, subpath(path), missingLeaf);
+  return checkedPath(root, subpath(path), missingLeaf ? 'leaf' : 'none');
 }
 
-/**
- * The checks of a file being read, for the path of a changed one: no symbolic link on the way and nothing outside the
- * workspace. The file, and even its folders, may be gone.
- */
+/** The checks of a file being read, for the path of a changed one: the file, and even its folders, may be gone. */
 export async function assertChangedPath(root: string, path: string): Promise<void> {
-  try {
-    let current = root;
-    for (const part of path.split('/')) {
-      const next = resolve(current, part);
-      const info = await lstat(next).catch(error => {
-        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
-        throw error;
-      });
-      if (!info) break;
-      if (info.isSymbolicLink()) throw failure('Symbolic links are not supported in the workspace editor.', 'forbidden');
-      current = next;
-    }
-    if (!inside(root, await realpath(current))) throw failure('Path leaves the workspace directory.', 'forbidden');
-  } catch (error) { fsFailure(error); }
+  try { await checkedPath(root, path, 'any'); } catch (error) { fsFailure(error); }
 }
 
 async function checkHandle(handle: FileHandle, root: string, path: string): Promise<void> {
@@ -242,7 +230,7 @@ export async function saveWorkspaceFile(body: Record<string, unknown>, snapshot:
       let temporary: string | undefined;
       try {
         const creating = body.revision === null;
-        const target = await checkedPath(root, local, creating);
+        const target = await checkedPath(root, local, creating ? 'leaf' : 'none');
         let mode = 0o666 & ~process.umask();
         // A save sent again after its answer was lost finds its own content already there: that is success.
         const unchanged = { path: local, content: body.content as string, revision: revision(bytes) };
@@ -267,7 +255,7 @@ export async function saveWorkspaceFile(body: Record<string, unknown>, snapshot:
           mode = (await handle.stat()).mode & 0o7777;
         }
         const temporaryLocal = [local.split('/').slice(0, -1).join('/'), `.tower-save-${randomUUID()}`].filter(Boolean).join('/');
-        const temporaryPath = await checkedPath(root, temporaryLocal, true);
+        const temporaryPath = await checkedPath(root, temporaryLocal, 'leaf');
         temporaryHandle = await open(temporaryPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
         temporary = temporaryPath;
         await checkHandle(temporaryHandle, root, temporaryLocal);
@@ -277,7 +265,7 @@ export async function saveWorkspaceFile(body: Record<string, unknown>, snapshot:
         await temporaryHandle.chmod(mode);
         await temporaryHandle.sync();
         await checkHandle(temporaryHandle, root, temporaryLocal);
-        await checkedPath(root, local, creating);
+        await checkedPath(root, local, creating ? 'leaf' : 'none');
         if (handle) {
           await checkHandle(handle, root, local);
           if (revision(await readText(handle)) !== body.revision) throw failure('File changed on disk. Reload before saving to avoid overwriting changes.', 'conflict');
@@ -303,7 +291,7 @@ export async function createWorkspaceDirectory(body: Record<string, unknown>, sn
     if (Object.keys(body).some(key => key !== 'cwd' && key !== 'path')) throw failure('Unexpected directory request fields.');
     const root = await assertWorkspace(body.cwd, snapshot);
     const local = subpath(body.path);
-    const target = await checkedPath(root, local, true);
+    const target = await checkedPath(root, local, 'leaf');
     await mkdir(target);
     await checkedPath(root, local);
     return { path: local };

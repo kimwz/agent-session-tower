@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, Check, ChevronDown, Copy, Folder, GitBranch, LoaderCircle, MessageSquare, Paperclip, RefreshCw, Send, Terminal, TriangleAlert, X } from 'lucide-react';
 import type { ChatMessage, ProviderHealth, Run, Session, SessionDetail } from '../../../shared/types';
 import { WorkspaceActions } from '../workspace/WorkspaceActions';
-import { useOpenWorkspace } from '../workspace/WorkspaceOverlay';
+import { useOpenWorkspace, useWorkspaceConversation } from '../workspace/WorkspaceOverlay';
 import { resolveWorkspaceFile, workspaceRoots } from '../workspace/workspace-paths';
 import { WorkspaceFilesContext, type WorkspaceFiles } from './WorkspacePath';
 import { SessionTitleEditor } from '../sessions/SessionTitleEditor';
@@ -147,15 +147,16 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
 
   const current = session || detail?.session;
   const openWorkspace = useOpenWorkspace();
+  useWorkspaceConversation(sessionId);
   const node = nodeOf(sessionId);
   const roots = useMemo(() => workspaceRoots(node, [current?.cwd, ...workspaceFolders]), [node, current?.cwd, workspaceFolders]);
   // The same conditions as the folder's own editor button.
   const filesUnavailable = !connected || !token ? t('Tower에 연결되면 열 수 있습니다.') : host && !host.workspace ? host.workspaceNote ?? t('이 컴퓨터의 작업 공간을 지금 열 수 없습니다.') : undefined;
   const files = useMemo<WorkspaceFiles | null>(() => openWorkspace ? {
     resolve: path => resolveWorkspaceFile(path, roots),
-    open: target => openWorkspace(target.cwd, 'editor', host?.name, target.file, sessionId),
+    open: target => openWorkspace(target.cwd, 'editor', host?.name, target.file),
     ...(filesUnavailable ? { unavailable: filesUnavailable } : {}),
-  } : null, [openWorkspace, roots, host?.name, filesUnavailable, sessionId]);
+  } : null, [openWorkspace, roots, host?.name, filesUnavailable]);
   const currentRuns = useMemo(() => runs.filter(run => run.sessionId === sessionId), [runs, sessionId]);
   useEffect(() => { restoreComposerEffort(sessionId, currentRuns, effort => supportedEffort(provider, current?.model || provider?.defaultModel, effort)); }, [sessionId, currentRuns, provider, current?.model]);
   useEffect(() => { if (unconfirmed && !stage) confirmSend(sessionId, currentRuns); }, [sessionId, currentRuns, unconfirmed, stage]);
@@ -279,7 +280,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
         {current && (current.status !== 'working' && current.outcome ? <SessionOutcomeBadge outcome={current.outcome} disabled={!reachable || !token} onAcknowledge={onAcknowledgeOutcome} onError={setSendError} />
           : <span className={`status-badge ${current.status}`} title={translateMessage(current.statusReason)}><i />{statusLabels[current.status]}</span>)}
         <button className="chat-project" onClick={() => setShowMetadata(!showMetadata)} aria-expanded={showMetadata}><Folder size={12} /><span className="folder-tail" title={(current?.cwd && localPart(current.cwd)) || current?.project || t("세션 정보")}><bdi dir="ltr">{current?.project || t("세션 정보")}</bdi></span><ChevronDown size={12} className={showMetadata ? 'rotate' : ''} /></button>
-        {current?.cwd && <WorkspaceActions key={current.cwd} cwd={current.cwd} token={token} disabled={!connected || (host ? !host.workspace : false)} note={host?.workspaceNote} machine={host?.name} session={sessionId} />}
+        {current?.cwd && <WorkspaceActions key={current.cwd} cwd={current.cwd} token={token} disabled={!connected || (host ? !host.workspace : false)} note={host?.workspaceNote} machine={host?.name} />}
         <SessionFamilyNav sessions={allSessions} selectedId={sessionId} onNavigate={onNavigate} />
       </div>
       {showMetadata && current && <dl className="session-metadata">{host && <div><dt>{t("컴퓨터")}</dt><dd>{host.name}</dd></div>}<div><dt>{t("작업 폴더")}</dt><dd>{(current.cwd && localPart(current.cwd)) || t("정보 없음")}</dd></div>{current.model && <div><dt>{t("모델")}</dt><dd>{current.model}</dd></div>}<div><dt>{t("세션 ID")}</dt><dd>{current.nativeId}<button className="icon-button" title={t("세션 ID 복사")} aria-label={t("세션 ID 복사")} onClick={() => { void copyText(current.nativeId).then(success => { setCopied(success); window.setTimeout(() => setCopied(false), 1500); }); }}>{copied ? <Check size={12} /> : <Copy size={12} />}</button></dd></div>{resumeCommand(current) && !host && <div><dt>{t("터미널")}</dt><dd><code className="resume-command">{resumeCommand(current)}</code><ResumeCommandButton session={current} size={12} /></dd></div>}<div><dt>{t("상태 판단")}</dt><dd>{translateMessage(current.statusReason)}</dd></div><div><dt>{t("시작")}</dt><dd>{absoluteTime(current.createdAt)}</dd></div></dl>}

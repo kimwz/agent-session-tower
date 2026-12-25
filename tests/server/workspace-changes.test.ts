@@ -5,6 +5,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Snapshot } from '../../shared/types.js';
+import { until } from '../helpers/until.js';
 import { MAX_CHANGE_DIFF_BYTES, MAX_CHANGED_FILES } from '../../shared/workspace-changes.js';
 import { editsInWorkspace, workspaceChanges, workspaceFileChange, type ChangesOptions } from '../../server/workspace-changes.js';
 
@@ -25,8 +26,10 @@ async function fixture(t: TestContext) {
   const write = async (files: Record<string, string | Buffer>) => { for (const [path, content] of Object.entries(files)) { await mkdir(join(cwd, path, '..'), { recursive: true }); await writeFile(join(cwd, path), content); } };
   /** A repository on `main` with these files committed. */
   const start = async (files: Record<string, string | Buffer> = { 'readme.md': 'one\ntwo\nthree\n' }) => { git('init', '-q', '-b', 'main'); await write(files); git('add', '-A'); git('commit', '-q', '-m', 'first'); };
-  const list = (options: ChangesOptions = {}, folder = cwd) => workspaceChanges(folder, snapshot(), { env: ENV, ...options });
-  const open = (path: string, from?: string, options: ChangesOptions = {}, folder = cwd) => workspaceFileChange(folder, path, from, snapshot(), { env: ENV, ...options });
+  // On a busy machine one git can take longer than a page waits for it.
+  const patient = { env: ENV, timeoutMs: 120_000 };
+  const list = (options: ChangesOptions = {}, folder = cwd) => workspaceChanges(folder, snapshot(), { ...patient, ...options });
+  const open = (path: string, from?: string, options: ChangesOptions = {}, folder = cwd, base?: string) => workspaceFileChange(folder, { path, from, base }, snapshot(), { ...patient, ...options });
   /** Has git look at the file again: its time is no longer the one git remembers. */
   const touch = (path: string) => utimes(join(cwd, path), new Date(1_000_000_000_000), new Date(1_000_000_000_000));
   return { base, cwd, listed, snapshot, git, write, start, list, open, touch };
@@ -206,6 +209,51 @@ test('a file replaced by a folder, and one taken out of git, are each shown once
   assert.equal((await f.open('dropped.txt')).status, 'untracked');
 });
 
+test('a file’s diff holds nothing of what is below a folder that has its name, or its old name, now', async t => {
+  const f = await fixture(t);
+  const lines = (word: string) => Array.from({ length: 9 }, (_, index) => `${word} ${index}\n`).join('');
+  await f.start({ 'app [1]/z': lines('moved'), 'app [1]/new*name/was.txt': lines('was'), 'app [1]/module/was.txt': 'was\n' });
+  const inside = join(f.cwd, 'app [1]');
+  f.listed.push(inside);
+  await rename(join(inside, 'z'), join(inside, 'moved'));
+  await rm(join(inside, 'new*name'), { recursive: true });
+  await rename(join(inside, 'moved'), join(inside, 'new*name'));
+  await rm(join(inside, 'module'), { recursive: true });
+  await f.write({ 'app [1]/z/private/secret.txt': 'secret\n' });
+  await mkdir(join(inside, 'module'));
+  gitIn(join(inside, 'module'))('init', '-q'); gitIn(join(inside, 'module'))('commit', '-q', '--allow-empty', '-m', 'one');
+  f.git('add', '-A', '--', ':(exclude,literal)app [1]/module');
+  f.git('update-index', '--force-remove', 'app [1]/module/was.txt');
+  f.git('update-index', '--add', '--cacheinfo', `160000,${gitIn(join(inside, 'module'))('rev-parse', 'HEAD').trim()},app [1]/module`);
+
+  const listed = (await f.list({}, inside)).files;
+  assert.deepEqual(listed.map(file => [file.path, file.from, file.status]), [['module', undefined, 'added'], ['module/was.txt', undefined, 'deleted'], ['new*name', 'z', 'renamed'], ['new*name/was.txt', undefined, 'deleted'], ['z/private/secret.txt', undefined, 'added']]);
+  const change = await f.open('new*name', 'z', {}, inside);
+  assert.deepEqual([change.status, change.from], ['renamed', 'z']);
+  assert.match(change.diff, /^diff --git [^\n]+\nsimilarity index 100%\nrename from [^\n]+\nrename to [^\n]+\n$/);
+  for (const [path, from] of [['new*name', undefined], ['new*name', 'module'], ['z', undefined], ['module', undefined]]) {
+    assert.doesNotMatch((await f.open(path!, from, {}, inside)).diff, /secret|was/, `${from ?? ''} ${path}`);
+  }
+  assert.deepEqual([(await f.open('module', undefined, {}, inside)).note, (await f.open('z', undefined, {}, inside)).status], ['repository', 'deleted'], 'a submodule that took a folder’s name, and the old name alone');
+});
+
+test('a file’s diff is against the commit its list was compared with, and a commit that is gone is said to be', async t => {
+  const f = await fixture(t);
+  await f.start({ 'a.txt': 'one\n' });
+  f.git('checkout', '-q', '-b', 'work');
+  await f.write({ 'a.txt': 'one\ntwo\n' });
+  f.git('commit', '-q', '-am', 'second');
+  await f.write({ 'a.txt': 'one\ntwo\nthree\n' });
+  const base = (await f.list()).base!.commit!;
+  f.git('branch', '-q', '-f', 'main', 'work');
+  assert.notEqual((await f.list()).base!.commit, base, 'the branch it left has moved on');
+  assert.match((await f.open('a.txt', undefined, {}, f.cwd, base)).diff, /@@\n one\n\+two\n\+three\n$/);
+  assert.match((await f.open('a.txt')).diff, /@@\n one\n two\n\+three\n$/, 'asked without one, it is the base of now');
+  assert.match((await f.open('a.txt', undefined, {}, f.cwd, 'empty')).diff, /new file mode/, 'a list from before the first commit');
+  await assert.rejects(f.open('a.txt', undefined, {}, f.cwd, 'f'.repeat(40)), { kind: 'gone' });
+  for (const wrong of ['main', '--all', '']) await assert.rejects(f.open('a.txt', undefined, {}, f.cwd, wrong), { kind: 'invalid' }, wrong);
+});
+
 test('paths pass the checks of a file being read, the old path of a rename too', async t => {
   const f = await fixture(t);
   await f.start({ 'folder/a.txt': 'x\n', 'back\\slash.txt': 'x\n' });
@@ -226,24 +274,28 @@ test('paths pass the checks of a file being read, the old path of a rename too',
 
 test('long lists and long diffs are cut and say so', async t => {
   const f = await fixture(t);
-  await f.start({ 'long.txt': 'x\n' });
+  await f.start({ 'long.txt': 'x\n', 'bundle.js': `a${'한'.repeat(200_000)}\n` });
   const line = `${'한'.repeat(33)}\n`;
-  await f.write({ 'long.txt': line.repeat(6000), 'new.txt': line.repeat(6000), 'one-line.txt': '한'.repeat(200_000) });
+  await f.write({ 'long.txt': line.repeat(6000), 'new.txt': line.repeat(6000), 'one-line.txt': '한'.repeat(200_000), 'bundle.js': `b${'한'.repeat(200_000)}\n` });
   for (const path of ['long.txt', 'new.txt']) {
     const change = await f.open(path);
     assert.equal(change.cut, true, path);
     assert.ok(change.diff.endsWith(`+${line}`), 'it ends with a whole line');
     assert.ok(Buffer.byteLength(change.diff) <= MAX_CHANGE_DIFF_BYTES + 8192);
   }
-  const single = await f.open('one-line.txt');
-  assert.equal(single.cut, true);
-  assert.doesNotMatch(single.diff, /\uFFFD|No newline/);
+  for (const [path, start] of [['one-line.txt', '@@ -0,0 +1,1 @@\n+한한'], ['bundle.js', '@@ -1 +1 @@\n-a한한']]) {
+    const single = await f.open(path!);
+    assert.equal(single.cut, true);
+    assert.ok(single.diff.includes(start!), `${path}: a line longer than the limit is given as far as it goes`);
+    assert.ok(Buffer.byteLength(single.diff) > MAX_CHANGE_DIFF_BYTES - 8);
+    assert.doesNotMatch(single.diff, /\uFFFD|No newline/);
+  }
   await mkdir(join(f.cwd, 'many'));
   await Promise.all(Array.from({ length: MAX_CHANGED_FILES }, (_, index) => writeFile(join(f.cwd, 'many', `${index}.txt`), 'x\n')));
   const changes = await f.list();
   assert.deepEqual([changes.files.length, changes.cut], [MAX_CHANGED_FILES, true]);
   const without = await f.list({ include: path => !path.startsWith('many/') });
-  assert.deepEqual([without.files.map(file => file.path), without.cut], [['long.txt', 'new.txt', 'one-line.txt'], undefined], 'files nobody may see do not fill the list');
+  assert.deepEqual([without.files.map(file => file.path), without.cut], [['bundle.js', 'long.txt', 'new.txt', 'one-line.txt'], undefined], 'files nobody may see do not fill the list');
 });
 
 test('a rename across what the reader may see is the side that may be seen', async t => {
@@ -265,12 +317,43 @@ test('a git that cannot count still lists the files, and one that never answers 
   const env = { ...ENV, PATH: `${bin}:${ENV.PATH}` };
   await fake(`case "$*" in *--numstat*) exit 128;; esac\nexec '${real}' "$@"`);
   assert.deepEqual(await f.list({ env }), { repository: true, branch: 'main', base: { kind: 'commit', commit: f.git('rev-parse', 'HEAD').trim() }, files: [{ path: 'readme.md', status: 'modified' }], uncounted: true });
-  await fake(`exec '${process.execPath}' -e 'setInterval(() => {}, 1000)'`);
+  const started = join(f.base, 'started');
+  await fake(`echo $$ > '${started}.new'\nmv '${started}.new' '${started}'\nexec '${process.execPath}' -e 'setInterval(() => {}, 1000)'`);
   await assert.rejects(f.list({ env, timeoutMs: 20 }), { kind: 'unavailable', message: /정해진 시간/ });
+  await rm(started, { force: true });
   const gone = new AbortController();
-  const waiting = f.list({ env, signal: gone.signal });
+  const waiting = assert.rejects(f.list({ env, signal: gone.signal }), (error: Error) => (error.cause as { reason?: string }).reason === 'cancelled', 'called off, not out of time');
+  const running = Number(await until(() => readFile(started, 'utf8').catch(() => undefined)));
   gone.abort();
-  await assert.rejects(waiting, { kind: 'unavailable' });
+  await waiting;
+  await until(() => { try { process.kill(running, 0); return false; } catch { return true; } });
+});
+
+test('binary files of which only the time changed are looked at up to a total, and only while somebody waits', async t => {
+  const f = await fixture(t);
+  const names = ['a.bin', 'b.bin', 'c.bin', 'd.bin'];
+  await f.start(Object.fromEntries(names.map(name => [name, Buffer.concat([Buffer.from([0]), Buffer.from(name.repeat(20))])])));
+  for (const name of names) await f.touch(name);
+  assert.deepEqual((await f.list()).files, []);
+  const size = 1 + 'a.bin'.length * 20;
+  assert.deepEqual((await f.list({ comparedBytes: 2 * size })).files, names.slice(2).map(path => ({ path, status: 'modified', note: 'binary' })), 'beyond the total, a file stays listed as git had it');
+  assert.equal((await f.open('c.bin')).status, 'unchanged', 'opening it tells');
+
+  /** A list whose reader goes away the moment it is asked for the `left`th time whether they are still there. */
+  const watched = async (left: number) => {
+    let looks = 0;
+    const signal = new AbortController().signal;
+    Object.defineProperty(signal, 'aborted', { get: () => ++looks >= left });
+    const failure = await f.list({ signal }).then(() => undefined, (error: Error) => (error.cause as { reason?: string }).reason);
+    return { looks, failure };
+  };
+  const all = await watched(Infinity);
+  assert.equal(all.failure, undefined);
+  assert.deepEqual(await watched(all.looks), { looks: all.looks, failure: 'cancelled' });
+  await f.write({ 'a.bin': 'now text\n' });
+  await rm(join(f.cwd, 'b.bin'));
+  f.git('checkout', '-q', '--', 'c.bin', 'd.bin');
+  assert.ok((await watched(Infinity)).looks < all.looks, 'it is asked before each file');
 });
 
 test('a conversation’s edited files are matched to the folder however it was written, and the others counted', async t => {

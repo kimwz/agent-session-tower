@@ -19,7 +19,7 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 
 /**
  * `machine` names the joined computer a scoped `cwd` belongs to; `file`, a path inside it, opens with each `toolRequest`.
- * `session` is the conversation the folder was opened from.
+ * `session` is the conversation open next to it.
  */
 export function WorkspacePage({ cwd, machine: machineName, initialTool, file, session, toolRequest, onClose, registerGuard }: { cwd: string; machine?: string; initialTool: string; file?: string; session?: string; toolRequest?: number; onClose?: () => void; registerGuard?: (guard: () => boolean) => void }) {
   const { language, setLanguage } = useI18n();

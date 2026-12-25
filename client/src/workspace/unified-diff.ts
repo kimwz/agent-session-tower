@@ -28,5 +28,5 @@ export function diffLines(diff: string): DiffLine[] {
   return lines;
 }
 
-/** Control characters in a file name (a new line, a tab) written out, as git writes them. */
+/** Control characters in a file name (a new line, a tab) written out. */
 export const shownPath = (path: string): string => path.replace(/[\u0000-\u001f\u007f]/g, character => character === '\u007f' ? '\\u007f' : JSON.stringify(character).slice(1, -1));

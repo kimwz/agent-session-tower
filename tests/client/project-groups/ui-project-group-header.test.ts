@@ -35,7 +35,7 @@ test('the header keeps only pinning and a settings button; the other folder acti
   assert.match(markup, /aria-label="monitor 폴더 설정" title="폴더 설정" aria-expanded="false"/);
   assert.doesNotMatch(markup, /project-drag-grip|workspace-actions|폴더에 새 세션/);
   const items = menu();
-  for (const label of ['이 폴더에 새 세션', '브라우저 코드 에디터 열기', '브라우저 터미널 열기', '그룹 제목 편집', '폴더와 세션을 캔버스에서 숨기기']) assert.match(items, new RegExp(`</svg>${label}</button>`));
+  for (const label of ['이 폴더에 새 세션', '변경 내용 보기', '브라우저 코드 에디터 열기', '브라우저 터미널 열기', '그룹 제목 편집', '폴더와 세션을 캔버스에서 숨기기']) assert.match(items, new RegExp(`</svg>${label}</button>`));
 });
 
 test('pinning and hiding report their current state to assistive technology', () => {
@@ -54,19 +54,19 @@ test('the settings menu offers one to four sessions per row and marks the folder
 test('a group that is not a real folder cannot be renamed, pinned, hidden or worked in, but its row width still changes', () => {
   const unknown = { path: '알 수 없음', name: '알 수 없음' };
   assert.equal(disabledCount(header(unknown)), 1);
-  assert.equal(disabledCount(menu(unknown)), 7);
+  assert.equal(disabledCount(menu(unknown)), 8);
   assert.doesNotMatch(menu(unknown), /disabled=""[^>]*aria-label="한 줄에/);
 });
 
 test('a save still in flight blocks every group change', () => {
   assert.equal(disabledCount(header({ saving: true })), 1);
-  assert.equal(disabledCount(menu({ saving: true })), 4);
+  assert.equal(disabledCount(menu({ saving: true })), 5);
   assert.doesNotMatch(header() + menu(), /disabled=""/);
 });
 
 test('folder tools that are out of reach say why inside the menu', () => {
   const markup = menu({ workspaceDisabled: true, workspaceNote: 'studio는 오프라인입니다.' });
-  assert.equal(disabledCount(markup), 2);
+  assert.equal(disabledCount(markup), 3);
   assert.match(markup, /class="project-group-menu-note">studio는 오프라인입니다\.<\/p>/);
 });
 

@@ -33,8 +33,11 @@ test('the list says whose changes these are, marks what this conversation edited
   assert.doesNotMatch(plain, /이 대화/, 'nothing is marked before it is known');
   const marked = list({ files }, { paths: ['src/한.ts', 'old.ts', 'gone.ts'], outside: 2, cut: true });
   assert.equal(marked.match(/workspace-change-mine/g)?.length, 2, 'a decomposed name and a renamed file are the same files');
-  assert.match(text(marked), /편집 도구로 고친 파일입니다\. 대화가 길어 최근 부분에서만/);
+  assert.match(text(marked), /편집 도구로 고친 파일입니다\. 대화가 길어, 이 대화가 고친 파일은 최근 부분에서만 찾았습니다/);
   assert.match(text(marked), /파일 2개는 이 폴더 밖/);
+  const unmarked = text(list({ files }, { paths: [], outside: 0, cut: true }));
+  assert.match(unmarked, /대화가 길어, 이 대화가 고친 파일은 최근 부분에서만 찾았습니다/, 'no mark does not mean that this conversation edited nothing');
+  assert.doesNotMatch(unmarked, /편집 도구로 고친 파일입니다/);
 });
 
 test('a folder with nothing to show, and an answer that was cut, say so plainly', () => {

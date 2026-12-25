@@ -3,6 +3,8 @@
 /** A list or a diff longer than this is cut, and says so. */
 export const MAX_CHANGED_FILES = 1000;
 export const MAX_CHANGE_DIFF_BYTES = 400 * 1024;
+/** What a page asks a file's diff against when the list had no commit to compare with (`ChangesBase` `empty`). */
+export const EMPTY_BASE = 'empty';
 
 /**
  * Where the comparison starts: the commit the branch left `name` at (its upstream, or the repository's default branch),

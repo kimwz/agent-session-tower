@@ -1,7 +1,7 @@
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CircleDot, CodeXml, Eye, EyeOff, Folder, LoaderCircle, Pencil, Pin, Plus, Settings, ShieldCheck, Sparkles, Terminal, X } from 'lucide-react';
+import { CircleDot, CodeXml, Eye, EyeOff, FileDiff, Folder, LoaderCircle, Pencil, Pin, Plus, Settings, ShieldCheck, Sparkles, Terminal, X } from 'lucide-react';
 import { openSkills, useSkillSummary } from '../skills/skills-open';
 import { openPermissions } from '../permissions/permissions-open';
 import type { ProjectGroupPatch } from '../../../shared/types';
@@ -109,6 +109,7 @@ export function ProjectGroupMenu({ data, onEditTitle, onDone }: { data: ProjectG
   return <>
     <button type="button" disabled={data.disabled || !actionable} onClick={act(() => data.onCreate(data.path))}><Plus size={15} />{t("이 폴더에 새 세션")}</button>
     {data.repository && data.onIssue && <button type="button" disabled={data.disabled || !actionable} onClick={act(() => data.onIssue!(data.path))}><CircleDot size={15} />{t("이 저장소에 이슈 등록")}</button>}
+    <button type="button" disabled={workspaceUnavailable} onClick={act(() => openWorkspace?.(data.path, 'changes', data.machine))}><FileDiff size={15} />{t("변경 내용 보기")}</button>
     <button type="button" disabled={workspaceUnavailable} onClick={act(() => openWorkspace?.(data.path, 'editor', data.machine))}><CodeXml size={15} />{t("브라우저 코드 에디터 열기")}</button>
     <button type="button" disabled={workspaceUnavailable} onClick={act(() => openWorkspace?.(data.path, 'terminal', data.machine))}><Terminal size={15} />{t("브라우저 터미널 열기")}</button>
     {workspaceNote && <p className="project-group-menu-note">{workspaceNote}</p>}
