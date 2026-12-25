@@ -4,6 +4,13 @@ Every release has a section here; it is published as that version's GitHub relea
 Versions follow [Semantic Versioning](https://semver.org): the CLI options, the state directory
 format, and saved browser preferences are the compatibility surface.
 
+## [1.190.2] - 2026-12-25
+
+- **맥을 옮긴 뒤 멈춰 있던 기능이 다시 동작합니다.** 홈 폴더가 바뀌어 상태 폴더가 링크로 이어진 컴퓨터에서, Tower가 자기 상태 폴더를 "기본 폴더가 아님"으로 판단했습니다. 그래서 Claude Code·Codex 자동 업데이트, Claude 계정 전환, 스킬 추천, 전역 지침과 Codex 공용 규칙 설치가 조용히 꺼져 있었습니다. 이제 이름이 달라도 같은 폴더면 알아봅니다. 설치된 서비스 이름은 그대로입니다.
+- **에이전트가 띄운 서버가 30분 만에 꺼지지 않습니다.** Claude Code 2.1.285부터 백그라운드 명령은 기본 30분 뒤 종료됩니다. Tower의 턴에서는 Claude Code가 허용하는 최대인 2시간으로 늘렸습니다. 직접 정한 값이 있으면 그 값을 씁니다.
+- **권한 요청이 한꺼번에 몰려도 턴이 실패하지 않습니다.** 하위 에이전트들이 동시에 9건 이상 물으면 턴 전체가 오류로 끝났습니다. 이제 8건까지 보여 주고 나머지는 순서대로 기다립니다. 보여 줄 수 없을 만큼 큰 요청(64KB 초과)은 그 요청만 이유와 함께 거절합니다. 실패한 턴에 남은 요청은 거절해 다음 턴을 막지 않게 합니다.
+- Claude 계정을 전환한 뒤에도 다른 계정으로 시작한 대화를 이어 갑니다. 자동 모드가 동작 하나를 확인하지 못했다는 이유만으로 끝난 답을 실패로 표시하지 않습니다.
+
 ## [1.190.1] - 2026-12-25
 
 - **권한 자동 검토가 Codex 0.178에서 다시 끝까지 판단합니다.** 검토자가 스크립트를 읽을 때마다 Codex가 새로 알리는 이벤트(`tool_call`)를 Tower가 금지된 도구 사용으로 보고 멈춰, 12월 21일부터 검토가 자주 실패하고 소유자에게 넘어왔습니다. 이제 다른 도구를 부르는 통로인 Codex 자체의 `exec`, `wait` 호출은 받아들이고, 그 안에서 부른 도구는 Codex가 알리는 대로 검사합니다. 셸, 파일 수정, 다른 서버의 도구, 목록에 없는 도구는 지금처럼 멈춥니다. Codex로 도는 Auto Prompt와 요약도 같은 이유로 멈추지 않습니다.
