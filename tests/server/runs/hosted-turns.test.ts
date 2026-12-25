@@ -3,19 +3,16 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
-import { CapabilityRegistry, type Capability } from '../../../server/api/mcp.js';
-import { heldByTurn } from '../../../server/api/turn-tools.js';
+import test from 'node:test';
 import { stillRuns } from '../../../server/instance/process-start.js';
-import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
 import { INTERRUPTED } from '../../../server/runs/run-history.js';
 import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
 import { turnHostPaths } from '../../../server/turns/host.js';
 import { TowerError } from '../../../shared/errors.js';
-import type { Run, Session } from '../../../shared/types.js';
 import { callTool, post } from '../../helpers/tool-endpoint.js';
 import { until } from '../../helpers/until.js';
-import { asks, init, OWNER, result, says, SESSION, taken, World, type Worker } from './fixtures/hosted-worker.js';
+import { toolsOf } from './fixtures/hosted-tools.js';
+import { asks, init, OWNER, result, says, SESSION, taken, World } from './fixtures/hosted-worker.js';
 
 const silent = (disposition: 'uncertain' | 'not-admitted') => new TowerError('unavailable', 'No answer came.', { disposition });
 
@@ -358,16 +355,6 @@ test('ownsWork counts a start until Claude has its request, a turn of this worke
 });
 
 // ---- Tools -----------------------------------------------------------------------------------------------------------
-
-/** A worker's own tools as run-tools.ts composes them: each answers with the worker's name. */
-async function toolsOf(t: TestContext, worker: Worker, name: string): Promise<void> {
-  const { manager } = worker, credentials = new CapabilityRegistry(heldByTurn(manager));
-  const kinds: Record<string, Capability['kind']> = { tower_todos: 'todo-tools', tower_secrets: 'secret-run' };
-  const endpoint = await openToolEndpoint((server, credential) => credentials.usable(credential)?.kind === kinds[server] ? { name: server, listTools: async () => [], callTool: async () => ({ by: name }) } : undefined);
-  t.after(() => endpoint.close());
-  manager.setRunToolResolver(Object.assign((run: Run, session: Session, toolPort?: number) => ({ required: false, servers: Object.fromEntries(Object.entries(kinds).map(([server, kind]) =>
-    [server, endpoint.server(server, credentials.issue({ kind, runId: run.id, sessionId: session.id } as Capability), toolPort)])) }), { endpoint, credentials }));
-}
 
 test('a turn keeps its tools across workers, by the same credentials and for these tools alone, until it has ended; and it still hears of a new secret', async t => {
   const world = await World.open(t), before = process.env.TMPDIR;

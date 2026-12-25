@@ -26,6 +26,8 @@ export interface TurnPipe {
   step(step: StepRequest): void;
   /** The process goes on without this worker, and another one can go on with it. */
   readonly held?: true;
+  /** Of a process that ran before: settles once all it had said by now is told. */
+  readonly caughtUp?: Promise<void>;
 }
 export type OpenPipe = (reader: PipeReader) => TurnPipe;
 export type SpawnProcess = (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;

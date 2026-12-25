@@ -1,20 +1,19 @@
 import { stat } from 'node:fs/promises';
 import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
-import type { JournalEntry } from '../turns/journal.js';
 import type { OpenPipe } from '../turns/pipe.js';
 import { codexReviewer } from './approval-policy.js';
 import type { CodexBridgeRun } from './codex-bridge.js';
 import { codexMcpServers } from './codex-mcp.js';
-import { foldCodexStdioRun, openCodexStdioRun, type CodexStdioEvents, type CodexStdioRun } from './codex-stdio.js';
+import { CODEX_MAX_LINE, codexStdioRunOf, openCodexStdioRun, type CodexStdioEvents, type CodexStdioRun } from './codex-stdio.js';
 import { recordDenial } from './denials.js';
 import { addAsked } from './questions.js';
 import { ReplyLog } from './replies.js';
-import { addOutput, assertResumable, FINISHED, startNotSaved } from './run-records.js';
+import { addOutput, assertResumable, asWritten, FINISHED, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers } from './session-mcp.js';
 import { turnEnv } from './turn-env.js';
-import type { LiveTurn, Prepared, TurnHost } from './turn-host.js';
+import type { LiveTurn, Prepared, RestoredTurn, TurnHost } from './turn-host.js';
 
 /** A first line of exactly `/goal resume` asks to lift a blocked or paused goal; the rest is the turn's message. */
 export function goalResumption(prompt: string): string | undefined {
@@ -55,6 +54,7 @@ function runEvents(served: Served): CodexStdioEvents {
     // The adapter reports completion once, only after its native child has closed.
     // A run that completes without a turn (`/goal resume` with nothing to lift) has settled too.
     onFinished: result => { served.host?.exited({ kind: 'codex', run: served.run, result, started: Boolean(served.started), settled: Boolean(served.started) || result.status === 'completed' }); },
+    onUnstarted: () => { served.host?.exited({ kind: 'unstarted', run: served.run }); },
   };
 }
 
@@ -68,6 +68,8 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
   const executable = await host.executable('codex');
   if (!executable) throw new Error('Codex CLI is no longer available in PATH.');
   if (!(await stat(session.cwd)).isDirectory()) throw new Error('The session working directory no longer exists.');
+  const place = await host.placeFor(run, CODEX_MAX_LINE);
+  if (!place) return { kind: 'refused' };
   const attachments = await host.attachments.resolve(run.sessionId, run.attachments);
   const latest = host.getSession(session.id);
   if (run.status !== 'queued' || host.stopping() || host.writtenElsewhere(latest)) return { kind: 'refused' };
@@ -76,7 +78,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
   const served: Served = { run, master };
   await host.notes.add(run, session, creating);
   host.touch(run);
-  const tools = host.runTools(run, session);
+  const tools = host.runTools(run, session, place.toolPort);
   await awaitToolServers(tools);
   if (run.status !== 'queued' || host.stopping()) return { kind: 'refused' };
   const env = turnEnv(host.options.env, master, tools, host.options.launchMarks);
@@ -84,7 +86,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
   if (tools.towerTools) run.towerTools = tools.towerTools;
   const resumption = !master && run.origin?.kind === 'owner' ? goalResumption(run.prompt) : undefined;
   const handle = await (host.options.openCodexStdio ?? openCodexStdioRun)({
-    executable, cwd: session.cwd, env, spawnProcess: host.options.spawnProcess,
+    executable, cwd: session.cwd, env, openPipe: place.open,
     mcpServers, ...(master ? { subscriptionOnly: true } : {}),
     ...(!creating ? { threadId: session.nativeId } : {}),
     ...codexReviewer(run, creating, Boolean(mcpServers?.tower_slack)),
@@ -122,31 +124,28 @@ export function codexTurn(adapter: CodexStdioRun | CodexBridgeRun, sessionId: st
     steer: ({ id, prompt, attachments }) => adapter.steer!({ id, prompt, ...(attachments ? { imagePaths: imagePaths(attachments) } : {}) }) };
 }
 
-/** A Codex turn that `foldCodexTurn` rebuilt, with the copy of its run it was rebuilt on. */
-export interface FoldedCodexTurn extends LiveTurn {
-  readonly run: Run;
-  /** From here it lives again, with its process's pipe and the run its copy stands for; one that is gone needs none. */
-  goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined): void;
-}
-/** Rebuilds a turn of Tower's own Codex from its journal, up to and including the last of its `steps` (see `foldJournal`). */
-export async function foldCodexTurn(journal: AsyncIterator<JournalEntry>, steps: number): Promise<FoldedCodexTurn> {
+/** The turn of Tower's own Codex whose journal begins with `note`, on a copy of its run; nothing if that is not Codex's. */
+export function codexTurnOf(note: unknown): RestoredTurn | undefined {
   let served!: Served;
-  const adapter = await foldCodexStdioRun(journal, steps, (turn: Pick<Served, 'run' | 'master'>) => runEvents(served = { ...turn }));
+  const adapter = codexStdioRunOf(note, (turn: Pick<Served, 'run' | 'master'>) => runEvents(served = { ...turn }));
+  if (!adapter) return undefined;
   const copy = served.run;
-  return { ...liveCodex(adapter, copy.sessionId), run: copy,
-    goOn: (host, open, runs) => {
-      if (!adapter.submitted) throw new Error('This turn never got its request, so nothing goes on.');
-      const run = runs(copy.id);
-      // The journal has the turn from its start: the whole of its text takes the place of what was last saved of it.
-      if (run) for (const field of WRITTEN) if (copy[field] === undefined) delete (run as Partial<Run>)[field]; else Object.assign(run, { [field]: copy[field] });
-      served.run = run ?? copy;
+  return Object.assign(liveCodex(adapter, copy.sessionId), {
+    runIds: [copy.id], deliveries: adapter.deliveries, take: adapter.take.bind(adapter),
+    goOn: (host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined) => {
+      const run = served.run = asWritten(runs(copy.id), copy, WRITTEN);
       served.host = host;
+      // Ended by who did not know that it goes on, as an earlier release does: nobody waits for more of it.
+      const ended = FINISHED.has(run.status) && !FINISHED.has(copy.status);
       adapter.goOn(open);
-    } };
+      if (ended) void adapter.cancel().catch(() => { /* best-effort: its end is told whether Codex confirmed the stop or not */ });
+    },
+  });
 }
 
 function liveCodex(adapter: CodexStdioRun, sessionId: string): LiveTurn {
-  return { ...codexTurn(adapter, sessionId), provider: 'codex', answer: (id, response) => adapter.respondToApproval(id, response),
+  return { ...codexTurn(adapter, sessionId), provider: 'codex',
+    get prompted() { return adapter.prompted; }, outlives: () => adapter.outlives?.() === true, pause: async () => { await adapter.pause?.(); }, resume: () => { adapter.resume?.(); }, answer: (id, response) => adapter.respondToApproval(id, response),
     canApproveDenied: id => adapter.canApproveDenied?.(id) === true, ...(adapter.approveDenied ? { approveDenied: (id: string) => adapter.approveDenied!(id) } : {}),
     end: async () => {
       // best-effort: the adapter records an unconfirmed cancellation as the run's error.

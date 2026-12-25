@@ -307,6 +307,6 @@ test('whatever order things happen in, the journal alone makes the same turn and
     } catch (error) { t.mock.timers.reset(); throw new Error(`Seed ${seed}: ${(error as Error).message}`, { cause: error }); }
   }
   // `closed` is what the adapter's own tests end with.
-  assert.deepEqual([...seen].sort(), ['answered', 'broke', 'due', 'gone', 'heard', 'inserted', 'retried', 'started', 'status', 'stopped']);
+  assert.deepEqual([...seen].sort(), ['answered', 'broke', 'codex started', 'due', 'heard', 'inserted', 'retried', 'status', 'stopped']);
   assert.deepEqual([...results].sort(), ['cancelled', 'completed', 'error']);
 });

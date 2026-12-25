@@ -144,11 +144,12 @@ export class Queue {
 
   /**
    * A goal's turns can go on for hours; each turn end is where they give way. Whatever is waiting for this conversation
-   * runs next and, being a Codex run on the same goal, carries it on.
+   * runs next and, being a Codex run on the same goal, carries it on. A new worker waits only for turns that end with
+   * this one.
    */
   goalMayContinue(run: Run): boolean {
-    const { table, drain } = this.parts;
-    return !table.stopping && !drain.active && !this.goalsHeld && !automated(run)
+    const { table, live, drain } = this.parts;
+    return !table.stopping && (live.get(run.id)?.outlives?.() || !drain.active && !this.goalsHeld) && !automated(run)
       && !table.all().some(other => other.id !== run.id && other.sessionId === run.sessionId && other.status === 'queued' && due(other) && !other.steering && !other.permissionNotice);
   }
 

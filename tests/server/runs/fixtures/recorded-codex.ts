@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { CODEX_MAX_LINE, foldCodexStdioRun, type CodexStdioEvents, type CodexStdioOptions } from '../../../../server/runs/codex-stdio.js';
-import { asHandled, type JournalEntry, type JournalItem, type Step, type StepPart } from '../../../../server/turns/journal.js';
+import { CODEX_MAX_LINE, codexStdioRunOf, type CodexStdioEvents, type CodexStdioOptions } from '../../../../server/runs/codex-stdio.js';
+import { asHandled, type JournalEntry, type JournalItem, type Step } from '../../../../server/turns/journal.js';
+import { foldJournal } from '../../../../server/turns/journaled.js';
 import { directPipe, type OpenPipe, type PipeReader } from '../../../../server/turns/pipe.js';
-import { assertSamePicture, leaves } from './recorded-turn.js';
+import { asJournaled, assertSamePicture, leaves } from './recorded-turn.js';
 
 /**
  * A Codex turn is what its journal says, and nothing else: that lets another worker go on with it. Every scenario of the
@@ -11,8 +12,8 @@ import { assertSamePicture, leaves } from './recorded-turn.js';
  */
 type Entry = JournalEntry;
 type NoteOf = { kind: string; at: number; may?: boolean; name?: string } | undefined;
-/** What only a turn that lives has. Everything else must come out of its journal, a field somebody adds later as well. */
-const LIVING = new Set(['lives', 'pipe', 'told', 'sent', 'timers', 'options', 'done', 'resolveDone', 'starting', 'stopping', 'asked', 'reported']);
+/** What only a turn that lives, or one being rebuilt, has. Everything else must come out of its journal, a field somebody adds later as well. */
+const LIVING = new Set(['lives', 'pipe', 'told', 'paused', 'timers', 'deliveries', 'options', 'done', 'resolveDone', 'starting', 'stopping', 'asked', 'reported']);
 function plain(value: unknown): unknown {
   if (typeof value === 'function') return 'function';
   if (value === null || typeof value !== 'object') return value;
@@ -48,7 +49,7 @@ export class CodexJournal {
   pipe(open: OpenPipe): OpenPipe {
     return reader => {
       const pipe = open({
-        left: (code, signal) => reader.left(code, signal), broke: message => reader.broke(message),
+        broke: message => reader.broke(message), unstarted: () => reader.unstarted(), replaced: () => reader.replaced(),
         take: ({ n: _n, at: _at, ...item }) => {
           const entry = this.add(item);
           reader.take(entry);
@@ -59,7 +60,7 @@ export class CodexJournal {
       return { start: spec => pipe.start(spec), step: step => {
         const now = this.look(reader);
         if (step.key === `line-${step.seen}`) this.pictures.set(step.seen, now);
-        this.pictures.set(this.add({ ...step, step: step.step.map((part): StepPart => 'in' in part ? { in: part.kept ?? part.in } : part) }).n, now);
+        this.pictures.set(this.add(asJournaled(step)).n, now);
         return pipe.step(step);
       } };
     };
@@ -91,10 +92,10 @@ export function recordedCodex(options: CodexStdioOptions, also: () => string = (
   } };
 }
 
-const rebuilt = (order: readonly Entry[], count: number, events: CodexStdioEvents) => foldCodexStdioRun(again(order), count, (turn?: { run: { status: string } }) => {
+const rebuilt = (order: readonly Entry[], count: number, events: CodexStdioEvents) => foldJournal(again(order), count, note => codexStdioRunOf(note, (turn?: { run: { status: string } }) => {
   let status = turn?.run.status;
   return { ...events, ...(status === undefined ? {} : { status: () => status!, onStatus: now => { status = now; } }) };
-});
+}));
 /** A journal as a reader gets it. */
 export const again = (order: readonly Entry[]): AsyncIterator<Entry> => structuredClone(order as Entry[]).values() as unknown as AsyncIterator<Entry>;
 
@@ -103,7 +104,7 @@ async function sameAtEveryEntry(journal: CodexJournal, order: readonly Entry[], 
   assert.equal(new Set(steps(order).map(({ key }) => key)).size, steps(order).length, 'one entry leads to one step');
   let seen = 0, compared = 0;
   for (const entry of order) if ('step' in entry) assert.equal(entry.seen, seen, 'a step says what its turn knew'); else seen = entry.n;
-  const retold: string[] = [], turn = await rebuilt(order, 1, noting({ continueGoal: options.continueGoal && (() => assert.fail('It is not asked again.')) }, retold)) as unknown as PipeReader;
+  const retold: string[] = [], turn = await rebuilt(order, 1, noting({ continueGoal: options.continueGoal && (() => assert.fail('It is not asked again.')) }, retold));
   for (const [index, entry] of order.entries()) {
     if (index) turn.take(structuredClone(entry));
     const then = journal.pictures.get(entry.n);
@@ -125,9 +126,9 @@ function said(line: string): string {
   return method === undefined && result?.currentTimeAt === undefined && !error ? JSON.stringify({ id }) : line;
 }
 
-/** Answers what a turn asks outside, as the rest of its journal has it and at that time; `left`: the answers it did not ask for. */
+/** Answers whether the goal may go on, as the rest of its journal has it and at that time; `left`: the answers it did not ask for. */
 export function answering(t: TestContext, next: readonly Entry[]): { ask(): boolean; left(): number } {
-  const answers = next.map(noteOf).filter(note => note?.kind === 'heard');
+  const answers = next.map(noteOf).filter(note => note?.may !== undefined);
   return { left: () => answers.length, ask: () => {
     const answer = answers.shift() ?? assert.fail('It asks once.');
     t.mock.timers.setTime(Math.max(Date.now(), answer!.at));
@@ -161,14 +162,13 @@ async function goesOnAfter(t: TestContext, order: readonly Entry[], count: numbe
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: order[cut].at });
   try {
     const turn = await rebuilt(order, count, events);
-    const at = steps(done).findIndex(({ step }) => step.some(part => 'in' in part && part.in.includes('"method":"turn/start"')));
-    const line = at < 0 ? -1 : steps(done)[at].step.findIndex(part => 'in' in part && part.in.includes('"method":"turn/start"'));
-    const lost = at >= 0 && done.some(entry => 'failed' in entry && entry.failed.key === steps(done)[at].key && entry.failed.line === line);
-    assert.equal(turn.submitted, at >= 0 && !lost, where(order[cut]));
-    if (!turn.submitted) return;
+    // One that ended before its request was sent has its end to tell; it is not started again.
+    const goesOn = done.some(entry => 'exit' in entry) || steps(done).some(({ step }) => step.some(part => 'stop' in part || 'in' in part && part.in.includes('"method":"turn/start"')));
+    assert.equal(turn.prompted, goesOn, where(order[cut]));
+    if (!goesOn) return;
     log = after;
-    turn.goOn(() => ({ start: async () => assert.fail('It runs already.'), step: async step => { sent.push(step as Step); } }));
-    goesOnWith(t, turn as unknown as PipeReader, next);
+    turn.goOn(() => ({ start: async () => assert.fail('It runs already.'), step: step => { sent.push(step as Step); } }));
+    goesOnWith(t, turn, next);
     assert.equal(answers.left(), 0, 'it asked as often');
     assert.deepEqual(leaves(sent).map(said), leaves(steps(next)).map(said), where(order[cut]));
     assert.deepEqual([...before, ...after], told, where(order[cut]));

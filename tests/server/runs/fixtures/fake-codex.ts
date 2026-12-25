@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import type { TestContext } from 'node:test';
 import { openCodexStdioRun } from '../../../../server/runs/codex-stdio.js';
-import { foldCodexTurn, prepareCodexTurn } from '../../../../server/runs/codex-turn.js';
+import { prepareCodexTurn } from '../../../../server/runs/codex-turn.js';
+import { foldTurn } from '../../../../server/runs/fold-turn.js';
 import { addOutput } from '../../../../server/runs/run-records.js';
 import type { SessionMcpServers } from '../../../../server/runs/session-mcp.js';
 import type { LiveTurn, TurnExit, TurnHost } from '../../../../server/runs/turn-host.js';
-import type { JournalItem } from '../../../../server/turns/journal.js';
+import { LinesOut, type JournalItem } from '../../../../server/turns/journal.js';
 import type { OpenPipe, PipeReader } from '../../../../server/turns/pipe.js';
 import type { Run, Session } from '../../../../shared/types.js';
 import { again, answering, goesOnWith, recordedCodex, steps, type CodexJournal } from './recorded-codex.js';
@@ -25,14 +26,18 @@ export class FakeCodex {
   /** What becomes of the next steps' lines: they do not arrive. */
   broken = false;
   private reader!: PipeReader;
+  private readonly lines = new LinesOut(item => this.entry(item));
   readonly open: OpenPipe = reader => {
     this.reader = reader;
-    return { start: async () => 1, step: async ({ key, step }) => {
+    return { start: async () => 1, step: ({ key, step }) => {
+      if (this.over) return;
+      this.lines.begin(key, step);
       for (const [line, part] of step.entries()) {
         if ('stop' in part) this.stopped = true;
-        if (!('in' in part) || this.over) continue;
-        if (this.broken) { await Promise.resolve(); this.entry({ failed: { key, line } }); }
-        else this.sent.push({ frame: JSON.parse(part.in), key, line });
+        if (!('in' in part)) continue;
+        const lost = this.broken;
+        if (!lost) this.sent.push({ frame: JSON.parse(part.in), key, line });
+        queueMicrotask(() => this.lines.over(key, line, lost));
       }
     } };
   };
@@ -48,9 +53,9 @@ export class FakeCodex {
     this.say({ id: asked.frame.id, ...answer });
   }
   has(method: string): boolean { return this.sent.some(item => item.frame.method === method); }
-  leaves(code: number | null, signal: NodeJS.Signals | null = null): void { this.reader.left(code, signal); }
+  leaves(code: number | null, signal: NodeJS.Signals | null = null): void { this.entry({ left: { code, signal } }); }
   breaks(text: string): void { this.reader.broke(text); }
-  exits(code: number | null, signal: NodeJS.Signals | null = null, stderr = ''): void { this.entry({ exit: { code, signal, stderr } }); this.over = true; }
+  exits(code: number | null, signal: NodeJS.Signals | null = null, stderr = ''): void { this.lines.end(); this.entry({ exit: { code, signal, stderr } }); this.over = true; }
 
   /** Up to its confirmation of the turn. */
   async begins(thread: object = {}): Promise<void> {
@@ -92,8 +97,8 @@ export async function playCodex(t: TestContext, setup: Setup = {}): Promise<Play
   const run: Run = { id: 'run', sessionId: session.id, prompt: 'Do the work', status: 'queued', origin: { kind: 'owner' }, createdAt: '', output: '', ...setup.run };
   const codex = new FakeCodex(), exits: TurnExit[] = [], untold: string[] = [];
   let recorded!: ReturnType<typeof recordedCodex>;
-  const host = hostOf(setup, session, exits, { options: { openCodexStdio: (options: Parameters<typeof openCodexStdioRun>[0]) => {
-    recorded = recordedCodex({ ...options, openPipe: codex.open }, () => { if (heard.has(run) && heard.get(run) !== hearable(run)) untold.push(hearable(run)); return written(run); });
+  const host = hostOf(setup, session, exits, { placeFor: async () => ({ open: codex.open }), options: { openCodexStdio: (options: Parameters<typeof openCodexStdioRun>[0]) => {
+    recorded = recordedCodex(options, () => { if (heard.has(run) && heard.get(run) !== hearable(run)) untold.push(hearable(run)); return written(run); });
     return openCodexStdioRun(recorded.options);
   } } });
   const prepared = await prepareCodexTurn(host, run, session, Boolean(setup.creating));
@@ -117,18 +122,13 @@ async function sameRun(t: TestContext, { setup, session, run, exits, journal }: 
     const step = steps(order)[count - 1], next = order.slice(order.indexOf(step) + 1), where = `after ${JSON.stringify(step).slice(0, 300)}`;
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: step.at });
     try {
-      const turn = await foldCodexTurn(again(order), count);
-      assert.deepEqual(JSON.parse(written(turn.run)), JSON.parse(journal.pictures.get(step.n)!.split('\n')[2]), where);
-      assert.equal(turn.run.prompt, undefined, 'a note says nothing of what was asked');
-      const row: Run = { ...structuredClone(turn.run), prompt: 'Do the work', output: 'What was saved', asked: [{ id: 'old', askedAt: '', questions: [] }], repliesTrimmed: true }, before = written(row);
+      const turn = await foldTurn(again(order), count, {}), then = JSON.parse(journal.pictures.get(step.n)!.split('\n')[2]) as [string, unknown][];
+      if (!turn.prompted) continue;
+      const row = { id: run.id, sessionId: run.sessionId, prompt: 'Do the work', createdAt: '', status: then[0][1], output: 'What was saved', asked: [{ id: 'old', askedAt: '', questions: [] }], repliesTrimmed: true } as Run;
       const answers = answering(t, next), told: TurnExit[] = [];
       let reader!: PipeReader;
-      const goOn = () => turn.goOn(hostOf(setup, session, told, { goalMayContinue: answers.ask }),
-        to => { reader = to; return { start: async () => assert.fail('It runs already.'), step: async () => {} }; }, id => id === row.id ? row : undefined);
-      const at = steps(order).find(({ step }) => step.some(part => 'in' in part && part.in.includes('"method":"turn/start"')));
-      if (!at || at.n > step.n) { assert.throws(goOn, /never got its request/, where); assert.equal(written(row), before, 'the run stays as it was'); continue; }
-      if (steps(order).slice(0, count).some(done => order.some(entry => 'failed' in entry && entry.failed.key === done.key && entry.n < step.n))) continue;
-      goOn();
+      turn.goOn(hostOf(setup, session, told, { goalMayContinue: answers.ask }),
+        to => { reader = to; assert.deepEqual(JSON.parse(written(row)), then, where); return { start: async () => assert.fail('It runs already.'), step: () => {} }; }, id => id === row.id ? row : undefined);
       goesOnWith(t, reader, next);
       assert.equal(written(row), written(run), where);
       assert.deepEqual(told.map(outcome), exits.map(outcome), where);

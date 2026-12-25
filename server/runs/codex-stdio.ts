@@ -5,14 +5,15 @@ import type { CodexApprovalsReviewer, RunApproval, RunApprovalResponse, RunDenia
 import { AppServerClient, RequestRefused, type Fault, type RequestId, type ServerFrame, type Waiter } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { codexDenial, guardianDenialEvent, plainText, retryClosed } from './denials.js';
-import type { JournalEntry } from '../turns/journal.js';
-import { foldJournal, JournaledTurn, proceed, type Heard, type PipeNote, type Procedure } from '../turns/journaled.js';
+import { JournaledTurn, proceed, type Heard, type OwnNote, type Procedure } from '../turns/journaled.js';
 import { directPipe, type OpenPipe, type SpawnProcess } from '../turns/pipe.js';
+import { INTERRUPTED } from './run-history.js';
 import { CODEX_LIMITS_TIMEOUT_MS, CODEX_NOT_WORK, codexLimit, codexProgressed, codexUsageLimit, type LimitStop } from './limit-resume.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_NAME, APP_TITLE, APP_VERSION } from '../../shared/app-identity.js';
 import type { CodexMcpServers } from './codex-mcp.js';
 import { checkCodexAccount, checkCodexProvider, CODEX_SUBSCRIPTION_CONFIG } from './subscription.js';
+import type { LiveTurn } from './turn-host.js';
 import { TowerError } from '../../shared/errors.js';
 import { MAX_RUN_DENIALS } from '../../shared/run-denials.js';
 
@@ -79,8 +80,10 @@ export interface CodexStdioEvents {
   /** Codex started another turn for the goal: what was said of the turn before it is over. */
   onContinued?(): void;
   onFinished(result: CodexStdioResult): void;
+  /** Instead of its end: there is no process, and nothing reached one. */
+  onUnstarted?(): void;
 }
-export interface CodexStdioRun {
+export interface CodexStdioRun extends Pick<LiveTurn, 'prompted' | 'outlives' | 'pause' | 'resume'> {
   start(): Promise<void>;
   canSteer?(): boolean;
   steer?(input: SteeringInput): Promise<void>;
@@ -118,6 +121,7 @@ const RESUMABLE_GOAL = new Set(['blocked', 'paused']);
 const LIMITED_GOAL = 'usageLimited';
 const THREADS_KEPT = 256;
 const approvalError = () => new TowerError('conflict', 'This approval is no longer pending. Refresh the conversation.');
+const answerLost = () => new TowerError('conflict', 'Codex ended before it took this answer.');
 
 /** A dedicated stdio process owns only this run. Never connect it to the desktop daemon. */
 export async function openCodexStdioRun(options: CodexStdioOptions): Promise<CodexStdioRun> {
@@ -128,23 +132,14 @@ export async function openCodexStdioRun(options: CodexStdioOptions): Promise<Cod
   return new StdioRun(options, true);
 }
 
-/** A turn that `foldCodexStdioRun` rebuilt. */
-export interface FoldedStdioRun extends CodexStdioRun {
-  /** Whether the message left for Codex. Until then the turn is still to be started, elsewhere, and does not go on. */
-  readonly submitted: boolean;
-  goOn(open: OpenPipe): void;
-}
 /**
- * Rebuilds a turn from its journal, up to and including the last of its `steps` (see `foldJournal`). `events` makes who
- * it tells, of the `turn` its options had.
+ * The turn whose journal begins with `note`; nothing if that is not Codex's. It lives again once it goes on (see
+ * JournaledTurn). `events` makes who it tells, of the `turn` its options had.
  */
-export function foldCodexStdioRun(journal: AsyncIterator<JournalEntry>, steps: number, events: (turn: any) => CodexStdioEvents): Promise<FoldedStdioRun> {
-  return foldJournal(journal, steps, note => {
-    const { kind, options } = note as Extract<CodexNote, { kind: 'started' }>;
-    if (kind !== 'started') throw new Error('A turn journal does not begin with its start.');
-    // The rest of the options made the lines that left, and none of them is made again.
-    return new StdioRun({ ...options, ...events(options.turn), turn: undefined, onSession: () => {}, executable: '', prompt: '' }, false);
-  });
+export function codexStdioRunOf(note: unknown, events: (turn: any) => CodexStdioEvents): StdioRun | undefined {
+  const { kind, options } = note as Extract<CodexNote, { kind: 'codex started' }>;
+  // The rest of the options made the lines that left, and none of them is made again.
+  return kind === 'codex started' ? new StdioRun({ ...options, ...events(options.turn), turn: undefined, onSession: () => {}, executable: '', prompt: '' }, false) : undefined;
 }
 
 /** What of a turn's options decides what comes of its lines. No tool server's address or credential is noted. */
@@ -156,7 +151,8 @@ const deciding = ({ cwd, threadId, approvalsReviewer, approvalsReviewerPreferred
 
 /** What happens to a turn that no line of its process says (see JournaledTurn). */
 type CodexNote =
-  | { kind: 'started'; options: Deciding }
+  /** By this kind a journal is known as Codex's; a release before it had any refuses to read it. */
+  | { kind: 'codex started'; options: Deciding }
   /** What was asked outside is answered: the conversation is saved, or not (`error`); the goal may go on, or not. */
   | { kind: 'heard'; may?: boolean; error?: string }
   /** Someone else changed the status of the run. */
@@ -166,7 +162,7 @@ type CodexNote =
   | { kind: 'stopped' | 'closed' };
 
 type PendingApproval = { rpcId: RequestId; threadId: string; turnId: string; request: RunApproval; permissions?: RecordValue; refusal: RecordValue };
-type LiveTurn = { id: string; startedAt?: number; observed: boolean };
+type RunningTurn = { id: string; startedAt?: number; observed: boolean };
 type IncomingRequest = { rpcId: RequestId; method: string; params: RecordValue; resolved: boolean };
 /** How Codex wants to hear a no to a request, if it has a way to say that. */
 function refusalOf(method: string, params: RecordValue): RecordValue | undefined {
@@ -188,7 +184,7 @@ const scoped = (...parts: (string | number)[]) => JSON.stringify(parts);
  * One Codex app server, started for one run. Without `lives` it only follows its journal: it is being rebuilt. What it
  * asks Codex goes on in the entry that brings the answer (see `proceed`).
  */
-class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
+export class StdioRun extends JournaledTurn<CodexNote> implements CodexStdioRun {
   private readonly codex: AppServerClient;
   /** Its process was asked for; it has ended, though its output may still be open; and nothing more comes of it. */
   private begun = false;
@@ -209,9 +205,10 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   private question?: { about: 'session' | 'goal'; waiter: Waiter };
   private cancelRequested = false;
   private steeringPending = false;
-  /** Where the journal has the line with the message once that is sent, and the lines that did not reach Codex. */
-  private message?: string;
-  private readonly lost = new Set<string>();
+  /** The message is on its way to Codex, or there. */
+  private submitted = false;
+  /** The owner's answers on their way to Codex, by the step that sends each. */
+  private readonly answering = new Map<string, Waiter<void>>();
   /** What is being sent is not for the journal (see `secretly`). */
   private secret = false;
   private threadId?: string;
@@ -232,7 +229,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   private streamedText = new Map<string, string>();
   private completedItems = new Set<string>();
   private threads = new Map<string, RecordValue>();
-  private liveTurns = new Map<string, LiveTurn>();
+  private liveTurns = new Map<string, RunningTurn>();
   private retiredTurns = new Set<string>();
   private turnVersions = new Map<string, number>();
   private incoming = new Map<string, IncomingRequest>();
@@ -245,6 +242,8 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   private idleTurns = 0;
   private turnWorked = false;
   private following?: { finishedAt?: string; leave(): void };
+  /** What is to happen by itself, and when. */
+  private readonly waits = new Map<string, { at: number; act: () => void }>();
 
   // What only a turn that lives has.
   readonly done: Promise<void>;
@@ -254,8 +253,10 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   private asked?: object;
   private reported = false;
 
+  /** `lives`: false while it only follows its journal. */
   constructor(private readonly options: CodexStdioOptions, lives: boolean) {
-    super(lives);
+    super();
+    this.lives = lives;
     this.done = new Promise(resolve => { this.resolveDone = resolve; });
     this.codex = new AppServerClient(text => this.send(text), { later: (name, ms, act) => this.later(name, ms, act),
       explain: fault => { if (fault.kind === 'exited') this.quit = fault; return this.explain(fault); } });
@@ -271,33 +272,33 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   // The turn as the rest of the runner uses it.
   start(): Promise<void> {
     if (this.result) return Promise.resolve();
-    return this.starting ||= this.begin();
+    return this.starting ||= this.launch();
   }
-  private begin(): Promise<void> {
+  private launch(): Promise<void> {
     const { executable, subscriptionOnly, env = process.env, cwd, openPipe, spawnProcess } = this.options;
-    this.pipe = (openPipe ?? directPipe(spawnProcess, CODEX_MAX_LINE))(this);
-    void this.pipe.start({ command: executable, args: ['app-server', '--stdio', ...(subscriptionOnly ? CODEX_SUBSCRIPTION_CONFIG : [])], env, cwd });
-    return this.tell({ kind: 'started', options: deciding(this.options) });
+    void this.begin(openPipe ?? directPipe(spawnProcess, CODEX_MAX_LINE), { command: executable, args: ['app-server', '--stdio', ...(subscriptionOnly ? CODEX_SUBSCRIPTION_CONFIG : [])], env, cwd });
+    return this.tell({ kind: 'codex started', options: deciding(this.options) });
   }
+  /** From here one that followed its journal lives. */
+  goOn(open: OpenPipe): void { this.revive(open); }
 
   /** Codex still works on the turn, so the owner may have a say in it. */
   private get working(): boolean { return !!this.turnId && !this.result && !this.gone && !this.cancelRequested && !this.ended && !this.ending && !this.following; }
   canSteer(): boolean { return this.working && !this.steeringPending; }
-  async steer(input: SteeringInput): Promise<void> { await this.tell({ kind: 'inserted', id: input.id }, input); }
+  steer(input: SteeringInput): Promise<void> { return this.tell({ kind: 'inserted', id: input.id }, input); }
 
   async respondToApproval(id: string, response: RunApprovalResponse): Promise<void> {
     const approval = this.approvals.get(id);
     if (!approval) throw approvalError();
     // Checked before it is noted: the note does not say what the answer was, so a rebuilt turn takes every one for valid.
-    const line = await this.tell<string>({ kind: 'answered', id }, validateApprovalResponse(approval.request, response));
-    if (this.lost.has(line)) throw new TowerError('conflict', 'Codex ended before it took this answer.');
+    await this.tell({ kind: 'answered', id }, validateApprovalResponse(approval.request, response));
   }
 
   canApproveDenied(id: string): boolean {
     const denial = this.refused.get(id);
     return !!denial?.event && this.working && this.liveTurns.get(denial.threadId)?.id === denial.turnId;
   }
-  async approveDenied(id: string): Promise<void> { await this.tell({ kind: 'retried', id }); }
+  approveDenied(id: string): Promise<void> { return this.tell({ kind: 'retried', id }); }
 
   cancel(): Promise<void> { return this.stopping ||= this.stopped(); }
   private async stopped(): Promise<void> {
@@ -307,16 +308,23 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   }
   close(): void { if (!this.result) void this.tell({ kind: 'closed' }); }
 
-  get submitted(): boolean { return this.message !== undefined && !this.lost.has(this.message); }
+  /** One that ended before its message was sent, as by a stop, is not started again: its end is still to be told. */
+  get prompted(): boolean { return this.submitted || this.result !== undefined; }
+  unstarted(): void {
+    this.replaced();
+    // Stopped before it was known that there is no process: it does not start again.
+    if (this.result) this.options.onFinished(this.result); else this.options.onUnstarted?.();
+  }
+  override replaced(): void { super.replaced(); this.resolveDone(); }
 
   // What happens to it.
   protected missed(): CodexNote | undefined {
     const status = this.options.status?.();
     return this.begun && status !== undefined && status !== this.status ? { kind: 'status', status } : undefined;
   }
-  protected happens(note: CodexNote | PipeNote, given?: unknown): unknown {
+  protected happens(note: CodexNote | OwnNote, given?: unknown): Promise<unknown> | void {
     switch (note.kind) {
-      case 'started':
+      case 'codex started':
         this.begun = true; this.name = this.id; this.status = this.options.status?.();
         return new Promise<void>((resolve, reject) => proceed(this.submit(), resolve, error => { this.finish({ status: 'error', error: message(error) }); reject(error); }));
       case 'heard': {
@@ -327,26 +335,49 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
         break;
       }
       case 'status': this.status = note.status; this.options.onStatus?.(note.status); break;
-      case 'inserted': return new Promise<void>((resolve, reject) => this.insert({ prompt: '', ...given as Partial<SteeringInput>, id: note.id }, { resolve, reject }));
-      case 'answered': return this.answer(note.id, given as RunApprovalResponse | undefined);
+      case 'inserted': return this.delivery(note.id, new Promise<void>((resolve, reject) => this.insert({ prompt: '', ...given as Partial<SteeringInput>, id: note.id }, { resolve, reject })));
+      // Taken once its line has left (see `hear`).
+      case 'answered': return new Promise<void>((resolve, reject) => { this.answer(note.id, given as RunApprovalResponse | undefined); this.answering.set(this.id, { resolve, reject }); });
       case 'retried': return new Promise<void>((resolve, reject) => this.retry(note.id, { resolve, reject }));
       case 'stopped': this.stop(); break;
       case 'closed': this.finish({ status: 'error', error: 'Agent Session Tower closed the owned Codex process. This request was not restarted automatically.' }); break;
-      case 'gone': this.gone = true; if (!this.result) this.later('left', LAST_WORDS_MS, () => this.exited(note)); break;
-      case 'broke': this.codex.fail({ kind: 'lost', message: note.text }); break;
+      case 'due': {
+        const wait = this.waits.get(note.name);
+        this.waits.delete(note.name);
+        wait?.act();
+        break;
+      }
+      // What is said of a lost turn host is all there is to say.
+      case 'broke': this.codex.fail({ kind: note.text === INTERRUPTED ? 'invalid' : 'lost', message: note.text }); break;
+      default: throw new Error(`This build does not know what "${(note as { kind: string }).kind}" does to a turn.`);
     }
-    return undefined;
+  }
+  protected dues(): [string, number][] { return [...this.waits].map(([name, { at }]) => [name, at]); }
+  /** Does `act` after `ms`, unless what this answers is called first. A new one of the same name takes its place. */
+  private later(name: string, ms: number, act: () => void): () => void {
+    const wait = { at: this.at + ms, act };
+    this.waits.set(name, wait);
+    return () => { if (this.waits.get(name) === wait) this.waits.delete(name); };
   }
   protected hear(entry: Heard): void {
     if ('out' in entry) {
       if (entry.cut || entry.out.length > CODEX_MAX_LINE) this.codex.fail({ kind: 'invalid', message: 'Codex emitted an oversized protocol message.' });
       else if (entry.out.trim()) this.codex.receive(entry.out);
     } else if ('failed' in entry) {
-      this.lost.add(`${entry.failed.key} ${entry.failed.line}`);
+      this.answering.get(entry.failed.key)?.reject(answerLost());
       // The end of one that is gone says more.
       if (!this.gone) this.codex.fail({ kind: 'lost', message: 'write EPIPE' });
+    } else if ('sent' in entry) {
+      this.answering.get(entry.sent)?.resolve();
+      this.answering.delete(entry.sent);
+    } else if ('left' in entry) {
+      this.gone = true;
+      if (!this.result) this.later('left', LAST_WORDS_MS, () => this.exited(entry.left));
     } else if ('exit' in entry) {
       this.over = true;
+      // What became of an answer was told before, unless its host was lost.
+      for (const { reject } of this.answering.values()) reject(answerLost());
+      this.answering.clear();
       this.stderr = entry.exit.stderr;
       this.exited(entry.exit);
       // Its last words may have come after it was given up.
@@ -384,8 +415,6 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     this.secret = true;
     try { send(); } finally { this.secret = false; }
   }
-  /** The place in the journal of the line sent next, by which it is said to be lost. */
-  private get line(): string { return `${this.id} ${this.place}`; }
   private *request(method: string, params: object, fatal = true): Procedure<any> {
     return yield waiter => this.codex.ask(method, params, waiter, { fatal });
   }
@@ -415,7 +444,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     const resumption = options.resumeGoal ? yield* this.goalToResume(id) : options.afterLimit ? yield* this.limitedGoal(id) : undefined;
     if (this.result) return;
     if (resumption === 'none') { this.finish({ status: 'completed' }); return; }
-    if (!this.gone) this.message = this.line;
+    if (!this.gone) this.submitted = true;
     const started = yield* this.request('turn/start', {
       threadId: id,
       input: [{ type: 'text', text: options.prompt, text_elements: [] },
@@ -486,7 +515,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
 
   private explain({ kind, message }: Fault): string { return kind === 'invalid' ? message : this.connectionError(kind === 'exited' && this.stderr.trim() || message); }
   private connectionError(detail: string): string {
-    return `${detail}${this.message !== undefined ? ' Codex may have received the request. It was not resent automatically; check the native conversation before retrying.' : ''}`;
+    return `${detail}${this.submitted ? ' Codex may have received the request. It was not resent automatically; check the native conversation before retrying.' : ''}`;
   }
 
   private dispatch(value: ServerFrame): void {
@@ -497,7 +526,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
       this.codex.respond(value.id, { result: { currentTimeAt: Math.floor(this.at / 1000) } }); return;
     }
     // Include child events: their approval or patch may precede the root acknowledgement.
-    if (this.message !== undefined && !this.turnId) {
+    if (this.submitted && !this.turnId) {
       this.earlyBytes += JSON.stringify(value).length;
       if (this.earlyBytes > MAX_FRAME || this.early.length >= 1000) throw new Error('Codex sent too many events before confirming the turn.');
       this.early.push(value); return;
@@ -587,7 +616,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     this.threads.set(thread.id, thread);
   }
 
-  private setLiveTurn(threadId: string, turn: LiveTurn): void {
+  private setLiveTurn(threadId: string, turn: RunningTurn): void {
     if (this.liveTurns.size >= 256 && !this.liveTurns.has(threadId)) throw new Error('Codex sent too many active child turns.');
     const prior = this.liveTurns.get(threadId);
     if (prior && prior.id !== turn.id) this.retireTurn(threadId, prior.id);
@@ -870,10 +899,10 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     if (request?.params.threadId === this.threadId) this.finish({ status: 'error', error: `Codex requested an unsupported interaction (${method}). ${detail}` });
   }
 
-  private answer(id: string, decision: RunApprovalResponse = 'deny'): string {
+  private answer(id: string, decision: RunApprovalResponse = 'deny'): void {
     const approval = this.approvals.get(id);
     if (!approval || this.gone) throw approvalError();
-    const { interaction } = approval.request, { line } = this;
+    const { interaction } = approval.request;
     let result: RecordValue;
     if (decision === 'deny') result = approval.refusal;
     else if (interaction?.type === 'questions') result = decision as RecordValue;
@@ -882,7 +911,6 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     const respond = () => this.codex.respond(approval.rpcId, { result });
     if (interaction) this.secretly(respond); else respond();
     this.clearApproval(id);
-    return line;
   }
 
   private reviewed(threadId: string, turnId: string, params: RecordValue): void {
@@ -912,10 +940,11 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
   }
 
   private stop(): void {
+    // Asked again, as after its worker changed, it does no more than it already does.
+    if (this.result || this.cancelRequested) return;
     this.cancelRequested = true;
-    if (this.result) return;
     this.later('cancel', 12_000, () => this.finish({ status: 'error', error: 'Could not confirm Codex cancellation. The owned process was stopped; check the native conversation before retrying.' }));
-    if (this.message === undefined) this.finish({ status: 'cancelled' });
+    if (!this.submitted) this.finish({ status: 'cancelled' });
     else if (this.ending) this.finish(this.ending);
     else if (this.following) this.stopFollowing('cancelled');
     // One that Codex has not confirmed yet is interrupted as soon as it does (see submit).
@@ -937,7 +966,7 @@ class StdioRun extends JournaledTurn<CodexNote> implements FoldedStdioRun {
     if (this.result) return;
     this.result = result;
     this.following = undefined;
-    this.nothingLater();
+    this.waits.clear();
     for (const id of [...this.approvals.keys()]) this.clearApproval(id);
     this.early = []; this.items.clear(); this.streamedText.clear(); this.liveTurns.clear(); this.incoming.clear();
     // A run that ends only because its process did has nothing left to stop.

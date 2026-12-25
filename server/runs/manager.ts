@@ -47,7 +47,7 @@ interface RunnerOptions extends TurnOptions {
   stateDir?: string;
   /** Only the execution worker owns this common storage SDK. */
   storage?: StorageClient;
-  /** Claude turns run in this host, and outlive this worker; without one, or where it cannot be had, they end with it. */
+  /** Turns run in this host, and outlive this worker; without one, or where it cannot be had, they end with it. */
   turnHost?: TurnHostClient;
   findExecutable?: (provider: Provider) => Promise<string | undefined>;
   maxConcurrent?: number;
@@ -128,11 +128,11 @@ export class RunManager extends EventEmitter {
       stopping: () => table.stopping, updating: () => drain.active, goalMayContinue: run => this.queue.goalMayContinue(run),
       prepareLaunch: run => gate.look(run), refusedAtLaunch: run => gate.refused(run),
       exited: exit => { outcomes.exited(exit); hosted.over(exit.run); }, answered: (run, error, limit) => outcomes.answered(run, error, limit),
-      placeFor: run => hosted.placeFor(run),
+      placeFor: (run, longestLine) => hosted.placeFor(run, longestLine),
       runTools: (run, session, toolPort) => { const tools = options.resolveRunTools?.(run, session, toolPort) ?? NO_RUN_TOOLS; notices.composed(run, tools); return tools; },
       executable, getSession: id => view.session(id), writtenElsewhere: session => live.writtenElsewhere(session), masterSession: session => view.master(session),
     };
-    const hosted: HostedTurns = this.hosted = new HostedTurns({ client: options.turnHost, direct: options.openPipe ?? directPipe(options.spawnProcess), table, live, inserts, notices, host, options, tools: () => options.resolveRunTools });
+    const hosted: HostedTurns = this.hosted = new HostedTurns({ client: options.turnHost, direct: longestLine => options.openPipe ?? directPipe(options.spawnProcess, longestLine), table, live, inserts, notices, host, options, tools: () => options.resolveRunTools });
     this.queue = new Queue({ table, live, view, retention, permissions, drain, gate, inserts, notices, refreshSessions, maxConcurrent: options.maxConcurrent, host }, !options.holdUntilReady);
   }
 
