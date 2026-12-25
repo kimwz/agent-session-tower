@@ -45,8 +45,8 @@ const failure = (message: string, kind: ErrorKind) => new TowerError(kind, messa
 /**
  * The master's own process: it keeps the master session's guide, gives the session Tower's page tools, follows the
  * work the master hands out and reports when it ends, and runs the voice. It does the same, voice aside, for each issue
- * master (issues.ts). The web starts it and talks to it over an owner-only socket; the sessions' tool servers reach it
- * the same way. It keeps running when the web restarts, and while a master session exists, so no report is missed.
+ * master (issues.ts). The web starts it and talks to it over an owner-only socket; the worker brings the sessions' tool
+ * calls the same way. It keeps running when the web restarts, and while a master session exists, so no report is missed.
  */
 export async function startMasterHost(options: MasterHostOptions) {
   const paths = await masterPaths(options.stateDir);

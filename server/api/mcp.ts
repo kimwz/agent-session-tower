@@ -7,12 +7,18 @@ import { SLACK_SESSION_TOOLS } from '../slack/mcp-bridge.js';
 import { SESSION_TOOL_OPERATIONS } from './session-tools.js';
 import type { TowerApi } from './tower-api.js';
 import { TowerError } from '../../shared/errors.js';
+import type { TodoSlackThread } from '../../shared/todo/types.js';
 
 /** What a capability lets its holder do. The holder never chooses; the worker decides when it issues one. */
-export type Capability = { kind: 'owner-run'; runId: string; sessionId: string } | { kind: 'slack-workflow'; workflowId: string } | { kind: 'github-workflow'; workflowId: string }
+export type Capability = { kind: 'owner-run'; runId: string; sessionId: string }
+  | { kind: 'slack-workflow'; workflowId: string; runId: string; sessionId: string } | { kind: 'github-workflow'; workflowId: string; runId: string; sessionId: string }
   /** Reports who started work through the local HTTP API; grants no API or owner approval rights. */
   | { kind: 'caller-run'; runId: string; sessionId: string }
   | { kind: 'secret-run'; runId: string; sessionId: string }
+  /** One of a turn's tool servers that needs no authority of its own (see turn-tools.ts), with what the turn is bound to there. */
+  | { kind: 'session-tools'; runId: string; sessionId: string }
+  | { kind: 'todo-tools'; runId: string; sessionId: string; slackThread?: TodoSlackThread }
+  | { kind: 'master-tools'; runId: string; sessionId: string; instance?: string }
   /** The standing key of the session lookup tools every agent here gets (see session-tools.ts). */
   | { kind: 'session-reader' };
 const MAX_CAPABILITIES = 2000;
@@ -45,6 +51,8 @@ export class CapabilityRegistry {
   }
   /** A credential that is never forgotten, for tools that outlive any one run. */
   grant(token: string, capability: Capability): void { this.standing.set(token, capability); }
+  /** What `token` opens while the turn it was issued for has a provider process: nothing after that. */
+  usable(token: string): Capability | undefined { const capability = this.resolve(token); return capability && this.live(capability) ? capability : undefined; }
   resolve(token: string): Capability | undefined { return /^[a-f\d]{64}$/.test(token) ? this.standing.get(token) ?? this.tokens.get(token) : undefined; }
 }
 
@@ -106,7 +114,9 @@ export async function handleMcpRequest(context: McpContext, token: string, body:
     }
     return { runId: run.id, rootRunId: run.heartbeatRootRunId ?? run.id, sessionId: run.sessionId, heartbeat: structuredClone(run.heartbeat) };
   }
-  if (capability.kind === 'session-reader') {
+  // The web and the master host answer these two themselves (see turn-tools.ts).
+  if (capability.kind === 'todo-tools' || capability.kind === 'master-tools') throw new TowerError('forbidden', 'This credential opens its own tools only.');
+  if (capability.kind === 'session-reader' || capability.kind === 'session-tools') {
     if (body.method === 'tools/list') return { tools: towerTools(SESSION_TOOL_OPERATIONS) };
     const operation = typeof body.name === 'string' ? operationOf(body.name) : undefined;
     if (body.method !== 'tools/call' || !operation || !SESSION_TOOL_OPERATIONS.has(operation)) throw new TowerError('not-found', 'Unknown session tool.');

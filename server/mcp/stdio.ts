@@ -42,7 +42,13 @@ export async function answerRpc(bridge: ToolBridge, frame: any): Promise<RpcRepl
 }
 
 /** One message's size limit, the web's for a todo tools request: a message the bridge takes, the web takes too. */
-const MAX_MCP_INPUT = 4 * 1024 * 1024;
+export const MAX_MCP_INPUT = 4 * 1024 * 1024;
+/** Past this a message is not read at all; up to it, one too large is answered as such and the server goes on. */
+export const MAX_MCP_READ = 4 * MAX_MCP_INPUT;
+export function tooLarge(frame: unknown): RpcReply {
+  const id = (frame as { id?: unknown } | null)?.id;
+  return { jsonrpc: '2.0', id: typeof id === 'string' || typeof id === 'number' ? id : null, error: { code: -32600, message: 'The request is too large; send fewer or shorter changes at a time.' } };
+}
 
 /** Newline-delimited JSON-RPC over stdio, as Claude Code and Codex speak to local MCP servers. */
 export async function serveToolBridge(bridge: ToolBridge, input: Readable = process.stdin, output: Writable = process.stdout): Promise<void> {
@@ -50,20 +56,14 @@ export async function serveToolBridge(bridge: ToolBridge, input: Readable = proc
   let buffer = '';
   for await (const chunk of input) {
     buffer += chunk.toString();
-    // Past this no message can be read at all; up to it, one too large is answered as such and the server goes on.
-    if (Buffer.byteLength(buffer) > 4 * MAX_MCP_INPUT) throw new Error('MCP input is too large.');
+    if (Buffer.byteLength(buffer) > MAX_MCP_READ) throw new Error('MCP input is too large.');
     let end: number;
     while ((end = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
       if (!line.trim()) continue;
       let frame: unknown;
       try { frame = JSON.parse(line); } catch { respond({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } }); continue; }
-      if (Buffer.byteLength(line) > MAX_MCP_INPUT) {
-        const id = (frame as { id?: unknown })?.id;
-        respond({ jsonrpc: '2.0', id: typeof id === 'string' || typeof id === 'number' ? id : null, error: { code: -32600, message: 'The request is too large; send fewer or shorter changes at a time.' } });
-        continue;
-      }
-      const reply = await answerRpc(bridge, frame);
+      const reply = Buffer.byteLength(line) > MAX_MCP_INPUT ? tooLarge(frame) : await answerRpc(bridge, frame);
       if (reply) respond(reply);
     }
   }

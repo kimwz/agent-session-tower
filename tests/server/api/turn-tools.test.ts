@@ -1,0 +1,230 @@
+import '../../helpers/skip-fsync.js';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import { Server as NetServer } from 'node:net';
+import { join } from 'node:path';
+import { Readable, Writable } from 'node:stream';
+import test, { type TestContext } from 'node:test';
+import { HEALTH_APPLICATION_ID } from '../../../shared/app-identity.js';
+import type { Run, Session } from '../../../shared/types.js';
+import { CapabilityRegistry, callerDelegation } from '../../../server/api/mcp.js';
+import { sessionToolsKey, startSessionsMcp } from '../../../server/api/session-tools.js';
+import type { TowerApi } from '../../../server/api/tower-api.js';
+import { heldByTurn } from '../../../server/api/turn-tools.js';
+import { acquireStateLock } from '../../../server/instance/state-lock.js';
+import { HEARTBEAT_TOOLS } from '../../../server/master/heartbeat-tools.js';
+import { MASTER_TOOLS } from '../../../server/master/tools.js';
+import { startOwnerMcp } from '../../../server/owner-mcp/tools.js';
+import type { HttpMcpServer, RunTools } from '../../../server/runs/session-mcp.js';
+import { startRunnerHost, type RunnerHostOptions } from '../../../server/runs/worker.js';
+import { SECRET_TOOLS } from '../../../server/secrets/runtime.js';
+import type { SessionService } from '../../../server/sessions/service.js';
+import { startSlackMcp, startTowerMcp } from '../../../server/slack/mcp-bridge.js';
+import { startTodosMcp, todoToolsKey } from '../../../server/todo/agent-mcp.js';
+import { TODO_TOOLS_PATH } from '../../../server/todo/agent-tools.js';
+import { callTool, credentialOf, listTools, post } from '../../helpers/tool-endpoint.js';
+import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
+import { currentStorage } from '../../helpers/current-storage.js';
+import { importFixtureRuns, RunManager } from '../runs/sql-fixture.js';
+
+const WORKFLOW = '11111111-1111-4111-8111-111111111111';
+const THREAD = { teamId: 'T0TEAM', channel: 'C0CHANNEL', threadTs: '1792746520.260769' };
+const session = (id: string, cwd = '/project'): Session => ({ id, nativeId: id.split(':')[1]!, provider: 'codex', title: 'Mine', cwd, project: 'project', status: 'idle', statusReason: '',
+  createdAt: '', updatedAt: '', lastMessage: '', messageCount: 1, isSubagent: false, resumable: true });
+
+/**
+ * A worker as it serves turns: its real endpoint and tool resolver over a run registry the test fills. Slack, GitHub and
+ * the secret broker answer with what they were asked.
+ */
+async function worker(t: TestContext) {
+  const stateDir = await temporaryFixture('tower-turn-tools-');
+  const storage = await currentStorage(stateDir, { initialize: false });
+  await importFixtureRuns(storage);
+  const runs = new RunManager({ stateDir, storage, getSession: () => undefined, refreshSessions: async () => {}, pollMs: 60_000, findExecutable: async () => undefined });
+  await runs.start();
+  const records: Run[] = [], processes = new Set<string>(), handedOver = new Map<string, string>();
+  let resolve!: (run: Run, target: Session) => RunTools;
+  runs.servingRun = id => records.find(run => run.id === (handedOver.get(id) ?? id));
+  runs.holdsProcess = id => processes.has(handedOver.get(id) ?? id);
+  runs.setRunToolResolver = resolver => { resolve = resolver; };
+  const capabilities = new CapabilityRegistry(heldByTurn(runs));
+  const asked: unknown[] = [];
+  const echo = (service: string) => async (...args: unknown[]) => { asked.push([service, ...args]); return { service }; };
+  const options = { stateDir, runs, capabilities, sessions: Object.assign(new EventEmitter(), { list: () => [] }) as unknown as SessionService,
+    api: { call: echo('api'), toolOperations: async () => undefined, heartbeatBlocked: () => false } as unknown as TowerApi,
+    slack: { sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: (id: string) => id === 'codex:slack' ? THREAD : undefined, tool: echo('slack'), coordinatorSessionIds: () => [] },
+    github: { sessionWorkflow: (id: string) => id === 'codex:github' ? 'github-1' : undefined, tool: echo('github'), coordinatorSessionIds: () => [] },
+    secrets: { initialized: () => true, subject: () => ({ mode: 'owner' }), authorizeCapability: async () => {}, publicChain: () => undefined, tool: echo('secrets') } } as unknown as RunnerHostOptions;
+  const host = await startRunnerHost(options);
+  let closed: Promise<void> | undefined;
+  const close = () => closed ??= host.close();
+  t.after(async () => { await close(); await runs.close(); await storage.close(); await removeTemporaryFixture(stateDir); });
+  /** A turn whose provider runs, with the servers it was given. */
+  const turn = (target: Session, patch: Partial<Run> = {}) => {
+    const run: Run = { id: `run-${records.length + 1}`, sessionId: target.id, prompt: '', status: 'running', createdAt: '', output: '', origin: { kind: 'owner' }, ...patch };
+    records.push(run); processes.add(run.id);
+    const tools = resolve(run, target);
+    if (tools.towerTools) run.towerTools = tools.towerTools;
+    return { run, tools, server: (name: string) => { const found = tools.servers?.[name]; assert.ok(found && 'url' in found, name); return found as HttpMcpServer; } };
+  };
+  /** Its provider process is gone. */
+  const end = (run: Run) => { run.status = 'completed'; processes.delete(run.id); };
+  return { stateDir, capabilities, records, asked, turn, end, close, options, handedOver, servingRun: (id: string) => runs.servingRun(id) };
+}
+const master = (stateDir: string) => session('claude:master', join(stateDir, 'master-session'));
+
+/** What a tool server started as a program answers to the same requests, over stdio. */
+async function overStdio(start: (input: Readable, output: Writable) => Promise<void>, frames: unknown[]) {
+  let text = '';
+  await start(Readable.from(frames.map(frame => `${JSON.stringify(frame)}\n`)), new Writable({ write(chunk, _encoding, done) { text += chunk; done(); } }));
+  return text.trim().split('\n').map(line => JSON.parse(line));
+}
+
+/** A web of this state directory, found the way tool servers find it; `answer` gives each request's reply. */
+async function web(t: TestContext, stateDir: string, answer: (path: string, headers: Record<string, unknown>, body: any) => unknown) {
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const reply = req.url === '/api/health' ? { ok: true, application: HEALTH_APPLICATION_ID } : req.url === '/api/bootstrap' ? { token: 'e'.repeat(64) }
+      : answer(req.url!, req.headers, chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined);
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const release = await acquireStateLock(stateDir, (server.address() as { port: number }).port);
+  t.after(async () => { await release(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+}
+
+test('every server the worker gives a turn answers like the program it replaces', async t => {
+  const f = await worker(t);
+  await todoToolsKey(f.stateDir);
+  f.capabilities.grant(await sessionToolsKey(f.stateDir), { kind: 'session-reader' });
+  const own = f.turn(session('codex:mine')), slack = f.turn(session('codex:slack')), github = f.turn(session('codex:github'));
+  const frames = [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }];
+  const withCapability = (server: HttpMcpServer, start: typeof overStdio extends (start: infer S, ...rest: any[]) => any ? S : never) => async (input: Readable, output: Writable) => {
+    const previous = process.env.TOWER_MCP_CAPABILITY; process.env.TOWER_MCP_CAPABILITY = credentialOf(server);
+    try { await start(input, output); } finally { if (previous === undefined) delete process.env.TOWER_MCP_CAPABILITY; else process.env.TOWER_MCP_CAPABILITY = previous; }
+  };
+  const programs: [HttpMcpServer, (input: Readable, output: Writable) => Promise<void>][] = [
+    [own.server('tower'), withCapability(own.server('tower'), (input, output) => startTowerMcp(f.stateDir, input, output))],
+    [github.server('tower_github'), withCapability(github.server('tower_github'), (input, output) => startTowerMcp(f.stateDir, input, output))],
+    [slack.server('tower_slack'), withCapability(slack.server('tower_slack'), (input, output) => startSlackMcp(f.stateDir, WORKFLOW, input, output))],
+    [own.server('tower_sessions'), (input, output) => startSessionsMcp(f.stateDir, input, output)],
+    [own.server('tower_todos'), (input, output) => startTodosMcp(f.stateDir, input, output)],
+    [own.server('tower_local'), (input, output) => startOwnerMcp(f.stateDir, input, output, '/project')],
+  ];
+  for (const [server, start] of programs) {
+    const expected = await overStdio(start, frames);
+    assert.ok(expected[1].result.tools.length, server.url);
+    assert.deepEqual([(await post(server, frames[0])).body, (await post(server, frames[1])).body], expected, server.url);
+  }
+  // These two read their program's own stdin, so their lists are compared with what it answers from.
+  assert.deepEqual(await listTools(own.server('tower_secrets')), JSON.parse(JSON.stringify(SECRET_TOOLS)));
+  assert.deepEqual(await listTools(f.turn(master(f.stateDir)).server('tower_master')), JSON.parse(JSON.stringify(MASTER_TOOLS)));
+  const heartbeat = f.turn(master(f.stateDir), { origin: { kind: 'agent' }, heartbeat: { targets: [{ sessionId: 'codex:x' }] } as unknown as Run['heartbeat'] });
+  assert.deepEqual(Object.keys(heartbeat.tools.servers!).sort(), ['tower_master', 'tower_secrets']);
+  assert.deepEqual(await listTools(heartbeat.server('tower_master')), JSON.parse(JSON.stringify(HEARTBEAT_TOOLS)));
+});
+
+test('a call reaches the service of its own turn, bound as its credential says', async t => {
+  const f = await worker(t);
+  const own = f.turn(session('codex:mine')), slack = f.turn(session('codex:slack')), github = f.turn(session('codex:github'));
+  const thread = await listTools(slack.server('tower_slack')).then(tools => tools.find(tool => tool.name === 'slack_thread')!.name);
+  assert.deepEqual(await callTool(slack.server('tower_slack'), thread), { value: { service: 'slack' } });
+  const reply = (await listTools(github.server('tower_github')))[0]!.name;
+  assert.deepEqual(await callTool(github.server('tower_github'), reply, { a: 1 }), { value: { service: 'github' } });
+  assert.deepEqual(await callTool(own.server('tower_secrets'), 'secrets_list'), { value: { service: 'secrets' } });
+  assert.deepEqual(await callTool(own.server('tower_sessions'), 'sessions_list', { limit: 1 }), { value: { service: 'api' } });
+  assert.deepEqual(await callTool(own.server('tower'), 'sessions_list', { limit: 2 }), { value: { service: 'api' } });
+  assert.deepEqual(f.asked.slice(0, 3), [['slack', WORKFLOW, thread, {}], ['github', 'github-1', reply, { a: 1 }], ['secrets', { kind: 'secret-run', runId: own.run.id, sessionId: 'codex:mine' }, 'secrets_list', {}]]);
+  assert.deepEqual((f.asked as unknown[][]).slice(3).map(item => item.slice(1, 4)), [['sessions.list', { limit: 1 }, { kind: 'agent', via: 'mcp' }],
+    ['sessions.list', { limit: 2 }, { kind: 'agent', via: 'mcp', sessionId: 'codex:mine', runId: own.run.id }]]);
+  assert.match((await callTool(own.server('tower_sessions'), 'triggers_create')).error!, /Unknown session tool/, 'nothing but the lookups');
+});
+
+test('a credential opens one server, for a turn that was given it, until the turn’s process has ended', async t => {
+  const f = await worker(t);
+  const key = await sessionToolsKey(f.stateDir);
+  f.capabilities.grant(key, { kind: 'session-reader' });
+  const own = f.turn(session('codex:mine')), agent = f.turn(session('codex:mine'), { origin: { kind: 'agent' } });
+  const names = ['tower', 'tower_github', 'tower_local', 'tower_master', 'tower_secrets', 'tower_sessions', 'tower_slack', 'tower_todos'];
+  const at = (name: string, credential: string): HttpMcpServer => ({ url: own.server('tower').url.replace(/tower$/, name), headers: { Authorization: `Bearer ${credential}` } });
+  const opened = async (credential: string) => {
+    const status = await Promise.all(names.map(async name => [name, (await post(at(name, credential), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status] as const));
+    assert.ok(status.every(([, code]) => code === 200 || code === 403));
+    return status.filter(([, code]) => code === 200).map(([name]) => name);
+  };
+  for (const name of ['tower', 'tower_local', 'tower_secrets', 'tower_sessions', 'tower_todos']) assert.deepEqual(await opened(credentialOf(own.server(name))), [name]);
+  assert.deepEqual(await opened(key), [], 'the standing key is for programs Tower did not start');
+  assert.deepEqual(await opened(agent.tools.env!.TOWER_CALLER_CAPABILITY!), [], 'a turn without the owner’s tools only reports with its credential');
+  f.end(own.run);
+  for (const name of ['tower', 'tower_local', 'tower_secrets', 'tower_sessions', 'tower_todos']) assert.deepEqual(await opened(credentialOf(own.server(name))), [], name);
+  assert.deepEqual(await opened(credentialOf(agent.server('tower_todos'))), ['tower_todos'], 'another turn goes on');
+});
+
+test('a kept process’s credentials serve the run it serves now', async t => {
+  const f = await worker(t);
+  const first = f.turn(session('claude:mine'));
+  // The run ended; its process stays for a server it started, then takes the next message.
+  first.run.status = 'completed';
+  assert.equal((await listTools(first.server('tower_todos'))).length > 0, true);
+  assert.match((await callTool(first.server('tower'), 'sessions_list')).error!, /only during the turn/);
+  const next: Run = { ...first.run, id: 'run-next', status: 'running' };
+  f.records.push(next); f.handedOver.set(first.run.id, next.id);
+  assert.deepEqual(await callTool(first.server('tower'), 'sessions_list'), { value: { service: 'api' } });
+  assert.equal(((f.asked.at(-1) as unknown[])[3] as { runId: string }).runId, next.id);
+  assert.deepEqual(callerDelegation(f.capabilities, f.servingRun, credentialOf(first.server('tower_local'))).parentRunId, next.id);
+  next.status = 'completed';
+  assert.equal((await post(first.server('tower'), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403, 'its process ended with it');
+});
+
+test('work a turn starts through tower_local records that turn as its parent, whichever turns call at the same time', async t => {
+  const f = await worker(t);
+  const headers: unknown[] = [];
+  await web(t, f.stateDir, (path, sent) => {
+    headers.push([path, sent['x-tower-agent'], sent['x-tower-run-capability'] !== undefined]);
+    if (!path.endsWith('/messages')) return {};
+    return { run: { id: 'child', delegation: callerDelegation(f.capabilities, f.servingRun, String(sent['x-tower-run-capability'])) } };
+  });
+  const turns = [f.turn(session('codex:one')), f.turn(session('codex:two'))];
+  const started = await Promise.all(turns.map(turn => callTool(turn.server('tower_local'), 'tower_api', { method: 'POST', path: '/api/sessions/codex:child/messages', body: { prompt: 'work' } })));
+  for (const [index, { value }] of started.entries()) {
+    assert.deepEqual([value.state, value.tracking, value.body.run.delegation.parentRunId], ['succeeded', { state: 'linked' }, turns[index]!.run.id]);
+  }
+  await callTool(turns[0]!.server('tower_local'), 'tower_api', { method: 'GET', path: '/api/skills' });
+  assert.deepEqual(headers.at(-1), ['/api/skills', 'local', false]);
+});
+
+test('tasks a Slack conversation’s turn adds link to its thread; another turn’s do not', async t => {
+  const f = await worker(t);
+  const key = await todoToolsKey(f.stateDir), seen: any[] = [];
+  await web(t, f.stateDir, (path, sent, body) => { seen.push([path, sent.authorization === `TodoKey ${key}`, body]); return { result: { added: true } }; });
+  for (const id of ['codex:slack', 'codex:mine']) assert.deepEqual(await callTool(f.turn(session(id)).server('tower_todos'), 'todos_add', { text: '회신' }), { value: { added: true } });
+  assert.deepEqual(seen, [THREAD, undefined].map(slackThread => [TODO_TOOLS_PATH, true, { method: 'tools/call', name: 'todos_add', arguments: { text: '회신' }, ...(slackThread ? { origin: { slackThread } } : {}) }]));
+});
+
+test('the endpoint closes with the worker', async t => {
+  const f = await worker(t);
+  const server = f.turn(session('codex:mine')).server('tower_todos');
+  assert.ok((await listTools(server)).length);
+  await f.close();
+  await assert.rejects(post(server, { jsonrpc: '2.0', id: 1, method: 'tools/list' }), { code: 'ECONNREFUSED' });
+});
+
+test('a worker that cannot open the endpoint does not start, so no turn runs without its tools unnoticed', async t => {
+  const f = await worker(t);
+  await f.close();
+  const listen = NetServer.prototype.listen;
+  t.mock.method(NetServer.prototype, 'listen', function (this: NetServer, ...args: unknown[]) {
+    if (args[1] !== '127.0.0.1') return (listen as (...args: unknown[]) => NetServer).apply(this, args);
+    queueMicrotask(() => this.emit('error', Object.assign(new Error('no loopback port'), { code: 'EADDRNOTAVAIL' })));
+    return this;
+  });
+  let given = false;
+  (f.options.runs as RunManager).setRunToolResolver = () => { given = true; };
+  await assert.rejects(startRunnerHost(f.options), /no loopback port/);
+  assert.equal(given, false);
+  t.mock.restoreAll();
+  // It left nothing behind that would keep the next one out.
+  await (await startRunnerHost(f.options)).close();
+});

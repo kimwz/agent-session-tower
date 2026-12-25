@@ -10,6 +10,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { MASTER_FOLDER } from '../../../shared/master.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { RunManager, fixtureDocuments, fixtureReplaceRuns, fixtureCommandError } from './sql-fixture.js';
 import { canonical, runHash } from '../../../server/runs/storage-codec.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
@@ -908,16 +909,6 @@ test('session-scoped tools bypass the desktop writer and resolve again for follo
   assert.ok(resolved.every(id => id === f.session.id));
 });
 
-test('Claude receives only the session-bound MCP configuration as a single argument', async t => {
-  const mcpServers = { tower_slack: { command: '/fixture/node', args: ['a path/bridge.mjs', 'workflow-id'] } };
-  const f = await fixture({ provider: 'claude', resolveRunTools: () => ({ servers: mcpServers, required: true }) });
-  t.after(f.cleanup);
-  const run = await f.manager.enqueue(f.session.id, 'Reply to this mention');
-  assert.equal((await finished(f.manager, run.id)).status, 'completed');
-  const args = f.launches[0].args;
-  assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]), { mcpServers });
-});
-
 test('Claude may call the todo tools without asking wherever the turn has them, and gets no such allowance otherwise', async t => {
   const servers = new Map<string, Record<string, { command: string; args: string[] }> | undefined>();
   const f = await fixture({ provider: 'claude', resolveRunTools: (_run, session) => ({ servers: servers.get(session.id), required: false }) });
@@ -1090,7 +1081,8 @@ test("a bridged Codex turn asks the desktop app for the automatic reviewer for T
 });
 
 test('a tool capability reaches Claude through a private file that is gone when the turn ends, never through argv', async t => {
-  const mcpServers = { tower: { command: '/fixture/node', args: ['index.js', '--tower-mcp', '/state'], env: { TOWER_MCP_CAPABILITY: 'a'.repeat(64) } } };
+  const headers = { Authorization: `Bearer ${'a'.repeat(64)}` }, browser = { command: '/fixture/node', args: ['a path/browser.js'] };
+  const mcpServers = { tower: { url: 'http://127.0.0.1:1/mcp/tower', headers }, browser };
   // The fake provider holds the turn open until the test ends it, so the file is looked at while the turn runs.
   const f = await fakeClaude(t, { resolveRunTools: () => ({ servers: mcpServers, required: false, towerTools: 'attached' }) });
   const args = f.spawned[0];
@@ -1098,7 +1090,7 @@ test('a tool capability reaches Claude through a private file that is gone when 
   assert.equal(args.join(' ').includes('a'.repeat(64)), false);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   assert.equal((await stat(dirname(path))).mode & 0o777, 0o700);
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { mcpServers });
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { mcpServers: { tower: { type: 'http', url: 'http://127.0.0.1:1/mcp/tower', headers, timeout: 1_800_000 }, browser } });
   f.send({ type: 'system', subtype: 'init', session_id: ID, permissionMode: 'auto' });
   f.send({ type: 'result', is_error: false, result: 'Set up' });
   const result = await finished(f.manager, f.run.id);
@@ -1127,7 +1119,7 @@ test('fake CLI launches inherit only the resolver-issued caller credential, and 
     let resolve!: ReturnType<typeof runToolResolver>;
     const f = await fixture({ provider, inheritedCaller: 'stale-caller', resolveRunTools: (run, session) => resolve(run, session) });
     t.after(f.cleanup);
-    resolve = runToolResolver({ stateDir: f.stateDir, runs: { sessionOrigin: () => undefined }, capabilities });
+    resolve = runToolResolver({ stateDir: f.stateDir, runs: { sessionOrigin: () => undefined }, endpoint: NO_ENDPOINT, capabilities });
     const run = await f.manager.enqueue(f.session.id, 'fake launch with caller identity', {}, { origin: { kind: 'owner' } });
     assert.equal((await finished(f.manager, run.id)).status, 'completed', provider);
     const observed = JSON.parse(await readFile(join(f.directory, 'received.json.env'), 'utf8'));

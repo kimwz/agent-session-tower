@@ -16,6 +16,7 @@ import { CALLER_CAPABILITY_ENV, CALLER_CAPABILITY_HEADER } from '../runs/session
 
 /** The name agents know these tools by, unless the owner registers them under another. */
 export const OWNER_TOOLS_SERVER = 'tower_local';
+const LOOKUP_IDLE_MS = 60_000;
 const DELEGATED = ['id', 'title', 'state', 'session_id', 'node', 'created_at', 'report', 'outcome'];
 
 /**
@@ -111,7 +112,6 @@ function getJson(port: number, path: string): Promise<unknown> {
 }
 
 export interface OwnerToolsOptions {
-  callerCapability?: string;
   /**
    * Who the calls are for: an agent on this computer (`local`), or the owner's outside MCP client through the public
    * address (`remote`), which the web serves with a remote page's rights less what only the owner may do.
@@ -139,11 +139,10 @@ export class OwnerTools {
   private readonly watch: ReturnType<typeof setInterval>;
 
   constructor(private readonly stateDir: string, private readonly options: OwnerToolsOptions = {}) {
-    this.tower = new TowerClient(options.waitForWebMs, () => ({ [LOCAL_AGENT_HEADER]: options.agent ?? 'local',
-      ...(options.callerCapability ? { [CALLER_CAPABILITY_HEADER]: options.callerCapability } : {}) }));
-    // Agents are many and look things up now and then: the live stream is let go a minute after the last lookup.
-    this.live = new LiveState((path, signal) => this.tower.stream(path, signal), 60_000);
-    this.readDb = lookupsSupported() ? new ReadDatabase() : undefined;
+    this.tower = new TowerClient(options.waitForWebMs, () => ({ [LOCAL_AGENT_HEADER]: options.agent ?? 'local' }));
+    // Agents look things up now and then: the live stream and the lookup process are let go a minute after the last lookup.
+    this.live = new LiveState((path, signal) => this.tower.stream(path, signal), LOOKUP_IDLE_MS);
+    this.readDb = lookupsSupported() ? new ReadDatabase({ idleMs: LOOKUP_IDLE_MS }) : undefined;
     this.tools = new TowerTools({
       tower: this.tower, live: this.live, ...(this.readDb ? { readDb: this.readDb } : {}),
       started: async () => {}, delegated: () => ({ name: 'delegated', columns: DELEGATED, rows: [] }),
@@ -155,7 +154,8 @@ export class OwnerTools {
     this.watch.unref();
   }
 
-  async call(name: string, args: Record<string, unknown>): Promise<unknown> {
+  /** `callerCapability` is the calling turn's reporting credential, so work it starts here records its parent run. */
+  async call(name: string, args: Record<string, unknown>, callerCapability?: string): Promise<unknown> {
     if (!OWNER_TOOLS.some(tool => tool.name === name)) return { error: `알 수 없는 도구: ${name}` };
     if (name === 'tower_guide') {
       if (typeof args.operation === 'string' && args.operation) return operationGuide(args.operation);
@@ -166,7 +166,7 @@ export class OwnerTools {
     if (!this.tower.hasCredentials()) {
       try { await this.find(); } catch (error) { return { error: (error as Error).message }; }
     }
-    const answer = await this.tools.call(name, args) as Record<string, unknown>;
+    const answer = await this.tools.call(name, args, callerCapability ? { [CALLER_CAPABILITY_HEADER]: callerCapability } : undefined) as Record<string, unknown>;
     if (name !== 'tower_api' || answer.state !== 'succeeded') return answer;
     const target = apiTarget(String(args.method), String(args.path), typeof args.node === 'string' ? args.node : undefined, AGENT_REFUSED);
     if (!startsWork(target)) return answer;
@@ -190,7 +190,7 @@ export class OwnerTools {
 }
 
 /** The tools as an MCP server; in the master's own folder it lists none, as the master has its own. */
-function ownerBridge(tools: OwnerTools, master = false): ToolBridge {
+export function ownerBridge(tools: { call(name: string, args: Record<string, unknown>): Promise<unknown> }, master = false): ToolBridge {
   return { name: OWNER_TOOLS_SERVER, listTools: async () => master ? [] : OWNER_TOOLS,
     callTool: async (name, args) => master ? { error: '마스터는 자기 tower_master 도구를 씁니다.' } : tools.call(name, args) };
 }
@@ -198,8 +198,9 @@ function ownerBridge(tools: OwnerTools, master = false): ToolBridge {
 /** `agent-session-tower mcp`: Tower's tools over stdio for an agent the owner runs on this computer. */
 export async function startOwnerMcp(stateDir: string, input: Readable = process.stdin, output: Writable = process.stdout, cwd = process.cwd()): Promise<void> {
   // Registered for every session, it reaches the master too, which has its own tools (they report the work it hands out).
-  const tools = new OwnerTools(stateDir, { callerCapability: process.env[CALLER_CAPABILITY_ENV] });
-  try { await serveToolBridge(ownerBridge(tools, inMasterFolder(stateDir, cwd)), input, output); }
+  const tools = new OwnerTools(stateDir);
+  const caller = { call: (name: string, args: Record<string, unknown>) => tools.call(name, args, process.env[CALLER_CAPABILITY_ENV]) };
+  try { await serveToolBridge(ownerBridge(caller, inMasterFolder(stateDir, cwd)), input, output); }
   finally { tools.close(); }
 }
 

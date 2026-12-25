@@ -11,6 +11,8 @@ import { Readable, Writable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { CapabilityRegistry, callerDelegation, handleMcpRequest, towerTools, type McpContext } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import type { StdioMcpServer } from '../../../server/runs/session-mcp.js';
+import { credentialOf, NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { TowerApi } from '../../../server/api/tower-api.js';
 import { TriggerService } from '../../../server/triggers/service.js';
 import { PUBLIC_TRIGGER_PREFIX, type SessionOrigin } from '../../../server/runs/origin.js';
@@ -128,7 +130,7 @@ test('an Auto Prompt request an agent hands on keeps the caller chain’s judgem
 test('a Slack conversation credential opens only that conversation’s Slack tools', async t => {
   const f = await fixture(t);
   const calls: unknown[] = [];
-  const token = f.capabilities.issue({ kind: 'slack-workflow', workflowId: 'workflow-1' });
+  const token = f.capabilities.issue({ kind: 'slack-workflow', workflowId: 'workflow-1', runId: 'run', sessionId: 'codex:slack' });
   const context = { ...f.context, slackTool: async (workflowId: string, name: string, args: Record<string, unknown>) => { calls.push([workflowId, name, args]); return { ok: true }; } };
   assert.ok(((await handleMcpRequest(context, token, { method: 'tools/list' })) as { tools: Array<{ name: string }> }).tools.every(tool => /^(slack|tower)_/.test(tool.name)));
   await handleMcpRequest(context, token, { method: 'tools/call', name: 'slack_thread', arguments: {} });
@@ -144,27 +146,25 @@ test('only owner turns in the owner’s own conversations receive Tower tools; e
     ['codex:scheduled', { kind: 'trigger', triggerId: 'daily', untrustedInput: false }], ['codex:coordinator', { kind: 'slack', untrustedInput: true }],
   ]);
   const turn = (id: string, origin: Run['origin']): Run => ({ id: randomUUID(), sessionId: id, prompt: '', status: 'queued', createdAt: '', output: '', origin });
-  const resolver = runToolResolver({ stateDir: f.stateDir, capabilities: f.capabilities, runs: { sessionOrigin: id => origins.get(id) }, browsers: () => ({ playwright: true, claudeInChrome: false }),
-    slack: { sessionMcp: id => id === 'codex:coordinator' ? { tower_slack: { command: 'node', args: ['index.js', '--slack-mcp', f.stateDir, 'wf-1'] } } : undefined,
+  const resolver = runToolResolver({ stateDir: f.stateDir, endpoint: NO_ENDPOINT, capabilities: f.capabilities, runs: { sessionOrigin: id => origins.get(id) }, browsers: () => ({ playwright: true, claudeInChrome: false }),
+    slack: { sessionWorkflow: id => id === 'codex:coordinator' ? 'wf-1' : undefined,
       sessionThread: id => id === 'codex:coordinator' ? THREAD : undefined } });
   const resolve = (origin: Run['origin'], target: Session) => resolver(turn(target.id, origin), target);
   const owner = { kind: 'owner' as const };
   const native = resolve(owner, session('codex:native'));
   assert.equal(native.towerTools, 'attached');
   assert.equal(native.required, false, 'a desktop-app turn may still go ahead without them');
-  assert.deepEqual(native.servers!.tower.args.slice(-2), ['--tower-mcp', f.stateDir]);
-  assert.match(native.servers!.tower.env!.TOWER_MCP_CAPABILITY, /^[a-f\d]{64}$/);
+  const opens = (tools: ReturnType<typeof resolve>, server: string) => f.capabilities.resolve(credentialOf(tools.servers![server]));
+  assert.equal(opens(native, 'tower')?.kind, 'owner-run');
   assert.equal(resolve(owner, session('codex:created')).towerTools, 'attached');
   const lookups = (tools: ReturnType<typeof resolve>) => Object.keys(tools.servers ?? {}).sort();
   assert.deepEqual(lookups(native), ['browser', 'browser_light', 'tower', 'tower_local', 'tower_sessions', 'tower_todos']);
-  assert.deepEqual(native.servers!.tower_sessions.args.slice(-2), ['--sessions-mcp', f.stateDir]);
-  assert.equal(native.servers!.tower_sessions.env, undefined, 'its key stays in the state directory');
-  assert.deepEqual(native.servers!.tower_todos.args.slice(-2), ['--todos-mcp', f.stateDir]);
-  assert.equal(native.servers!.tower_todos.env, undefined, 'its key stays in the state directory too');
+  assert.deepEqual([opens(native, 'tower_sessions')?.kind, opens(native, 'tower_todos')?.kind], ['session-tools', 'todo-tools'], 'credentials of this run, not the standing keys in the state directory');
   const issue = resolve(owner, session('codex:issue'));
   assert.deepEqual([issue.towerTools, lookups(issue)], ['external-input', ['browser', 'browser_light', 'tower_sessions', 'tower_todos']]);
-  assert.ok(issue.servers!.browser.args.includes('--outside-content'), 'outside content never reaches the saved logins or this computer\'s own addresses');
-  assert.ok(!native.servers!.browser.args.includes('--outside-content'));
+  const browser = (tools: ReturnType<typeof resolve>) => (tools.servers!.browser as StdioMcpServer).args;
+  assert.ok(browser(issue).includes('--outside-content'), 'outside content never reaches the saved logins or this computer\'s own addresses');
+  assert.ok(!browser(native).includes('--outside-content'));
   const scheduled = resolve(owner, session('codex:scheduled'));
   assert.deepEqual([scheduled.towerTools, lookups(scheduled)], ['not-owner-session', ['browser', 'browser_light', 'tower_sessions', 'tower_todos']]);
   assert.deepEqual(lookups(resolve({ kind: 'trigger', triggerId: 'daily' }, session('codex:native'))), ['browser', 'browser_light', 'tower_sessions', 'tower_todos']);
@@ -173,8 +173,8 @@ test('only owner turns in the owner’s own conversations receive Tower tools; e
   const coordinator = resolve(owner, session('codex:coordinator'));
   assert.equal(coordinator.required, true);
   assert.deepEqual(lookups(coordinator), ['browser', 'browser_light', 'tower_sessions', 'tower_slack', 'tower_todos']);
-  assert.equal(f.capabilities.resolve(coordinator.servers!.tower_slack.env!.TOWER_MCP_CAPABILITY)?.kind, 'slack-workflow');
-  assert.deepEqual(coordinator.servers!.tower_todos.env, { TOWER_TODO_SLACK_THREAD: JSON.stringify(THREAD) }, 'the tasks a Slack conversation adds link to its thread');
+  assert.equal(opens(coordinator, 'tower_slack')?.kind, 'slack-workflow');
+  assert.deepEqual([(opens(coordinator, 'tower_todos') as { slackThread?: unknown }).slackThread, (opens(native, 'tower_todos') as { slackThread?: unknown }).slackThread], [THREAD, undefined], 'the tasks a Slack conversation adds link to its thread');
   assert.equal(towerTools().some(tool => tool.name === 'triggers_updateSettings'), false);
 });
 
@@ -263,13 +263,13 @@ test('the session tool server answers through the worker with the key kept in th
 
 test('the owner\'s turns in the master\'s folder also get the master\'s page tools; nothing else does', async t => {
   const f = await fixture(t);
-  const resolver = runToolResolver({ stateDir: f.stateDir, capabilities: f.capabilities, runs: { sessionOrigin: () => undefined }, browsers: () => ({ playwright: true, claudeInChrome: false }) });
+  const resolver = runToolResolver({ stateDir: f.stateDir, endpoint: NO_ENDPOINT, capabilities: f.capabilities, runs: { sessionOrigin: () => undefined }, browsers: () => ({ playwright: true, claudeInChrome: false }) });
   const turn = (id: string, origin: Run['origin']): Run => ({ id: randomUUID(), sessionId: id, prompt: '', status: 'queued', createdAt: '', output: '', origin });
   const master = { ...session('claude:master'), cwd: join(f.stateDir, 'master-session') };
-  const tools = resolver(turn(master.id, { kind: 'owner' }), master);
+  const run = turn(master.id, { kind: 'owner' });
+  const tools = resolver(run, master);
   assert.deepEqual(Object.keys(tools.servers ?? {}).sort(), ['browser', 'browser_light', 'tower', 'tower_master', 'tower_sessions', 'tower_todos']);
-  assert.deepEqual(tools.servers!.tower_master.args.slice(-2), ['--master-mcp', f.stateDir]);
-  assert.equal(tools.servers!.tower_master.env, undefined, 'it reaches the master host through the owner-only socket');
+  assert.deepEqual(f.capabilities.resolve(credentialOf(tools.servers!.tower_master)), { kind: 'master-tools', runId: run.id, sessionId: master.id });
   assert.equal(tools.required, false);
   assert.equal(resolver(turn(master.id, { kind: 'owner', controllerId: 'c'.repeat(32) }), master).servers?.tower_master, undefined, 'not from a controlling computer');
   assert.equal(resolver(turn(master.id, { kind: 'agent' }), master).servers?.tower_master, undefined);
@@ -278,14 +278,13 @@ test('the owner\'s turns in the master\'s folder also get the master\'s page too
 
 test('the owner\'s turns in an issue master\'s folder get the master\'s page tools as that issue master, with the main master\'s powers', async t => {
   const f = await fixture(t);
-  const resolver = runToolResolver({ stateDir: f.stateDir, capabilities: f.capabilities, runs: { sessionOrigin: () => undefined }, browsers: () => ({ playwright: true, claudeInChrome: false }) });
+  const resolver = runToolResolver({ stateDir: f.stateDir, endpoint: NO_ENDPOINT, capabilities: f.capabilities, runs: { sessionOrigin: () => undefined }, browsers: () => ({ playwright: true, claudeInChrome: false }) });
   const turn = (id: string, origin: Run['origin']): Run => ({ id: randomUUID(), sessionId: id, prompt: '', status: 'queued', createdAt: '', output: '', origin });
   const issue = { ...session('claude:issue'), cwd: join(f.stateDir, 'todo-masters', 'task_1') };
   const run = turn(issue.id, { kind: 'owner' });
   const tools = resolver(run, issue);
   assert.deepEqual(Object.keys(tools.servers ?? {}).sort(), ['browser', 'browser_light', 'tower', 'tower_master', 'tower_sessions', 'tower_todos'], 'the same tools as the main master');
-  assert.deepEqual(tools.servers!.tower_master.args.slice(-4), ['--master-mcp', f.stateDir, '--instance', 'todo:task_1']);
-  assert.equal(tools.servers!.tower_master.env, undefined, 'no calling-turn credential: what it starts is the owner\'s, as the main master\'s is');
+  assert.deepEqual(f.capabilities.resolve(credentialOf(tools.servers!.tower_master)), { kind: 'master-tools', runId: run.id, sessionId: issue.id, instance: 'todo:task_1' }, 'not the reporting credential: what it starts is the owner\'s, as the main master\'s is');
   // A folder below it, another computer's turn, or a turn the owner did not start gets no master tools.
   assert.equal(resolver(turn('claude:sub', { kind: 'owner' }), { ...issue, id: 'claude:sub', cwd: join(issue.cwd, 'sub') }).servers?.tower_master, undefined);
   assert.equal(resolver(turn(issue.id, { kind: 'owner', controllerId: 'c'.repeat(32) }), issue).servers?.tower_master, undefined);
@@ -299,7 +298,7 @@ test('the owner\'s turns in an issue master\'s folder get the master\'s page too
 test('a trusted Claude conversation gets the owner\'s Chrome as its strong browser; one with outside content does not', async t => {
   const f = await fixture(t);
   const origins = new Map<string, SessionOrigin>([['claude:mine', { kind: 'owner', untrustedInput: false }], ['claude:slack', { kind: 'slack', untrustedInput: true }]]);
-  const resolver = runToolResolver({ stateDir: f.stateDir, capabilities: f.capabilities, runs: { sessionOrigin: id => origins.get(id) }, browsers: () => ({ playwright: true, claudeInChrome: true }) });
+  const resolver = runToolResolver({ stateDir: f.stateDir, endpoint: NO_ENDPOINT, capabilities: f.capabilities, runs: { sessionOrigin: id => origins.get(id) }, browsers: () => ({ playwright: true, claudeInChrome: true }) });
   const turn = (id: string): Run => ({ id: randomUUID(), sessionId: id, prompt: '', status: 'queued', createdAt: '', output: '', origin: { kind: 'owner' } });
   const claude = (id: string): Session => ({ ...session(id), provider: 'claude' });
   assert.equal(resolver(turn('claude:mine'), claude('claude:mine')).claudeChrome, true);
@@ -329,11 +328,11 @@ test('reporting credentials prove a live local caller but cannot grant owner too
 
 test('only existing owner authority gets local tools; reporting env never grants tools or crosses controllers', async t => {
   const f = await fixture(t);
-  const resolver = runToolResolver({ stateDir: f.stateDir, runs: { sessionOrigin: () => undefined }, capabilities: f.capabilities });
+  const resolver = runToolResolver({ stateDir: f.stateDir, runs: { sessionOrigin: () => undefined }, endpoint: NO_ENDPOINT, capabilities: f.capabilities });
   const owner = f.ownerTurn('codex:local');
   const tools = resolver(owner, session(owner.sessionId));
   const token = tools.env!.TOWER_CALLER_CAPABILITY;
-  assert.equal(tools.servers!.tower_local.env!.TOWER_CALLER_CAPABILITY, token);
+  assert.equal(credentialOf(tools.servers!.tower_local), token, 'what it starts is reported as this turn\'s');
   assert.deepEqual(f.capabilities.resolve(token), { kind: 'caller-run', runId: owner.id, sessionId: owner.sessionId });
   const delegated = resolver({ ...owner, origin: { kind: 'agent' } }, session(owner.sessionId));
   assert.ok(delegated.env!.TOWER_CALLER_CAPABILITY);
@@ -400,8 +399,8 @@ test('every turn in a session that may use secrets gets its own secret broker ne
   let initialized = true;
   const secrets = { initialized: () => initialized, subject: (target: Session, run: Run | undefined, stage: SecretStage) =>
     secretSubject({ run, session: target, provenance: known.get(target.id)?.provenance, stage, lookup: id => known.get(id), findRun: id => started.get(id) }) };
-  const options = { stateDir: f.stateDir, capabilities: f.capabilities, runs: { sessionOrigin: (id: string) => known.get(id)?.provenance }, browsers: () => ({ playwright: true, claudeInChrome: false }),
-    slack: { sessionMcp: (id: string) => id === 'codex:slack' ? { tower_slack: { command: 'node', args: ['index.js', '--slack-mcp', f.stateDir, WORKFLOW] } } : undefined, sessionThread: () => undefined },
+  const options = { stateDir: f.stateDir, endpoint: NO_ENDPOINT, capabilities: f.capabilities, runs: { sessionOrigin: (id: string) => known.get(id)?.provenance }, browsers: () => ({ playwright: true, claudeInChrome: false }),
+    slack: { sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: () => undefined },
     github: { sessionWorkflow: (id: string) => id === 'codex:github' ? 'github-workflow' : undefined } };
   const resolver = runToolResolver({ ...options, secrets });
   const turn = (target: Session, origin: Run['origin'], delegation?: Run['delegation']): Run => {
@@ -410,15 +409,14 @@ test('every turn in a session that may use secrets gets its own secret broker ne
   };
   const owner = { kind: 'owner' as const };
   const names = (tools: ReturnType<typeof resolver>) => Object.keys(tools.servers ?? {}).sort();
-  const capability = (tools: ReturnType<typeof resolver>) => f.capabilities.resolve(tools.servers!.tower_secrets.env!.TOWER_SECRET_CAPABILITY);
+  const capability = (tools: ReturnType<typeof resolver>) => f.capabilities.resolve(credentialOf(tools.servers!.tower_secrets));
 
   const native = add('codex:native'), mine = add('codex:mine', {}, { kind: 'owner', untrustedInput: false });
   const ownTurn = turn(native, owner), ownTools = resolver(ownTurn, native);
   assert.deepEqual([names(ownTools), ownTools.required, ownTools.towerTools], [['browser', 'browser_light', 'tower', 'tower_local', 'tower_secrets', 'tower_sessions', 'tower_todos'], true, 'attached']);
   assert.deepEqual(capability(ownTools), { kind: 'secret-run', runId: ownTurn.id, sessionId: native.id }, 'bound to this run, with nothing else to present');
-  assert.deepEqual(ownTools.servers!.tower_secrets.args.slice(-2), ['--secrets-mcp', f.stateDir]);
   const next = resolver(turn(native, owner), native);
-  assert.notEqual(next.servers!.tower_secrets.env!.TOWER_SECRET_CAPABILITY, ownTools.servers!.tower_secrets.env!.TOWER_SECRET_CAPABILITY, 'each turn its own credential');
+  assert.notEqual(credentialOf(next.servers!.tower_secrets), credentialOf(ownTools.servers!.tower_secrets), 'each turn its own credential');
   initialized = false;
   assert.deepEqual([names(resolver(turn(mine, owner), mine)).includes('tower_secrets'), resolver(turn(mine, owner), mine).required], [true, false], 'without a vault yet, the turn does not wait for it');
   initialized = true;
@@ -440,9 +438,10 @@ test('every turn in a session that may use secrets gets its own secret broker ne
 
   // Workflow conversations keep their tools and add the broker.
   const slack = add('codex:slack', {}, { kind: 'slack', workflowId: WORKFLOW, untrustedInput: true });
-  const slackTools = resolver(turn(slack, { kind: 'slack', workflowId: WORKFLOW }), slack);
+  const slackTurn = turn(slack, { kind: 'slack', workflowId: WORKFLOW });
+  const slackTools = resolver(slackTurn, slack);
   assert.deepEqual([names(slackTools), slackTools.required], [['browser', 'browser_light', 'tower_secrets', 'tower_sessions', 'tower_slack', 'tower_todos'], true]);
-  assert.deepEqual(f.capabilities.resolve(slackTools.servers!.tower_slack.env!.TOWER_MCP_CAPABILITY), { kind: 'slack-workflow', workflowId: WORKFLOW });
+  assert.deepEqual(f.capabilities.resolve(credentialOf(slackTools.servers!.tower_slack)), { kind: 'slack-workflow', workflowId: WORKFLOW, runId: slackTurn.id, sessionId: slack.id });
   const github = add('codex:github', {}, { kind: 'trigger', triggerId: 'gh', untrustedInput: true });
   const githubTools = resolver(turn(github, { kind: 'trigger', triggerId: 'gh' }), github);
   assert.deepEqual([names(githubTools), githubTools.required], [['browser', 'browser_light', 'tower_github', 'tower_secrets', 'tower_sessions', 'tower_todos'], true]);

@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { callWorkerTools, serveToolBridge } from '../mcp/stdio.js';
-import type { SessionMcpServer } from '../runs/session-mcp.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 
 /**
@@ -25,12 +24,10 @@ export async function sessionToolsKey(stateDir: string): Promise<string> {
   return key;
 }
 
-/** How a turn starts the tool server: this build's own entry, reading the key from the state directory. */
-export function sessionToolServer(stateDir: string, entry: { command: string; args: string[] }): SessionMcpServer {
-  return { command: entry.command, args: [...entry.args, '--sessions-mcp', stateDir] };
-}
-
-/** The tool server a provider starts. Asks the execution worker, which answers only while Tower runs here. */
+/**
+ * `--sessions-mcp`: the tools over stdio, for a session Tower did not start (the owner's own CLI registration). Asks the
+ * execution worker, which answers only while Tower runs here.
+ */
 export async function startSessionsMcp(stateDir: string, input: Readable = process.stdin, output: Writable = process.stdout): Promise<void> {
   if (!isAbsolute(stateDir)) throw new Error('Invalid Tower state directory.');
   const call = async (body: Record<string, unknown>) => {

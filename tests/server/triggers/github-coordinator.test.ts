@@ -11,6 +11,7 @@ import { GitHubError, type GitHubFetch } from '../../../server/triggers/github.j
 import { TriggerService, type TriggerExecutor } from '../../../server/triggers/service.js';
 import { CapabilityRegistry, handleMcpRequest } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { credentialOf, NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import { RunManager } from '../../../server/runs/manager.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { faultBuild } from '../../helpers/fault-storage.js';
@@ -127,10 +128,10 @@ test('a new issue opens one coordinator conversation that reads the issue and co
   assert.equal(f.created.length, 1);
   // The coordinator session gets only its GitHub conversation tools.
   const capabilities = new CapabilityRegistry(() => true);
-  const resolve = runToolResolver({ stateDir: f.directory, runs: { sessionOrigin: () => undefined }, github: f.coordinator, capabilities });
+  const resolve = runToolResolver({ stateDir: f.directory, runs: { sessionOrigin: () => undefined }, endpoint: NO_ENDPOINT, github: f.coordinator, capabilities });
   const tools = resolve(f.runs[0], { id: f.runs[0].sessionId } as Session);
   assert.ok(tools.required && tools.servers?.tower_github);
-  const capability = tools.servers!.tower_github.env!.TOWER_MCP_CAPABILITY;
+  const capability = credentialOf(tools.servers!.tower_github);
   const listed = await handleMcpRequest({ capabilities, run: () => undefined, githubTool: (id, name, args) => f.coordinator.tool(id, name, args) }, capability, { method: 'tools/list' }) as { tools: Array<{ name: string }> };
   assert.deepEqual(listed.tools.map(tool => tool.name), GITHUB_SESSION_TOOLS.map(tool => tool.name));
   assert.ok(listed.tools.some(tool => tool.name === 'github_reply') && !listed.tools.some(tool => tool.name.startsWith('slack_')));

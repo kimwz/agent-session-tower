@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
+import { codexMcpServers } from '../../../server/runs/codex-mcp.js';
+import { credentialOf, NO_ENDPOINT } from '../../helpers/tool-endpoint.js';
 import type { Run, Session } from '../../../shared/types.js';
 import type { RunApproval } from '../../../shared/types.js';
 import { openCodexStdioRun, type CodexStdioOptions, type CodexStdioResult } from '../../../server/runs/codex-stdio.js';
@@ -73,6 +75,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'account/read') { reply(request, { account: process.env.FIXTURE_ACCOUNT === 'apiKey' ? { type: 'apiKey' } : { type: 'chatgpt', email: null, planType: 'pro' }, requiresOpenaiAuth: true }); return; }
   if (request.method === 'thread/start' || request.method === 'thread/resume') {
     if (mode === 'writer-conflict') { send({ id: request.id, error: { code: -32000, message: 'thread-store conflict: already has an active writer' } }); return; }
+    // As Codex 0.178.0 does when its own configuration has a stdio server under a name the thread gives a URL for.
+    const clash = (process.env.FIXTURE_USER_SERVERS ?? '').split(',').find(name => request.params.config?.mcp_servers?.[name]?.url);
+    if (clash) { send({ id: request.id, error: { code: -32600, message: 'failed to load configuration: url is not supported for stdio\\nin \`mcp_servers.' + clash + '\`\\n' } }); return; }
     reply(request, { thread: { id: mode === 'mismatch' ? '${OTHER}' : threadId, status: { type: mode === 'active' ? 'active' : 'idle' } }, modelProvider: process.env.FIXTURE_PROVIDER || 'openai', approvalPolicy: 'on-request', approvalsReviewer: mode === 'reviewer-missing' ? undefined : mode === 'reviewer-mismatch' ? 'user' : request.params.approvalsReviewer || 'user', sandbox: { type: 'readOnly', networkAccess: false } }); return;
   }
   if (request.method === 'turn/start') {
@@ -512,25 +517,40 @@ test('the agent\'s words go out by message as they stream, and what it did not s
 });
 
 
+test('a tool server the user registered with Codex under the same name serves the turn itself; any other clash still fails it', async t => {
+  const servers = Object.fromEntries(['tower', 'tower_sessions', 'tower_todos', 'tower_local', 'tower_secrets'].map(name => [name, { url: `http://127.0.0.1:1/mcp/${name}`, headers: { Authorization: `Bearer ${'a'.repeat(64)}` } }]));
+  const mcpServers = codexMcpServers(servers, false)!;
+  const f = await fixture(t, 'complete', { mcpServers, env: { ...process.env, FIXTURE_MODE: 'complete', FIXTURE_USER_SERVERS: 'tower_sessions,tower_local' } });
+  await f.run.start(); await f.run.done;
+  assert.equal(f.finished[0]?.status, 'completed');
+  const opened = f.sent.filter(frame => frame.method === 'thread/resume').map(frame => frame.params.config.mcp_servers);
+  assert.equal(opened.length, 3);
+  assert.deepEqual(opened.at(-1), { ...mcpServers, tower_sessions: { tools: mcpServers.tower_sessions!.tools }, tower_local: { tools: {} } });
+  assert.match(f.output.join(''), /uses the tower_sessions tools from your Codex configuration[\s\S]*uses the tower_local tools/);
+  const refused = await fixture(t, 'complete', { mcpServers, env: { ...process.env, FIXTURE_MODE: 'complete', FIXTURE_USER_SERVERS: 'tower_secrets' } });
+  await assert.rejects(refused.run.start(), /url is not supported for stdio/, 'its secrets would be missing without a word');
+  assert.equal(refused.sent.some(frame => frame.method === 'turn/start'), false);
+});
+
 test('a resumed agent session receives fresh secret MCP configuration, and loses it once it may not use secrets', async t => {
   const session: Session = { id: `codex:${ID}`, nativeId: ID, provider: 'codex', title: 'Fixture', cwd: '/fixture', project: 'fixture', status: 'idle', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 0, isSubagent: false, resumable: true };
   const capabilities = new CapabilityRegistry();
   let eligible = false;
-  const resolver = runToolResolver({ stateDir: '/fixture/state', runs: { sessionOrigin: () => ({ kind: 'agent', untrustedInput: false }) }, capabilities,
+  const resolver = runToolResolver({ stateDir: '/fixture/state', runs: { sessionOrigin: () => ({ kind: 'agent', untrustedInput: false }) }, endpoint: NO_ENDPOINT, capabilities,
     secrets: { initialized: () => true, subject: () => eligible ? { mode: 'reviewed' } : { mode: 'none', reason: 'closed' } } });
   const turn = (id: string): Run => ({ id, sessionId: session.id, prompt: '', status: 'running', origin: { kind: 'owner' }, createdAt: '', output: '' });
   assert.equal(resolver(turn('before'), session).servers?.tower_secrets, undefined);
   eligible = true;
   const tools = resolver(turn('eligible'), session);
   assert.equal(tools.towerTools, 'not-owner-session');
-  const f = await fixture(t, 'complete', { mcpServers: tools.servers });
+  const f = await fixture(t, 'complete', { mcpServers: codexMcpServers(tools.servers, false) });
   await f.run.start(); await f.run.done;
   const config = f.sent.find(frame => frame.method === 'thread/resume')!.params.config.mcp_servers;
-  assert.deepEqual(config.tower_secrets, tools.servers!.tower_secrets);
+  assert.deepEqual(config.tower_secrets, { url: 'http://127.0.0.1:1/mcp/tower_secrets', http_headers: { Authorization: `Bearer ${credentialOf(tools.servers!.tower_secrets)}` }, tool_timeout_sec: 1800, tools: { secrets_list: { approval_mode: 'approve' } } });
   for (const name of ['tower', 'tower_local', 'tower_master']) assert.equal(config[name], undefined);
   eligible = false;
   const removed = resolver(turn('closed'), session);
-  const next = await fixture(t, 'complete', { mcpServers: removed.servers });
+  const next = await fixture(t, 'complete', { mcpServers: codexMcpServers(removed.servers, false) });
   await next.run.start(); await next.run.done;
   assert.equal(next.sent.find(frame => frame.method === 'thread/resume')!.params.config.mcp_servers.tower_secrets, undefined);
 });
