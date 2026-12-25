@@ -103,6 +103,16 @@ test('a lost answer keeps the request over a reload, but not once that computer 
   assert.notEqual(send(told, THERE), first, 'that ID would only be refused again');
 });
 
+test('the same words for another model are not promised to run once', () => {
+  const tab = open().tab(), page = tab.load();
+  page.setComposerDraft(THERE, { prompt: 'go on', attachments: [], model: 'opus' });
+  send(page, THERE, [], { status: 0 });
+  const after = tab.load(), state = show(after, THERE);
+  assert.equal(after.restoredNotice(state)?.sent, 'once');
+  after.setComposerDraft(THERE, { ...state.draft, model: 'sonnet' });
+  assert.equal(after.restoredNotice(after.getComposerState(THERE))?.sent, 'unknown');
+});
+
 test('a request with files is not promised to run once: the files are attached anew, so it is another request', () => {
   const tab = open().tab(), page = tab.load();
   page.setComposerDraft(THERE, { prompt: 'read this', attachments: [file] });
