@@ -1,6 +1,8 @@
 import '../../helpers/skip-fsync.js';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { Server as NetServer } from 'node:net';
 import { join } from 'node:path';
@@ -17,6 +19,8 @@ import { HEARTBEAT_TOOLS } from '../../../server/master/heartbeat-tools.js';
 import { MASTER_TOOLS } from '../../../server/master/tools.js';
 import { startOwnerMcp } from '../../../server/owner-mcp/tools.js';
 import type { HttpMcpServer, RunTools } from '../../../server/runs/session-mcp.js';
+import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
+import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { startRunnerHost, type RunnerHostOptions } from '../../../server/runs/worker.js';
 import { SECRET_TOOLS } from '../../../server/secrets/runtime.js';
 import type { SessionService } from '../../../server/sessions/service.js';
@@ -38,7 +42,7 @@ const session = (id: string, cwd = '/project'): Session => ({ id, nativeId: id.s
  * A worker as it serves turns: its real endpoint and tool resolver over a run registry the test fills. Slack, GitHub and
  * the secret broker answer with what they were asked.
  */
-async function worker(t: TestContext) {
+async function worker(t: TestContext, exclusions?: (stateDir: string) => Promise<RemoteExclusionStore>) {
   const stateDir = await temporaryFixture('tower-turn-tools-');
   const storage = await currentStorage(stateDir, { initialize: false });
   await importFixtureRuns(storage);
@@ -56,6 +60,7 @@ async function worker(t: TestContext) {
     api: { call: echo('api'), toolOperations: async () => undefined, heartbeatBlocked: () => false } as unknown as TowerApi,
     slack: { on: () => undefined, sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: (id: string) => id === 'codex:slack' ? THREAD : undefined, tool: echo('slack'), coordinatorSessionIds: () => [] },
     github: { sessionWorkflow: (id: string) => id === 'codex:github' ? 'github-1' : undefined, tool: echo('github'), coordinatorSessionIds: () => [] },
+    ...(exclusions ? { exclusions: await exclusions(stateDir) } : {}),
     secrets: { initialized: () => true, subject: () => ({ mode: 'owner' }), authorizeCapability: async () => {}, publicChain: () => undefined, tool: echo('secrets') } } as unknown as RunnerHostOptions;
   const host = await startRunnerHost(options);
   let closed: Promise<void> | undefined;
@@ -237,6 +242,44 @@ test('work a stopped turn was still asking for is not taken, though its provider
   assert.match(JSON.stringify(await asked), /lost its Tower authority/);
   assert.throws(() => callerDelegation(f.capabilities, f.servingRun, credentialOf(server('tower_local'))), { kind: 'forbidden', disposition: 'not-admitted' });
   assert.equal((await post(server('tower_todos'), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403);
+});
+
+test('what a turn asks of a controlling Tower’s todo waits here for that Tower alone, its files from folders shared as it asks', async t => {
+  const f = await worker(t, async stateDir => { const list = new RemoteExclusionStore(stateDir); await list.start(); return list; });
+  const [controllerId, assignment] = ['c'.repeat(32), randomUUID()];
+  const { run, server } = f.turn(session('codex:mine'), { id: randomUUID(), origin: { kind: 'owner', controllerId }, hostTodo: { assignment, todo: 'issue' } });
+  assert.deepEqual((await listTools(server('tower_host_todo'))).map(tool => tool.name), ['host_todo_read', 'host_todo_comment']);
+  const web = new DurableRunManager({ stateDir: f.stateDir });
+  t.after(() => web.close());
+  await web.start();
+  const poll = async (controller: string) => ((await web.hostTodoCall('poll', [controller])) as { requests: { id: string }[] }).requests;
+  const shot = join(f.stateDir, 'after.png');
+  await writeFile(shot, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]), Buffer.from('IHDR'), Buffer.alloc(16, 1)]));
+  const asked = callTool(server('tower_host_todo'), 'host_todo_comment', { body: 'Done', files: [shot] });
+  const [request] = await until(async () => { const waiting = await poll(controllerId); return waiting.length ? waiting : undefined; });
+  assert.deepEqual(request, { id: request!.id, assignment, run: run.id, tool: 'host_todo_comment', body: 'Done', files: [{ name: 'after.png', mimeType: 'image/png', size: 32 }] }, 'it names no path of this computer');
+  assert.deepEqual(await poll('d'.repeat(32)), [], 'another controlling Tower sees nothing of it');
+  await assert.rejects(web.hostTodoCall('answer', ['d'.repeat(32), request!.id, { result: {} }]), /Nothing waits/);
+  await assert.rejects(web.hostTodoCall('piece', ['d'.repeat(32), request!.id, 0, 0]), /Nothing waits/);
+  await assert.rejects(web.hostTodoCall('piece', [controllerId, request!.id, 1, 0]), /names no such file/);
+  assert.equal(((await web.hostTodoCall('piece', [controllerId, request!.id, 0, 0])) as { data: string }).data, (await readFile(shot)).toString('base64'));
+  await web.hostTodoCall('answer', [controllerId, request!.id, { result: { commented: 'x' } }]);
+  assert.deepEqual(await asked, { value: { commented: 'x' } });
+  assert.deepEqual(await poll(controllerId), []);
+  // The owner's page keeps the folder from other computers from now on; the worker has its own copy of that list.
+  const page = new RemoteExclusionStore(f.stateDir);
+  await page.start();
+  await page.add(await realpath(f.stateDir));
+  assert.match((await callTool(server('tower_host_todo'), 'host_todo_comment', { body: 'Done', files: [shot] })).error!, /not shared with other computers/);
+  // A stopped turn's request is not handed over any more, though its provider has not confirmed the stop.
+  const stopped = callTool(server('tower_host_todo'), 'host_todo_read');
+  const { id } = await until(async () => (await poll(controllerId))[0]);
+  run.ownerStopped = true;
+  assert.deepEqual(await poll(controllerId), []);
+  await assert.rejects(web.hostTodoCall('answer', [controllerId, id, { result: {} }]), /Nothing waits/);
+  delete run.ownerStopped;
+  await web.hostTodoCall('answer', [controllerId, id, { result: {} }]);
+  await stopped;
 });
 
 test('no turn in a master’s folder gets the owner’s own tools, the folders below it included', async t => {

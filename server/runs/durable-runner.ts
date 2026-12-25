@@ -38,7 +38,7 @@ const WORKER_SETTLED_MS = 10 * 60_000;
 const MAX_RESTART_DELAY_MS = 60_000;
 
 /** What of an admission the worker is told; the rest (`validate`) is this process's own. */
-const forwarded = ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, callerCapability }: RunAdmission) => ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, callerCapability });
+const forwarded = ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, hostTodo, callerCapability }: RunAdmission) => ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, hostTodo, callerCapability });
 
 /** A disposable UI connection. Only the independent worker owns provider lifetimes. */
 export class DurableRunManager extends EventEmitter {
@@ -307,6 +307,8 @@ export class DurableRunManager extends EventEmitter {
     return tagged(found((await this.slackOverview()).events.find(event => event.id === id)), held);
   }
   async secretCall(operation: string, args: unknown[] = []): Promise<unknown> { return this.call('secretCall', [operation, ...args]); }
+  /** What turns here ask of a controlling Tower's todo (HostTodoRequests), for that Tower's relay. */
+  async hostTodoCall(operation: string, args: unknown[]): Promise<unknown> { return this.call('hostTodoCall', [operation, ...args]); }
   async slackMutate(action: string, body: Record<string, unknown>): Promise<SlackPublicStatus> { return this.call('slackMutate', [action, body]) as Promise<SlackPublicStatus>; }
   /** The same change without the overview it otherwise answers with. A worker without `slackSummary` ignores the option; its answer goes no further. */
   async slackChange(action: string, body: Record<string, unknown>): Promise<void> { await this.call('slackMutate', [action, body, { answer: false }]); }

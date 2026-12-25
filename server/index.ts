@@ -64,6 +64,8 @@ import { answerTodoTools } from './todo/agent-tools.js';
 import { startSecretsMcp } from './secrets/runtime.js';
 import { runSecretsCommand } from './secrets/cli.js';
 import { SecretRelay } from './link/secret-relay.js';
+import { handleTodoLink, TodoRelay } from './link/todo-relay.js';
+import { answerHandedWork } from './todo/handed-work.js';
 import { folderSources, handleSecretLink, nodeSecretLink, ownerSecretControl } from './link/secret-routes.js';
 import { FollowingSecrets } from './link/secret-follow.js';
 import { SECRET_EXCLUSIONS_FEATURE, SECRET_MACHINES_FEATURE, SECRET_SHARING_FEATURE } from './secrets/folders.js';
@@ -100,7 +102,7 @@ import { diskFree, handoffHeld, heldWorkerEntry, managedByService, runUpdateHelp
 import { LatestReleases } from './updates/latest.js';
 import { TowerAutoUpdate } from './updates/tower.js';
 import { autoUpdateEnabled, publicToolUpdates, readToolUpdates, unlessUpdating } from './updates/tools.js';
-import type { AutoUpdateStatus } from '../shared/link.js';
+import { HOST_TODO_FEATURE, type AutoUpdateStatus } from '../shared/link.js';
 import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run } from '../shared/types.js';
 import { defaultStateDir, isDefaultStateDir } from './state-dir.js';
 import { PublicListener } from './public-agents/listener.js';
@@ -295,6 +297,12 @@ async function main() {
       todoSync.nudge();
       return attached.file;
     },
+    attachPieces: async (...input: Parameters<TodoFiles['attachPieces']>) => {
+      const attached = await todoFiles.attachPieces(...input);
+      changed();
+      todoSync.nudge();
+      return attached.file;
+    },
     // A todo brought in from a GitHub issue moves pages and issue masters as any added todo does.
     importIssue: async (request: Parameters<TodoGitHubSync['importIssue']>[0], taskId: string) => {
       const result = await todoSync.importIssue(request, taskId);
@@ -367,7 +375,7 @@ async function main() {
       catch { await new Promise(resolve => setTimeout(resolve, 15_000).unref()); } // best-effort: the worker's own sweep catches the rest
     }
   };
-  const admit = (context?: RequestContext) => ({ ...(context?.heartbeat ? { heartbeat: context.heartbeat } : {}), origin: context?.origin ?? OWNER, ...(context?.callerCapability ? { callerCapability: context.callerCapability } : {}), ...(context?.requestId ? { requestId: context.requestId } : {}), ...(context?.sender ? { sender: context.sender } : {}), ...(context?.senderMaster ? { senderMaster: context.senderMaster } : {}) });
+  const admit = (context?: RequestContext) => ({ ...(context?.heartbeat ? { heartbeat: context.heartbeat } : {}), origin: context?.origin ?? OWNER, ...(context?.callerCapability ? { callerCapability: context.callerCapability } : {}), ...(context?.requestId ? { requestId: context.requestId } : {}), ...(context?.sender ? { sender: context.sender } : {}), ...(context?.senderMaster ? { senderMaster: context.senderMaster } : {}), ...(context?.hostTodo ? { hostTodo: context.hostTodo } : {}) });
   const listeners = new Set<() => void>();
   const changed = () => { for (const listener of listeners) listener(); };
   let componentVersions: ComponentVersions | undefined;
@@ -626,6 +634,7 @@ async function main() {
       startAgent: (id, text) => todoAgents.begin(id, text),
       issueSession: (taskId, sessionId) => todoAgents.recordIssueSession(taskId, sessionId),
       issueJob: (taskId, jobId) => todoAgents.recordIssueJob(taskId, jobId),
+      handOver: (nodeId, requestId, taskId) => todoRelay?.handOver(nodeId, requestId, taskId),
       agentSessions: () => todos.agentSessions(),
       chatPresets: () => todos.chatPresets(),
       setChatPresets: presets => { const saved = todos.setChatPresets(presets); changed(); return saved; },
@@ -733,12 +742,13 @@ async function main() {
   const nodeLinks = identity && new NodeLinks({ stateDir, identity, version: APP_VERSION, hostname, follow: followedHost,
     // What this computer can do for a controller depends on the worker it runs with right now; reporting on itself
     // and updating do not.
-    features: () => [...runs.coordinators() ? ['read', 'workspace', 'followHost', ...runs.fullService() ? ['work', 'triggers', 'models', 'secrets', SECRET_SHARING_FEATURE, SECRET_EXCLUSIONS_FEATURE, 'compaction', 'managedSettings', SECRET_MACHINES_FEATURE] : []] : [], 'status', ...updates.managed ? ['update'] : [], 'claudeAccounts'],
+    features: () => [...runs.coordinators() ? ['read', 'workspace', 'followHost', ...runs.fullService() ? ['work', 'triggers', 'models', 'secrets', SECRET_SHARING_FEATURE, SECRET_EXCLUSIONS_FEATURE, 'compaction', 'managedSettings', SECRET_MACHINES_FEATURE, ...runs.supports('hostTodo') ? [HOST_TODO_FEATURE] : []] : []] : [], 'status', ...updates.managed ? ['update'] : [], 'claudeAccounts'],
     handle: async (req, res, principal) => {
       if (await managedReceiver.handle(req, res, principal)) return;
       // Its saved Claude accounts, managed from the controller's owner page; each change is recorded for this computer's owner.
       if (await claudeAccountLink(req, res, claudeAccountRoutes, change => { remoteChanges.record({ controllerId: principal.controllerId, action: 'claude-account', detail: change }); changed(); })) return;
       if (await handleSecretLink(req, res, principal.controllerId, runs, { excluded: path => exclusions.excludesNow(path), follows: async id => await followedHost.reload() === id })) return;
+      if (await handleTodoLink(req, res, principal.controllerId, runs)) return;
       return remoteRouter.handle(req, res, principal);
     },
     update: {
@@ -779,6 +789,7 @@ async function main() {
     };
   }
   let secretRelay: SecretRelay | undefined;
+  let todoRelay: TodoRelay | undefined;
   const nodeViews = new NodeViewStore(stateDir);
   await nodeViews.start().catch(error => console.error(`Remote folder views were not loaded: ${error instanceof Error ? error.message : String(error)}`));
   if (controllerLinks) {
@@ -945,6 +956,8 @@ async function main() {
       },
       onLocked: id => followingSecrets?.locked(id) });
     secretRelay.start();
+    todoRelay = new TodoRelay({ nodes: remoteNodes, store: todos, answer: (nodeId, request, piece) => answerHandedWork({ todos: todoCalls, store: todos, attach: todoCalls.attachPieces }, nodeId, request, piece) });
+    todoRelay.start();
   }
   capabilities.start();
   if (!claudeAccountsOff) claudeAccounts.start();
@@ -970,6 +983,7 @@ async function main() {
     managedSync?.close();
     followingSecrets?.close();
     secretRelay?.close();
+    todoRelay?.close();
     const stoppingLinks = Promise.all([nodeLinks?.close(), controllerLinks?.close()]).then(() => { remoteRouter.dispose(); return nodeViews.flush(); });
     const stoppingCapabilities = Promise.all([capabilities.stop(), claudeAccounts.stop(), claudeLogin.stop()]);
     const stoppingRepositories = repositories.stop();

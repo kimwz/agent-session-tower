@@ -118,6 +118,12 @@ export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title'
 export const CLAUDE_ACCOUNTS_CHECKED = 'x-tower-claude-accounts-owner';
 /** The same mark for an action only the owner's own page may ask of a joined computer (`who: 'owner-page'`, api/actions.ts). */
 export const OWNER_PAGE_CHECKED = 'x-tower-owner-page';
+/**
+ * Set by a controller on work one of its issue masters hands to a joined computer: `<assignment> <todo id>` (Run.hostTodo).
+ * Only a computer whose worker gives that work its tools says it has `HOST_TODO_FEATURE`, and only it is sent this.
+ */
+export const HOST_TODO_HEADER = 'x-tower-host-todo';
+export const HOST_TODO_FEATURE = 'hostTodo';
 
 export interface RemoteChange {
   at: string; controllerId: string; action: RemoteAction;
