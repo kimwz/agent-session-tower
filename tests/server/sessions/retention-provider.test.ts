@@ -38,6 +38,21 @@ test('a Claude record brought back counts as written now, so Claude Code does no
     assert.equal(await readFile(f.file, 'utf8'), 'fixture');
   } finally { await f.close(); }
 });
+test('a restore that could not be confirmed goes through when asked again', async () => {
+  const f = await fixture();
+  try {
+    const lease = await f.adapter.reserve(candidate, [f.source], f.context); assert.ok(lease);
+    const moved = await lease.moveCold(); await lease.release();
+    // The processes are read before the move, and not again after it.
+    let readings = 0;
+    const adapter = createNativeRetentionAdapter({ claude: [f.root], codex: [f.root] }, { coldRoot: join(f.base, 'cold'), codexHome: f.base, claudeHome: f.base,
+      inspect: async () => ({ complete: readings++ < 1, activeIds: new Set(), issues: [] }) });
+    const [unsure] = await adapter.restore!(manifest, 'restore-operation', moved, f.context);
+    assert.equal(unsure.state, 'conflict');
+    assert.equal(await readFile(f.file, 'utf8'), 'fixture');
+    assert.equal((await f.adapter.restore!(manifest, 'restore-operation', [unsure], f.context))[0].state, 'restored');
+  } finally { await f.close(); }
+});
 test('active native parent and incomplete fresh inspection cannot cold move',async()=>{const f=await fixture();try{f.active(new Set(['claude:parent']));assert.equal(await f.adapter.reserve(candidate,[f.source],f.context),undefined);f.active(new Set());f.complete(false);await assert.rejects(()=>f.adapter.reserve(candidate,[f.source],f.context),/incomplete/);assert.equal(await readFile(f.file,'utf8'),'fixture');}finally{await f.close();}});
 test('durable member intent failure leaves source untouched',async()=>{const f=await fixture();try{f.context.commitMember=async()=>{throw new Error('disk failed');};const lease=await f.adapter.reserve(candidate,[f.source],f.context);assert.ok(lease);await assert.rejects(()=>lease.moveCold(),/disk failed/);assert.equal(await readFile(f.file,'utf8'),'fixture');await lease.release();}finally{await f.close();}});
 test('source recreation and late cold writing preserve both copies and expose conflict',async()=>{const f=await fixture();try{const lease=await f.adapter.reserve(candidate,[f.source],f.context);assert.ok(lease);const moved=await lease.moveCold();await appendFile(moved[0].coldPath!,' late writer');assert.equal((await f.adapter.inspectCold(moved)).members[0].state,'conflict');await writeFile(f.file,'new hot');const restored=await f.adapter.restore!(manifest,'restore-operation',moved,f.context);assert.equal(restored[0].state,'conflict');assert.equal(await readFile(f.file,'utf8'),'new hot');assert.equal(await readFile(moved[0].coldPath!,'utf8'),'fixture late writer');await lease.release();}finally{await f.close();}});
