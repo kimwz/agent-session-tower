@@ -28,6 +28,7 @@ export interface TodoRelayOptions {
 export class TodoRelay {
   private timer?: NodeJS.Timeout;
   private stopped = false;
+  /** The polls (by computer) and requests (by computer and id) under way: a long file holds up neither the polls nor the others. */
   private readonly active = new Set<string>();
   constructor(private readonly options: TodoRelayOptions) {}
 
@@ -57,30 +58,33 @@ export class TodoRelay {
       const node = known.get(id);
       if (!node) { store.forgetHandedNode(id); return; }
       const session = nodes.session(id);
-      if (node.status !== 'connected' || !session || !node.features.includes(HOST_TODO_FEATURE) || this.active.has(id)) return;
-      this.active.add(id);
-      try { await this.pumpNode(id, session); }
-      catch { /* best-effort: the link went or answered late; what waits there is asked for again. */ }
-      finally { this.active.delete(id); }
+      if (node.status !== 'connected' || !session || !node.features.includes(HOST_TODO_FEATURE)) return;
+      const polled = await this.once(id, () => linkRequest(session, 'GET', PATH, undefined, 5000, { maxBytes: POLL_BYTES }));
+      const requests = (polled?.json as { requests?: unknown } | undefined)?.requests;
+      if (polled?.status !== 200 || !Array.isArray(requests)) return;
+      await Promise.all(requests.slice(0, HOST_TODO_BATCH).map((request: { id?: unknown } | null) => this.once(`${id} ${request?.id}`, () => this.handle(id, session, request))));
     }));
   }
 
-  private async pumpNode(nodeId: string, session: ClientHttp2Session): Promise<void> {
-    const polled = await linkRequest(session, 'GET', PATH, undefined, 5000, { maxBytes: POLL_BYTES });
-    const requests = (polled.json as { requests?: unknown } | undefined)?.requests;
-    if (polled.status !== 200 || !Array.isArray(requests)) return;
+  private async once<T>(key: string, work: () => Promise<T>): Promise<T | undefined> {
+    if (this.stopped || this.active.has(key)) return undefined;
+    this.active.add(key);
+    try { return await work(); }
+    catch { return undefined; /* best-effort: the link went or answered late; what waits there is asked for again. */ }
+    finally { this.active.delete(key); }
+  }
+
+  private async handle(nodeId: string, session: ClientHttp2Session, request: { id?: unknown } | null): Promise<void> {
     const piece = async (request: string, file: number, offset: number) => {
       const answer = await linkRequest(session, 'GET', `${PATH}/${request}/files/${file}?offset=${offset}`, undefined, 30_000, { maxBytes: PIECE_BYTES });
       const data = (answer.json as { data?: unknown } | undefined)?.data;
       if (answer.status !== 200 || typeof data !== 'string') throw new TowerError('unavailable', 'The file could not be read from your computer.');
       return Buffer.from(data, 'base64');
     };
-    for (const request of requests.slice(0, HOST_TODO_BATCH)) {
-      if (this.stopped) return;
-      const answer = await this.options.answer(nodeId, request, piece).then(result => ({ result }),
-        error => ({ error: error instanceof TowerError ? error.message : 'The Tower that gave you this work could not do that now.' }));
-      await linkRequest(session, 'POST', PATH, { id: (request as { id?: unknown } | null)?.id, ...answer }, 5000);
-    }
+    // Begun as soon as the poll brought it, which gave it another 30 s there: what is written was not given up yet.
+    const answer = await this.options.answer(nodeId, request, piece).then(result => ({ result }),
+      error => ({ error: error instanceof TowerError ? error.message : 'The Tower that gave you this work could not do that now.' }));
+    await linkRequest(session, 'POST', PATH, { id: request?.id, ...answer }, 5000);
   }
 }
 

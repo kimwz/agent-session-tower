@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import '../../helpers/skip-fsync.js';
 import { randomUUID } from 'node:crypto';
 import type { Http2ServerRequest } from 'node:http2';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UPLOAD_CHUNK_BYTES } from '../../../shared/attachments.js';
@@ -22,7 +22,7 @@ import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { createRemoteRouter } from '../../../server/remote/router.js';
 import { TodoFiles, todoFilePath } from '../../../server/todo/files.js';
 import { answerHandedWork } from '../../../server/todo/handed-work.js';
-import { HOST_TODO_COMMENT, HOST_TODO_READ, HostTodoRequests } from '../../../server/todo/host-tools.js';
+import { HOST_TODO_COMMENT, HOST_TODO_READ, HostTodoRequests, type HostTodoRequest } from '../../../server/todo/host-tools.js';
 import { TodoStore } from '../../../server/todo/store.js';
 import { until } from '../../helpers/until.js';
 
@@ -78,8 +78,8 @@ type Host = Awaited<ReturnType<typeof host>>;
 
 /**
  * A joined computer with a real link and router. Its worker is only the runs it was sent, and the real todo tools of those.
- * `before` sees every request of the controller first, and answers true when it dealt with it; `accepted` is told of a
- * message taken, before that is answered.
+ * `before` sees every request of the controller first, may keep it waiting, and answers true when it dealt with it;
+ * `accepted` is told of a message taken, before that is answered.
  */
 async function computer(t: TestContext, a: Host, name: string, { features = ['read', 'work', HOST_TODO_FEATURE], answerMs = 60_000 }: { features?: string[]; answerMs?: number } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), `tower-todo-relay-${name}-`)));
@@ -89,7 +89,7 @@ async function computer(t: TestContext, a: Host, name: string, { features = ['re
   await exclusions.start();
   await exclusions.add(secret);
   const session: Session = { id: 'codex:shared', nativeId: 'shared', provider: 'codex', title: 'Work', cwd: open, project: 'p', status: 'idle', statusReason: '', createdAt: now, updatedAt: now, lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
-  const watch: { before?: (req: Http2ServerRequest) => boolean; accepted?: () => void } = {};
+  const watch: { before?: (req: Http2ServerRequest) => boolean | Promise<boolean>; accepted?: () => void } = {};
   const runs: Run[] = [], seen: Array<{ method: string; url: string; headers: Record<string, unknown> }> = [];
   const requests = new HostTodoRequests({ run: id => runs.find(run => run.id === id), excluded: async path => exclusions.excludesNow(path), answerMs });
   const router = createRemoteRouter({ exclusions, backend: {
@@ -104,7 +104,7 @@ async function computer(t: TestContext, a: Host, name: string, { features = ['re
     const links = new NodeLinks({ stateDir: state, identity: await loadLinkIdentity(state), version: '1.0.0', hostname: () => name, features: () => features,
     handle: async (req, res, principal) => {
       seen.push({ method: req.method, url: req.url, headers: { ...req.headers } });
-      if (watch.before?.(req)) return;
+      if (await watch.before?.(req)) return;
       if (await handleTodoLink(req, res, principal.controllerId, { hostTodoCall: (operation, args) => requests.relay(operation, args[0], args[1], args[2], args[3]) })) return;
       return router.handle(req, res, principal);
     } });
@@ -112,7 +112,9 @@ async function computer(t: TestContext, a: Host, name: string, { features = ['re
   t.after(async () => { await links.close(); router.dispose(); await rm(root, { recursive: true, force: true }); });
   await links.join((await a.controller.invite()).code);
   const id = (await until(() => a.controller.list().find(item => item.name === name && item.status === 'connected'), WAIT)).id;
-  return { id, open, secret, runs, seen, watch,
+  return { id, open, secret, exclusions, runs, seen, watch,
+    /** What waits here for the controller. */
+    poll: async () => (await requests.relay('poll', a.identity.id) as { requests: HostTodoRequest[] }).requests,
     /** A tool call of the turn `run`. */
     tool: (run: Run, tool: string, args: Record<string, unknown> = {}) => requests.bridge(run.id, () => true).callTool(tool, args) as Promise<any>,
     /** A turn of this computer that says it was given `hostTodo`. */
@@ -157,7 +159,7 @@ test('an answer lost with the link is given again when it is back, and nothing i
   let lost = 0;
   b.watch.before = req => req.method === 'POST' && req.url === '/todo-relay' && !lost++ && cut(req);
   const answer = await a.answered(b.tool(run, HOST_TODO_COMMENT, { body: 'Done', files: [shot] }));
-  assert.equal(lost, 2, 'the first answer was lost, the second taken');
+  assert.ok(lost >= 2, 'the first answer was lost, a later one taken');
   assert.deepEqual([answer.attached.length, answer.failed], [1, undefined]);
   assert.deepEqual(comments().map(comment => comment.body), ['Done']);
   assert.deepEqual(a.store.detail('issue').files.map(file => file.name), ['after.png']);
@@ -236,12 +238,85 @@ test('files go only by the names of the request, from folders this computer shar
   const { a, b, run, comments } = await assigned(t);
   const secret = join(b.secret, 'keys.png'), fake = join(b.open, 'fake.png'), notes = join(b.open, 'notes.txt');
   await writeFile(secret, PNG); await writeFile(fake, 'not a picture'); await writeFile(notes, 'text');
-  const polled = () => b.seen.filter(item => item.url.startsWith('/todo-relay')).length;
   for (const [path, why] of [[secret, /not shared with other computers/], [fake, /not the image its name says/], [notes, /only screenshots/]] as const) {
     await assert.rejects(b.tool(run, HOST_TODO_COMMENT, { body: 'See', files: [path] }), why);
   }
-  assert.equal(polled(), 0, 'refused here, before the other Tower hears of it');
-  assert.deepEqual(comments(), []);
+  await a.relay.pump();
+  assert.deepEqual(comments(), [], 'refused here, before the other Tower hears of it');
+  // `link/..` is the shared folder as it reads, and the kept one as the disk follows it.
+  await mkdir(join(b.secret, 'deep'));
+  await symlink(join(b.secret, 'deep'), join(b.open, 'link'));
+  const mine = Buffer.concat([PNG, Buffer.from('shared')]);
+  await writeFile(join(b.open, 'keys.png'), mine);
+  await a.answered(b.tool(run, HOST_TODO_COMMENT, { body: 'See', files: [`${b.open}/link/../keys.png`] }));
+  assert.deepEqual(await readFile(todoFilePath(a.stateDir, a.store.detail('issue').files[0]!.sha256)), mine, 'the file that was checked is the one sent');
+});
+
+test('a folder kept from other computers while a request waits keeps its files too', async t => {
+  const { a, b, run, comments } = await assigned(t);
+  const shot = join(b.open, 'after.png');
+  await writeFile(shot, PNG);
+  let polled = false;
+  b.watch.before = async req => {
+    if (req.url.includes('/files/') && !polled) { polled = true; await b.exclusions.add(b.open); }
+    return false;
+  };
+  const answer = await a.answered(b.tool(run, HOST_TODO_COMMENT, { body: 'Done', files: [shot] }));
+  assert.deepEqual([answer.attached, answer.failed.map((file: { name: string }) => file.name)], [[], ['after.png']]);
+  assert.deepEqual([comments().map(comment => comment.body), a.store.detail('issue').files], [['Done'], []]);
+});
+
+test('a long file holds up no other request of its computer, whether that came with it or later', async t => {
+  const { a, b, run, comments } = await assigned(t);
+  const film = join(b.open, 'steps.mp4');
+  await writeFile(film, Buffer.alloc(100, 7));
+  let release!: () => void;
+  const held = new Promise<boolean>(resolve => { release = () => resolve(false); });
+  b.watch.before = req => req.url.includes('/files/') && held;
+  const long = b.tool(run, HOST_TODO_COMMENT, { body: 'With the recording', files: [film] });
+  await until(async () => (await b.poll()).length === 1);
+  const beside = b.tool(run, HOST_TODO_COMMENT, { body: 'Beside it' });
+  const round = a.relay.pump();
+  await beside;
+  assert.equal((await a.answered(b.tool(run, HOST_TODO_READ))).task.id, 'issue', 'asked while the file was still on its way');
+  assert.deepEqual(a.store.detail('issue').files, []);
+  release();
+  await round;
+  assert.equal((await long).attached.length, 1);
+  assert.deepEqual(comments().map(comment => comment.body).sort(), ['Beside it', 'With the recording']);
+});
+
+test('a request waits as long as its Tower goes on asking, whatever it asks for', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controllerId = 'c'.repeat(32);
+  const run = { id: randomUUID(), origin: { kind: 'owner', controllerId }, hostTodo: { assignment: randomUUID(), todo: 'issue' } } as Run;
+  const requests = new HostTodoRequests({ run: () => run, excluded: async () => false, answerMs: 30_000 });
+  const ended: string[] = [];
+  const ask = (name: string) => { void (requests.bridge(run.id, () => true).callTool(HOST_TODO_READ, {}) as Promise<unknown>).then(() => { ended.push(name); }, (error: Error) => { ended.push(`${name}: ${error.message.slice(0, 41)}`); }); };
+  const poll = async (from = controllerId) => (await requests.relay('poll', from) as { requests: HostTodoRequest[] }).requests;
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  ask('first'); ask('second');
+  await pass(20_000);
+  const [first] = await poll();
+  await pass(20_000);
+  await assert.rejects(requests.relay('piece', controllerId, first!.id, 0, 0), /names no such file/);
+  await pass(20_000);
+  await requests.relay('answer', controllerId, first!.id, { result: {} });
+  await pass(20_000);
+  assert.deepEqual(ended, ['first'], 'the second waits on, though every call but the poll was about the first');
+  await poll('d'.repeat(32));
+  await pass(10_000);
+  assert.deepEqual(ended, ['first', 'second: The Tower that gave you this work did not']);
+  assert.deepEqual(await poll(), []);
+});
+
+test('the agent of a closed todo is told so, and goes on when it is opened again', async t => {
+  const { a, b, run, comments } = await assigned(t);
+  a.apply({ op: 'task.complete', id: 'issue', completionId: 'done', occurrence: null, today: '2026-10-17' });
+  await assert.rejects(a.answered(b.tool(run, HOST_TODO_COMMENT, { body: 'Done' })), /was completed or deleted/);
+  a.apply({ op: 'task.uncomplete', id: 'issue', completionId: 'done' });
+  await a.answered(b.tool(run, HOST_TODO_COMMENT, { body: 'Done after all' }));
+  assert.deepEqual(comments().map(comment => comment.body), ['Done after all']);
 });
 
 test('the host judges a file again: its type by its name and contents, and its size', async t => {

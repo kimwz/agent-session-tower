@@ -30,7 +30,7 @@ export function sessionBrowsers(stateDir: string, runs: Pick<RunManager, 'sessio
  * lookups, which Claude Code and Codex elsewhere on this computer get from their user configuration. The owner's turns in
  * the master's folder, and in an issue master's folder, also get the master's page tools. Those other turns, whoever started them, get the browsers
  * (see browser/tools.ts) and the Todo tools (todo/agent-tools.ts), a controlling computer's turns too. Work that computer
- * sent for one of its own todos also gets that todo's tools (todo/host-tools.ts), and never goes ahead without them.
+ * sent for one of its own todos also gets that todo's tools (todo/host-tools.ts).
  *
  * All but the browsers are served by this worker (`endpoint`; see turn-tools.ts for what answers them), each opened by a
  * credential of this run alone: a later turn, even in the same conversation, gets its own.
@@ -68,7 +68,7 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
     const tools = resolve(run, session, secrets);
     if (run.origin?.controllerId) {
       const remote = withBrowsers(run, session, tools);
-      return run.hostTodo ? { ...remote, required: true, servers: { ...remote.servers, ...served(HOST_TODO_SERVER, { kind: 'host-todo', runId: run.id, sessionId: session.id }) } } : remote;
+      return run.hostTodo ? { ...remote, servers: { ...remote.servers, ...served(HOST_TODO_SERVER, { kind: 'host-todo', runId: run.id, sessionId: session.id }) } } : remote;
     }
     const caller: Capability = { kind: 'caller-run', runId: run.id, sessionId: run.sessionId };
     // The owner's own registration of these tools knows no calling turn; this one takes its place, only where owner tools

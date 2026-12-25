@@ -422,7 +422,7 @@ export class TodoFiles {
         if (!info.isFile() || info.size > 64 * 1024) throw missing();
         value = JSON.parse((await file.readFile()).toString('utf8')) as Manifest;
       } finally { await file.close(); }
-      if (!value || value.id !== id || !UPLOAD_ID.test(value.fileId) || !ID.test(value.taskId) || (value.commentId !== null && !ID.test(value.commentId))
+      if (!value || value.id !== id || !ID.test(value.fileId) || !ID.test(value.taskId) || (value.commentId !== null && !ID.test(value.commentId))
         || fileName(value.name) !== value.name || mimeType(value.mimeType, value.name) !== value.mimeType || !Number.isSafeInteger(value.size) || value.size < 0
         || value.size > TODO_FILE_MAX_BYTES || !Number.isSafeInteger(value.touched) || (value.sha256 !== undefined && !SHA256.test(value.sha256))) throw missing();
       return value;

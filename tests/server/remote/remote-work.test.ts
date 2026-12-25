@@ -55,7 +55,7 @@ test('remote turns get Tower’s tools like the owner’s own, but never a coord
   assert.ok(owned.servers?.tower);
   assert.deepEqual([owned.required, 'tower_host_todo' in owned.servers!], [false, false]);
   const handed = plain({ id: 'run', sessionId: 'codex:plain', origin: remote, hostTodo: { assignment: v7('000000000001'), todo: 'issue' }, prompt: 'x', status: 'queued', createdAt: '', output: '' }, { id: 'codex:plain' } as Session);
-  assert.deepEqual([handed.required, 'tower_host_todo' in handed.servers!, handed.towerTools], [true, true, 'attached'], 'work for a todo there never goes to the desktop app, where it would be without its tools');
+  assert.deepEqual([handed.required, 'tower_host_todo' in handed.servers!, handed.towerTools], [false, true, 'attached'], 'work for a todo there gets its tools, and goes on without them where they cannot be had');
 });
 
 test('a remote origin is kept with the run and the conversation across a restart', async t => {

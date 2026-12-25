@@ -791,8 +791,9 @@ export class RunManager extends EventEmitter {
     // calling turn in the same session carries exactly the same authority.
     if (!sameOrigin(run.origin, target.origin)) return { blocked: 'origin' };
     if (!sameDelegation(run.delegation, target.delegation)) return { blocked: 'delegation' };
-    // Work for a controlling Tower's todo reports there with its turn's own tools: another todo's, or none, would not do.
-    if (run.hostTodo && run.hostTodo.todo !== target.hostTodo?.todo) return { blocked: 'delegation' };
+    // Work for a controlling Tower's todo reports there with its turn's own tools, so it joins only a turn for that todo;
+    // in a kept process it is a turn of its own.
+    if (run.hostTodo && !FINISHED.has(target.status) && run.hostTodo.todo !== target.hostTodo?.todo) return { blocked: 'delegation' };
     const adapter = this.stdio.get(target.id) ?? this.bridged.get(target.id) ?? this.owned.get(target.id)?.claude;
     // A kept process takes a run only as a turn of its own, between the turns Claude starts there by itself.
     if (FINISHED.has(target.status) && !this.adoptable(target)) return { blocked: 'starting' };

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
+import { normalize } from 'node:path';
 import { z } from 'zod';
 import { TowerError } from '../../shared/errors.js';
 import type { Run } from '../../shared/types.js';
@@ -25,15 +26,15 @@ const TOOLS = [
 ] as const;
 export const HOST_TODO_TOOL_NAMES: readonly string[] = TOOLS.map(item => item.name);
 
-/** How long a request waits for that Tower's answer, counted again from each piece of a file it takes. */
+/** How long a request waits for that Tower's answer, counted again whenever that Tower asks for something here. */
 const ANSWER_MS = 30_000;
-/** The most requests one poll hands over; the next one brings the rest. */
+/** The most requests one poll hands over; the rest follow once some of these are answered. */
 export const HOST_TODO_BATCH = 8;
 const UNANSWERED = `The Tower that gave you this work did not answer in time, so it is not known whether the request reached it. Read the todo with ${HOST_TODO_READ} before you comment again; if that does not answer either, leave the result in this conversation.`;
 
 /** A request as that Tower takes it (handed-work.ts). `files` are only named: it asks for their contents one by one. */
 export interface HostTodoRequest { id: string; assignment: string; run: string; tool: string; comment?: string; body?: string; files: LocalMedia[] }
-interface Waiting { controllerId: string; request: HostTodoRequest; files: FileHandle[]; live(): boolean; wait(): void; settle(answer: { result?: unknown; error?: unknown }): void }
+interface Waiting { controllerId: string; request: HostTodoRequest; files: { path: string; handle: FileHandle }[]; live(): boolean; wait(): void; settle(answer: { result?: unknown; error?: unknown }): void }
 
 export class HostTodoRequests {
   private readonly waiting = new Map<string, Waiting>();
@@ -52,16 +53,20 @@ export class HostTodoRequests {
     if (!parsed) throw new TowerError('not-found', `Unknown tool: ${name}.`);
     if (!parsed.success) throw new TowerError('invalid', `Invalid input: ${parsed.error.issues.map(issue => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ')}`);
     const { files: paths = [], ...input } = parsed.data as { comment?: string; body?: string; files?: string[] };
-    const opened: Awaited<ReturnType<typeof openLocalMedia>>[] = [];
+    const opened: ({ path: string } & Awaited<ReturnType<typeof openLocalMedia>>)[] = [];
     try {
       // Every file is checked before anything is asked, and stays open: what is sent is what was checked.
-      for (const path of paths) {
-        if (await this.options.excluded(path)) throw new TowerError('forbidden', `${path}: this folder is not shared with other computers, so its files are not sent.`);
-        opened.push(await openLocalMedia(path));
+      for (const path of paths.map(normalize)) {
+        await this.shared(path);
+        opened.push({ path, ...await openLocalMedia(path) });
       }
-      return await this.ask({ controllerId, live, files: opened.map(item => item.handle),
+      return await this.ask({ controllerId, live, files: opened,
         request: { id: randomUUID(), assignment: run.hostTodo.assignment, run: run.hostTodo.runId ?? run.id, tool: name, ...input, files: opened.map(item => item.media) } });
     } finally { await Promise.all(opened.map(item => item.handle.close())); }
+  }
+
+  private async shared(path: string): Promise<void> {
+    if (await this.options.excluded(path)) throw new TowerError('forbidden', `${path}: this folder is not shared with other computers, so its files are not sent.`);
   }
 
   private ask(asked: Pick<Waiting, 'controllerId' | 'request' | 'files' | 'live'>): Promise<unknown> {
@@ -79,13 +84,14 @@ export class HostTodoRequests {
   /** One call of `controllerId`'s relay, which reaches only what was asked of it: `poll`, `piece` (of a file) or `answer`. */
   async relay(operation: unknown, controllerId: unknown, id?: unknown, value?: unknown, offset?: unknown): Promise<unknown> {
     const own = [...this.waiting.values()].filter(item => item.controllerId === controllerId && item.live());
+    for (const item of own) item.wait();
     if (operation === 'poll') return { requests: own.slice(0, HOST_TODO_BATCH).map(item => item.request) };
     const waiting = own.find(item => item.request.id === id);
     if (!waiting) throw new TowerError('not-found', 'Nothing waits under that request.');
     if (operation === 'answer') { waiting.settle((value ?? {}) as { result?: unknown; error?: unknown }); return { taken: true }; }
     const file = operation === 'piece' && Number.isSafeInteger(value) ? waiting.files[value as number] : undefined;
     if (!file || !Number.isSafeInteger(offset) || (offset as number) < 0) throw new TowerError('not-found', 'The request names no such file.');
-    waiting.wait();
-    return { data: (await filePiece(file, waiting.request.files[value as number]!.size, offset as number)).toString('base64') };
+    await this.shared(file.path);
+    return { data: (await filePiece(file.handle, waiting.request.files[value as number]!.size, offset as number)).toString('base64') };
   }
 }

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { TowerError } from '../../../shared/errors.js';
 import { TodoRequestSchema, type TodoOp } from '../../../shared/todo/ops.js';
-import { INBOX_ID, TODO_RETENTION_MS, TodoStore } from '../../../server/todo/store.js';
+import { HANDOVER_RETENTION_MS, INBOX_ID, TODO_RETENTION_MS, TodoStore } from '../../../server/todo/store.js';
 import { TODO_DATA_TABLES, TODO_SCHEMA_STEP } from '../../../server/todo/schema.js';
 
 async function fixture(t: TestContext, options: { runtime?: () => string | undefined } = {}) {
@@ -239,7 +239,7 @@ test('deleted things come back together and are removed for good after 30 days',
 });
 
 test('work handed to a joined computer belongs to its request, that computer and the first run that asks, while its todo is open', async t => {
-  const { dir, store, make, apply } = await fixture(t);
+  const { dir, store, make, apply, tick } = await fixture(t);
   const [b, c] = ['b'.repeat(32), 'c'.repeat(32)], [first, second] = [randomUUID(), randomUUID()], run = randomUUID();
   apply({ op: 'task.create', id: 't', content: 'Task' }, { op: 'task.create', id: 'u', content: 'Other' });
   assert.equal(store.handOver(first, 't', b), true);
@@ -260,12 +260,21 @@ test('work handed to a joined computer belongs to its request, that computer and
   assert.equal(again.handedTask(first, b, run), 't');
   const finish = (completionId: string) => again.apply(TodoRequestSchema.parse({ requestId: randomUUID(), ops: [{ op: 'task.complete', id: 't', completionId, occurrence: null, today: '2026-10-17' }] }), 'owner');
   finish('one');
-  assert.throws(() => again.handedTask(first, b, run), error => kind(error) === 'conflict');
+  const closed = () => assert.throws(() => again.handedTask(first, b, run), error => kind(error) === 'conflict');
+  closed();
   assert.equal(again.handOver(randomUUID(), 't', b), false);
-  assert.deepEqual(again.handedNodes(), [c], 'a computer whose todos are all closed is not asked');
   const rows = () => { const db = new DatabaseSync(join(dir, 'todos.sqlite'), { readOnly: true }); try { return (db.prepare('SELECT task_id FROM todo_handovers').all() as { task_id: string }[]).map(row => row.task_id); } finally { db.close(); } };
+  tick(HANDOVER_RETENTION_MS);
   again.purge();
-  assert.deepEqual(rows(), ['u'], 'what a closed todo left is cleared away');
+  closed();
+  assert.deepEqual(again.handedNodes().sort(), [b, c], 'its agent is still answered, that the todo is closed');
+  again.apply(TodoRequestSchema.parse({ requestId: randomUUID(), ops: [{ op: 'task.uncomplete', id: 't', completionId: 'one' }] }), 'owner');
+  assert.equal(again.handedTask(first, b, run), 't', 'reopened, it goes on');
+  finish('two');
+  tick(HANDOVER_RETENTION_MS + 1000);
+  again.purge();
+  assert.deepEqual(rows(), ['u'], 'what a todo closed for longer left is cleared away');
+  assert.deepEqual(again.handedNodes(), [c]);
   again.forgetHandedNode(c);
   assert.deepEqual(rows(), []);
 });
