@@ -379,7 +379,7 @@ for (const decision of ['allow', 'deny'] as const) test(`owned Codex exposes a l
   assert.equal(JSON.parse(await readFile(join(f.directory, 'received.json'), 'utf8')).approvalResponse, undefined);
   approval.input.command = 'browser cannot change the requested command';
   assert.equal(f.manager.list().find(run => run.id === accepted.id)?.approvals?.[0].input.command, 'gh pr view 1');
-  await (f.manager as unknown as { flush(): Promise<void> }).flush();
+  await f.manager.table.flush();
   assert.equal(JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs))[0].approvals, undefined);
   await f.manager.respondToApproval(accepted.id, approval.id, decision);
   await assert.rejects(f.manager.respondToApproval(accepted.id, approval.id, decision), { kind: 'conflict' });
@@ -484,13 +484,13 @@ test('failed admission and full queues roll back only newly saved attachment fil
 
 test('shutdown during attachment preparation rejects admission and cleans fresh files before any provider launch', async () => {
   const f = await fixture();
-  const store = (f.manager as any).attachments;
+  const store = f.manager.table.attachments;
   const prepare = store.prepare.bind(store);
   let prepared!: () => void;
   const preparedSignal = new Promise<void>(resolve => { prepared = resolve; });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  store.prepare = async (...args: unknown[]) => { const result = await prepare(...args); prepared(); await gate; return result; };
+  store.prepare = async (...args: Parameters<typeof prepare>) => { const result = await prepare(...args); prepared(); await gate; return result; };
   try {
     const pending = f.manager.enqueue(f.session.id, '', { attachments: [{ name: 'notes.txt', mimeType: 'text/plain', data: 'aGVsbG8=' }] });
     const rejected = assert.rejects(pending, /not accepting/);
@@ -1550,8 +1550,7 @@ for (const kind of ['codex', 'bridge'] as const) {
     assert.match(failed.error!, /The gate failed/);
     await until(() => log.filter(entry => entry === 'start').length === 1);
     assert.deepEqual(log.slice(0, 3), ['open', 'close', 'open'], 'the prepared adapter is closed once and never started');
-    const live = f.manager as unknown as { stdio: Map<string, unknown>; bridged: Map<string, unknown> };
-    assert.equal(live.stdio.has(first.id) || live.bridged.has(first.id), false, 'nothing is registered for it');
+    assert.equal(f.manager.live.get(first.id), undefined, 'nothing is registered for it');
     if (kind === 'codex') await until(() => f.read(second.id)?.status === 'running');
     else assert.equal((await finished(f.manager, second.id)).status, 'completed');
   });

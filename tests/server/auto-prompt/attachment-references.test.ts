@@ -85,7 +85,7 @@ test('foreign Auto scope and mixed invalid inline upload never admit or leak imp
 test('retention failure logs and preserves an accepted durable run until protected GC pins it', async t => {
   const f = await fixture(t);
   const attachment = await f.main.upload(f.session.id, 'a.txt', 'text/plain', (async function* () { yield Buffer.from('original'); })(), { pending: true });
-  const store = (f.runs as unknown as { attachments: AttachmentStore }).attachments;
+  const store = f.runs.table.attachments;
   const retain = store.retain; store.retain = async () => { throw new Error('disk retention failure'); };
   const messages: string[] = []; const error = console.error; console.error = (...values) => { messages.push(values.join(' ')); };
   let run;

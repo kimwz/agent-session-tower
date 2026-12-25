@@ -230,7 +230,7 @@ test('Slack conversations, their delegated work and result resumes all run as Sl
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-origin-'));
   const storage = await externalStorageFixture(t, stateDir);
   type Run = import('../../../shared/types.js').Run;
-  type Admission = import('../../../server/runs/manager.js').RunAdmission;
+  type Admission = import('../../../server/runs/admission.js').RunAdmission;
   const runs: Run[] = [{ id: 'delegated', sessionId: 'work', prompt: '', status: 'completed', createdAt: '', output: 'Done' }];
   const admissions: Array<[string, Admission | undefined]> = [];
   const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: {

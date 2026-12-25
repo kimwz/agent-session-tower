@@ -1,24 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { Run, Session } from '../../shared/types.js';
+import type { Run } from '../../shared/types.js';
 import { towerInstructionsBlock } from '../sessions/parser.js';
-import { ClaudeControl } from './claude-control.js';
-import type { CodexStdioRun } from './codex-stdio.js';
+import type { LiveTurns } from './live-turns.js';
+import type { RunTable } from './run-table.js';
+import type { RunView } from './run-view.js';
 import type { RunTools } from './session-mcp.js';
 import { SteeringError } from './steering.js';
-
-export interface ToolNoticeHost {
-  runs(): Iterable<Run>;
-  run(id: string): Run | undefined;
-  getSession(id: string): Session | undefined;
-  stopping(): boolean;
-  updating(): boolean;
-  /** A run of the session is being admitted or inserted right now. */
-  admitting(run: Run): boolean;
-  /** The Tower-owned native writer of a running turn; never a Codex app (bridged) turn, which owns its own context. */
-  writer(runId: string): CodexStdioRun | ClaudeControl | undefined;
-  /** Lets a turn that has nothing left close its input. */
-  finishInput(runId: string): void;
-}
 
 /**
  * Private notices about a turn's tools (the owner connected a secret to its conversation) for every running turn that has
@@ -33,12 +20,12 @@ export class ToolNotices {
    * otherwise (a calling turn pruned from history) while the credential the turn holds still works.
    */
   private readonly brokers = new Set<string>();
-  constructor(private readonly host: ToolNoticeHost) {}
+  constructor(private readonly table: RunTable, private readonly live: LiveTurns, private readonly view: RunView, private readonly updating: () => boolean) {}
 
   /** Records a turn's tools as they were composed for its provider; turns that ended are forgotten here. */
   composed(run: Run, tools: RunTools): void {
     for (const id of this.brokers) {
-      const status = this.host.run(id)?.status;
+      const status = this.table.runs.get(id)?.status;
       if (status !== 'queued' && status !== 'running') this.brokers.delete(id);
     }
     if (tools.servers?.tower_secrets) this.brokers.add(run.id); else this.brokers.delete(run.id);
@@ -51,8 +38,8 @@ export class ToolNotices {
 
   /** An explicit owner connection targets one session; never creates or resumes a provider turn. */
   notify(instructions: string, sessionId: string): void {
-    if (!sessionId || this.host.stopping() || this.host.updating()) return;
-    for (const run of this.host.runs()) {
+    if (!sessionId || this.table.stopping || this.updating()) return;
+    for (const run of this.table.runs.values()) {
       if (run.status !== 'running' || run.steering || run.sessionId !== sessionId) continue;
       if (this.eligible(run)) this.pending.set(run.id, instructions);
     }
@@ -61,34 +48,28 @@ export class ToolNotices {
   }
 
   private eligible(run: Run): boolean {
-    const session = this.host.getSession(run.sessionId);
+    const session = this.view.session(run.sessionId);
     return Boolean(session && !session.closed && !run.ownerStopped && this.brokers.has(run.id));
   }
 
   flush(): void {
     for (const [id, text] of this.pending) {
-      const run = this.host.run(id);
+      const run = this.table.runs.get(id);
       if (!run || run.status !== 'running' || !this.eligible(run)) { this.pending.delete(id); continue; }
-      if (this.host.stopping() || this.host.updating() || this.sendingIds.has(id) || run.approvals?.length) continue;
-      if ([...this.host.runs()].some(other => other.sessionId === run.sessionId && this.host.admitting(other))) continue;
+      if (this.table.stopping || this.updating() || this.sendingIds.has(id) || run.approvals?.length) continue;
+      if (this.table.all().some(other => other.sessionId === run.sessionId && (this.table.admitting.has(other.id) || other.steering?.state === 'sending'))) continue;
       // Only Tower-owned native writers receive private instructions; desktop bridges own their own context.
-      const adapter = this.host.writer(id);
-      if (!adapter?.canSteer?.() || !adapter.steer) continue;
+      const turn = this.live.get(id);
+      if (!turn?.canSteer() || turn.provider === 'codex-app') continue;
       this.pending.delete(id); this.sendingIds.add(id);
       const messageId = randomUUID();
       const prompt = towerInstructionsBlock(text);
       const send = async () => {
-        if (run.status !== 'running' || this.host.stopping() || this.host.updating() || !this.eligible(run) || !adapter.canSteer?.()) throw new SteeringError('Private notice target is no longer available.', 'rejected');
-        if (adapter instanceof ClaudeControl) await adapter.steer({ type: 'user', uuid: messageId, session_id: this.host.getSession(run.sessionId)!.nativeId, parent_tool_use_id: null,
-          message: { role: 'user', content: [{ type: 'text', text: prompt }] } }, { notice: true });
-        else {
-          const steer = adapter.steer;
-          if (!steer) throw new SteeringError('Private notice writer is no longer available.', 'rejected');
-          await steer.call(adapter, { id: messageId, prompt });
-        }
+        if (run.status !== 'running' || this.table.stopping || this.updating() || !this.eligible(run) || !turn.canSteer()) throw new SteeringError('Private notice target is no longer available.', 'rejected');
+        await turn.steer({ id: messageId, prompt, notice: true });
       };
       void send().catch(error => {
-        if (error instanceof SteeringError && error.disposition === 'rejected' && run.status === 'running' && !this.host.stopping() && this.eligible(run)) {
+        if (error instanceof SteeringError && error.disposition === 'rejected' && run.status === 'running' && !this.table.stopping && this.eligible(run)) {
           if (!this.pending.has(id)) this.pending.set(id, text);
         } else {
           // An uncertain message may already be in the turn: do not resend it or log provider text.
@@ -96,7 +77,8 @@ export class ToolNotices {
         }
       }).finally(() => {
         this.sendingIds.delete(id);
-        this.host.finishInput(id);
+        // A turn that has nothing left can close its input now.
+        this.live.get(id)?.finishInput?.();
       });
     }
   }

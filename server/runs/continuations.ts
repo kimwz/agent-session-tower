@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Run } from '../../shared/types.js';
 import { FINISHED } from './run-records.js';
 
@@ -92,6 +93,11 @@ export function inheritedRunFields(after: Run, options: { reviewer?: boolean } =
     ...(after.instructions?.required ? { instructions: { ...after.instructions } } : {}),
     ...(options.reviewer && after.codexApprovalsReviewer ? { codexApprovalsReviewer: after.codexApprovalsReviewer } : {}),
     ...(after.unattended ? { unattended: true } : {}), ...(after.model ? { model: after.model } : {}), ...(after.effort ? { effort: after.effort } : {}) };
+}
+
+/** A run that goes on after `after` in its conversation, for whoever queues it. */
+export function continuation(after: Run, fields: Pick<Run, 'prompt' | 'output' | 'scheduled'> & Partial<Run>, options?: { reviewer?: boolean }): Run {
+  return { id: randomUUID(), sessionId: after.sessionId, ...inheritedRunFields(after, options), status: 'queued', createdAt: new Date().toISOString(), ...fields };
 }
 
 /**

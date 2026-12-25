@@ -1,7 +1,6 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
-import type { Provider, Run, Session } from '../../shared/types.js';
-import type { AttachmentStore } from '../stores/attachments.js';
-import type { ClaudeControl } from './claude-control.js';
+import type { Provider, Run, RunApprovalResponse, Session } from '../../shared/types.js';
+import type { AttachmentStore, StoredAttachment } from '../stores/attachments.js';
 import type { ClaudeTasks } from './claude-tasks.js';
 import type { LimitPassed } from './claude-turn-state.js';
 import type { CodexBridgeOptions, CodexBridgeRun } from './codex-bridge.js';
@@ -14,45 +13,86 @@ import type { LaunchMarks } from './turn-env.js';
 import type { TurnNotes } from './turn-notes.js';
 import type { Wakeup } from './wakeup.js';
 
-/** A Claude Code process Tower started for a turn. Only the run manager adds it to or removes it from its live turns. */
-export interface OwnedProcess {
-  child: ChildProcessWithoutNullStreams;
-  done: Promise<void>;
-  killTimer?: ReturnType<typeof setTimeout>;
-  claude?: ClaudeControl;
+/** What is inserted into a running turn. */
+export interface Insert {
+  id: string;
+  prompt: string;
+  attachments?: readonly StoredAttachment[];
+  /** Tower's own private words, not a message anyone waits to have answered. */
+  notice?: boolean;
+  /** Claude moves its foreground work aside, so it takes this at once (see ClaudeControl.steer). */
+  background?: boolean;
+}
+
+/**
+ * One live turn, whoever runs it. Where the providers differ it says so here, so the rest of the runner asks this and
+ * not which one it is. Its module makes it; the queue registers it, and only `exited` takes it out again.
+ */
+export interface LiveTurn {
+  readonly provider: 'claude' | 'codex' | 'codex-app';
+  readonly sessionId: string;
+  /**
+   * Whether the provider says itself that an insert arrived and that a stop took effect: both are then waited for, and a
+   * stop it does not confirm leaves the run as it is. Claude takes an insert at its next step, which can be minutes
+   * away, and Tower ends its process whatever it answers.
+   */
+  readonly confirms: boolean;
+  /** Whether it takes an insert now. */
+  canSteer(): boolean;
+  steer(insert: Insert): Promise<void>;
+  /** Answers what the turn asked the owner; the Codex app asks its own user. */
+  answer?(id: string, response: RunApprovalResponse): Promise<void>;
+  canApproveDenied?(id: string): boolean;
+  approveDenied?(id: string): Promise<void>;
+  stop(): Promise<void>;
+  /** Tower shuts down: stopped, and gone. Rejects when the stop was not confirmed. */
+  end(): Promise<void>;
+  /** Takes what the Codex app has not started back out of its queue. */
+  withdraw?(): Promise<unknown>;
+
+  // A Claude Code process, which can outlive the run it was started for.
   /** What runs in its background, for the owner's page. */
   tasks?: ClaudeTasks;
-  finishInput?: () => void;
+  /** It was told to stop and takes a moment to go. */
+  stopping?(): boolean;
+  /** Lets it close its input if nothing is left to send. */
+  finishInput?(): void;
   /** Whether its run's turn is over while the owner is still asked something (see claude-turn-state.ts). */
-  awaitsAnswer?: () => boolean;
+  awaitsAnswer?(): boolean;
   /** Whether `adopt` would take a run now. */
-  canAdopt?: () => boolean;
+  canAdopt?(): boolean;
   /**
    * Makes `run` the process's run and sends it as a turn of its own, if no turn is under way in it (see claudeProcess);
    * the promise settles when Claude takes it. Undefined when the process cannot take it now.
    */
-  adopt?: (run: Run, attachments: Awaited<ReturnType<AttachmentStore['resolve']>>) => Promise<void> | undefined;
+  adopt?(run: Run, attachments: readonly StoredAttachment[]): Promise<void> | undefined;
   /** An adopted run's message did not reach Claude: the process serves none again, `previous` was its last. */
-  disown?: (run: Run, previous: Run) => boolean;
+  disown?(run: Run, previous: Run): boolean;
 }
 
-/** What a turn module may read of the manager's options. */
+/** What a turn module may read of the runner's options. */
 export interface TurnOptions {
   env?: NodeJS.ProcessEnv;
+  /** The launch shims put first in every turn's PATH (see turn-env.ts). */
   launchMarks?: LaunchMarks;
   spawnProcess?: (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
+  /** How the master's Claude sign-in is checked before its turn (tests replace it). */
   checkClaudeSubscription?: typeof checkClaudeSubscription;
+  /** Settings for every Claude Code turn Tower starts: the owner's allow rules for its folder. */
   claudeSettings?: (cwd: string, sessionId: string) => string | undefined;
   openCodexBridge?: (options: Omit<CodexBridgeOptions, 'codexHome'>) => Promise<CodexBridgeRun | undefined>;
   openCodexStdio?: (options: CodexStdioOptions) => Promise<CodexStdioRun>;
+  /** How long Claude may take to pick up a finished background task on its own before Tower hands it the notice. */
   backgroundFollowUpMs?: number;
+  /** How long a turn that has answered stays open for background work still running before its input is closed. */
   backgroundWaitMaxMs?: number;
+  /** How long a Claude turn that has answered waits for task bookends in later output before its input is closed (250 ms). */
   claudeFinishRecheckMs?: number;
 }
 
 /**
  * What the turn modules (Claude, Codex, Codex app) use of the run manager. They own their provider's protocol and what
- * they prepared; the manager owns the live turns, the last check before a provider starts, and every turn's end.
+ * they prepared; the last look before a provider starts is the queue's, and every turn's end is decided by `Outcomes`.
  */
 export interface TurnHost {
   readonly options: Readonly<TurnOptions>;
@@ -63,7 +103,6 @@ export interface TurnHost {
   touch(run: Run): void;
   append(run: Run, text: string): void;
   notifyOutput(run: Run): void;
-  flush(): Promise<void>;
   /**
    * Waits until what was reported of the run so far is on disk, through the receipt of a write whose answer was lost;
    * false means it was stopped meanwhile. A provider gets the prompt only after this for the run's start, which is
@@ -75,13 +114,9 @@ export interface TurnHost {
   updating(): boolean;
   /** Whether this run may take the goal's next turn, or should end at this turn so something else can go first. */
   goalMayContinue(run: Run): boolean;
-  /** Signals a Claude process to stop (then kills it if it does not). */
-  stop(runId: string, owned: OwnedProcess): void;
   /** The launch gate's look and a permission continuation's check, taken again (may supersede the run). */
   prepareLaunch(run: Run): Promise<void>;
-  refusedAtLaunch(run: Run, session: Session): boolean;
-  /** The conversation is free for its next run; idempotent. */
-  release(sessionId: string): void;
+  refusedAtLaunch(run: Run): boolean;
   /** The only way a turn reports its end (see TurnExit). */
   exited(exit: TurnExit): void;
   /**
@@ -89,31 +124,31 @@ export interface TurnHost {
    * stopped waiting at the limit, `limit` when the usage limit ended its turn). The process's own end is still reported
    * through `exited`, for the last run it served.
    */
-  answered(run: Run, owned: OwnedProcess, error?: string, limit?: LimitStop): void;
+  answered(run: Run, error?: string, limit?: LimitStop): void;
   runTools(run: Run, session: Session): RunTools;
   executable(provider: Provider): Promise<string | undefined>;
   getSession(id: string): Session | undefined;
-  isWorking(session: Session): boolean;
-  validateSession(session: Session | undefined): asserts session is Session;
+  /** Whether someone else may be writing in the conversation now (see LiveTurns). */
+  writtenElsewhere(session: Session | undefined): boolean;
   masterSession(session: Session): boolean;
 }
 
 /**
- * A turn prepared to start. Preparing awaits (files, tools, adapters); the manager then checks once more, registers the
- * handle and calls `start` in one synchronous step, so nothing can land between its last check and the start.
+ * A turn prepared to start. Preparing awaits (files, tools, adapters); the queue then looks once more, registers what
+ * `open` gives and calls `start` in one synchronous step, so nothing can land between its last look and the start.
  */
-export type Prepared<H, D = void> =
-  /** An intermediate check refused; the module already cleaned up and released the conversation. */
+export type Prepared =
+  /** An intermediate check refused; the module already cleaned up. */
   | { kind: 'refused' }
   /** A Codex app cannot take this turn (no app, or tools or instructions it must have); nothing to clean up. */
   | { kind: 'unsupported' }
-  /** `dispose` frees what was prepared when the manager's last check refuses; `start` may answer when it settles. */
-  | { kind: 'ready'; handle: H; start(): void | Promise<void>; dispose(detail: D): void | Promise<void> };
+  /**
+   * `open` starts Claude's process. `dispose` frees what was prepared when that throws or the last look refuses,
+   * `heldForUpdate` when only because Tower is switching workers. `start` may answer when it settles.
+   */
+  | { kind: 'ready'; open(): LiveTurn; start(): void | Promise<void>; dispose(heldForUpdate: boolean): void | Promise<void> };
 
-/** How a Codex app turn ended. */
-export type CodexBridgeResult = Parameters<CodexBridgeOptions['onFinished']>[0];
-
-/** How a Claude process ended, as the manager decides the run's outcome from it. */
+/** How a Claude process ended, from which the run's outcome is decided. */
 export interface ClaudeExitSummary {
   code: number | null; signal: NodeJS.Signals | null; streamError?: string; stderr: string;
   sawCompletion: boolean; sawSessionId: boolean; waitTimedOut?: LimitPassed; inputClosedByTower: boolean;
@@ -127,7 +162,11 @@ export interface ClaudeExitSummary {
 }
 
 export type TurnExit =
-  | { kind: 'claude'; run: Run; session: Session; owned: OwnedProcess; summary: ClaudeExitSummary; finish(): void }
-  | { kind: 'codex'; run: Run; session: Session; result: CodexStdioResult; started: boolean }
-  | { kind: 'bridge'; run: Run; session: Session; result: CodexBridgeResult; started: boolean; heldForUpdate: boolean }
-  | { kind: 'bridge-start-failed'; run: Run; session: Session; handle: CodexBridgeRun; error: unknown };
+  | { kind: 'claude'; run: Run; summary: ClaudeExitSummary }
+  /**
+   * Tower's own Codex or the open app's. `settled`: the provider is known to be done with the run; `withdrawn`: the app
+   * gave it back before it started it.
+   */
+  | { kind: 'codex'; run: Run; result: CodexStdioResult; started: boolean; settled: boolean; withdrawn?: boolean }
+  /** The Codex app was asked to take it, and whether it did is not known. */
+  | { kind: 'not started'; run: Run; error: unknown };

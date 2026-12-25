@@ -2,16 +2,17 @@ import { stat } from 'node:fs/promises';
 import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import { codexReviewer } from './approval-policy.js';
+import type { CodexBridgeRun } from './codex-bridge.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
 import { recordDenial } from './denials.js';
 import { addAsked } from './questions.js';
 import { ReplyLog } from './replies.js';
-import { FINISHED, RunError, startNotSaved } from './run-records.js';
+import { assertResumable, FINISHED, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers } from './session-mcp.js';
 import { turnEnv } from './turn-env.js';
-import type { Prepared, TurnHost, TurnExit } from './turn-host.js';
+import type { LiveTurn, Prepared, TurnHost, TurnExit } from './turn-host.js';
 
 /** A first line of exactly `/goal resume` asks to lift a blocked or paused goal; the rest is the turn's message. */
 export function goalResumption(prompt: string): string | undefined {
@@ -22,21 +23,17 @@ export function goalResumption(prompt: string): string | undefined {
 /**
  * Prepares a turn of Tower's own Codex (its app server over stdio): the program, folder, attachments, notes, tools and
  * environment, then the adapter, which does not spawn until it starts. It checks again after each step that is
- * followed by another; the last look is the manager's. `start` marks the run running once the manager registered the
+ * followed by another; the last look is the queue's. `start` marks the run running once the queue registered the
  * handle; the adapter's end is reported once, through `host.exited`, and only for a registered turn.
  */
-export async function prepareCodexTurn(host: TurnHost, run: Run, session: Session, creating: boolean): Promise<Prepared<CodexStdioRun>> {
+export async function prepareCodexTurn(host: TurnHost, run: Run, session: Session, creating: boolean): Promise<Prepared> {
   const executable = await host.executable('codex');
   if (!executable) throw new Error('Codex CLI is no longer available in PATH.');
   if (!(await stat(session.cwd)).isDirectory()) throw new Error('The session working directory no longer exists.');
   const attachments = await host.attachments.resolve(run.sessionId, run.attachments);
   const latest = host.getSession(session.id);
-  if (run.status !== 'queued' || host.stopping() || (latest && (host.isWorking(latest) || latest.activeProcess))) {
-    host.release(session.id);
-    return { kind: 'refused' };
-  }
-  if (!creating) host.validateSession(latest);
-  else if (!latest) throw new RunError('Session no longer exists.', 'not-found');
+  if (run.status !== 'queued' || host.stopping() || host.writtenElsewhere(latest)) return { kind: 'refused' };
+  assertResumable(latest, creating);
   const master = host.masterSession(session);
   let started = false;
   let registered = false;
@@ -46,10 +43,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
   host.touch(run);
   const tools = host.runTools(run, session);
   await awaitToolServers(tools);
-  if (run.status !== 'queued' || host.stopping()) {
-    host.release(session.id);
-    return { kind: 'refused' };
-  }
+  if (run.status !== 'queued' || host.stopping()) return { kind: 'refused' };
   const env = turnEnv(host.options.env, master, tools, host.options.launchMarks);
   const mcpServers = codexMcpServers(tools.servers, Boolean(master));
   if (tools.towerTools) run.towerTools = tools.towerTools;
@@ -95,10 +89,29 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
     onDenied: denial => { if (!FINISHED.has(run.status) && recordDenial(run, denial)) host.changed(run); },
     onContinued: () => { if (!FINISHED.has(run.status) && run.denied) { delete run.denied; host.changed(run); } },
     // The adapter reports completion only after its native child has closed.
-    onFinished: result => { if (registered) end({ kind: 'codex', run, session, result, started }); },
+    // A run that completes without a turn (`/goal resume` with nothing to lift) has settled too.
+    onFinished: result => { if (registered) end({ kind: 'codex', run, result, started, settled: started || result.status === 'completed' }); },
   });
   // Opening an adapter does not spawn. Admission can be cancelled during discovery.
   try { await host.prepareLaunch(run); } catch (error) { handle.close(); throw error; }
-  return { kind: 'ready', handle, dispose: () => handle.close(),
-    start: () => { registered = true; run.status = 'running'; run.output = ''; host.changed(run); } };
+  return { kind: 'ready', open: () => liveCodex(handle, session.id), dispose: () => handle.close(), start: () => {
+    registered = true; run.status = 'running'; run.output = ''; host.changed(run);
+    // Initialization is independently cancellable and does not block unrelated sessions.
+    void handle.start().catch(() => { handle.close(); });
+  } };
+}
+
+/** What Tower's own Codex and the app's have in common as a live turn. */
+export function codexTurn(adapter: CodexStdioRun | CodexBridgeRun, sessionId: string): Pick<LiveTurn, 'sessionId' | 'confirms' | 'canSteer' | 'steer' | 'stop'> {
+  return { sessionId, confirms: true, canSteer: () => Boolean(adapter.canSteer?.() && adapter.steer), stop: () => adapter.cancel(),
+    steer: ({ id, prompt, attachments }) => adapter.steer!({ id, prompt, ...(attachments ? { imagePaths: imagePaths(attachments) } : {}) }) };
+}
+
+function liveCodex(adapter: CodexStdioRun, sessionId: string): LiveTurn {
+  return { ...codexTurn(adapter, sessionId), provider: 'codex', answer: (id, response) => adapter.respondToApproval(id, response),
+    canApproveDenied: id => adapter.canApproveDenied?.(id) === true, ...(adapter.approveDenied ? { approveDenied: (id: string) => adapter.approveDenied!(id) } : {}),
+    end: async () => {
+      // best-effort: the adapter records an unconfirmed cancellation as the run's error.
+      try { await adapter.cancel(); } catch { /* closed below whatever it answered */ } finally { adapter.close(); await adapter.done; }
+    } };
 }

@@ -12,7 +12,6 @@ import { ClaudeLimitWatch, codexResetTime, codexUsageLimit, continuedForLimit, L
 import { restoreRuns, savedRun } from '../../../server/runs/run-history.js';
 import { MAX_LIMITS } from '../../../server/runs/run-records.js';
 import { isSavedRun } from '../../../server/runs/saved-state.js';
-import type { AttachmentStore } from '../../../server/stores/attachments.js';
 import type { Run, Session } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';
 
@@ -95,7 +94,7 @@ const FILE = { id: '30000000-0000-4000-8000-0000000000e1', name: 'log.txt', mime
 function limits(...given: Run[]) {
   const runs = new Map(given.map(run => [run.id, run]));
   const calls: string[] = [];
-  const continuations = new LimitContinuations({ runs, touch: (...ids) => { calls.push(...ids.map(id => `touch ${id}`)); }, changed: () => { calls.push('changed'); }, pump: () => { calls.push('pump'); }, mergePermission: () => false });
+  const continuations = new LimitContinuations({ runs, all: () => [...runs.values()], touch: (...ids) => { calls.push(...ids.map(id => `touch ${id}`)); }, changed: () => { calls.push('changed'); }, wake: () => { calls.push('wake'); } }, () => false);
   return { runs, calls, continuations, added: () => [...runs.values()].filter(run => !given.includes(run)) };
 }
 
@@ -162,7 +161,7 @@ test('bringing a continuation forward starts it now with a new count, and leaves
   assert.equal(f.continuations.bringForward(() => true), 1);
   assert.equal(waitsForLimit(waiting), false); assert.equal(waiting.scheduled?.limits, undefined); assert.equal(waiting.scheduled?.afterRunId, LAST);
   assert.ok(Date.parse(wakeup.scheduled!.at) > Date.now());
-  assert.deepEqual(f.calls, ['changed', 'pump']);
+  assert.deepEqual(f.calls, ['changed', 'wake']);
   assert.equal(f.continuations.bringForward(() => true), 0);
 });
 
@@ -337,8 +336,7 @@ test('the files of a repeated request reach the provider after the wait, through
   kept.usageLimit.files.at = new Date(Date.now() - 48 * HOUR).toISOString();
   await fixtureReplaceRuns(f.manager, runs);
   const later = await fixture(t, [finished], { after: f });
-  const store = (later.manager as unknown as { attachments: AttachmentStore; cleanupAttachments(): Promise<void> });
-  await store.cleanupAttachments();
+  await later.manager.attachmentSweep.run();
   await until(() => later.run(next.id)?.status === 'completed');
   assert.match(later.asked[0].text, /read this/); assert.match(later.asked[0].text, /log\.txt/);
   const path = /(\/\S+log\.txt)/.exec(later.asked[0].text)?.[1];
@@ -348,9 +346,8 @@ test('the files of a repeated request reach the provider after the wait, through
 test('a request the limit ends before it was even answered as accepted keeps its own continuation', async t => {
   const f = await fixture(t, [stopped()]);
   // The request's files are still being kept while its turn already starts and ends.
-  const inner = f.manager as unknown as { retainAttachments(run: Run): Promise<void>; pump(): void };
-  const retain = inner.retainAttachments.bind(f.manager);
-  inner.retainAttachments = async run => { inner.pump(); await until(() => f.waiting()[0]); await retain(run); };
+  const { table } = f.manager, retain = table.retainAttachments.bind(table);
+  table.retainAttachments = async run => { table.wake(); await until(() => f.waiting()[0]); await retain(run); };
   await f.manager.enqueue(SESSION, 'read this', {}, { origin: owner });
   assert.equal(f.waiting().length, 1);
 });
@@ -360,9 +357,8 @@ test('a message accepted before the limit leaves the continuation the limit then
   const first = await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
   await until(() => f.asked.length === 1);
   // The next message is saved and its files are still being kept when the running turn meets the limit.
-  const inner = f.manager as unknown as { retainAttachments(run: Run): Promise<void> };
-  const retain = inner.retainAttachments.bind(f.manager);
-  inner.retainAttachments = async run => { f.say(stopped()); await until(() => f.waiting()[0]); await retain(run); };
+  const { table } = f.manager, retain = table.retainAttachments.bind(table);
+  table.retainAttachments = async run => { f.say(stopped()); await until(() => f.waiting()[0]); await retain(run); };
   const second = await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
   assert.deepEqual(f.waiting().map(run => run.scheduled?.afterRunId), [first.id], 'both were asked for');
   await until(() => f.run(second.id)?.status === 'completed');
@@ -387,13 +383,13 @@ test('a continuation the Codex app already has is under way: a new message goes 
   const f = await fixture(t, [[says('looking'), ...stopped()], finished]);
   await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
   const next = await until(() => f.waiting()[0]);
-  const inner = f.manager as unknown as { runs: Map<string, Run> };
-  inner.runs.get(next.id)!.handedToApp = true;
+  const { runs } = f.manager.table;
+  runs.get(next.id)!.handedToApp = true;
   await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
   assert.equal(f.run(next.id)?.status, 'queued');
   // The app writes it down as the conversation's latest request, which is no one going on elsewhere.
   f.session.lastRequestAt = new Date(Date.now() + HOUR).toISOString();
-  assert.equal((f.manager as unknown as { continuedOutside(run: Run): boolean }).continuedOutside(inner.runs.get(next.id)!), false);
+  assert.equal(f.manager.view.continuedOutside(runs.get(next.id)!), false);
 });
 
 test('Tower\'s own turn in between does not count as the owner going on elsewhere; a message outside Tower does', async t => {
@@ -463,8 +459,7 @@ test('a continuation that cannot go into the kept process says what it waits for
   const f = await fixture(t, [[...server, ...stopped()]]);
   const first = await f.manager.enqueue(SESSION, 'start the server and fix it', {}, { origin: owner });
   const next = await until(() => f.run(first.id)?.status === 'error' && f.waiting()[0]);
-  const owned = (f.manager as unknown as { owned: Map<string, { canAdopt?: () => boolean }> }).owned.get(first.id)!;
-  owned.canAdopt = () => false;
+  f.manager.live.get(first.id)!.canAdopt = () => false;
   await f.manager.resumeLimited(next.id);
   await until(() => /still runs background work/.test(f.run(next.id)?.output ?? ''));
   assert.equal(f.launches(), 1);
@@ -524,10 +519,10 @@ test('the run a continuation waits for stays in the history while newer runs pus
 
 /** More finished runs of other conversations than the history keeps. */
 async function crowd(manager: RunManager): Promise<void> {
-  const { runs, owned } = manager as unknown as { runs: Map<string, Run>; owned: Map<string, unknown> };
-  await until(() => !owned.size); // A run whose process still closes is kept for that.
+  const { runs } = manager.table;
+  await until(() => !manager.live.size); // A run whose process still closes is kept for that.
   for (let index = 0; index < 120; index++) { const id = `31000000-0000-4000-8000-${String(index).padStart(12, '0')}`; runs.set(id, record({ id, sessionId: 'claude:other', status: 'completed', finishedAt: new Date(Date.now() + index).toISOString() })); }
-  (manager as unknown as { changed(): void }).changed();
+  manager.table.changed();
 }
 
 test('whoever still has to report a run keeps what carried its work on as well', async t => {

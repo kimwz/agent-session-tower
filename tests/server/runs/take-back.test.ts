@@ -4,7 +4,7 @@ import test, { type TestContext } from 'node:test';
 import '../../helpers/skip-fsync.js';
 import { statusOf } from '../../../shared/errors.js';
 import type { Run, Session } from '../../../shared/types.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { savedRows } from '../../helpers/row-writes.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
@@ -96,8 +96,8 @@ test('asked in the very moment its turn begins, it is refused and the turn goes 
   let asked: Promise<unknown> | undefined;
   // The first word of the start: the same step in which the manager registered the turn.
   const changed = () => { const run = f.manager.list().find(item => item.prompt === 'words'); if (run?.status === 'running') asked ??= f.manager.takeBack(run.id).then(() => 'taken', error => error); };
-  const internals = f.manager as unknown as { changed(...runs: Run[]): void }, original = internals.changed.bind(f.manager);
-  internals.changed = (...runs) => { original(...runs); changed(); };
+  const { table } = f.manager, original = table.changed.bind(table);
+  table.changed = (...runs) => { original(...runs); changed(); };
   const run = await f.send('words');
   await until(() => asked);
   assert.equal(conflict(await asked), true);
@@ -158,8 +158,8 @@ test('only what the owner wrote into the conversation can be taken back', async 
   }
   for (const admission of [{}, { instructions: { text: 'a note' } }, { origin: { ...OWNER, controllerId: 'office' } }] satisfies RunAdmission[]) assert.equal(f.read((await f.send('mine', admission)).id).editable, true);
   // A continuation Tower waits with is no message.
-  const internals = f.manager as unknown as { runs: Map<string, Run> }, mine = await f.send('later');
-  internals.runs.get(mine.id)!.scheduled = { at: '2999-01-01T00:00:00.000Z', afterRunId: 'before', resume: 'limit' } as Run['scheduled'];
+  const mine = await f.send('later');
+  f.manager.table.runs.get(mine.id)!.scheduled = { at: '2999-01-01T00:00:00.000Z', afterRunId: 'before', resume: 'limit' } as Run['scheduled'];
   assert.equal(f.read(mine.id).editable, undefined);
   await assert.rejects(f.manager.takeBack(mine.id), conflict);
 });
@@ -180,7 +180,7 @@ test('one whose save failed is saved when it is asked again', async t => {
   const f = await fixture(t, { pollMs: 3_600_000 });
   await f.busy();
   const waiting = await f.send('words'), client = f.manager.sqlFixture(), write = client.write.bind(client);
-  await until(() => !(f.manager as unknown as { pumping: boolean }).pumping);
+  await until(() => !f.manager.queue.busy);
   let full = true;
   client.write = async (...args) => { if (full && savedRows(args).length) throw new Error('The disk is full.'); return write(...args); };
   await assert.rejects(f.manager.takeBack(waiting.id), /disk is full/);

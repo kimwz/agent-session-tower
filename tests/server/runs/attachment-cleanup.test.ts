@@ -23,8 +23,8 @@ import type { Session, Snapshot } from '../../../shared/types.js';
 import { CheckDriver } from './fixtures/worker-checks.ts';
 
 function gate<T = void>() { let resolve!: (value: T) => void; let reject!: (error: Error) => void; const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; }); return { promise, resolve, reject }; }
-interface CleanupInternals { attachments: AttachmentStore; cleanupAttachments(): Promise<void>; attachmentCleanupTimer?: ReturnType<typeof setInterval> }
-const internals = (manager: RunManager | AutoPromptManager) => manager as unknown as CleanupInternals;
+const sweepOf = (manager: RunManager | AutoPromptManager) => manager instanceof RunManager ? manager.attachmentSweep : manager['attachmentSweep'];
+const storeOf = (manager: RunManager | AutoPromptManager) => manager instanceof RunManager ? manager.table.attachments : manager['attachments'];
 async function expire(store: AttachmentStore, id: string) {
   const path = join(store.directory, id, '.metadata.json'); const manifest = JSON.parse(await readFile(path, 'utf8')); manifest.pendingUntil = 1; await writeFile(path, JSON.stringify(manifest));
 }
@@ -46,92 +46,92 @@ async function fixture(t: TestContext, executable?: () => Promise<string>) {
 async function upload(store: AttachmentStore, scope: string) { const item = await store.upload(scope, 'fixture.txt', 'text/plain', (async function* () { yield Buffer.from('original'); })(), { pending: true }); await expire(store, item.id); return item; }
 
 test('incoming references are skipped during executable admission and remain pending after rejection', async t => {
-  const executable = gate<string>(); const f = await fixture(t, () => executable.promise); const store = internals(f.runs).attachments;
+  const executable = gate<string>(); const f = await fixture(t, () => executable.promise); const store = storeOf(f.runs);
   const item = await upload(store, f.session.id);
   const admission = f.runs.enqueue(f.session.id, '', { attachmentIds: [item.id] });
   const rejected = assert.rejects(admission, /executable fixture failed/);
-  await internals(f.runs).cleanupAttachments();
+  await sweepOf(f.runs).run();
   assert.equal((await manifest(store, item.id)).pendingUntil, 1, 'skip must not retain');
   executable.reject(new Error('executable fixture failed')); await rejected;
-  await internals(f.runs).cleanupAttachments();
+  await sweepOf(f.runs).run();
   await assert.rejects(store.openVerified(item.id), /not found|찾을 수|없습니다/i);
   assert.deepEqual(f.runs.list(), []);
 });
 
 test('concurrent admissions of the same reference keep protection until both fail', async t => {
   const executables = [gate<string>(), gate<string>()]; let calls = 0;
-  const f = await fixture(t, () => executables[calls++].promise); const store = internals(f.runs).attachments; const item = await upload(store, f.session.id);
+  const f = await fixture(t, () => executables[calls++].promise); const store = storeOf(f.runs); const item = await upload(store, f.session.id);
   const first = f.runs.enqueue(f.session.id, '', { attachmentIds: [item.id] }); const second = f.runs.enqueue(f.session.id, '', { attachmentIds: [item.id] });
   const rejectedFirst = assert.rejects(first); const rejectedSecond = assert.rejects(second);
-  await internals(f.runs).cleanupAttachments(); assert.equal((await manifest(store, item.id)).pendingUntil, 1);
+  await sweepOf(f.runs).run(); assert.equal((await manifest(store, item.id)).pendingUntil, 1);
   executables[0].reject(new Error('first refused')); await rejectedFirst;
-  await internals(f.runs).cleanupAttachments(); assert.equal((await manifest(store, item.id)).pendingUntil, 1, 'the second admission still protects the same ID');
-  executables[1].reject(new Error('second refused')); await rejectedSecond; await internals(f.runs).cleanupAttachments();
+  await sweepOf(f.runs).run(); assert.equal((await manifest(store, item.id)).pendingUntil, 1, 'the second admission still protects the same ID');
+  executables[1].reject(new Error('second refused')); await rejectedSecond; await sweepOf(f.runs).run();
   await assert.rejects(store.openVerified(item.id));
 });
 
 test('GC retains durable run references but only skips an admission before its durable flush', async t => {
-  const f = await fixture(t); const store = internals(f.runs).attachments; const item = await upload(store, f.session.id);
-  const flushed = gate(); const entered = gate(); const flush = (f.runs as unknown as { flush(): Promise<void> }).flush;
-  (f.runs as unknown as { flush(): Promise<void> }).flush = async () => { entered.resolve(); await flushed.promise; };
+  const f = await fixture(t); const store = storeOf(f.runs); const item = await upload(store, f.session.id);
+  const flushed = gate(); const entered = gate(); const { table } = f.runs, flush = table.flush;
+  table.flush = async () => { entered.resolve(); await flushed.promise; };
   const admission = f.runs.enqueue(f.session.id, '', { attachmentIds: [item.id] }); const rejected = assert.rejects(admission, /durable flush failed/); await entered.promise;
-  await internals(f.runs).cleanupAttachments(); assert.equal((await manifest(store, item.id)).pendingUntil, 1);
-  flushed.reject(new Error('durable flush failed')); await rejected; (f.runs as unknown as { flush(): Promise<void> }).flush = flush;
-  await internals(f.runs).cleanupAttachments(); await assert.rejects(store.openVerified(item.id));
+  await sweepOf(f.runs).run(); assert.equal((await manifest(store, item.id)).pendingUntil, 1);
+  flushed.reject(new Error('durable flush failed')); await rejected; table.flush = flush;
+  await sweepOf(f.runs).run(); await assert.rejects(store.openVerified(item.id));
   const durable = await upload(store, f.session.id); await f.runs.enqueue(f.session.id, '', { attachmentIds: [durable.id] }); await expire(store, durable.id);
-  await internals(f.runs).cleanupAttachments(); assert.equal((await manifest(store, durable.id)).pendingUntil, undefined);
+  await sweepOf(f.runs).run(); assert.equal((await manifest(store, durable.id)).pendingUntil, undefined);
   const saved = JSON.parse(JSON.stringify((await fixtureDocuments(f.runs)).runs)); assert.equal(saved[0].attachments[0].id, durable.id);
 });
 
 test('Auto admission protects its scope without retaining unused originals and releases on failure', async t => {
-  const f = await fixture(t); const store = internals(f.auto).attachments; const requestId = randomUUID(); const item = await upload(store, requestId);
+  const f = await fixture(t); const store = storeOf(f.auto); const requestId = randomUUID(); const item = await upload(store, requestId);
   const ready = gate<Snapshot>(); (f.auto as unknown as { snapshotFor(): Promise<Snapshot> }).snapshotFor = () => ready.promise;
   const admission = f.auto.submit({ requestId, provider: 'codex', prompt: '', attachmentIds: [item.id], cwd: f.directory }); const rejected = assert.rejects(admission, /snapshot fixture failed/);
-  await internals(f.auto).cleanupAttachments(); assert.equal((await manifest(store, item.id)).pendingUntil, 1);
+  await sweepOf(f.auto).run(); assert.equal((await manifest(store, item.id)).pendingUntil, 1);
   ready.reject(new Error('snapshot fixture failed')); await rejected;
-  await internals(f.auto).cleanupAttachments(); await assert.rejects(store.openVerified(item.id));
+  await sweepOf(f.auto).run(); await assert.rejects(store.openVerified(item.id));
 });
 
 test('Auto durable nonterminal entries skip unused originals in their scope until terminal', async t => {
-  const f = await fixture(t); const store = internals(f.auto).attachments; const requestId = randomUUID();
+  const f = await fixture(t); const store = storeOf(f.auto); const requestId = randomUUID();
   const accepted = await upload(store, requestId); const unused = await upload(store, requestId);
   (f.auto as unknown as { pump(): void }).pump = () => {};
   await f.auto.submit({ requestId, provider: 'codex', prompt: '', attachmentIds: [accepted.id], targetSessionId: f.session.id, cwd: f.directory });
   assert.equal(f.auto.get(requestId)?.status, 'queued');
   assert.equal(JSON.parse(await readAutoPromptFixture(f.autoRepository))[0].staged[0].id, accepted.id);
-  await internals(f.auto).cleanupAttachments(); assert.equal((await manifest(store, unused.id)).pendingUntil, 1);
-  await f.auto.cancel(requestId); await internals(f.auto).cleanupAttachments(); await assert.rejects(store.openVerified(unused.id));
+  await sweepOf(f.auto).run(); assert.equal((await manifest(store, unused.id)).pendingUntil, 1);
+  await f.auto.cancel(requestId); await sweepOf(f.auto).run(); await assert.rejects(store.openVerified(unused.id));
 });
 
 for (const kind of ['runs', 'auto'] as const) test(`${kind} pause and repeated close wait for the same sweep, and resume rearms only once`, async t => {
-  const f = await fixture(t); const manager = f[kind]; const state = internals(manager); const finished = gate(); const entered = gate(); let sweeps = 0;
-  state.attachments.sweepPending = async () => { sweeps++; entered.resolve(); await finished.promise; };
-  const sweep = state.cleanupAttachments(); assert.equal(state.cleanupAttachments(), sweep); await entered.promise; assert.equal(sweeps, 1);
+  const f = await fixture(t); const manager = f[kind]; const state = sweepOf(manager), store = storeOf(manager); const finished = gate(); const entered = gate(); let sweeps = 0;
+  store.sweepPending = async () => { sweeps++; entered.resolve(); await finished.promise; };
+  const sweep = state.run(); assert.equal(state.run(), sweep); await entered.promise; assert.equal(sweeps, 1);
   let paused = false; const pause = manager.pauseAttachmentCleanup().then(() => { paused = true; });
-  assert.equal(state.attachmentCleanupTimer, undefined); await Promise.resolve(); assert.equal(paused, false);
-  finished.resolve(); await pause; await state.cleanupAttachments(); assert.equal(sweeps, 1);
-  manager.resumeAttachmentCleanup(); const timer = state.attachmentCleanupTimer; assert.ok(timer); manager.resumeAttachmentCleanup(); assert.equal(state.attachmentCleanupTimer, timer);
-  const next = gate(); state.attachments.sweepPending = async () => next.promise; void state.cleanupAttachments();
+  assert.equal(state['timer'], undefined); await Promise.resolve(); assert.equal(paused, false);
+  finished.resolve(); await pause; await state.run(); assert.equal(sweeps, 1);
+  manager.resumeAttachmentCleanup(); const timer = state['timer']; assert.ok(timer); manager.resumeAttachmentCleanup(); assert.equal(state['timer'], timer);
+  const next = gate(); store.sweepPending = async () => next.promise; void state.run();
   let closes = 0; const first = manager.close().then(() => { closes++; }); const second = manager.close().then(() => { closes++; });
-  await Promise.resolve(); assert.equal(closes, 0); assert.equal(state.attachmentCleanupTimer, undefined);
-  next.resolve(); await Promise.all([first, second]); assert.equal(closes, 2); manager.resumeAttachmentCleanup(); assert.equal(state.attachmentCleanupTimer, undefined);
+  await Promise.resolve(); assert.equal(closes, 0); assert.equal(state['timer'], undefined);
+  next.resolve(); await Promise.all([first, second]); assert.equal(closes, 2); manager.resumeAttachmentCleanup(); assert.equal(state['timer'], undefined);
 });
 
 test('failed sweep is logged and pause still drains without rejection', async t => {
-  const f = await fixture(t); const finished = gate(); internals(f.runs).attachments.sweepPending = () => finished.promise;
+  const f = await fixture(t); const finished = gate(); storeOf(f.runs).sweepPending = () => finished.promise;
   const errors: unknown[][] = []; const log = console.error; console.error = (...args) => { errors.push(args); };
-  try { void internals(f.runs).cleanupAttachments(); const pause = f.runs.pauseAttachmentCleanup(); finished.reject(new Error('fixture disk error')); await pause; }
+  try { void sweepOf(f.runs).run(); const pause = f.runs.pauseAttachmentCleanup(); finished.reject(new Error('fixture disk error')); await pause; }
   finally { console.error = log; }
   assert.equal(errors.length, 1); assert.match(String(errors[0][0]), /Run attachment cleanup failed/);
 });
 
 test('GC registers deletion first: enqueue waits for the actual deletion and refuses the missing original', async t => {
-  const f = await fixture(t); const store = internals(f.runs).attachments; const item = await upload(store, f.session.id);
+  const f = await fixture(t); const store = storeOf(f.runs); const item = await upload(store, f.session.id);
   const deleting = gate(); const proceed = gate(); const remove = fsPromises.rm;
   fsPromises.rm = (async (path, options) => { if (String(path) === join(store.directory, item.id)) { deleting.resolve(); await proceed.promise; } return remove(path, options); }) as typeof fsPromises.rm;
   syncBuiltinESMExports();
   try {
-    const sweep = internals(f.runs).cleanupAttachments(); await deleting.promise;
+    const sweep = sweepOf(f.runs).run(); await deleting.promise;
     let completed = false; const admission = f.runs.enqueue(f.session.id, '', { attachmentIds: [item.id] }).finally(() => { completed = true; }); const rejected = assert.rejects(admission);
     await new Promise(resolve => setTimeout(resolve, 15)); assert.equal(completed, false); assert.deepEqual(f.runs.list(), []);
     proceed.resolve(); await sweep; await rejected; assert.deepEqual(f.runs.list(), []);
@@ -177,15 +177,15 @@ async function requestHandoff(directory: string, method = 'requestHandoff') {
 test('handoff holds the state lock and successor until both production manager sweeps drain', { timeout: 10_000 }, async t => {
   const f = await fixture(t); const runGC = gate(); const autoGC = gate(); const paused = gate();
   f.drains.push(() => { runGC.resolve(); autoGC.resolve(); });
-  internals(f.runs).attachments.sweepPending = () => runGC.promise; internals(f.auto).attachments.sweepPending = () => autoGC.promise;
-  void internals(f.runs).cleanupAttachments(); void internals(f.auto).cleanupAttachments();
+  storeOf(f.runs).sweepPending = () => runGC.promise; storeOf(f.auto).sweepPending = () => autoGC.promise;
+  void sweepOf(f.runs).run(); void sweepOf(f.auto).run();
   const hooks = lifecycle(f); let released = false; let successor = false;
   const worker = await host(f, { quiesce: async () => { paused.resolve(); await hooks.quiesce(); }, resume: hooks.resume, releaseStateLock: async () => { released = true; }, startSuccessor: () => { assert.equal(released, true); successor = true; } });
   t.after(async () => { for (const drain of f.drains) drain(); await worker.close(); }); await requestHandoff(f.directory); await paused.promise;
   assert.equal(released, false); assert.equal(successor, false); runGC.resolve(); await Promise.resolve(); assert.equal(released, false);
-  autoGC.resolve(); await until(() => successor); assert.equal(internals(f.runs).attachmentCleanupTimer, undefined); assert.equal(internals(f.auto).attachmentCleanupTimer, undefined);
+  autoGC.resolve(); await until(() => successor); assert.equal(sweepOf(f.runs)['timer'], undefined); assert.equal(sweepOf(f.auto)['timer'], undefined);
   assert.deepEqual(hooks.retentionCalls, ['quiesce']); assert.deepEqual(hooks.temporaryCalls, ['quiesce']);
-  await internals(f.runs).cleanupAttachments(); await internals(f.auto).cleanupAttachments();
+  await sweepOf(f.runs).run(); await sweepOf(f.auto).run();
 });
 
 test('failed production quiesce resumes both manager cleanup timers without releasing the lock', { timeout: 10_000 }, async t => {
@@ -193,7 +193,7 @@ test('failed production quiesce resumes both manager cleanup timers without rele
   const worker = await host(f, { quiesce: async () => { await hooks.quiesce(); throw new Error('fixture flush failure'); }, resume: () => { hooks.resume(); resumed.resolve(); }, releaseStateLock: async () => { released = true; } });
   t.after(async () => { for (const drain of f.drains) drain(); await worker.close(); }); const log = console.error; console.error = () => {};
   try { await requestHandoff(f.directory); await resumed.promise; } finally { console.error = log; }
-  assert.equal(released, false); assert.ok(internals(f.runs).attachmentCleanupTimer); assert.ok(internals(f.auto).attachmentCleanupTimer);
+  assert.equal(released, false); assert.ok(sweepOf(f.runs)['timer']); assert.ok(sweepOf(f.auto)['timer']);
   assert.deepEqual(hooks.retentionCalls, ['quiesce', 'resume']); assert.deepEqual(hooks.temporaryCalls, ['quiesce', 'resume']); assert.deepEqual(hooks.receiptCalls, ['hold', 'release']);
   assert.deepEqual(hooks.reviewerCalls, ['release']);
 });
@@ -201,8 +201,8 @@ test('failed production quiesce resumes both manager cleanup timers without rele
 test('production onIdle drains both GCs before a later flush failure can release the state lock', { timeout: 10_000 }, async t => {
   const f = await fixture(t); const runGC = gate(); const autoGC = gate(); const downstream = gate();
   f.drains.push(() => { runGC.resolve(); autoGC.resolve(); });
-  internals(f.runs).attachments.sweepPending = () => runGC.promise; internals(f.auto).attachments.sweepPending = () => autoGC.promise;
-  void internals(f.runs).cleanupAttachments(); void internals(f.auto).cleanupAttachments();
+  storeOf(f.runs).sweepPending = () => runGC.promise; storeOf(f.auto).sweepPending = () => autoGC.promise;
+  void sweepOf(f.runs).run(); void sweepOf(f.auto).run();
   const hooks = lifecycle(f, async () => { downstream.resolve(); throw new Error('fixture tool flush failure'); }); let released = 0; let diagnosed = 0; let closeAcks = 0;
   const bundle = f.captured.bundle();
   const preflight = await f.captured.storage.preflightStorage({ stateDir: f.directory, bundle });
@@ -219,15 +219,15 @@ test('production onIdle drains both GCs before a later flush failure can release
     assert.equal((await database.gate('core')).open, true);
     await requestHandoff(f.directory, 'snapshot');
     await worker.close(); assert.equal(released, 1); assert.equal(closeAcks, 1);
-    assert.equal(internals(f.runs).attachmentCleanupTimer, undefined); assert.equal(internals(f.auto).attachmentCleanupTimer, undefined);
+    assert.equal(sweepOf(f.runs)['timer'], undefined); assert.equal(sweepOf(f.auto)['timer'], undefined);
     assert.deepEqual(hooks.retentionCalls, ['quiesce']); assert.deepEqual(hooks.temporaryCalls, ['quiesce']);
   } finally { runGC.resolve(); autoGC.resolve(); await closing.catch(() => {}); await worker.close(); await database.close(); }
 });
 
 for (const autoStarted of [false, true]) test(`production startup failure drains initialized managers before lock release (Auto ${autoStarted})`, async t => {
   const f = await fixture(t); const runGC = gate(); const autoGC = gate(); f.drains.push(() => { runGC.resolve(); autoGC.resolve(); });
-  internals(f.runs).attachments.sweepPending = () => runGC.promise; void internals(f.runs).cleanupAttachments();
-  if (autoStarted) { internals(f.auto).attachments.sweepPending = () => autoGC.promise; void internals(f.auto).cleanupAttachments(); }
+  storeOf(f.runs).sweepPending = () => runGC.promise; void sweepOf(f.runs).run();
+  if (autoStarted) { storeOf(f.auto).sweepPending = () => autoGC.promise; void sweepOf(f.auto).run(); }
   const source = await readFile(new URL('../../../server/runs/worker.ts', import.meta.url), 'utf8');
   const lines = source.split('\n'); const at = lines.findIndex(line => line.includes('try { await services.pause();')); assert.notEqual(at, -1);
   assert.match(lines[at + 1]!, /finally \{ await storage\.close\(\); await release\(\); \}/);
@@ -245,29 +245,29 @@ for (const autoStarted of [false, true]) test(`production startup failure drains
   try {
     const failed = assert.rejects(cleanup(new Error('fixture startup failure')), /fixture startup failure/);
     await Promise.resolve(); assert.equal(released, false); runGC.resolve(); await Promise.resolve(); if (autoStarted) assert.equal(released, false);
-    autoGC.resolve(); await failed; assert.equal(released, true); assert.equal(internals(f.runs).attachmentCleanupTimer, undefined);
-    if (autoStarted) assert.equal(internals(f.auto).attachmentCleanupTimer, undefined);
+    autoGC.resolve(); await failed; assert.equal(released, true); assert.equal(sweepOf(f.runs)['timer'], undefined);
+    if (autoStarted) assert.equal(sweepOf(f.auto)['timer'], undefined);
     assert.equal(retentionPaused, true); assert.equal(temporaryPaused, true);
   } finally { runGC.resolve(); autoGC.resolve(); await database.close(); }
 });
 
 test('a ready replacement host resumes both adopted engines once after host close paused cleanup', { timeout: 10_000 }, async t => {
-  const f = await fixture(t); const runState = internals(f.runs); const autoState = internals(f.auto);
-  const runTimer = runState.attachmentCleanupTimer; const autoTimer = autoState.attachmentCleanupTimer;
+  const f = await fixture(t); const runState = sweepOf(f.runs); const autoState = sweepOf(f.auto);
+  const runTimer = runState['timer']; const autoTimer = autoState['timer'];
   const first = await host(f, { autoPrompts: f.auto });
-  assert.equal(runState.attachmentCleanupTimer, runTimer); assert.equal(autoState.attachmentCleanupTimer, autoTimer);
-  await first.close(); assert.equal(runState.attachmentCleanupTimer, undefined); assert.equal(autoState.attachmentCleanupTimer, undefined);
-  const runItem = await upload(runState.attachments, f.session.id); const autoItem = await upload(autoState.attachments, randomUUID());
-  await runState.cleanupAttachments(); await autoState.cleanupAttachments();
-  assert.equal((await manifest(runState.attachments, runItem.id)).pendingUntil, 1); assert.equal((await manifest(autoState.attachments, autoItem.id)).pendingUntil, 1);
+  assert.equal(runState['timer'], runTimer); assert.equal(autoState['timer'], autoTimer);
+  await first.close(); assert.equal(runState['timer'], undefined); assert.equal(autoState['timer'], undefined);
+  const runItem = await upload(storeOf(f.runs), f.session.id); const autoItem = await upload(storeOf(f.auto), randomUUID());
+  await runState.run(); await autoState.run();
+  assert.equal((await manifest(storeOf(f.runs), runItem.id)).pendingUntil, 1); assert.equal((await manifest(storeOf(f.auto), autoItem.id)).pendingUntil, 1);
   const replacement = await host(f, { autoPrompts: f.auto }); t.after(() => replacement.close());
-  assert.ok(runState.attachmentCleanupTimer); assert.ok(autoState.attachmentCleanupTimer);
-  assert.notEqual(runState.attachmentCleanupTimer, runTimer); assert.notEqual(autoState.attachmentCleanupTimer, autoTimer);
-  const adoptedRunTimer = runState.attachmentCleanupTimer; const adoptedAutoTimer = autoState.attachmentCleanupTimer;
+  assert.ok(runState['timer']); assert.ok(autoState['timer']);
+  assert.notEqual(runState['timer'], runTimer); assert.notEqual(autoState['timer'], autoTimer);
+  const adoptedRunTimer = runState['timer']; const adoptedAutoTimer = autoState['timer'];
   f.runs.resumeAttachmentCleanup(); f.auto.resumeAttachmentCleanup();
-  assert.equal(runState.attachmentCleanupTimer, adoptedRunTimer); assert.equal(autoState.attachmentCleanupTimer, adoptedAutoTimer);
-  await runState.cleanupAttachments(); await autoState.cleanupAttachments();
-  await assert.rejects(runState.attachments.openVerified(runItem.id)); await assert.rejects(autoState.attachments.openVerified(autoItem.id));
+  assert.equal(runState['timer'], adoptedRunTimer); assert.equal(autoState['timer'], adoptedAutoTimer);
+  await runState.run(); await autoState.run();
+  await assert.rejects(storeOf(f.runs).openVerified(runItem.id)); await assert.rejects(storeOf(f.auto).openVerified(autoItem.id));
 });
 
 

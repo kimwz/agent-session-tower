@@ -82,7 +82,7 @@ test('what Claude refused by itself is listed and saved with the run; what the o
   await f.manager.respondToApproval(f.accepted.id, 'permission-1', 'deny');
   const finished = await until(() => f.manager.list().find(run => run.id === f.accepted.id && run.status === 'completed'));
   assert.deepEqual(finished.denied?.map(denial => denial.id), ['tool-0'], 'the owner knows what they denied');
-  await (f.manager as unknown as { flush(): Promise<void> }).flush();
+  await f.manager.table.flush();
   assert.deepEqual((JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs)) as Run[])[0]!.denied, finished.denied);
   // Claude offers no way to approve a refused call afterwards.
   await assert.rejects(f.manager.approveDenied(f.accepted.id, 'tool-0'), { kind: 'conflict' });
@@ -91,7 +91,7 @@ test('what Claude refused by itself is listed and saved with the run; what the o
 test('cancel and restart cannot revive or answer a pending permission request', async t => {
   const f = await fixture(t);
   await until(() => f.manager.list().find(run => run.approvals?.length));
-  await (f.manager as unknown as { flush(): Promise<void> }).flush();
+  await f.manager.table.flush();
   const liveSaved = JSON.stringify((await fixtureDocuments(f.manager)).runs);
   assert.equal(JSON.parse(liveSaved)[0].approvals, undefined);
   assert.doesNotMatch(liveSaved, /gh --version/);
@@ -154,7 +154,7 @@ test('runner forwards structured Codex answers and keeps child form metadata liv
   assert.deepEqual(responses, [{ id: questions.id, response: answer }, { id: form.id, response: formResponse }]);
   assert.equal(manager.list()[0].approvals, undefined);
   await assert.rejects(manager.respondToApproval(accepted.id, questions.id, answer), { kind: 'conflict' });
-  await (manager as unknown as { flush(): Promise<void> }).flush();
+  await manager.table.flush();
   const saved = JSON.stringify((await fixtureDocuments(manager)).runs);
   assert.doesNotMatch(saved, /private-token-not-saved|Enter secret|Credential/);
   assert.equal(manager.list()[0].output, '');
@@ -174,7 +174,7 @@ test('runner roundtrips Claude question answers through the owned provider trans
   const frames = (await readFile(f.replies, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.equal(frames.length, 1);
   assert.deepEqual(frames[0].response.response.updatedInput.answers, { 'Get game code?': 'private-fixture-answer' });
-  await (f.manager as unknown as { flush(): Promise<void> }).flush();
+  await f.manager.table.flush();
   const saved = JSON.stringify((await fixtureDocuments(f.manager)).runs);
   assert.doesNotMatch(saved, /private-fixture-answer|Get game code/);
   assert.equal(JSON.parse(saved)[0].approvals, undefined);
@@ -220,7 +220,7 @@ test('a Codex refusal offers its one retry only while the adapter still can, and
   const retries = () => manager.list()[0]!.denied?.map(denial => [denial.id, denial.retry]);
   await until(() => manager.list()[0]?.denied?.length === 3);
   assert.deepEqual(retries(), [['r1', 'open'], ['r2', 'open'], ['listed-only', undefined]]);
-  const saved = async () => { await (manager as unknown as { flush(): Promise<void> }).flush(); return (JSON.parse(JSON.stringify((await fixtureDocuments(manager)).runs)) as Run[])[0]!.denied!.map(denial => denial.retry); };
+  const saved = async () => { await manager.table.flush(); return (JSON.parse(JSON.stringify((await fixtureDocuments(manager)).runs)) as Run[])[0]!.denied!.map(denial => denial.retry); };
   assert.deepEqual(await saved(), [undefined, undefined, undefined]);
   for (const id of ['listed-only', 'unknown']) await assert.rejects(manager.approveDenied(accepted.id, id), { kind: 'conflict' });
   await assert.rejects(manager.approveDenied('no-such-run', 'r1'), { kind: 'not-found' });

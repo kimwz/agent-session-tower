@@ -14,7 +14,7 @@ import type { SecretRuntime } from '../secrets/runtime.js';
 import type { SessionService } from '../sessions/service.js';
 import { HostTodoRequests } from '../todo/host-tools.js';
 import { heartbeatRunProtected } from './continuations.js';
-import type { RunAdmission } from './manager.js';
+import type { RunAdmission } from './admission.js';
 import { parseRunOrigin, parseRunSenderMaster } from './origin.js';
 import { OwnRequests } from './own-requests.js';
 import { shown } from './run-records.js';

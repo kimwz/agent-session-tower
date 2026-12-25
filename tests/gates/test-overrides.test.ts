@@ -9,7 +9,7 @@ import { mentions, scriptFiles } from '../helpers/source-scan.js';
  */
 const OVERRIDES: Record<string, string[]> = {
   // RunManager option → claude-turn.ts, default CLAUDE_FINISH_RECHECK_MS (runner-background-tasks.test.ts)
-  'claudeFinishRecheckMs': ['server/runs/claude-turn.ts', 'server/runs/manager.ts', 'server/runs/turn-host.ts'],
+  'claudeFinishRecheckMs': ['server/runs/claude-turn.ts', 'server/runs/turn-host.ts'],
   // TriggerService limits → fire(), default MAX_FIRED_PER_TRIGGER (triggers/limits.test.ts)
   'firedPerTrigger': ['server/triggers/engine.ts', 'server/triggers/polls.ts', 'server/triggers/service.ts', 'server/triggers/store.ts'],
   // startRunnerHost option → the worker's handoff and idle checks, default everySecond / WORKER_CHECK_MS (runs/worker-checks.test.ts)
