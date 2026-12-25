@@ -42,16 +42,17 @@ const asMessage = ({ id, askedAt, questions }: AskedQuestions): ChatMessage => (
 /**
  * The loaded history with its questions settled, and at the end those only the run list has: what was asked since, until
  * the history holds it, and what the latest turn asked before the loaded page began while it still waits for an answer.
- * `asked` has the answered ones of these too: an answer on the page is theirs, not the next question's of the same title.
+ * `asked` has every one asked before the page too, answered or of an earlier turn: an answer on the page may be theirs,
+ * and not the next question's of the same title.
  */
 export function withAsked(history: readonly ChatMessage[], runs: readonly Run[], delivered: ReadonlySet<string>, foundId?: string): { shown: readonly ChatMessage[]; asked: readonly ChatMessage[] } {
   const messages = settledQuestions(history, foundId), known = new Set(history.map(message => message.id));
   const first = history.length ? Date.parse(history[0].timestamp) : -Infinity, last = history.length ? Date.parse(history[history.length - 1].timestamp) : -Infinity;
   const turn = runs.filter(run => run.startedAt && !run.steering).sort((a, b) => Date.parse(b.startedAt!) - Date.parse(a.startedAt!))[0];
   const asked = runs.flatMap(run => run.asked ?? []).filter(item => !known.has(item.id) && known.add(item.id)).sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt));
-  const before = asked.filter(item => Date.parse(item.askedAt) < first && turn?.asked?.some(({ id }) => id === item.id)).map(asMessage);
+  const before = asked.filter(item => Date.parse(item.askedAt) < first).map(asMessage), latest = new Set(turn?.asked?.map(item => item.id));
   const states = before.length ? questionStates('', [...before, ...messages], runs, delivered, new Set(), {}) : undefined;
-  const waiting = before.filter(message => message.questions!.some((_, index) => !states!.has(questionId(message.id, index))));
+  const waiting = before.filter(message => latest.has(message.id) && message.questions!.some((_, index) => !states!.has(questionId(message.id, index))));
   const since = asked.filter(item => Date.parse(item.askedAt) >= last).map(asMessage);
   const shown = waiting.length + since.length ? [...messages, ...waiting, ...since] : messages;
   return { shown, asked: waiting.length < before.length ? [...before, ...messages, ...since] : shown };
