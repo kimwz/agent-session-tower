@@ -23,10 +23,11 @@ import type { RunnerHostOptions } from './worker-host.js';
 /**
  * Why services start nothing new. `startup`: the worker is not serving yet. `storage`: storage is held until the
  * owner's retry. `waiting`: a handoff waits for something other than a turn; `overdue`: for ten minutes already.
- * `intake`: a handoff waited too long for a quiet moment, or the owner asked to update now. `leaving`: the worker saves
- * everything to hand over, or to close because nothing needs it.
+ * `intake`: a handoff waited too long for a quiet moment, or the owner asked to update now. `settling`: a handoff begins,
+ * and what the worker does by itself and may take longer than a write ends while the turns still have their tools.
+ * `leaving`: the worker saves everything to hand over, or to close because nothing needs it.
  */
-export type HoldReason = 'startup' | 'storage' | 'waiting' | 'overdue' | 'intake' | 'leaving';
+export type HoldReason = 'startup' | 'storage' | 'waiting' | 'overdue' | 'intake' | 'settling' | 'leaving';
 
 /**
  * Who asks whether something is still under way. `ordinary`: a restore's handoff and the idle close, which leave nothing
@@ -67,14 +68,14 @@ const SERVICES = {
     holds: [
       { for: ['startup', 'storage'], hold: () => runs.holdStorage(), release: () => runs.releaseStorage() },
       { for: ['intake'], hold: () => runs.holdGoalFollowing(true), release: () => runs.holdGoalFollowing(false) },
-      { for: ['storage', 'leaving'], hold: () => runs.pauseAttachmentCleanup(), release: () => runs.resumeAttachmentCleanup() },
+      { for: ['storage', 'settling', 'leaving'], hold: () => runs.pauseAttachmentCleanup(), release: () => runs.resumeAttachmentCleanup() },
     ],
     flush: () => runs.flushState(),
   }),
   autoPrompts: (autoPrompts: AutoPromptManager) => ({
     holds: [
       { for: ['startup', 'storage'], hold: () => autoPrompts.holdStorage(), release: () => autoPrompts.releaseStorage() },
-      { for: ['storage', 'leaving'], hold: () => autoPrompts.pauseAttachmentCleanup(), release: () => autoPrompts.resumeAttachmentCleanup() },
+      { for: ['storage', 'settling', 'leaving'], hold: () => autoPrompts.pauseAttachmentCleanup(), release: () => autoPrompts.resumeAttachmentCleanup() },
     ],
     flush: () => autoPrompts.flush(),
   }),
@@ -110,7 +111,7 @@ const SERVICES = {
   }),
   skills: (skills: SkillService) => ({
     // An analysis takes minutes, and the next one follows on it.
-    holds: [{ for: ['storage', 'waiting', 'intake', 'leaving'], hold: () => skills.pause(), release: () => skills.resume() }],
+    holds: [{ for: ['storage', 'waiting', 'intake', 'settling', 'leaving'], hold: () => skills.pause(), release: () => skills.resume() }],
     busy: () => skills.inFlight(),
     flush: () => skills.flush(),
     close: () => { skills.close(); return skills.flush(); },
@@ -118,7 +119,7 @@ const SERVICES = {
   /** The skills of a restored backup, written once the worker serves: it leaves only after them. */
   restoredSkills: (restoredSkills: { inFlight(): boolean }) => ({ busy: () => restoredSkills.inFlight() }),
   tasks: (tasks: SessionTasks) => ({
-    holds: [{ for: ['storage', 'waiting', 'intake', 'leaving'], hold: () => tasks.pause(), release: () => tasks.resume() }],
+    holds: [{ for: ['storage', 'waiting', 'intake', 'settling', 'leaving'], hold: () => tasks.pause(), release: () => tasks.resume() }],
     busy: () => tasks.inFlight(),
     flush: () => tasks.flush(),
     close: () => tasks.close(),
@@ -155,12 +156,13 @@ const SERVICES = {
   reviewer: (reviewer: PermissionReviewer) => ({
     // A review writes receipts, so none starts before every startup gate has passed. The worker leaves only after the
     // one under way; held storage does not wait for it, as it may take minutes.
-    holds: [{ for: ['startup', 'storage', 'intake', 'leaving'], hold: reason => { reviewer.hold(); return reason === 'leaving' ? reviewer.flush() : undefined; }, release: () => reviewer.release() }],
+    holds: [{ for: ['startup', 'storage', 'intake', 'settling', 'leaving'], hold: reason => { reviewer.hold(); return reason === 'leaving' ? reviewer.flush() : undefined; }, release: () => reviewer.release() }],
     busy: () => reviewer.inFlight(),
     close: () => { reviewer.close(); return reviewer.flush(); },
   }),
   worktrees: (worktrees: WorktreeJanitor) => ({
-    holds: [{ for: ['storage', 'intake', 'leaving'], hold: () => worktrees.pause(), release: () => worktrees.resume() }],
+    // A pass that was paused does not count as busy, and ends within seconds.
+    holds: [{ for: ['storage', 'intake', 'settling', 'leaving'], hold: reason => { worktrees.pause(); return reason === 'settling' ? worktrees.flush() : undefined; }, release: () => worktrees.resume() }],
     busy: () => worktrees.inFlight(),
     flush: () => worktrees.flush(),
     close: () => { worktrees.close(); return worktrees.flush(); },
@@ -186,7 +188,7 @@ const SERVICES = {
   }),
   tools: (tools: ToolUpdates) => ({
     // Updates of the CLIs write nothing to the storage, and wait for a moment without turns by themselves.
-    holds: [{ for: ['leaving'], hold: () => tools.pause(), release: () => tools.resume() }],
+    holds: [{ for: ['settling', 'leaving'], hold: () => tools.pause(), release: () => tools.resume() }],
     busy: () => tools.busy(),
     close: () => tools.stop(),
   }),
@@ -197,19 +199,19 @@ const SERVICES = {
     close: () => notices.close(),
   }),
   temporary: (temporary: TemporaryCollector) => ({
-    holds: [{ for: ['storage', 'leaving'], hold: () => temporary.quiesce(), release: () => temporary.resume() }],
+    holds: [{ for: ['storage', 'settling', 'leaving'], hold: () => temporary.quiesce(), release: () => temporary.resume() }],
     // Waited for before the turns pause for the handover, not while they do.
     busy: () => temporary.inFlight(),
     close: () => temporary.close(),
   }),
   retention: (retention: RetentionService) => ({
-    holds: [{ for: ['storage', 'leaving'], hold: () => retention.quiesce(), release: () => retention.resume() }],
+    holds: [{ for: ['storage', 'settling', 'leaving'], hold: () => retention.quiesce(), release: () => retention.resume() }],
     busy: () => retention.inFlight(),
     close: () => retention.stop(),
   }),
   receipts: (receipts: ReceiptCleanup) => ({
     // Each batch asks for the storage itself.
-    holds: [{ for: ['leaving'], hold: () => receipts.hold(), release: () => receipts.release() }],
+    holds: [{ for: ['settling', 'leaving'], hold: () => receipts.hold(), release: () => receipts.release() }],
     close: () => receipts.stop(),
   }),
 } satisfies Record<string, (part: never) => WorkerService>;
@@ -284,12 +286,14 @@ export class WorkerServices {
 export function leaving({ services, sessions, runs, autoPrompts, stopTimers, show }: {
   services: WorkerServices; sessions: Pick<SessionService, 'quiesce' | 'stop'>; runs: Pick<RunManager, 'close'>; autoPrompts: Pick<AutoPromptManager, 'close'>;
   stopTimers(): void;
-  /** Shows pages the sessions again, which `quiesce` stopped following. */
+  /** Shows pages the sessions again, which `settle` stopped following. */
   show(): void;
-}): Required<Pick<RunnerHostOptions, 'quiesce' | 'resume' | 'onIdle'>> {
+}): Required<Pick<RunnerHostOptions, 'settle' | 'quiesce' | 'resume' | 'onIdle'>> {
   return {
-    quiesce: async () => { await services.pause(); await Promise.all([services.flush(), sessions.quiesce()]); },
-    resume: () => { show(); services.release('leaving'); },
+    // A scan of the sessions takes seconds. Once it has ended and is saved, nothing is proved, or written, any more.
+    settle: async () => { await Promise.all([services.hold('settling'), sessions.quiesce()]); },
+    quiesce: async () => { await services.pause(); await services.flush(); },
+    resume: () => { show(); services.release('settling'); services.release('leaving'); },
     // Paused first, as for a handoff, so nothing is under way in a service as it closes and saves what it has left.
     onIdle: async () => {
       await services.pause();

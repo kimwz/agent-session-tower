@@ -81,6 +81,8 @@ export class WorkerHandover {
   /** Since when, without a break, the runs keep this worker; the start of a turn that outlives it does so only for seconds. */
   private turnSince?: number;
   private readonly holding = new Set<HoldReason>();
+  /** What pages were told last (see `heldUp`). */
+  private toldHeldUp = false;
   private readonly turns: HostedTurns;
 
   constructor(private readonly options: RunnerHostOptions, private readonly host: HandoverHost) { this.turns = hostedTurns(options.runs); }
@@ -128,9 +130,11 @@ export class WorkerHandover {
   private holdStarts(until: number): void { this.options.runs.beginUpdateDrain(until, this.options.delegated ?? (() => false)); }
 
   /** Nothing is under way that would end, or be lost, with this worker. */
-  private quiet(): boolean {
+  private quiet(): boolean { return !this.host.pending() && this.free(); }
+  /** The same but for requests, which are answered in a moment. */
+  private free(): boolean {
     const { runs, autoPrompts, busy } = this.options;
-    if (this.host.pending() || autoPrompts?.busy()) return false;
+    if (autoPrompts?.busy()) return false;
     // With storage held nothing goes on to its end here; what is saved goes on in the next worker.
     if (this.storageHeld()) return !runs.busy() && !busy?.('storage') && !runs.list().some(run => run.status === 'running' || run.approvals?.length);
     if (this.asked?.restore) return !runs.busy() && !busy?.('ordinary') && !runs.hasWorkWithin(5 * 60 * 1000) && !autoPrompts?.list().some(job => !JOB_ENDED.includes(job.status));
@@ -144,6 +148,9 @@ export class WorkerHandover {
     this.driveForced();
     const asked = this.asked;
     if (!asked) return;
+    // It also turns true by time alone, which would reach no page: they get the worker's state only after a change.
+    const heldUp = this.heldUp();
+    if (heldUp !== this.toldHeldUp) { this.toldHeldUp = heldUp; this.host.changed(); }
     const quiet = this.quiet();
     // Also before the next try: a turn started meanwhile gets its commands.
     if (!quiet) this.holdBack(asked);
@@ -176,12 +183,13 @@ export class WorkerHandover {
   }
 
   /**
-   * At a quiet moment: nothing new starts, what was accepted ends, the turns that outlive this worker pause, everything
-   * is saved, and the next worker is started. Whatever fails before that, this worker goes on in place.
+   * At a quiet moment: nothing new starts, what may take seconds ends, then what was accepted, the turns that outlive
+   * this worker pause, everything is saved, and the next worker is started. Whatever fails before that, this worker goes
+   * on in place.
    */
   private async leave(): Promise<void> {
     const nonce = randomBytes(16).toString('hex');
-    /** What goes on again if this worker stays, the last that stopped first. */
+    /** What goes on again if this worker stays, after its services, the last that stopped first. */
     const again: (() => void | Promise<void>)[] = [];
     try {
       if (!this.forced && !this.storageHeld()) {
@@ -189,6 +197,9 @@ export class WorkerHandover {
         again.push(() => { if (!this.forced) this.options.runs.endUpdateDrain(); });
         this.holdStarts(Date.now());
       }
+      // May take seconds, in which the turns keep their tools: once those are held, nothing but writes is waited for.
+      await this.options.settle?.();
+      if (!this.free()) throw new NotNow();
       again.push(() => { void this.turns.serveTools(this.host.toolPort()).catch(error => { console.error('The turn host was not told that this worker serves the tools again:', error); }); });
       // One limit for both waits: so long the turns go without their tools for a handover that does not happen.
       const until = performance.now() + SETTLE_MS;
@@ -205,8 +216,6 @@ export class WorkerHandover {
       if (!this.quiet()) throw new NotNow();
       again.push(() => this.turns.resumeTurns());
       await this.turns.pauseTurns();
-      // One that failed halfway has still paused something.
-      again.push(() => this.options.resume?.());
       await this.options.quiesce?.();
       if (!this.quiet()) throw new NotNow();
       await writeHandoff(this.host.runtime, { previous: this.host.instance, successor: nonce, version: APP_VERSION, clean: true, at: new Date().toISOString(), turns: this.running().map(run => run.id), ...(this.storageHeld() ? { storageTransition: true } : {}) });
@@ -215,6 +224,8 @@ export class WorkerHandover {
       // Socket and credential are removed while this worker still holds the lock, so a successor's are never touched.
       await this.close();
     } catch (error) {
+      // Before the turns, which use the services; and whatever failed, as a step that failed halfway has still paused something.
+      this.options.resume?.();
       for (const goOn of again.reverse()) await goOn();
       // Tried again later, not every second, so nothing is paused over and over.
       this.asked!.retryAt = Date.now() + (error instanceof NotNow ? error.later : 60_000);

@@ -119,7 +119,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   /** The diagnostic host: pages see why the start waits or failed, and the owner can retry, recover or hand over. */
   const serveHeld = async () => {
     host ??= await startRunnerHost({ ...everyHost, restoring: true,
-      quiesce: async () => { await storage.settled(); await sessions.quiesce(); await runs.flushState(); }, resume: () => storage.show(),
+      settle: async () => { await storage.settled(); await sessions.quiesce(); }, quiesce: () => runs.flushState(), resume: () => storage.show(),
       onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
   };
   await storage.attempt();

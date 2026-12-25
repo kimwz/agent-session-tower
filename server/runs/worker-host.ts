@@ -83,9 +83,11 @@ export interface RunnerHostOptions {
   release?: (reason: HoldReason) => void;
   /** Delegated work of a Slack or GitHub workflow: a forced update neither wraps it up nor resumes it. */
   delegated?: (run: Run) => boolean;
+  /** Before the turns lose their tools: what the worker does by itself and may take longer than a write ends, and begins no more. */
+  settle?: () => Promise<void>;
   /** Pauses automatic intake and saves pending writes at a quiet moment. Nothing is cancelled or closed. */
   quiesce?: () => Promise<void>;
-  /** Undoes quiesce when the handoff cannot be recorded, so the worker stays fully in service. */
+  /** Undoes `settle` and `quiesce`, also one that failed or never ran, when the handoff does not happen: the worker stays fully in service. */
   resume?: () => void;
   startSuccessor?: (command: SuccessorCommand, nonce: string, carry?: Buffer) => void;
   /** State only the successor may receive (the open vault key), taken right before it is started. */
