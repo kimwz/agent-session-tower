@@ -50,7 +50,7 @@ import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { releaseWhileHidden } from '../common/hidden-release';
 import { connectSnapshotStream, NodeSnapshotStore, SnapshotStore, type SnapshotConnection } from './snapshot-stream';
 import { putAway, sameScope, scopeParams } from '../../../shared/session-scope';
-import { listFirst } from './list-first';
+import { listAfterPage, listFirst, pageInView } from './list-first';
 import { archivedPending, pageScope } from './page-scope';
 import { combinedView, hostOf, hostProblem, workspaceNote } from '../remote/hosts';
 import { localPart, nodeOf, nodePath, pathFor, scopedId, splitScopedId } from '../remote/scope';
@@ -173,7 +173,10 @@ function TowerApp() {
   const mobileViewport = useMediaQuery('(max-width: 680px)');
   const narrowViewport = useMediaQuery('(max-width: 900px)');
   const sidebarIsDrawer = mobileViewport || (narrowViewport && (!!selectedId || monitorOpen));
-  const sidebarOpen = sidebarIsDrawer ? showSidebar ?? listFirst({ phone: mobileViewport, conversation: !!selectedId, monitor: monitorOpen, page }) : !sidebarCollapsed;
+  // A phone with nothing open: the list, while shown, is the page itself and not a drawer over one.
+  const listIsPage = listFirst({ phone: mobileViewport, conversation: !!selectedId, monitor: monitorOpen, page });
+  const sidebarOpen = sidebarIsDrawer ? showSidebar ?? listIsPage : !sidebarCollapsed;
+  const shownPage = pageInView({ phone: mobileViewport, listOpen: sidebarOpen, page });
   const todoDrawer = mobileViewport;
   const todoSidebarOpen = todoDrawer ? showTodoSidebar : !todoSidebarCollapsed;
   const onTodoSidebarOpen = useCallback((open: boolean) => { if (todoDrawer) setShowTodoSidebar(open); else setTodoSidebarCollapsed(!open); }, [todoDrawer]);
@@ -186,19 +189,21 @@ function TowerApp() {
     window.history.pushState({}, '', `${window.location.pathname}${pageSearch(window.location.search, next, todoAddress.current)}${window.location.hash}`);
     setPage(next); setShowTodoSidebar(false); setShowHelp(false);
   }, []);
+  /** The owner's own choice of a page, by the header's buttons or their keys. */
+  const choosePage = useCallback((next: TowerPage) => { switchPage(next); setShowSidebar(list => listAfterPage(next, mobileViewport, list)); }, [switchPage, mobileViewport]);
   // `1` and `2` switch between the canvas and the todos wherever nothing is being typed and no dialog is open.
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       const next = pageShortcut(event);
       if (!next) return;
       const off = (element: unknown) => element instanceof Element && !!element.closest(PAGE_KEYS_OFF);
-      if (next === readPage() || off(event.target) || off(document.activeElement) || document.querySelector('dialog[open], [aria-modal="true"], .todo-popover')) return;
+      if (next === shownPage || off(event.target) || off(document.activeElement) || document.querySelector('dialog[open], [aria-modal="true"], .todo-popover')) return;
       event.preventDefault();
-      switchPage(next);
+      choosePage(next);
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [switchPage]);
+  }, [choosePage, shownPage]);
 
   useEffect(() => { document.documentElement.lang = language; }, [language]);
   useEffect(() => { if (view) reconcileApprovalDecisions(view.runs); }, [view?.runs]);
@@ -206,14 +211,8 @@ function TowerApp() {
   useEffect(() => {
     try { window.localStorage.setItem(sidebarPreferenceKey, String(sidebarCollapsed)); } catch { /* Keep the current preference when storage is unavailable. */ }
   }, [sidebarCollapsed]);
-  // A new width, and going back on a phone, start from the rule again.
-  useEffect(() => {
-    const start = () => setShowSidebar(undefined);
-    start();
-    if (!mobileViewport) return;
-    window.addEventListener('popstate', start);
-    return () => window.removeEventListener('popstate', start);
-  }, [sidebarIsDrawer, mobileViewport]);
+  // A new width starts from the rule again.
+  useEffect(() => { setShowSidebar(undefined); }, [sidebarIsDrawer, mobileViewport]);
   useEffect(() => { if (!sidebarOpen) setShowHelp(false); }, [sidebarOpen]);
   useEffect(() => {
     try { window.localStorage.setItem(readStateKey, JSON.stringify(readState)); } catch { /* Reading remains usable when browser storage is unavailable. */ }
@@ -251,7 +250,7 @@ function TowerApp() {
     // A tab left in the background lets its stream go, so the Tower page in use keeps connections to work with.
     const release = releaseWhileHidden(() => disconnect.sleep(), () => disconnect.wake());
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    const onPop = () => { setSelectedId(readSelection()); setChatPlace(undefined); setSelectedSlackId(undefined); setTriggerEventId(null); setPage(readPage()); };
+    const onPop = () => { setSelectedId(readSelection()); setChatPlace(undefined); setSelectedSlackId(undefined); setTriggerEventId(null); setPage(readPage()); setShowSidebar(undefined); };
     window.addEventListener('popstate', onPop);
     return () => {
       connectionRef.current = undefined;
@@ -323,14 +322,15 @@ function TowerApp() {
   const openAutoPrompt = useCallback((cwd?: string, node?: string) => { setAutoPromptCwd(cwd); setAutoPromptNode(node); setShowAutoPrompt(true); }, []);
   useEffect(() => {
     const inCanvasContext = (element: Element | null) => {
-      if (!element || element.closest(`${shortcutEditingControls}, .sidebar, .chat-panel, .workspace-overlay, .help-popover, dialog, [role="dialog"]`)) return false;
+      if (!element || element.closest(`${shortcutEditingControls}, .chat-panel, .workspace-overlay, .help-popover, dialog, [role="dialog"]`)) return false;
+      if (element.closest('.sidebar')) return listIsPage;
       return !!canvasRef.current?.contains(element) || (canvasPointerScope.current && (element === document.body || element === document.documentElement
         || element.id === 'root' || element.matches('.app, .workspace')));
     };
     const handler = (event: KeyboardEvent) => {
       const showAllShortcut = isShowAllShortcut(event);
       const newSessionShortcut = isNewSessionShortcut(event);
-      if ((!isAutoPromptShortcut(event) && !showAllShortcut && !newSessionShortcut) || showHelp || showNewSession || showAutoPrompt || (sidebarIsDrawer && sidebarOpen)
+      if ((!isAutoPromptShortcut(event) && !showAllShortcut && !newSessionShortcut) || showHelp || showNewSession || showAutoPrompt || (sidebarIsDrawer && sidebarOpen && !listIsPage)
         || !canvasRef.current?.getClientRects().length
         || document.querySelector('dialog[open], [aria-modal="true"]')) return;
       const inShortcutContext = (element: Element | null) => inCanvasContext(element) || (newSessionShortcut && !!element?.closest('.sidebar-toggle'));
@@ -342,7 +342,7 @@ function TowerApp() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [openAutoPrompt, openNewSession, showHelp, showNewSession, showAutoPrompt, sidebarIsDrawer, sidebarOpen, token, connection]);
+  }, [openAutoPrompt, openNewSession, showHelp, showNewSession, showAutoPrompt, sidebarIsDrawer, sidebarOpen, listIsPage, token, connection]);
   const closeAutoPrompt = useCallback(() => setShowAutoPrompt(false), []);
   // The master agent works the page through its own controls and setters, never through state of its own.
   const masterControls = useMemo(() => ({
@@ -352,7 +352,13 @@ function TowerApp() {
     openAutoPrompt,
     showHelp: () => setShowHelp(true),
     // The sessions it shows and filters are the canvas's: from the Todo page it goes back there first.
-    showSessions: () => { switchPage('canvas'); if (sidebarIsDrawer) setShowSidebar(true); else setSidebarCollapsed(false); },
+    // On a phone they are a screen of their own, never one over the conversation they were asked for from.
+    showSessions: () => {
+      switchPage('canvas');
+      if (mobileViewport && (selectedId || monitorOpen)) closeChat();
+      else if (sidebarIsDrawer) setShowSidebar(true);
+      else setSidebarCollapsed(false);
+    },
     filter: (filter: MasterFilter) => {
       switchPage('canvas');
       if (filter.reset) { setQuery(''); setMachine('all'); setProvider('all'); setProject('all'); setStatus('all'); }
@@ -368,7 +374,7 @@ function TowerApp() {
       if (filter.closed !== undefined) setShowClosed(filter.closed);
       if (filter.showHidden !== undefined) setShowHidden(filter.showHidden);
     },
-  }), [selectSession, closeTodoChat, openNewSession, openAutoPrompt, sidebarIsDrawer, switchPage]);
+  }), [selectSession, closeTodoChat, openNewSession, openAutoPrompt, sidebarIsDrawer, switchPage, mobileViewport, selectedId, monitorOpen, closeChat]);
   const openAutoPromptSession = useCallback((id: string) => {
     selectSession(id);
     refresh();
@@ -552,7 +558,7 @@ function TowerApp() {
     {hasHiddenMatches ? <button className="secondary-button" onClick={() => setShowHidden(true)}>{t("전체보기 켜기")}</button> : hasCanvasHistory ? <button className="secondary-button" onClick={clearFilters}><RefreshCw size={13} />{t("전체 기록 보기")}</button> : <button className="secondary-button" onClick={() => openNewSession()} disabled={!token || connection !== 'connected'}><Plus size={13} />{t("새 세션")}</button>}
   </div>;
 
-  const listCoversCanvas = mobileViewport && page === 'canvas' && sidebarOpen;
+  const listCoversCanvas = shownPage === null;
   const loadErrorNote = loadError && <div className="main-error canvas-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(loadError)}</span><button onClick={refresh}>{t("다시 시도")}</button></div>;
 
   return <div className={page === 'todo' ? `app todo-mode ${todoSidebarOpen ? '' : 'sidebar-closed'}` : `app ${selectedId || monitorOpen ? 'has-chat' : ''} ${sidebarOpen ? '' : 'canvas-only sidebar-closed'}`} onPointerDownCapture={event => {
@@ -560,9 +566,9 @@ function TowerApp() {
     // interaction scope so that fallback does not turn a canvas key into a global one.
     // Portalled dialogs bubble through React; keep their opener's scope intact.
     if (!(event.target instanceof Element) || event.target.closest('dialog, [role="dialog"], [aria-modal="true"]')) return;
-    canvasPointerScope.current = !!canvasRef.current?.contains(event.target) || event.target === event.currentTarget || event.target.matches('.workspace');
+    canvasPointerScope.current = !!canvasRef.current?.contains(event.target) || event.target === event.currentTarget || event.target.matches('.workspace') || (listIsPage && !!event.target.closest('.sidebar'));
   }}>
-    <header className="app-header"><div className="brand">{page === 'todo' ? <button className="icon-button sidebar-toggle" onClick={() => onTodoSidebarOpen(!todoSidebarOpen)} aria-label={todoSidebarOpen ? t("할 일 목록 접기") : t("할 일 목록 열기")} title={todoSidebarOpen ? t("할 일 목록 접기") : t("할 일 목록 열기")} aria-expanded={todoSidebarOpen}>{todoSidebarOpen ? <PanelLeftClose size={19} /> : <PanelLeftOpen size={19} />}</button> : <button ref={sidebarToggleRef} className="icon-button sidebar-toggle" onClick={() => sidebarIsDrawer ? setShowSidebar(!sidebarOpen) : setSidebarCollapsed(value => !value)} aria-label={sidebarOpen ? t("세션 목록 접기") : t("세션 목록 열기")} title={sidebarOpen ? t("세션 목록 접기") : t("세션 목록 열기")} aria-controls="session-sidebar" aria-expanded={sidebarOpen}>{sidebarOpen ? <PanelLeftClose size={19} /> : <PanelLeftOpen size={19} />}</button>}<span className="brand-mark"><BrandMark /></span><h1>Agent Session Tower</h1><span className="brand-local">local</span><PageSwitch page={listCoversCanvas ? null : page} onChange={next => { switchPage(next); if (mobileViewport && next === 'canvas') setShowSidebar(false); }} /></div><div className="header-center"><Monitor size={13} /><span>{snapshot?.hostname || t("이 Mac")}</span><span className="header-divider" /><span className="localhost">{window.location.host}</span></div><div className="header-actions"><span className={`connection-state ${connection}`} role="status">{connection === 'offline' ? <WifiOff size={12} /> : <i />}{connection === 'connected' ? t("실시간 연결") : connection === 'offline' ? t("재연결 중") : t("연결 중")}</span><TowerUpdateBadge snapshot={snapshot} /><RunnerUpdateBadge snapshot={snapshot} token={token} /><button className={`icon-button ${showHelp ? 'active' : ''}`} title={t("사용 안내")} aria-label={t("사용 안내")} aria-expanded={showHelp} onClick={() => setShowHelp(!showHelp)}><CircleHelp size={18} /></button><SettingsButton context={settingsContext} joined={snapshot?.controllerJoined} /></div></header>
+    <header className="app-header"><div className="brand">{page === 'todo' ? <button className="icon-button sidebar-toggle" onClick={() => onTodoSidebarOpen(!todoSidebarOpen)} aria-label={todoSidebarOpen ? t("할 일 목록 접기") : t("할 일 목록 열기")} title={todoSidebarOpen ? t("할 일 목록 접기") : t("할 일 목록 열기")} aria-expanded={todoSidebarOpen}>{todoSidebarOpen ? <PanelLeftClose size={19} /> : <PanelLeftOpen size={19} />}</button> : <button ref={sidebarToggleRef} className="icon-button sidebar-toggle" onClick={() => sidebarIsDrawer ? setShowSidebar(!sidebarOpen) : setSidebarCollapsed(value => !value)} aria-label={sidebarOpen ? t("세션 목록 접기") : t("세션 목록 열기")} title={sidebarOpen ? t("세션 목록 접기") : t("세션 목록 열기")} aria-controls="session-sidebar" aria-expanded={sidebarOpen}>{sidebarOpen ? <PanelLeftClose size={19} /> : <PanelLeftOpen size={19} />}</button>}<span className="brand-mark"><BrandMark /></span><h1>Agent Session Tower</h1><span className="brand-local">local</span><PageSwitch page={shownPage} onChange={choosePage} /></div><div className="header-center"><Monitor size={13} /><span>{snapshot?.hostname || t("이 Mac")}</span><span className="header-divider" /><span className="localhost">{window.location.host}</span></div><div className="header-actions"><span className={`connection-state ${connection}`} role="status">{connection === 'offline' ? <WifiOff size={12} /> : <i />}{connection === 'connected' ? t("실시간 연결") : connection === 'offline' ? t("재연결 중") : t("연결 중")}</span><TowerUpdateBadge snapshot={snapshot} /><RunnerUpdateBadge snapshot={snapshot} token={token} /><button className={`icon-button ${showHelp ? 'active' : ''}`} title={t("사용 안내")} aria-label={t("사용 안내")} aria-expanded={showHelp} onClick={() => setShowHelp(!showHelp)}><CircleHelp size={18} /></button><SettingsButton context={settingsContext} joined={snapshot?.controllerJoined} /></div></header>
     {connection === 'offline' && <div className="connection-banner" role="alert"><WifiOff size={14} /><span>{t("Monitor와의 연결이 끊겼습니다. 저장된 화면을 표시하며 자동으로 다시 연결합니다.")}</span><button onClick={refresh}>{t("다시 확인")}</button></div>}
     {showHelp && <div className="help-popover"><div className="help-heading"><h2>{t("내 컴퓨터의 에이전트를 한눈에")}</h2><button className="icon-button" onClick={() => setShowHelp(false)} aria-label={t("안내 닫기")}><X size={15} /></button></div><p>{t("Claude Code와 Codex의 로컬 세션 기록을 자동으로 읽습니다. 그래프의 에이전트를 선택하면 실제 대화를 보고 작업을 이어갈 수 있습니다.")}</p><div className="help-statuses"><span><i className="legend-dot working" /><b>{t("작업 중")}</b>{t("현재 실행 중인 작업")}</span><span><i className="legend-dot idle" /><b>{t("대기 중")}</b>{t("입력이나 다음 작업 대기")}</span><span><i className="legend-dot completed" /><b>{t("완료")}</b>{t("작업 종료가 기록된 세션")}</span></div><p>{t("상태는 프로세스와 세션 기록을 함께 확인합니다. 대화 상단의 프로젝트 이름을 누르면 상태 판단 근거를 볼 수 있습니다.")}</p><div className="help-privacy"><ShieldCheck size={16} /><span>{t("로컬에서 실행됩니다. 새 요청은 해당 CLI와 기존 로그인 계정을 사용합니다.")}</span></div>{page === 'todo' ? <div className="help-shortcuts"><span><kbd>1</kbd> <kbd>2</kbd> {t("캔버스·할 일 전환")}</span><span><kbd>Q</kbd> {t("작업 추가")}</span><span><kbd>/</kbd> {t("할 일 검색")}</span><span><kbd>B</kbd> <kbd>C</kbd> {t("보드·캘린더 (다시 누르면 돌아감)")}</span><span><kbd>Shift V</kbd> {t("보드·캘린더 전환")}</span><span><kbd>W</kbd> <kbd>M</kbd> {t("캘린더 주·월 (다시 누르면 돌아감)")}</span><span><kbd>T</kbd> {t("전체에서 오늘 표시 켜기·끄기")}</span><span><kbd>↑↓←→</kbd> {t("작업 고르기")}</span><span><kbd>Enter</kbd> {t("고른 작업 열기")}</span><span><kbd>E</kbd> {t("고른 작업 완료")}</span><span><kbd>Shift E</kbd> {t("완료 및 후속작업")}</span><span><kbd>N</kbd> {t("후속 작업 추가")}</span><span><kbd>V</kbd> {t("목록 이동 (숫자·↑↓ Enter)")}</span><span><kbd>G A</kbd> {t("전체로 이동")}</span><span><kbd>G T</kbd> {t("오늘로 이동")}</span><span><kbd>G U</kbd> {t("다가오는으로 이동")}</span><span><kbd>G I</kbd> {t("관리함으로 이동")}</span><span><kbd>Esc</kbd> {t("닫기·선택 해제")}</span><span><kbd>⌘ Z</kbd> {t("마지막 변경 되돌리기")}</span></div> : <div className="help-shortcuts"><span><kbd>1</kbd> <kbd>2</kbd> {t("캔버스·할 일 전환")}</span><span><kbd>/</kbd> {' '}{t("세션 검색")}</span><span><kbd>Shift N</kbd> {t("새 세션")}</span><span><kbd>Shift P</kbd> Auto Prompt</span><span><kbd>Shift A</kbd> {t("숨긴 폴더 표시 전환")}</span><span><kbd>Esc</kbd> {' '}{t("대화 닫기")}</span><span><kbd>⌘ Enter</kbd> {' '}{t("요청 보내기")}</span></div>}</div>}
     {page === 'todo' && <div className="workspace todo-workspace"><AreaBoundary area={t('할 일')}><Suspense fallback={<div className="chat-loading"><LoaderCircle className="spin" size={20} /></div>}><TodoAgentContext.Provider value={todoAgentView}><TodoPage token={token} revision={snapshot?.todoRevision} sidebarOpen={todoSidebarOpen} drawer={todoDrawer} onSidebarOpen={onTodoSidebarOpen} onTaskOpen={closeTodoChat}
@@ -579,7 +585,7 @@ function TowerApp() {
         onMore={() => void textSearch.more()} onPause={() => textSearch.pause()} onClose={() => textSearch.clear()} onAllTime={() => void textSearch.start({ ...textRequest, days: undefined })} /> : <><div className="session-list-label"><span>{showClosed ? t("종료한 세션") : hasFilters ? t("검색 결과") : t("최근 활동")}</span><span>{sessionListReady ? <>{listedSessions.length.toLocaleString()}{t("개")}</> : '—'}{hasFilters && <button onClick={() => { setQuery(''); setMachine('all'); setProvider('all'); setProject('all'); setStatus('all'); }} aria-label={t("검색 및 필터 초기화")}><X size={12} /></button>}</span></div><div className="session-list">
         {!sessionListReady || archivedPending(showClosed, snapshot?.sessionScope) ? <div className="sidebar-loading">{slackLoadError && !slack ? <><span role="alert">{translateMessage(slackLoadError)}</span><button onClick={() => void refreshSlack()}>{t("다시 시도")}</button></> : <><LoaderCircle className="spin" size={17} /><span>{t("세션을 찾고 있습니다")}</span></>}</div> : listedSessions.length ? <>{listedSessions.slice(0, listLimit).map(session => <SessionRow key={session.id} session={session} selected={selectedMainId === session.id} unread={unreadIds.has(session.id)} onSelect={onSelect} machine={multipleMachines ? hostOf(hosts, session.node)?.name : undefined} stale={!!session.node && !hostOf(hosts, session.node)?.live} />)}{listedSessions.length > listLimit && <button className="load-more-sessions" onClick={() => setListLimit(value => value + 80)}>{t("세션 더 보기")}{' '}<ChevronDown size={13} /><span>{Math.min(listLimit, listedSessions.length)} / {listedSessions.length.toLocaleString()}</span></button>}</> : <div className="sidebar-empty"><Search size={22} /><span>{showClosed ? t("종료한 세션이 없습니다") : anySessions ? t("조건에 맞는 세션이 없습니다") : t("아직 발견된 세션이 없습니다")}</span>{anySessions && <button onClick={clearFilters}>{t("전체 기록 보기")}</button>}</div>}
       </div></>}<div className="providers-health"><div className="providers-health-label"><Terminal size={12} /><span>{t("로컬 에이전트")}</span>{snapshot?.scanning && <LoaderCircle size={11} className="spin" />}</div>{(['claude', 'codex'] as const).map(name => { const health = snapshot?.providers.find(item => item.provider === name); return <div className="provider-health" key={name} title={(health?.error ? translateMessage(health.error) : undefined) || health?.executable || t("{0} 상태 확인 중", { 0: providerLabels[name] })}><ProviderIcon provider={name} size={13} /><span>{providerLabels[name]}</span><ToolVersion tool={snapshot?.autoUpdate?.tools[name]} /><span className={health?.available ? 'available' : 'unavailable'}>{health ? health.available ? <><Check size={10} />{t("사용 가능")}</> : t("CLI 없음") : t("확인 중")}</span></div>; })}<p><ShieldCheck size={10} />{t("이 Mac의 에이전트와 연결됩니다")}</p></div></AreaBoundary></aside>
-      <main ref={canvasRef} className="main-area" tabIndex={-1} onPointerDownCapture={event => {
+      <main ref={canvasRef} className="main-area" tabIndex={-1} inert={listCoversCanvas} onPointerDownCapture={event => {
         // React Flow may prevent the browser's usual blur during a canvas drag.
         // Focus the canvas explicitly while preserving its interactive controls.
         if (event.button === 0 && event.target instanceof Element && !event.target.closest(`${editingControls}, button, a, summary, [role="button"]`)) {

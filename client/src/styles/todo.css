@@ -9,17 +9,17 @@
 .sidebar-closed .page-switch { margin-left:0; background:#142030ed; }
 .canvas-only .page-switch { pointer-events:auto; }
 /* A crowded header drops the words: beside an open conversation, the full header (drawer open) below 900px and the compact
-   one below 760px; on a phone, the full header when an update badge is in it. The badge then gives up its own width, the
-   notice before the button: the list starts with this header, and the page switch must stay free. */
+   one below 760px; on a phone, the full header when an update badge is in it. The badge gives up its own width before
+   anything else in this header does, and a notice with "update now" beside it leaves the room to that button. */
 @media (max-width: 900px) { .has-chat:not(.sidebar-closed) .page-switch span { display:none; } .has-chat:not(.sidebar-closed) .page-switch button { padding:0 8px; } }
 @media (max-width: 760px) { .has-chat .page-switch span { display:none; } .has-chat .page-switch button { padding:0 8px; } }
 @media (max-width: 680px) {
   .app:not(.sidebar-closed) .app-header:has(.runner-outdated) .page-switch span { display:none; }
   .app-header:has(.runner-outdated) .brand { flex:1 0 auto; }
   .app-header:has(.runner-outdated) .header-actions { flex-shrink:1; min-width:0; }
-  .header-actions .runner-outdated { display:block; flex-shrink:9999; min-width:0; line-height:34px; overflow:hidden; text-overflow:ellipsis; }
+  .header-actions .runner-outdated { display:block; min-width:0; line-height:34px; overflow:hidden; text-overflow:ellipsis; }
   .header-actions .runner-outdated svg { margin-right:5px; vertical-align:middle; }
-  .header-actions .tower-update { flex-shrink:1; }
+  .header-actions .runner-outdated:has(+ .tower-update) { display:none; }
   .header-actions > :not(.runner-outdated) { flex-shrink:0; }
 }
 

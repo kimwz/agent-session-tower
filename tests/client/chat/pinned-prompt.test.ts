@@ -39,12 +39,12 @@ test('what the loaded page starts with is pinned to your message from before the
   assert.equal(pinnedMessageId(chat(messages, 500), false), undefined, 'nothing when the page starts the conversation');
 });
 
-test('on a phone the bar gives way while the button that loads more of the conversation is under it', () => {
-  const messages = [{ id: 'later', top: 3000, height: 80 }], older = [{ top: 48, height: 40 }, { top: 5000, height: 40 }];
-  assert.equal(pinnedMessageId(chat(messages, 0, older), true, true), BEFORE_PAGE, 'at the very top the button starts below the bar');
-  for (const scroll of [5, 30, 87]) assert.equal(pinnedMessageId(chat(messages, scroll, older), true, true), undefined, `scrolled by ${scroll}`);
-  assert.equal(pinnedMessageId(chat(messages, 88, older), true, true), BEFORE_PAGE, 'back once the button is out of sight');
-  assert.equal(pinnedMessageId(chat(messages, 4000, older), true, true), 'later', 'one further down covers nothing');
+test('given how far the opened message reaches, the bar gives way while a button that loads more of the conversation is that near', () => {
+  const messages = [{ id: 'later', top: 3000, height: 80 }], older = [{ top: 48, height: 40 }, { top: 5000, height: 40 }], reach = 400;
+  for (const scroll of [0, 30, 87]) assert.equal(pinnedMessageId(chat(messages, scroll, older), true, reach), undefined, `scrolled by ${scroll}`);
+  assert.equal(pinnedMessageId(chat(messages, 88, older), true, reach), BEFORE_PAGE, 'back once the button is out of sight');
+  assert.equal(pinnedMessageId(chat(messages, 4600, older), true, reach), 'later', 'one below the opened message is left free');
+  assert.equal(pinnedMessageId(chat(messages, 4601, older), true, reach), undefined, 'one it would lie over is not');
   assert.equal(pinnedMessageId(chat(messages, 30, older), true), BEFORE_PAGE, 'a wider page keeps its bar');
 });
 

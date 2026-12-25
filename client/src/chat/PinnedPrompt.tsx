@@ -15,14 +15,14 @@ export const BEFORE_PAGE = ':before-page';
 /**
  * Your message that what is at the top of the view answers: the last one that starts above the pinned strip. None while
  * a message of yours is in the strip, or when nothing of yours is above; `BEFORE_PAGE` when the view shows what an
- * earlier, unloaded message led to. On a phone none either while a button that loads more of the conversation is in the
- * strip: the bar would lie over what a thumb is to press.
+ * earlier, unloaded message led to. With `reach`, how far down the opened message can go, none either while a button that
+ * loads more of the conversation is that near: it could not be pressed under the bar.
  */
-export function pinnedMessageId(scroller: HTMLElement, earlier = false, phone = false): string | undefined {
+export function pinnedMessageId(scroller: HTMLElement, earlier = false, reach?: number): string | undefined {
   const edge = scroller.getBoundingClientRect().top, top = edge + PINNED_PX;
-  if (phone) for (const button of scroller.querySelectorAll('.load-older')) {
+  if (reach !== undefined) for (const button of scroller.querySelectorAll('.load-older')) {
     const box = button.getBoundingClientRect();
-    if (box.top < top && box.bottom > edge) return undefined;
+    if (box.top < edge + reach && box.bottom > edge) return undefined;
   }
   let found: HTMLElement | undefined;
   for (const element of scroller.querySelectorAll<HTMLElement>('[data-user-message]')) {
@@ -50,8 +50,9 @@ export function PinnedPrompt({ scroller, messages, previousUser, runMatches }: {
   const update = useCallback(() => {
     const element = scroller.current;
     if (!element) return;
-    setPinned(pinnedMessageId(element, Boolean(previousUser), phone));
-    setHeight(Math.max(120, Math.floor(element.clientHeight * 0.6)));
+    const opened = Math.max(120, Math.floor(element.clientHeight * 0.6));
+    setPinned(pinnedMessageId(element, Boolean(previousUser), phone ? PINNED_PX + opened : undefined));
+    setHeight(opened);
   }, [scroller, previousUser, phone]);
   // Looked at again when the view scrolls, and when anything in it changes size (width, text size, a message opened)
   // without a scroll. Attached before the first paint, so the chat's own first scroll to the latest is seen too.

@@ -279,7 +279,7 @@
     font-size:13px
   }
 }
-@media (max-width:680px) {
+@media (max-width:680px), (max-height:560px) and (pointer:coarse) {
   /* A phone has no such keys; the place still keeps the buttons apart. */
   .composer-hint:has(>kbd)>* {
     display:none
