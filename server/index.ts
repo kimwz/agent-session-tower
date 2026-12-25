@@ -472,7 +472,11 @@ async function main() {
   };
   const detail = async (id: string, before?: number, limit?: number, after?: number) => {
     const session = runs.getSession(id);
-    if (!session) return undefined;
+    if (!session) {
+      const problem = runs.restoreProblem(id);
+      if (problem) throw new TowerError('conflict', problem);
+      return undefined;
+    }
     const page = await runs.sessionHistory(runs.nativeSessionId(id), before, limit, after);
     // What became of the worktrees it made, once its work was over; the worker records it. Why one was kept only holds while
     // the conversation stays closed (or its automated work finished).

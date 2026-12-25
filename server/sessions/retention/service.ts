@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { RETENTION_SESSION_BUDGET, selectRetention, type RetentionCandidate, type RetentionObservation, type RetentionRecord } from './policy.js';
+import { TowerError } from '../../../shared/errors.js';
 import { RetentionArchive } from './archive.js';
 import { retentionNodeMap } from './ancestry.js';
 import { RetentionStore } from './store.js';
 import type { RetentionCycleLog } from './cycle-log.js';
 import type { RetentionCycleReason } from '../../../shared/retention.js';
-import type { RetentionAdapter, RetentionJournalEntry, RetentionOverview, RetentionMember, RetentionOperationContext } from './types.js';
+import { RESTORE_REFUSED, type RetentionAdapter, type RetentionJournalEntry, type RetentionOverview, type RetentionMember, type RetentionOperationContext } from './types.js';
 
 export interface RetentionServiceOptions {
   store: RetentionStore;
@@ -26,6 +27,11 @@ const WAITING_MS = 2 * 60_000;
 /** How soon a cycle comes after an archive request, or after a pause while requests wait. */
 const REQUEST_MS = 5_000;
 const HOUR_MS = 3_600_000;
+/** An archived original that can still be brought back: a conflict keeps every file, so it is no reason not to try. */
+const RESTORABLE: ReadonlySet<RetentionMember['state']> = new Set(['cold', 'intent', 'conflict']);
+const restorable = (member: RetentionMember): boolean => Boolean(member.coldPath) && RESTORABLE.has(member.state);
+/** Said to the owner as it is (translated in client/src/i18n/messages.ts). */
+const notRestored = (reason: string): TowerError => new TowerError('conflict', `The archived conversation could not be brought back. ${reason}`, { disposition: 'not-admitted' });
 
 export class RetentionService {
   private timer?: ReturnType<typeof setTimeout>;
@@ -100,11 +106,27 @@ export class RetentionService {
     if (changed.length) await this.options.store.putIfUnchanged(changed, id => !this.stopped && id !== this.activeOperation);
     this.publishCold();
   }
+  /**
+   * Brings back the archived conversation of a session that is not listed; nothing when it holds none. It fails with the
+   * reason when the conversation has to stay where it is, and `restoreProblems` keeps that until it comes back.
+   */
   async restoreSession(id: string): Promise<void> {
-    const entry = this.options.store.list().find(entry => entry.members?.some(member => (member.sessionId === id || `${member.provider}:${member.nativeId}` === id) && member.state === 'cold'));
+    const asked = (member: RetentionMember) => member.sessionId === id || `${member.provider}:${member.nativeId}` === id;
+    const entries = this.options.store.list();
+    const held = (test: (member: RetentionMember) => boolean) => entries.find(entry => entry.members?.some(member => asked(member) && test(member)));
+    const entry = held(member => member.state === 'cold') ?? held(restorable);
     if (!entry) return;
-    await this.restore(entry.id);
+    const { sessionId } = entry.members!.find(asked)!;
+    try {
+      // The rest of its family can stay behind: only this conversation was asked for.
+      const left = (await this.serial(() => this.restoreNow(entry.id, randomUUID()))).find(asked);
+      if (left) throw notRestored(left.error ?? 'Its record did not change place.');
+      this.problems.delete(sessionId);
+    } catch (error) { this.problems.set(sessionId, error instanceof Error ? error.message : String(error)); throw error; }
   }
+  /** Why each conversation asked back last could not come, by session. */
+  restoreProblems(): Record<string, string> { return Object.fromEntries(this.problems); }
+  private readonly problems = new Map<string, string>();
   private context(entry: RetentionJournalEntry, selectedRecords?: readonly RetentionRecord[]): RetentionOperationContext {
     const baseline = new Map((selectedRecords || []).map(record => [record.session.id, this.policyRevision(record)]));
     const fresh = async () => {
@@ -134,12 +156,14 @@ export class RetentionService {
       const members = new Map((current.members || []).map(item => [item.sessionId, item]));
       const previous = members.get(member.sessionId);
       if (previous) {
-        if (previous.operationId !== member.operationId || previous.provider !== member.provider || previous.nativeId !== member.nativeId || previous.originalPath !== member.originalPath || previous.parentId !== member.parentId || previous.isSubagent !== member.isSubagent || previous.parentLink !== member.parentLink || previous.createdAt !== member.createdAt) throw new Error('Native member provenance cannot be replaced.');
-        if (previous.provider === 'claude' && previous.coldPath && previous.coldPath !== member.coldPath) throw new Error('Managed original path cannot be replaced.');
+        // Nothing of a restored one is away: after its home moved, its places may be named anew.
+        const placed = previous.state !== 'restored';
+        if (previous.operationId !== member.operationId || previous.provider !== member.provider || previous.nativeId !== member.nativeId || (placed && previous.originalPath !== member.originalPath) || previous.parentId !== member.parentId || previous.isSubagent !== member.isSubagent || previous.parentLink !== member.parentLink || previous.createdAt !== member.createdAt) throw new Error('Native member provenance cannot be replaced.');
+        if (placed && previous.provider === 'claude' && previous.coldPath && previous.coldPath !== member.coldPath) throw new Error('Managed original path cannot be replaced.');
         const relationships = new Set((member.relationships || []).map(edge=>JSON.stringify(edge)));
         if ((previous.relationships || []).some(edge=>!relationships.has(JSON.stringify(edge)))) throw new Error('Verified child relationships cannot be removed or replaced.');
         const sidecars = new Set((member.sidecars || []).map(file => JSON.stringify([file.originalPath, file.coldPath])));
-        if ((previous.sidecars || []).some(file => !sidecars.has(JSON.stringify([file.originalPath, file.coldPath])))) throw new Error('Owned sidecar recovery information cannot be removed.');
+        if (placed && (previous.sidecars || []).some(file => !sidecars.has(JSON.stringify([file.originalPath, file.coldPath])))) throw new Error('Owned sidecar recovery information cannot be removed.');
       }
       // Identity/state and Codex's official archived path can change after fresh provider validation.
       members.set(member.sessionId, member);
@@ -460,15 +484,19 @@ export class RetentionService {
       try { await this.options.refresh?.(); } finally { await lease?.release(); releaseAdmission?.(); }
     }
   }
-  restore(id: string, operationId = randomUUID()): Promise<void> { return this.serial(() => this.restoreNow(id, operationId)); }
-  private async restoreNow(id: string, operationId: string): Promise<void> {
+  async restore(id: string, operationId = randomUUID()): Promise<void> {
+    const [left] = await this.serial(() => this.restoreNow(id, operationId));
+    if (left) throw notRestored(left.error ?? 'Its record did not change place.');
+  }
+  /** The members that could not be brought back. */
+  private async restoreNow(id: string, operationId: string): Promise<RetentionMember[]> {
     const entry = this.options.store.get(id);
-    if (!entry || !entry.members?.some(member => member.coldPath && ['cold', 'intent', 'conflict'].includes(member.state))) throw new Error('Bundle has no archived original to restore.');
+    if (!entry || !entry.members?.some(restorable)) throw new Error('Bundle has no archived original to restore.');
     if (!this.options.adapter.restore) throw new Error('Provider restore contract unavailable.');
     await this.options.store.gateNativeEffects();
-    const members = entry.members.filter(member => member.coldPath && ['cold', 'intent', 'conflict'].includes(member.state));
+    const members = entry.members.filter(restorable);
     const releaseAdmission = this.options.reserveAdmission?.(members.flatMap(member => [member.sessionId, ...(member.provider === 'claude' && member.parentId ? [member.parentId] : [])]));
-    if (this.options.reserveAdmission && !releaseAdmission) throw new Error('Session has active or pending work.');
+    if (this.options.reserveAdmission && !releaseAdmission) throw notRestored(RESTORE_REFUSED.active);
     this.activeOperation = entry.id;
     try {
       // Native originals remain restorable even if the optional transcript export is damaged.
@@ -484,7 +512,9 @@ export class RetentionService {
         const { archivedAt: _, ...previous } = this.options.store.policy(member.sessionId) || { id: member.sessionId, archiveRevision: 0 };
         await this.options.store.setPolicy({ ...previous, archiveRevision: previous.archiveRevision + 1, restoredAt });
       }
-      await this.options.store.put({ ...current, phase: current.members?.every(member => member.state === 'restored') ? 'restored-awaiting-start' : 'conflict', restoredAt, restoreOperationId: operationId, updatedAt: new Date().toISOString() });
+      const left = (current.members || []).filter(member => member.state !== 'restored');
+      await this.options.store.put({ ...current, phase: left.length ? 'conflict' : 'restored-awaiting-start', restoredAt, restoreOperationId: operationId, updatedAt: new Date().toISOString() });
+      return left;
     } catch (error) { await this.put(entry, 'conflict', String(error)); throw error; }
     finally {
       this.activeOperation = undefined; this.publishCold();

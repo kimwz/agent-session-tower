@@ -3,6 +3,7 @@ import type { RetentionOverview } from '../../../shared/retention';
 import { sendChange, useChange } from '../common/change';
 import { api } from '../common/lib';
 import { useRead } from '../common/use-read';
+import { translateMessage } from '../i18n/i18n';
 import { SettingsFrameContext } from '../settings/SettingsPane';
 
 function deferredLabel(reason: string): string {
@@ -47,7 +48,7 @@ export function RetentionPanel({ token }: { token: string }) {
   return <section className="retention-policy" aria-label="세션 보관 정책">
     <h3>세션 보관 정책</h3>
     <p className="auth-hint">프로젝트별 부모 최근 20개 · 하위는 마지막 작업 종료 후 7일. 실행·대기 작업은 보호합니다. 종료가 확인된 기존 하위 기록에도 마지막 작업 후 7일 기준을 적용하며, 종료 미확정 기록은 연속 비활성 관찰이 필요합니다.</p>
-    {(error || unread) && <p className="auth-error" role="alert">{error || unread!.message}</p>}
+    {(error || unread) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
     {overview && <>
       {blocked && <p className="auth-hint" role="status">일부 제공자 작업을 보류합니다. 아래 제공자 상태와 개별 이전 결과를 확인하세요.</p>}
       <p>후보 {overview.candidates} · 판정 보류 {overview.deferred} · 보관 그룹 {overview.archived} · 실제 보관 세션 {overview.archivedMembers || 0} · 원문 백업 오류 {overview.backupFailures || 0} · 제공자 보류 {overview.blockedProvider} · 백업만 {overview.backupOnly} · 실패 {overview.failures}</p>
