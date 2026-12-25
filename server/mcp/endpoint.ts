@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { HttpMcpServer } from '../runs/session-mcp.js';
 import { answerRpc, MAX_MCP_INPUT, MAX_MCP_READ, tooLarge, type ToolBridge } from './stdio.js';
@@ -11,26 +11,45 @@ const KEEP_ALIVE_MS = 15_000;
 
 /** Tower's own tool servers for the turns this worker runs. */
 export interface ToolEndpoint {
-  /** How a turn reaches the server `name`: `credential` is what opens it, and must never reach a process argument. */
-  server(name: string, credential: string): HttpMcpServer;
+  /** Where a turn host sends the calls of its turns on to (see TurnHostClient.serve). */
+  readonly port: number;
+  /**
+   * How a turn reaches the server `name`: `credential` is what opens it, and must never reach a process argument.
+   * `toolPort` is that of the turn host its process will run in, which outlives this worker; without one, the turn ends
+   * with this worker and calls it directly.
+   */
+  server(name: string, credential: string, toolPort?: number): HttpMcpServer;
+  /** Also takes calls made at this port of a turn host: of turns an earlier worker gave it to. */
+  through(toolPort: number): void;
+  /**
+   * Whether every call made until now is over, waiting for that up to `ms`: carried out, its whole answer sent and its
+   * connection closed, whoever answers it. For a worker about to leave, once new calls are held (`serve(null)`).
+   */
+  settled(ms: number): Promise<boolean>;
   close(): Promise<void>;
 }
 
 /**
  * Serves Tower's tools to the turns of this process: MCP over HTTP at `/mcp/<server>` on a loopback port the system
- * chooses, one POST per message and no sessions, so a turn needs no process of its own for them. `open` gives the tools
- * `credential` opens on that server, or nothing. Any program here can reach the port, so everything without such a
- * credential is refused, and so is a page: one sends `Origin`, or a name of its own as `Host`. Refusals are 403, never
- * 401, which would make a CLI start a sign-in. Headers are never logged.
+ * chooses, one POST per message and no sessions, so a turn needs no process of its own for them. A turn host passes the
+ * calls of its turns on unread, so they name its port as `Host`. `open` gives the tools `credential` opens on that server,
+ * or nothing. Any program here can reach the port, so everything without such a credential is refused, and so is a page:
+ * one sends `Origin`, or a name of its own as `Host`. Refusals are 403, never 401, which would make a CLI start a sign-in.
+ * Headers are never logged.
  */
 export async function openToolEndpoint(open: (server: string, credential: string) => ToolBridge | undefined, options: { keepAliveMs?: number } = {}): Promise<ToolEndpoint> {
-  let host = '';
+  /** The addresses calls are made at: this one's own, and those of turn hosts. */
+  const hosts = new Set<string>();
+  /** What still needs this worker: each connection until it closes, and each call until it is carried out, also when its caller has left. */
+  let underWay = 0;
+  const waiting = new Set<() => void>();
+  const over = () => { if (--underWay === 0) for (const tell of waiting) tell(); };
   const refuse = (res: ServerResponse, status: number, error: string, headers: Record<string, string> = {}) => {
     // The rest of a body that is not read must not be taken for the next request.
     res.writeHead(status, { 'content-type': 'application/json', connection: 'close', ...headers }).end(JSON.stringify({ error }));
   };
   const answer = async (req: IncomingMessage, res: ServerResponse) => {
-    if (req.headers.host !== host || req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) return refuse(res, 403, 'Only a turn Tower started here may use its tools.');
+    if (!hosts.has(req.headers.host ?? '') || req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) return refuse(res, 403, 'Only a turn Tower started here may use its tools.');
     const name = /^\/mcp\/([a-z_]+)$/.exec(req.url ?? '')?.[1];
     if (!name) return refuse(res, 404, 'Not found.');
     const credential = /^Bearer ([a-f\d]{64})$/.exec(req.headers.authorization ?? '')?.[1];
@@ -69,21 +88,36 @@ export async function openToolEndpoint(open: (server: string, credential: string
     res.end(reply && `event: message\ndata: ${JSON.stringify(reply)}\n\n`);
   };
   const server = createServer((req, res) => {
+    underWay++;
     void answer(req, res).catch(error => {
       // The caller went away while sending, or a fault here; the words carry no header.
       if (!res.headersSent && !res.destroyed) refuse(res, 500, 'The tool server failed.');
       else res.destroy();
       if (!req.destroyed) console.error('A tool request could not be answered:', error);
-    });
+    }).finally(over);
   });
+  server.on('connection', connection => { underWay++; connection.once('close', over); });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
   });
   server.on('error', error => console.error('The tool endpoint reported an error:', error));
-  host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { port } = server.address() as AddressInfo;
+  const address = (at: number) => { const host = `127.0.0.1:${at}`; hosts.add(host); return host; };
+  address(port);
   return {
-    server: (name, credential) => ({ url: `http://${host}/mcp/${name}`, headers: { Authorization: `Bearer ${credential}` } }),
+    port,
+    server: (name, credential, toolPort = port) => ({ url: `http://${address(toolPort)}/mcp/${name}`, headers: { Authorization: `Bearer ${credential}` } }),
+    through: toolPort => { address(toolPort); },
+    settled: async ms => {
+      // A connection may be made and not taken yet. They are taken in order: once one of our own is, all before it were.
+      await new Promise<void>((resolve, reject) => { request({ host: '127.0.0.1', port, agent: false }, res => { res.resume().once('close', resolve); }).once('error', reject).end(); });
+      return underWay === 0 || new Promise<boolean>(resolve => {
+        const end = (all: boolean) => { clearTimeout(limit); waiting.delete(tell); resolve(all); };
+        const tell = () => end(true), limit = setTimeout(() => end(false), ms);
+        waiting.add(tell);
+      });
+    },
     close: () => new Promise(resolve => { server.close(() => resolve()); server.closeAllConnections(); }),
   };
 }

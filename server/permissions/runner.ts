@@ -81,6 +81,7 @@ export class PermissionRunner {
   private readonly groups = new Map<string, string>();
   private gate: Promise<void> | undefined;
   private storageHeld = false;
+  private commandsHeld = false;
   private storageResume = 0;
   private readonly deferred = new Set<string>();
   private deferTimer: ReturnType<typeof setTimeout> | undefined;
@@ -94,13 +95,16 @@ export class PermissionRunner {
    * Work under way or about to start. A deferred run is not: it is saved as waiting, and a successor worker starts it, so
    * it never holds a worker handoff (2026-10-13: one deferred run held the handoff for hours).
    */
-  inFlight(): boolean { return this.active() || this.queue.some(item => !this.deferred.has(item.id)); }
+  inFlight(): boolean { return this.active() || (!this.commandsHeld && this.queue.some(item => !this.deferred.has(item.id))); }
   /** Executing/pre-start checks and recovery, excluding durable waiting work. */
   active(): boolean { return this.running.size > 0 || this.gate !== undefined; }
   holdStorage(): void { this.storageHeld = true; }
   releaseStorage(): void { this.storageHeld = false; this.storageResume += 1; this.deferred.clear(); this.pump(); }
+  /** A handover has waited long for commands to end: those under way go on, and one still waiting to start is the next worker's. */
+  holdCommands(): void { this.commandsHeld = true; }
+  releaseCommands(): void { this.commandsHeld = false; this.pump(); }
   async flush(): Promise<void> {
-    while (this.active() || (!this.storageHeld && this.queue.some(item => !this.deferred.has(item.id)))) await Promise.all([...this.running.values(), this.gate, new Promise(resolve => setTimeout(resolve, 50))]);
+    while (this.active() || (!this.storageHeld && !this.commandsHeld && this.queue.some(item => !this.deferred.has(item.id)))) await Promise.all([...this.running.values(), this.gate, new Promise(resolve => setTimeout(resolve, 50))]);
   }
   isRunning(id: string): boolean { return this.running.has(id); }
 
@@ -118,7 +122,7 @@ export class PermissionRunner {
   }
 
   private pump(): void {
-    if (this.gate || this.storageHeld) return;
+    if (this.gate || this.storageHeld || this.commandsHeld) return;
     const busy = new Set(this.groups.values());
     for (let index = 0; index < this.queue.length && this.running.size < MAX_RUNNING;) {
       const item = this.queue[index]!;

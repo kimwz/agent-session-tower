@@ -119,14 +119,22 @@ export class SkillAdvisor {
     }, TICK_MS);
     this.timer.unref?.();
   }
-  /** Stops starting new analyses. One already asked finishes by itself; Tower never ends a Claude or Codex process for this. */
+  /** Ends for good. One already asked finishes by itself; Tower never ends a Claude or Codex process for this. */
   stop(): void { if (this.timer) clearInterval(this.timer); this.timer = undefined; }
   private paused = false;
+  /**
+   * For a worker about to leave: nothing more is asked of the model, not even for the rest of a pass or of an analysis
+   * under way. What was already asked finishes (`inFlight`); the rest goes on after `resume`, or in the next worker.
+   */
   pause(): void { this.paused = true; }
   resume(): void { this.paused = false; }
   inFlight(): boolean { return this.running || this.backfilling; }
-  status() { return { running: this.running, ...(this.lastRunAt ? { lastRunAt: this.lastRunAt } : {}), ...(this.lastError ? { lastError: this.lastError } : {}),
-    backfill: { running: this.backfilling, ...this.backfillStatus } }; }
+  status() {
+    // One that gave way still counts as running to the owner who asked for it, wherever something will take it up.
+    const waiting = this.timer !== undefined && this.deps.state.get().backfillDays !== undefined;
+    return { running: this.running, ...(this.lastRunAt ? { lastRunAt: this.lastRunAt } : {}), ...(this.lastError ? { lastError: this.lastError } : {}),
+      backfill: { running: this.backfilling || waiting, ...this.backfillStatus } };
+  }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
@@ -162,11 +170,14 @@ export class SkillAdvisor {
   async tick(): Promise<void> {
     const state = this.deps.state.get();
     // A locked store keeps nothing until Tower restarts: no history is read, no model asked, no call counted.
-    if (this.deps.state.locked || !state.settings.enabled || this.paused || this.running || this.backfilling) return;
+    if (this.deps.state.locked || this.paused || this.running || this.backfilling) return;
+    // The owner asked for it, so it is done whether or not the advisor also works by itself.
+    if (state.backfillDays !== undefined) { await this.backfill(state.backfillDays); return; }
+    if (!state.settings.enabled) return;
     this.running = true;
     try {
       for (const session of this.due().slice(0, SESSIONS_PER_TICK)) {
-        if (!this.claimCall()) break;
+        if (this.paused || !this.claimCall()) break;
         await this.reflect(session);
       }
     } finally { this.running = false; this.deps.onChange(); }
@@ -266,9 +277,11 @@ export class SkillAdvisor {
 
   /** Reads the owner's requests of the last days at once and proposes the ways of working that repeat across them. */
   async backfill(days = 7): Promise<number> {
-    if (this.backfilling || this.paused) throw new TowerError('conflict', '이미 분석하고 있습니다.');
+    if (this.backfilling) throw new TowerError('conflict', '이미 분석하고 있습니다.');
     this.backfilling = true; this.backfillStatus = undefined; this.deps.onChange();
+    const giveWay = async () => { await this.deps.state.update(state => { state.backfillDays = days; }); return 0; };
     try {
+      if (this.deps.state.get().backfillDays !== undefined) await this.deps.state.update(state => { delete state.backfillDays; });
       const since = new Date(this.now() - days * 24 * 60 * 60_000).toISOString();
       const sessions = this.deps.sessions().filter(session => this.eligible(session) && session.updatedAt >= since && session.lastRequestAt)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -276,7 +289,7 @@ export class SkillAdvisor {
       const blocks: string[] = [];
       let budget = BACKFILL_CHARS;
       for (const session of sessions) {
-        if (budget < 2_000) break;
+        if (this.paused || budget < 2_000) break;
         if (!await this.readable(session)) continue;
         const requests = ownerRequests(await this.deps.history(session, 200).catch(() => undefined) ?? [], since).slice(-BACKFILL_REQUESTS_PER_SESSION);
         if (!requests.length) continue;
@@ -291,6 +304,7 @@ export class SkillAdvisor {
       const context = await this.context();
       // Sessions someone else joined while the requests were being read are left out of what is sent.
       for (const [label, session] of [...labels]) if (!await this.readable(session)) { labels.delete(label); blocks.splice(blocks.findIndex(block => block.startsWith(`${label} · `)), 1); }
+      if (this.paused) return await giveWay();
       if (!blocks.length) { this.backfillStatus = { at: new Date(this.now()).toISOString(), proposals: 0 }; return 0; }
       const result = await this.deps.model({ ...await this.request(), schema: BACKFILL_SCHEMA as unknown as Record<string, unknown>, prompt: [
         context,
