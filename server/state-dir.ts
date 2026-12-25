@@ -15,5 +15,6 @@ export function defaultStateDir(): string {
 export function isDefaultStateDir(stateDir: string): boolean {
   const own = defaultStateDir();
   if (resolve(stateDir) === own) return true;
+  // best-effort: a folder that is not there is not this account's own.
   try { return realpathSync(stateDir) === realpathSync(own); } catch { return false; }
 }

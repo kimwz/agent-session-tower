@@ -43,7 +43,7 @@ import { inMasterFolder, withoutMasterFolder } from './subscription.js';
 import { parseRunOrigin, parseRunSenderMaster, PUBLIC_TRIGGER_PREFIX } from './origin.js';
 import { autoUpdateEnabled, ToolUpdates } from '../updates/tools.js';
 import { isDefaultStateDir } from '../state-dir.js';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { parseSuccessor, readHandoffCarry, spawnSuccessor, writeHandoff, type SuccessorCommand } from './handoff.js';
 import { REMOTE_FOLDER_REFUSED, TriggerService } from '../triggers/service.js';
 import { GitHubCoordinator } from '../triggers/github-coordinator.js';

@@ -11,9 +11,8 @@ type Pending = { requestId: string; approval: RunApproval; serializedInput: stri
 const MAX_INPUT_BYTES = 64_000;
 const MAX_SHOWN = 8;
 const MAX_SHOWN_BYTES = 256_000;
-/** What waits behind them, in all. */
+/** With what waits behind them. */
 const MAX_PENDING = 256;
-const MAX_PENDING_BYTES = 8_000_000;
 const record = (value: unknown): value is Message => !!value && typeof value === 'object' && !Array.isArray(value);
 const validId = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\x00-\x1f]/.test(value);
 const failed = (message: string) => new TowerError('conflict', message);
@@ -128,7 +127,7 @@ export class ClaudeControl {
     if (Buffer.byteLength(input) > MAX_INPUT_BYTES) {
       this.refuse(requestId, toolUseId, `Agent Session Tower cannot show the owner a request larger than ${MAX_INPUT_BYTES} bytes, so it was not approved and nothing ran. Do it in smaller steps.`); return true;
     }
-    if (this.pending.size >= MAX_PENDING || bytes(this.pending.values()) + Buffer.byteLength(input) > MAX_PENDING_BYTES) {
+    if (this.pending.size >= MAX_PENDING) {
       this.refuse(requestId, toolUseId, 'Too many permission requests are already waiting for the owner, so this one was not approved and nothing ran. Wait for those first.'); return true;
     }
     const approval: RunApproval = { id: requestId, toolName: request.tool_name, input: JSON.parse(input),
@@ -151,7 +150,6 @@ export class ClaudeControl {
       if (shown.length >= MAX_SHOWN || bytes(shown) + Buffer.byteLength(next.serializedInput) > MAX_SHOWN_BYTES) return;
       next.shown = true;
       this.options.onApproval(structuredClone(next.approval));
-      if (this.closed) return;
     }
   }
 

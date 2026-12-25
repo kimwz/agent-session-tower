@@ -31,9 +31,9 @@ export function sessionEnv(env: NodeJS.ProcessEnv, session: Session | undefined,
 }
 
 /**
- * Defaults Claude Code (2.1.285 and later) needs to work under Tower as it did before; what the owner set wins.
- * - A background command (a dev server, a long test) is stopped after 30 minutes unless the default is raised. This is
- *   the most Claude Code takes without raising the foreground limit too.
+ * Defaults for Claude Code (2.1.285 and later) under Tower; what the owner set wins.
+ * - A background command (a dev server, a long test) is stopped after 30 minutes; this makes it two hours, the most
+ *   Claude Code takes without raising the foreground limit too.
  * - A conversation begun with another of the owner's accounts goes on: Tower switches accounts itself.
  * - A finished answer is not a failed turn because automatic mode could not check one of its actions; that action was
  *   refused, and the answer says so.

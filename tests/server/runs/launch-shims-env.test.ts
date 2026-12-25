@@ -36,7 +36,13 @@ test('every Claude and Codex turn finds the launch shims first in its PATH and k
   }
 });
 
-test('a turn keeps long background commands and other accounts\' conversations going, unless the owner set otherwise', () => {
+test('a turn keeps long background commands and other accounts\' conversations going, unless the owner set otherwise', t => {
+  // This test may itself run in a Tower turn, which has them.
+  for (const name of ['BASH_DEFAULT_BACKGROUND_TIMEOUT_MS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR']) {
+    const own = process.env[name];
+    delete process.env[name];
+    t.after(() => { if (own !== undefined) process.env[name] = own; });
+  }
   const tools = { env: {} } as unknown as RunTools;
   const env = turnEnv({}, false, tools, undefined);
   assert.equal(env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS, '7200000');

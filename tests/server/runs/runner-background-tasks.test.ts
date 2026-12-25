@@ -35,6 +35,7 @@ let turns = 0;
 createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line);
   if (message.type === 'control_request') { send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: {} } }); return; }
+  if (message.type === 'control_response') { log({ answered: message.response.request_id, ...message.response.response }); return; }
   if (message.type !== 'user') return;
   log({ user: message.message.content[0].text });
   if (turns++ === 0) {
@@ -96,7 +97,7 @@ async function fixture(script: Record<string, unknown>, options: { followUpMs?: 
     backgroundFollowUpMs: options.followUpMs ?? 5000, backgroundWaitMaxMs: options.waitMaxMs ?? 30_000,
     spawnProcess: (_file, args, spawnOptions) => spawn(process.execPath, [provider, ...args], spawnOptions) });
   await manager.start();
-  const entries = async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { user?: string; end?: true });
+  const entries = async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { user?: string; end?: true; answered?: string; behavior?: string });
   /** Lets the provider send the `later` step whose `when` is `name`. */
   const release = (name: string) => writeFile(`${log}.${name}`, '');
   return { manager, entries, release, cleanup: async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); } };
@@ -410,6 +411,18 @@ test('a failed turn whose server keeps running ends as an error and keeps the pr
   const next = await manager.enqueue(SESSION, 'Try again', {}, { origin: { kind: 'owner' } });
   assert.equal((await settled(manager, next.id)).status, 'completed');
   assert.deepEqual((await entries()).map(entry => entry.user ?? 'end'), ['Start the sample server', 'Try again']);
+});
+
+test("a failed turn's open permission requests are refused, also those still waiting to be shown, so none holds back the next turn's", async t => {
+  const asks = Array.from({ length: 9 }, (_, index) => ({ type: 'control_request', request_id: `ask-${index}`, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: `echo ${index}` }, tool_use_id: `use-${index}` } }));
+  const { manager, entries, cleanup } = await fixture({ first: [...service('server-1'), ...asks, { ...result, is_error: true, errors: ['Model overloaded'] }],
+    noResult: true, lingerOnClose: true });
+  t.after(cleanup);
+  const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
+  assert.equal((await settled(manager, first.id)).status, 'error');
+  assert.equal(find(manager, first.id).approvals, undefined, 'nothing is left that nobody can answer');
+  const answers = await until(async () => { const all = (await entries()).filter(entry => entry.answered); return all.length === asks.length ? all : undefined; });
+  assert.deepEqual(answers.map(entry => `${entry.answered} ${entry.behavior}`).sort(), asks.map(ask => `${ask.request_id} deny`));
 });
 
 test("an owner's turn ends at its answer while a server it started keeps running, and the next messages are runs of their own", async t => {
