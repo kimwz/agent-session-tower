@@ -12,6 +12,7 @@ import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
 import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
 import type { RunAdmission } from './manager.js';
+import { retryClosed } from './denials.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
 import { readHandoff } from './handoff.js';
 import { stillRuns } from '../instance/process-start.js';
@@ -275,6 +276,11 @@ export class DurableRunManager extends EventEmitter {
   }
   async respondToApproval(id: string, approvalId: string, decision: RunApprovalResponse): Promise<Run> {
     return this.call('respondToApproval', [id, approvalId, decision]) as Promise<Run>;
+  }
+  /** An older worker lists no refusals, so there is nothing of its own to retry. */
+  async approveDenied(id: string, denialId: string): Promise<Run> {
+    if (!this.supports('deniedRetry')) throw retryClosed();
+    return this.call('approveDenied', [id, denialId]) as Promise<Run>;
   }
   autoPromptList(): AutoPromptJob[] { return structuredClone(this.snapshot?.autoPrompts ?? []); }
   triggerOverview(): TriggerOverview | undefined { return this.snapshot?.triggers && structuredClone(this.snapshot.triggers); }

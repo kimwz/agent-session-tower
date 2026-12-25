@@ -293,6 +293,8 @@ export interface Run {
   autoPromptId?: string;
   contextUsage?: SessionContextUsage & { model: string; updatedAt: string };
   approvals?: RunApproval[];
+  /** Actions refused in this run without the owner being asked, oldest first; only the latest are kept. */
+  denied?: RunDenial[];
   canSteer?: boolean;
   /** Why a queued instruction cannot go into the turn running in its session now. Live, like `canSteer`. */
   steerBlocked?: SteerBlock;
@@ -364,12 +366,32 @@ export interface RunApproval {
   toolName: string;
   input: Record<string, unknown>;
   description?: string;
+  /** Why the provider asks. Absent when it did not say, and from an older worker. */
+  reason?: RunApprovalReason;
   scope?: 'turn';
   origin?: { threadId: string; turnId?: string; agentName?: string };
   interaction?:
     | { type: 'questions'; requireAnswers?: boolean; questions: Array<{ id: string; header: string; question: string; isOther: boolean; isSecret: boolean; multiSelect?: boolean; options: Array<{ label: string; description: string }> | null }> }
     | { type: 'mcp-form'; schema: Record<string, unknown>; serverName: string }
     | { type: 'mcp-url'; url: string; serverName: string };
+}
+/** The provider's own words, which it does not promise in any form: kept short, and shown only as plain text. */
+export interface RunApprovalReason { text?: string; type?: string; path?: string }
+/** One action a run did not get to do. `tool`, `detail` and `reason` are the provider's words, like `RunApprovalReason`. */
+export interface RunDenial {
+  /** What the provider calls it: Claude's tool call, Codex's review. */
+  id: string;
+  tool: string;
+  detail?: string;
+  reason?: string;
+  /** Refused by the provider's own rules or reviewer, or by Tower itself. Absent when the source is not known. */
+  auto?: true;
+  at: string;
+  /**
+   * `open`: the owner may approve one retry of it now (Codex); live, only while the turn that was refused still runs.
+   * `approved`: they did.
+   */
+  retry?: 'open' | 'approved';
 }
 export type RunApprovalResponse = 'allow' | 'deny'
   | { answers: Record<string, { answers: string[] }> }

@@ -224,6 +224,9 @@ test('a master\'s word that an approval still waits reaches devices that hear wh
   const [wait] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Bash', input: {} }] })], 0, new Set());
   const [done] = pendingEvents([run('r2', { origin: { kind: 'owner' }, status: 'completed', finishedAt: at(1) })], 0, new Set());
   assert.equal(notificationMessage(wait!, context, 'ko').tag, 'wait:r1:a1');
+  assert.match(notificationMessage(wait!, context, 'ko').body, /Bash$/);
+  const [why] = pendingEvents([run('r1', { approvals: [{ id: 'a1', toolName: 'Read', input: {}, reason: { text: 'Path is outside the folder', type: 'workingDir' } }] })], 0, new Set());
+  assert.match(notificationMessage(why!, context, 'ko').body, /Read — Path is outside the folder$/);
   assert.equal(notificationMessage(done!, context, 'ko').tag, 'session:s1');
 });
 

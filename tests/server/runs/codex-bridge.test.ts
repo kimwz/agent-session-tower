@@ -653,3 +653,16 @@ for (const mode of ['ok', 'rejected', 'mismatch', 'lost', 'timeout']) {
     assert.equal(fake.requests.filter(request => request.method === 'turn/steer').length, 1);
   });
 }
+
+test('a refusal by the reviewer in the Codex app is reported for the owner\'s own turn', async t => {
+  const fake = await fixture(t);
+  const denied: string[] = [];
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { onDenied: denial => { denied.push(`${denial.id} ${denial.detail}`); } });
+  await run.bridge!.start();
+  const review = (reviewId: string, turnId: string, status = 'denied') => fake.notice('item/autoApprovalReview/completed', { threadId: 'thread', turnId, reviewId, review: { status, rationale: 'No.' }, action: { type: 'command', source: 'shell', command: `touch ${reviewId}`, cwd: '/w' } });
+  review('other', 'another-turn'); review('fine', fake.turns[0]!.id, 'approved'); review('mine', fake.turns[0]!.id);
+  await until(() => denied.length > 0);
+  assert.deepEqual(denied, ['mine touch mine']);
+  fake.complete(fake.turns[0]!, 'Done');
+  await run.bridge!.done;
+});

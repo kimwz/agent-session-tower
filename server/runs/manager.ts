@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunInstructions, RunOrigin, Session, SteerBlock } from '../../shared/types.js';
+import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock } from '../../shared/types.js';
 import { attachmentPrompt, AttachmentStore, claudeImageBlocks, imagePaths } from '../stores/attachments.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import type { CodexBridgeRun, CodexBridgeOptions } from './codex-bridge.js';
@@ -18,6 +18,7 @@ import { requestedEffort, requestedModel } from '../providers/models.js';
 import { movesForegroundAside, SteeringError } from './steering.js';
 import { ClaudeControl } from './claude-control.js';
 import type { CodexStdioOptions, CodexStdioRun } from './codex-stdio.js';
+import { retryClosed } from './denials.js';
 import { withNativeContext } from '../sessions/context.js';
 import { defaultStateDir } from '../state-dir.js';
 import { findExecutable, PROVIDERS } from '../providers/discovery.js';
@@ -513,7 +514,14 @@ export class RunManager extends EventEmitter {
   /** Copies of the runs, or only one session's: the filter comes before the copying. */
   list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map((run) => ({ ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
-    ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}) })); }
+    ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) })); }
+
+  /** The run's refusals; the ones the owner can have retried now say so (see approveDenied). */
+  private denials(run: Run): RunDenial[] {
+    const stdio = run.status === 'running' && !this.stopping ? this.stdio.get(run.id) : undefined;
+    return run.denied!.map(denial => ({ ...denial, ...(stdio?.canApproveDenied?.(denial.id) ? { retry: 'open' as const } : {}) }));
+  }
+
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
 
   private sessionWithContext(session: Session): Session {
@@ -1021,6 +1029,19 @@ export class RunManager extends EventEmitter {
     return this.list().find(item => item.id === runId)!;
   }
 
+  /** The owner approves one retry of an action Codex's reviewer refused. Whose request this is, the web decides (`ownerPage`). */
+  async approveDenied(runId: string, denialId: string): Promise<Run> {
+    const run = this.runs.get(runId);
+    if (!run) throw new RunError('Task not found.', 'not-found');
+    const stdio = this.stdio.get(runId);
+    if (this.stopping || run.status !== 'running' || !stdio?.approveDenied || !this.denials(run).some(denial => denial.id === denialId && denial.retry === 'open')) throw retryClosed();
+    try { await stdio.approveDenied(denialId); }
+    // Its one use is gone either way, so the page is told.
+    catch (error) { this.changed(run); throw error; }
+    run.denied = run.denied!.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
+    this.changed(run);
+    return this.list().find(item => item.id === runId)!;
+  }
 
   /** The state lock cannot be released while this store still deletes published originals. */
   async pauseAttachmentCleanup(): Promise<void> {

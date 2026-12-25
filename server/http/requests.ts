@@ -34,6 +34,8 @@ export async function readJson(req: IncomingMessage | Http2ServerRequest, maximu
   }
 }
 
+export const DENIED_RETRY_OWNER_ONLY = '거부된 동작의 재시도는 소유자의 화면에서만 승인할 수 있습니다.';
+
 /** Accept one unambiguous response envelope; provider code validates its pending schema. */
 export function approvalResponse(body: Record<string, unknown>): RunApprovalResponse | undefined {
   const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);

@@ -177,7 +177,7 @@ const TITLES: Record<NotificationVariant, [string, string]> = {
 function waitingDetail(approval: RunApproval): string {
   const interaction = approval.interaction;
   if (interaction?.type === 'questions') return interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / ');
-  return approval.description || approval.toolName;
+  return [approval.description || approval.toolName, approval.reason?.text].filter(Boolean).join(' — ');
 }
 
 export function notificationMessage(event: NotificationEvent, context: NotificationContext, language: NotificationLanguage, variant: NotificationVariant = defaultVariant(event)): NotificationPayload {

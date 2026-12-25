@@ -55,3 +55,10 @@ export function submitApprovalDecision(runId: string, approvalId: string, decisi
   changed();
   return request;
 }
+
+/** Approves one retry of an action Codex's reviewer refused. The server takes it once, and only from the owner's page. */
+export async function approveDeniedRetry(runId: string, denialId: string, token: string): Promise<void> {
+  await api(pathFor(runId, id => `/api/runs/${encodeURIComponent(id)}/denials/${encodeURIComponent(denialId)}/approve`), {
+    method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}',
+  });
+}

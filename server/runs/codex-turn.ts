@@ -4,6 +4,7 @@ import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import { codexReviewer } from './approval-policy.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
+import { recordDenial } from './denials.js';
 import { ReplyLog } from './replies.js';
 import { FINISHED, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
@@ -89,6 +90,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
       if (!run.approvals.length) delete run.approvals;
       host.changed(run);
     },
+    onDenied: denial => { if (!FINISHED.has(run.status) && recordDenial(run, denial)) host.changed(run); },
     // The adapter reports completion only after its native child has closed.
     onFinished: result => { if (registered) end({ kind: 'codex', run, session, result, started }); },
   });

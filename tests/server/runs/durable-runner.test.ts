@@ -2113,3 +2113,13 @@ test('official reopen finishes the worker closure write before releasing the sec
   assert.deepEqual(reopened, [f.session.id]);
   assert.equal(f.starts(), 0, 'official reopening creates no provider work');
 });
+
+test('the owner’s approval of one retry reaches the worker as asked', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const asked: string[][] = [];
+  f.runs.approveDenied = async (id, denialId) => { asked.push([id, denialId]); throw new TowerError('conflict', 'Already used.'); };
+  const client = await f.connect();
+  assert.equal(client.supports('deniedRetry'), true);
+  await assert.rejects(client.approveDenied('run', 'review'), { kind: 'conflict', message: 'Already used.' });
+  assert.deepEqual(asked, [['run', 'review']]);
+});

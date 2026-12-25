@@ -4,6 +4,7 @@ import { createServer, request } from 'node:http';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { OWNER_PAGE_CHECKED } from '../../../shared/link.js';
 import type { AutoPromptJob, Run, Session, Snapshot } from '../../../shared/types.js';
 import type { Backend } from '../../../server/http/server.js';
 import type { RequestContext } from '../../../server/http/request-context.js';
@@ -72,6 +73,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
       calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
       return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
     },
+    approveDenied: async (id, denialId) => { calls.push({ method: 'approveDenied', args: [id, denialId] }); return { ...runs.find(run => run.id === id)!, denied: [{ id: denialId, tool: 'Codex command', at: now, retry: 'approved' }] }; },
     steerRun: async (id, steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     api: async (operation, input, context) => {
       calls.push({ method: 'api', args: [operation, input, context] });
@@ -170,6 +172,18 @@ test('a controller inserts a message into the one turn it judged it against, and
   }
   assert.equal((await f.call('/api/runs/run-secret/steer', { body: { targetRunId: 'turn-1' } })).status, 404);
   assert.equal(f.calls.length, 2);
+});
+
+test('a retry of a refused action crosses the link only as a controller’s owner approved it, for a shared run, and is recorded', async t => {
+  const f = await fixture(t);
+  const approve = (id: string, headers: Record<string, string> = { [OWNER_PAGE_CHECKED]: '1' }, body: unknown = {}) => f.call(`/api/runs/${id}/denials/r1/approve`, { body, headers });
+  assert.equal((await approve('run-open', {})).status, 403, 'an agent there, or a Tower without the owner check');
+  assert.equal((await approve('run-secret')).status, 404);
+  assert.equal((await approve('run-open', undefined, { other: 1 })).status, 400);
+  assert.deepEqual(f.calls.filter(call => call.method === 'approveDenied'), []); assert.deepEqual(f.changes(), []);
+  const answer = await approve('run-open');
+  assert.equal(answer.status, 200); assert.equal(answer.json.run.denied[0].retry, 'approved');
+  assert.deepEqual(f.changes(), [{ controllerId: CONTROLLER, action: 'approval', session: 'codex:open', target: f.open, detail: 'retry' }]);
 });
 
 test('a controlling computer uses this computer’s trigger operations as itself, and each change once', async t => {

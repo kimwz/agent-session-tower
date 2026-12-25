@@ -3,8 +3,10 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { AppServerClient, RequestRefused, type Fault, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
+import { codexDenial } from './denials.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
+import type { RunDenial } from '../../shared/types.js';
 
 /** `withdrawn`: the submission left the app's queue before its turn started, so it can be sent again later. */
 type Result = { status: 'completed' | 'error' | 'cancelled'; error?: string; withdrawn?: boolean };
@@ -25,6 +27,8 @@ export interface CodexBridgeOptions {
   approvalsReviewer?: 'auto_review';
   onStarted(turnId: string): void;
   onOutput(text: string): void;
+  /** Codex's own reviewer refused an action. No retry is offered here: the app owns the turn. */
+  onDenied?(denial: RunDenial): void;
   onFinished(result: Result): void;
 }
 export interface CodexBridgeRun {
@@ -358,6 +362,7 @@ class BridgeRun implements CodexBridgeRun {
       this.output.set(params.itemId, (this.output.get(params.itemId) || '') + params.delta);
       this.options.onOutput(params.delta);
     } else if (method === 'item/completed' && params.item) this.itemComplete(params.item);
+    else if (method === 'item/autoApprovalReview/completed') { const denial = codexDenial({ ...params }, new Date().toISOString()); if (denial) this.options.onDenied?.(denial); }
     else if (method === 'turn/completed' && params.turn) this.acceptTurn(params.turn);
   }
 

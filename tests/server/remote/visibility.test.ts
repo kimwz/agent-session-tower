@@ -130,3 +130,12 @@ test('a conversation page keeps the mark on Claude\'s narration, so the controll
     messages: [{ id: 'm', role: 'assistant', text: 'Waiting for both workers.', timestamp: '2026-11-13T00:00:00.000Z', summary: true }] });
   assert.equal(page.messages[0].summary, true);
 });
+
+test('why an approval is asked and what was refused reach the controller, and neither appears for a run that has none', () => {
+  const reason = { text: 'Path is outside', type: 'workingDir' };
+  const denied = [{ id: 'r1', tool: 'Codex command', detail: 'touch /x', reason: 'No.', auto: true as const, at: now, retry: 'open' as const }];
+  const snapshot = { ...base(), runs: [run('r-asks', 'codex:open', { status: 'running', approvals: [{ id: 'a', toolName: 'Read', input: {}, reason }], denied }), run('r-old', 'codex:open')] };
+  const view = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').runs;
+  assert.deepEqual(view[0].approvals![0].reason, reason); assert.deepEqual(view[0].denied, denied);
+  assert.equal('denied' in view[1], false);
+});

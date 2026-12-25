@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { validateApprovalResponse } from '../../shared/approval-interactions.js';
 import type { RunApproval, RunApprovalResponse } from '../../shared/types.js';
+import { claudeApprovalReason } from './denials.js';
 import { SteeringError } from './steering.js';
 import { TowerError } from '../../shared/errors.js';
 
@@ -50,6 +51,8 @@ export class ClaudeControl {
   private readonly initializeId = `tower-init-${randomUUID()}`;
   private readonly pending = new Map<string, Pending>();
   private readonly settled = new Set<string>();
+  /** Tool calls refused through here; a `reason` only on Tower's own refusals, which nobody was asked about. */
+  private readonly refusals = new Map<string, { reason?: string }>();
   private input?: Message;
   private promptAllowed = false;
   private closed = false;
@@ -130,8 +133,9 @@ export class ClaudeControl {
     if (this.pending.size >= MAX_PENDING) {
       this.refuse(requestId, toolUseId, 'Too many permission requests are already waiting for the owner, so this one was not approved and nothing ran. Wait for those first.'); return true;
     }
+    const reason = claudeApprovalReason(request);
     const approval: RunApproval = { id: requestId, toolName: request.tool_name, input: JSON.parse(input),
-      ...(typeof request.description === 'string' ? { description: request.description.slice(0, 2000) } : {}) };
+      ...(typeof request.description === 'string' ? { description: request.description.slice(0, 2000) } : {}), ...(reason ? { reason } : {}) };
     if (request.tool_name === 'AskUserQuestion') {
       try { approval.interaction = questionInteraction(approval.input); }
       catch (error) { this.fail(error as Error); return true; }
@@ -155,8 +159,18 @@ export class ClaudeControl {
 
   private refuse(requestId: string, toolUseId: string | undefined, message: string): void {
     this.settle(requestId);
+    this.refusedCall(toolUseId, { reason: message });
     void this.send({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
       response: { behavior: 'deny', message, ...(toolUseId ? { toolUseID: toolUseId } : {}) } } });
+  }
+
+  /** Whether this tool call was refused through Tower: Claude's own list of refusals names those too. */
+  refused(toolUseId: string): { reason?: string } | undefined { return this.refusals.get(toolUseId); }
+
+  private refusedCall(toolUseId: string | undefined, refusal: { reason?: string }): void {
+    if (!toolUseId) return;
+    this.refusals.set(toolUseId, refusal);
+    if (this.refusals.size > 1000) this.refusals.delete(this.refusals.keys().next().value!);
   }
 
   /** The start of the turn is saved, so no later worker would start it again (see TurnHost.runSaved). */
@@ -180,6 +194,7 @@ export class ClaudeControl {
     }
     // Claim synchronously before writing so repeated clicks cannot answer twice.
     this.remove(pending);
+    if (validated === 'deny') this.refusedCall(pending.toolUseId, {});
     const response = validated !== 'deny'
       ? { behavior: 'allow', updatedInput, ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {}) }
       : { behavior: 'deny', message: denial, ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {}) };
