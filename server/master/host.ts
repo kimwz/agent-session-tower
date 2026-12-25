@@ -1,11 +1,12 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises';
-import { createServer, type ServerResponse } from 'node:http';
+import { mkdir } from 'node:fs/promises';
+import type { ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { APP_VERSION } from '../../shared/app-identity.js';
 import { MASTER_SENDER_HEADER, type MasterOverview, type MasterStreamEvent } from '../../shared/master.js';
 import type { Provider } from '../../shared/types.js';
-import { acquireStateLock, MonitorAlreadyRunning } from '../instance/state-lock.js';
+import { acquireStateLock } from '../instance/state-lock.js';
+import { localHost } from '../ipc/host.js';
+import { hostLock, outliveWeb } from '../ipc/launch.js';
 import { LiveState } from '../tower-tools/live-state.js';
 import { lookupsSupported, ReadDatabase } from '../tower-tools/read-db.js';
 import { ISSUE_INSTANCE, masterPaths } from './paths.js';
@@ -20,8 +21,7 @@ import { TowerClient, type WebCredentials } from '../tower-tools/tower-client.js
 import { ElevenLabs, type ElevenLabsOptions } from './elevenlabs.js';
 import { FirstReplyMaker } from './first-reply.js';
 import { MasterVoice, type MasterVoiceOptions, type VoiceTiming } from './voice.js';
-import { keepEndpoint } from '../runs/endpoint-keeper.js';
-import { TowerError, statusOf, type ErrorKind } from '../../shared/errors.js';
+import { TowerError, type ErrorKind } from '../../shared/errors.js';
 import { audioSink } from '../http/sinks.js';
 
 export const MASTER_PROTOCOL = 1;
@@ -52,7 +52,6 @@ export async function startMasterHost(options: MasterHostOptions) {
   const paths = await masterPaths(options.stateDir);
   await mkdir(paths.data, { recursive: true, mode: 0o700 });
   const release = options.releaseStateLock ?? await acquireStateLock(paths.runtime, 0);
-  const token = randomBytes(32).toString('hex');
   const settings = new MasterSettingsStore(paths.data);
   // The voice's ledger lives beside the conversation the master kept before it became a session, which stays as it was.
   const room = new MasterRoom(join(paths.data, 'voice'));
@@ -66,7 +65,6 @@ export async function startMasterHost(options: MasterHostOptions) {
   let heartbeatTools: HeartbeatTools | undefined;
   let voice: MasterVoice | undefined;
   let lastRequest = Date.now();
-  let pending = 0;
   let closing = false;
   const streams = new Set<ServerResponse>();
 
@@ -116,7 +114,7 @@ export async function startMasterHost(options: MasterHostOptions) {
   });
   // A host of another build steps aside unless a report is on its way, a tool is being answered, or something is being
   // read aloud (a turn read while it is written, audio being made, or a page's word awaited).
-  const working = () => pending > 1 || Boolean(session?.busy()) || Boolean(issues?.busy()) || Boolean(voice?.busy());
+  const working = (): boolean => host.pending() > 1 || Boolean(session?.busy()) || Boolean(issues?.busy()) || Boolean(voice?.busy());
   const dispatch = async (method: string, args: Record<string, unknown>) => {
     const master = session!;
     const speech = voice!;
@@ -192,43 +190,27 @@ export async function startMasterHost(options: MasterHostOptions) {
     throw failure('Unknown master operation.', 'invalid');
   };
 
-  const server = createServer(async (req, res) => {
-    const supplied = Buffer.from(req.headers.authorization ?? '');
-    const expected = Buffer.from(`Bearer ${token}`);
-    if (closing || !session || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { res.writeHead(403); res.end(); return; }
-    const url = new URL(req.url ?? '/', 'http://master.invalid');
-    if (req.method === 'GET' && url.pathname === '/events') { lastRequest = Date.now(); events(res, url.searchParams.get('epoch') ?? '', Number(url.searchParams.get('after') ?? '-1')); return; }
-    // Audio read aloud, streamed to the page through the web as it is made.
-    const audio = /^\/audio\/((?:(?:clip|preview)-[a-f0-9]{64})|[0-9a-f-]{36})$/.exec(url.pathname);
-    if (req.method === 'GET' && audio) {
+  const host = localHost<MasterHostReply>({
+    label: 'Master', files: paths, identity: { protocol: MASTER_PROTOCOL, stateDir: paths.stateDir, version: APP_VERSION }, maxBytes: MAX_REQUEST, refusing: () => closing || !session,
+    stream: (req, res) => {
+      if (req.method !== 'GET') return false;
+      const url = new URL(req.url ?? '/', 'http://master.invalid');
+      if (url.pathname === '/events') { lastRequest = Date.now(); events(res, url.searchParams.get('epoch') ?? '', Number(url.searchParams.get('after') ?? '-1')); return true; }
+      // Audio read aloud, streamed to the page through the web as it is made.
+      const audio = /^\/audio\/((?:(?:clip|preview)-[a-f0-9]{64})|[0-9a-f-]{36})$/.exec(url.pathname);
+      if (!audio) return false;
       lastRequest = Date.now();
       const at = Number(url.searchParams.get('at') ?? '0');
       const requestId = req.headers['x-tower-audio-request-id'];
       void voice!.serveAudio(audio[1], audioSink(res), Number.isFinite(at) && at > 0 && at <= 1_200 ? at : 0, typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId) ? requestId : undefined).catch(() => { if (!res.headersSent) res.writeHead(500); res.destroy(); });
-      return;
-    }
-    if (req.method !== 'POST' || url.pathname !== '/rpc') { res.writeHead(404); res.end(); return; }
-    pending++;
-    const reply: MasterHostReply = { protocol: MASTER_PROTOCOL, stateDir: paths.stateDir, version: APP_VERSION };
-    try {
-      const chunks: Buffer[] = []; let bytes = 0;
-      for await (const chunk of req) {
-        bytes += chunk.length;
-        if (bytes > MAX_REQUEST) throw failure('Master request too large.', 'too-large');
-        chunks.push(chunk);
-      }
-      const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { protocol?: number; method?: string; args?: Record<string, unknown>; web?: unknown };
-      if (input.protocol !== MASTER_PROTOCOL || typeof input.method !== 'string') throw failure('Incompatible master request.', 'conflict');
-      credentials(input.web);
-      if (!['hello', 'ping', 'voiceActivity', 'voicePresence', 'presence'].includes(input.method)) lastRequest = Date.now();
-      reply.result = await dispatch(input.method, input.args && typeof input.args === 'object' ? input.args : {}) ?? null;
-    } catch (error) {
-      const value = error as { message?: string };
-      reply.error = { message: value.message ?? 'Master operation failed.', statusCode: statusOf(error) ?? 500 };
-    } finally { pending--; }
-    if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(reply)); }
+      return true;
+    },
+    run: async ({ method, args, web }) => {
+      credentials(web);
+      if (!['hello', 'ping', 'voiceActivity', 'voicePresence', 'presence'].includes(method)) lastRequest = Date.now();
+      return await dispatch(method, args && typeof args === 'object' ? args as Record<string, unknown> : {}) ?? null;
+    },
   });
-  server.requestTimeout = 0;
 
   /** Live changes for one page: what it missed since `(epoch, after)`, then everything new. */
   function events(res: ServerResponse, epoch: string, after: number) {
@@ -245,20 +227,15 @@ export async function startMasterHost(options: MasterHostOptions) {
   }
 
   let idleTimer: ReturnType<typeof setInterval> | undefined;
-  let stopKeeping: (() => Promise<void>) | undefined;
   const close = async (idle = false) => {
     if (closing) return;
     closing = true;
     // Invalidate unsent heartbeat work before the first awaited host cleanup. Sent requests and saves drain later.
     const heartbeatDrain = heartbeat?.close();
     const toolsDrain = heartbeatTools?.close();
-    await stopKeeping?.();
-    if (idleTimer) clearInterval(idleTimer);
+    clearInterval(idleTimer);
     for (const stream of streams) stream.end();
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    await unlink(paths.socket).catch(() => {});
-    await unlink(paths.token).catch(() => {});
+    await host.close();
     try { await toolsDrain; await heartbeatDrain; await voice?.close(); await issues?.close(); await session?.close(); await room.flush(); } finally {
       live.close();
       readDb?.close();
@@ -289,16 +266,10 @@ export async function startMasterHost(options: MasterHostOptions) {
     heartbeatTools = new HeartbeatTools({ stateDir: paths.stateDir, dataDir: paths.data, tower, settings, master: session, status: () => heartbeat!.status(), onUndelivered: (_checkId, taskId) => heartbeat?.retrySoon(taskId) });
     await heartbeatTools.start();
     issues.start();
-    await unlink(paths.socket).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
-    await unlink(paths.token).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(paths.socket, () => { server.off('error', reject); resolve(); }); });
-    await chmod(paths.socket, 0o600);
-    // The credential appears last: a web that can read it can already talk to this host.
-    await writeFile(paths.token, token, { flag: 'wx', mode: 0o600 });
-    stopKeeping = keepEndpoint({ socket: paths.socket, token: paths.token, value: token });
+    await host.open();
     idleTimer = setInterval(() => {
       // With a master session (the main master's or an issue master's) it stays, to report the work handed out whenever it ends.
-      if (closing || pending || streams.size || settings.current().session || issues?.size() || Date.now() - lastRequest < (options.idleMs ?? IDLE_MS)) return;
+      if (closing || host.pending() || streams.size || settings.current().session || issues?.size() || Date.now() - lastRequest < (options.idleMs ?? IDLE_MS)) return;
       void close(true).catch(error => { console.error(`Master host idle cleanup failed: ${(error as NodeJS.ErrnoException)?.code ?? 'error'}`); });
     }, 1000);
     idleTimer.unref();
@@ -309,11 +280,8 @@ export async function startMasterHost(options: MasterHostOptions) {
 export async function runMasterHost(stateDir: string): Promise<void> {
   const paths = await masterPaths(stateDir);
   await mkdir(paths.data, { recursive: true, mode: 0o700 });
-  let release: () => Promise<void>;
-  try { release = await acquireStateLock(paths.runtime, 0); }
-  catch (error) { if (error instanceof MonitorAlreadyRunning) return; throw error; }
+  const release = await hostLock(paths.runtime);
+  if (!release) return;
   await startMasterHost({ stateDir, releaseStateLock: release, onClosed: () => process.exit(0) });
-  // The master's work belongs to the owner, never to a parent terminal or a web shutdown.
-  process.on('SIGINT', () => {});
-  process.on('SIGTERM', () => {});
+  outliveWeb();
 }

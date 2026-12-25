@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { LoaderCircle, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { BUILTIN_ROLES, EFFORT_OFF, builtinRole, initialModelSettings, type BuiltinRole, type CustomRole, type ModelPick, type ModelProvider, type ModelSettings, type RoleKind, type RoleSetting } from '../../../shared/models';
 import type { ProviderHealth } from '../../../shared/types';
+import { useChange } from '../common/change';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import { effortLabel, modelEfforts } from '../chat/ModelPicker';
 import { SettingsPane, useSettingsGuard } from '../settings/SettingsPane';
@@ -32,22 +33,14 @@ export function ModelsPanel({ token, providers: ownProviders, computers }: { tok
   const { settings, problem, error: loadError, reload } = useModelSettings(token, target);
   const followed = useFollowedHost();
   const [draft, setDraft] = useState<ModelSettings>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const { busy: saving, error, notice, run } = useChange(node), busy = Boolean(saving);
   useEffect(() => { setDraft(settings ? structuredClone(settings) : undefined); }, [settings]);
   const dirty = !!draft && !!settings && JSON.stringify(draft) !== JSON.stringify(settings);
   useSettingsGuard({ leave: () => !dirty || window.confirm(t('저장하지 않은 모델 설정을 버릴까요?')) });
-  const choose = (next: string) => { if (dirty && !window.confirm(t('저장하지 않은 모델 설정을 버릴까요?'))) return; setNode(next); setError(''); setNotice(''); };
+  const choose = (next: string) => { if (dirty && !window.confirm(t('저장하지 않은 모델 설정을 버릴까요?'))) return; setNode(next); };
   const setRole = (id: string, setting: RoleSetting) => setDraft(value => value && ({ ...value, roles: { ...value.roles, [id]: setting } }));
   const setCustom = (index: number, role: CustomRole | undefined) => setDraft(value => value && ({ ...value, custom: role ? value.custom.map((item, at) => at === index ? role : item) : value.custom.filter((_, at) => at !== index) }));
-  const save = async () => {
-    if (!draft) return;
-    setBusy(true); setError(''); setNotice('');
-    try { await saveModelSettings(token, draft, target); setNotice(t('모델 설정을 저장했습니다. 다음 호출부터 적용됩니다.')); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setBusy(false); }
-  };
+  const save = () => { if (draft) void run(() => saveModelSettings(token, draft, target), t('모델 설정을 저장했습니다. 다음 호출부터 적용됩니다.')); };
   const name = computer?.name ?? t('연결된 컴퓨터');
   const ready = !node || computer?.models;
   return <SettingsPane title={t('모델')} scope="models-scope"

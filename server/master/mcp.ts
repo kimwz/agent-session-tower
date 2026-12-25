@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { hostAbsent } from '../ipc/client.js';
 import { serveToolBridge, type ToolBridge } from '../mcp/stdio.js';
 import { MasterClient } from './client.js';
 import { HEARTBEAT_TOOLS } from './heartbeat-tools.js';
@@ -22,7 +23,7 @@ export function masterBridge(client: Pick<MasterClient, 'call'>, { heartbeat, in
       try {
         return await client.call(heartbeat ? 'heartbeatTool' : 'tool', { name, arguments: args, ...(heartbeat ? { capability: heartbeat } : {}), ...(instance ? { instance } : {}) });
       } catch (error) {
-        if ((error as { hostAbsent?: boolean }).hostAbsent) throw new Error('The master host is not running. Open the master in Tower, then try again.');
+        if (hostAbsent(error)) throw new Error('The master host is not running. Open the master in Tower, then try again.');
         throw error;
       }
     } };

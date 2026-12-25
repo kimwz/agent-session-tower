@@ -66,6 +66,10 @@ test('an answer to a question of an earlier page leaves the next question of the
   const { shown, asked } = withAsked(page, [turn], none);
   assert.deepEqual(shown.map(message => message.id), ['w1', 'call_2', 'u'], 'the answered one is left to the history');
   assert.deepEqual(states([...asked], [turn]), { 'call_1:0': { answer: 'Red' } });
+  // The answer became a turn of its own, so the question is no longer the latest turn's.
+  const answer = run('a1', { prompt: answerText(colour, 'Red'), createdAt: at(55), startedAt: at(55) }), next = withAsked(page, [turn, answer], new Set(['a1']));
+  assert.deepEqual(next.shown.map(message => message.id), ['w1', 'call_2', 'u']);
+  assert.deepEqual(states([...next.asked], [turn, answer], { delivered: new Set(['a1']) }), { 'call_1:0': { answer: 'Red' } });
 });
 
 test('an answer sent again after a usage limit answers once, on its way and in the history', () => {

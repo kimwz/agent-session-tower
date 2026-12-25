@@ -2,9 +2,10 @@ import { useEffect, useId, useImperativeHandle, useRef, useState, type Ref } fro
 import { Terminal } from '@xterm/xterm';
 import { Maximize2, Minimize2, Plus, Users, X } from 'lucide-react';
 import { FitAddon } from '@xterm/addon-fit';
-import { isTerminalReport } from './terminal-input';
+import { isTerminalReport, TypedInput } from './terminal-input';
 import { openTerminalSocket, openTerminalStream, socketUrl, type TerminalConnection, type TerminalConnectionHandlers } from './terminal-connection';
-import { bindWorkspaceTerminal, workspaceTerminalSession, forgetWorkspaceTerminal, MAX_TERMINAL_TABS, nextTerminalTab, readTerminalTabs, saveTerminalTabs, savedWorkspaceTerminal, settleTerminalRequest, terminalRequest, terminalSlot, type TerminalTab } from './terminal-session';
+import { TerminalRequests } from './terminal-requests';
+import { bindWorkspaceTerminal, workspaceTerminalSession, forgetWorkspaceTerminal, MAX_TERMINAL_TABS, nextTerminalTab, readTerminalTabs, saveTerminalTabs, savedWorkspaceTerminal, settleTerminalRequest, shellMayRun, terminalRequest, terminalSlot, type TerminalTab } from './terminal-session';
 import { absoluteTime, api, ApiError, relativeTime } from '../common/lib';
 import { localPart, nodeHeaders, nodeOf, nodePath, requestId, workspacePath } from '../remote/scope';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
@@ -202,8 +203,9 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
     let closed = false;
     let connection: TerminalConnection | undefined;
     let ready = false;
-    let pending = '';
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const typed = new TypedInput();
+    /** The page says that something typed may not have arrived, until the line it belonged to is sent or given up. */
+    let missed = false;
     let reconnect: ReturnType<typeof setTimeout> | undefined;
     // Replayed output can contain queries a program sent long ago. Answering them again
     // would type the replies (such as `1;2c`) into whatever now owns the shell.
@@ -226,39 +228,22 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
     const asked = fresh.current;
     fresh.current = false;
     let failedOpens = 0;
-    let requestToken = token;
     const node = nodeOf(cwd);
-    /** `once` is the ID of a request another computer must run only once, even when it is sent again later. */
-    const postPath = async <T,>(path: string, body: object, once?: string): Promise<T> => {
-      // Another computer runs a request once per request ID, including when it is sent again below.
-      const extra = once ? { 'X-Tower-Request-Id': once } : nodeHeaders(node, {});
-      const send = () => api<T>(nodePath(node, path), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: requestToken, ...extra }, body: JSON.stringify(body) });
-      try { return await send(); }
-      catch (error) {
-        // A 403 rejects before terminal input is delivered. Never retry a lost response.
-        if (!(error instanceof ApiError) || error.status !== 403 || !await refreshToken()) throw error;
-        return send();
-      }
-    };
-    /** Whether the server gave a token other than the one this tab used (it restarted since). */
-    const refreshToken = async () => {
-      const fresh = await api<{ token: string }>('/api/bootstrap');
-      if (fresh.token === requestToken) return false;
-      requestToken = fresh.token;
-      return true;
-    };
-    const post = (action: string, body: object) => postPath(`/api/workspace/terminals/${encodeURIComponent(id)}/${action}`, body);
+    const requests = new TerminalRequests(node, token);
     const fail = (value: unknown) => { if (!disposed) setError(value instanceof Error ? value.message : t('터미널 연결에 실패했습니다.')); };
-    const flush = () => { timer = undefined; if (!pending || !ready || disposed || closed) return; const data = pending; pending = ''; connection?.input(data); };
-    const input = terminal.onData(data => { if (closed || (replaying && isTerminalReport(data))) return; pending += data; if (!timer) timer = setTimeout(flush, 15); });
+    const input = terminal.onData(data => {
+      if (closed || (replaying && isTerminalReport(data))) return;
+      if (missed && ready && /[\r\x03]/.test(data)) { missed = false; setError(''); }
+      typed.type(data);
+    });
     const resize = terminal.onResize(({ cols, rows }) => { if (ready && !closed) connection?.resize(cols, rows); });
     const observer = new ResizeObserver(() => { if (!disposed && host.current?.clientWidth && host.current.clientHeight) fit.fit(); }); observer.observe(host.current);
-    const finish = () => { forgetWorkspaceTerminal(slot, id); closed = true; ready = false; terminal.options.disableStdin = true; connection?.close(); setExited(true); };
-    closeSession.current = async () => { if (!id || closed) { if (id) forgetWorkspaceTerminal(slot, id); return; } try { await post('close', {}); }
+    const finish = () => { forgetWorkspaceTerminal(slot, id); closed = true; ready = false; typed.end(); terminal.options.disableStdin = true; connection?.close(); setExited(true); };
+    closeSession.current = async () => { if (!id || closed) { if (id) forgetWorkspaceTerminal(slot, id); return; } try { await requests.shell(id, 'close', {}); }
       catch (error) { if (!(error instanceof ApiError) || ![404, 409].includes(error.status)) throw error; }
       finish(); };
     void workspaceTerminalSession(slot,
-      saved => postPath(`/api/workspace/terminals/${encodeURIComponent(saved)}/resize`, { cols: terminal.cols, rows: terminal.rows }),
+      async saved => { await requests.shell(saved, 'resize', { cols: terminal.cols, rows: terminal.rows }); },
       async () => {
         if (joined.current && !asked) throw Object.assign(new Error(t('이 터미널은 닫혔습니다. 새 터미널을 열 수 있습니다.')), { status: 404 });
         // From here the tab has a shell of its own, and closing it ends that shell.
@@ -267,7 +252,7 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
         const once = node ? terminalRequest(slot, () => requestId()) : undefined;
         // Only a request never sent before is sure to get a shell with no history to replay.
         created = !once?.reused;
-        try { const { id } = await postPath<{ id: string }>('/api/workspace/terminals', { cwd: localPart(cwd), cols: terminal.cols, rows: terminal.rows }, once?.id); settleTerminalRequest(slot); return id; }
+        try { const { id } = await requests.post<{ id: string }>('/api/workspace/terminals', { cwd: localPart(cwd), cols: terminal.cols, rows: terminal.rows }, once?.id); settleTerminalRequest(slot); return id; }
         catch (error) {
           // 410: it ran, and its shell was closed since. Anything else keeps the request for the next try.
           if ((error as { status?: number }).status === 410) settleTerminalRequest(slot);
@@ -284,7 +269,7 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
         if (disposed || closed) return;
         // Whatever the shell printed meanwhile is replayed, so it is not answered as if it were new.
         created = false;
-        postPath(`/api/workspace/terminals/${encodeURIComponent(id)}/resize`, { cols: terminal.cols, rows: terminal.rows }).then(() => {
+        requests.shell(id, 'resize', { cols: terminal.cols, rows: terminal.rows }).then(() => {
           if (!disposed && !closed) connect();
         }, error => {
           if (disposed || closed) return;
@@ -308,7 +293,10 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
             if (!created) replayUntil = Date.now() + 500;
             history = false; created = false;
             connection?.resize(terminal.cols, terminal.rows);
-            setError(''); flush(); if (visible.current) terminal.focus();
+            missed ||= typed.dropping;
+            setError(missed ? t('연결이 끊길 때 입력한 내용은 셸에 전달되지 않았을 수 있습니다. 다시 보내지 않았으니 화면을 확인하고 입력하세요.') : '');
+            if (connection) typed.listening(connection);
+            if (visible.current) terminal.focus();
           },
           output: (data, outputId) => {
             if (outputId !== undefined) lastId = outputId;
@@ -319,12 +307,13 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
           exit: exitCode => { if (disposed || closed) return; terminal.writeln(`\r\n${t('터미널 종료 (코드 {0})', { 0: exitCode })}`); finish(); },
           gone,
           interrupted: () => { if (!disposed && !closed) setError(t('터미널 연결이 끊겼습니다. 다시 연결하는 중입니다.')); },
-          lost: opened => {
+          lost: (opened, undelivered, streaming) => {
             if (disposed || closed) return;
             ready = false;
-            setError(t('터미널 연결이 끊겼습니다. 다시 연결하는 중입니다.'));
+            typed.lost(undelivered);
+            setError(typed.dropping ? t('터미널 연결이 끊겨 다시 연결하는 중입니다. 방금 입력한 내용은 셸에 전달되지 않았을 수 있고, 다시 연결될 때까지 입력을 받지 않습니다.') : t('터미널 연결이 끊겼습니다. 다시 연결하는 중입니다.'));
             // Two sockets that never reached the server: use the event stream, and try a socket again once it drops.
-            if (stream) { stream = false; socketFailures = 0; }
+            if (stream) { if (!streaming) { stream = false; socketFailures = 0; } }
             else if (!opened && ++socketFailures >= 2) stream = true;
             if (++failedOpens >= 3) setError(node ? t('터미널에 다시 연결하지 못했습니다. 이 터미널을 보는 창이 너무 많거나 그 컴퓨터에 닿지 않습니다. 계속 다시 시도합니다.')
               : t('터미널에 다시 연결하지 못했습니다. 이 터미널을 보는 창이 너무 많을 수 있습니다. 계속 다시 시도합니다.'));
@@ -333,21 +322,20 @@ function TerminalPane({ cwd, tab, token, active, onState, onOwned, onTooMany, re
           refused: (_status, message) => fail(new Error(message)),
         };
         const path = nodePath(node, `/api/workspace/terminals/${encodeURIComponent(id)}/${stream ? 'events' : 'socket'}`);
-        connection = stream ? openTerminalStream(path, (action, body) => post(action, body), handlers)
-          : openTerminalSocket(socketUrl(path), requestToken, resumes ? lastId : undefined, handlers, { refusedHello: () => { void refreshToken().catch(() => {}); /* best-effort: the next try asks again */ } });
+        connection = stream ? openTerminalStream(path, (action, body) => requests.shell(id, action, body), handlers)
+          : openTerminalSocket(socketUrl(path), requests.token, resumes ? lastId : undefined, handlers, { refusedHello: () => { void requests.renew().catch(() => {}); /* best-effort: the next try asks again */ } });
       };
       connect();
     }).catch(value => {
       closed = true; terminal.options.disableStdin = true; fail(value);
       // Without an answer that the shell is gone, it may still be running: the tab offers to reach it again. A refusal
       // from a computer that is there (an old terminal host, a shell that did not start) is not a lost connection.
-      const { status, disposition, code } = value as { status?: number; disposition?: string; code?: string };
+      const { status } = value as { status?: number };
       // The computer has as many shells as it allows: show where they are, so the owner can end the ones left over.
       if (status === 429 && !disposed && value instanceof Error && TERMINAL_LIMIT.test(value.message)) tooMany.current();
-      const away = status === undefined || code === 'node-offline' || disposition === 'uncertain' || status === 504 || (status === 503 && !node);
-      if (!disposed) { setStarting(false); setExited(true); setLost(away); }
+      if (!disposed) { setStarting(false); setExited(true); setLost(shellMayRun(slot, value)); }
     });
-    return () => { disposed = true; clearTimeout(timer); clearTimeout(reconnect); input.dispose(); resize.dispose(); observer.disconnect(); connection?.close(); terminal.dispose(); if (terminalRef.current?.terminal === terminal) terminalRef.current = undefined; };
+    return () => { disposed = true; typed.end(); clearTimeout(reconnect); input.dispose(); resize.dispose(); observer.disconnect(); connection?.close(); terminal.dispose(); if (terminalRef.current?.terminal === terminal) terminalRef.current = undefined; };
   }, [cwd, slot, token, generation]);
   return <div className="workspace-terminal-panel" role="tabpanel" id={`workspace-terminal-panel-${tab.key}`} aria-labelledby={`workspace-terminal-tab-${tab.key}`} hidden={!active}>
     {error && <p role="alert" className="workspace-error">{translateMessage(error)}</p>}

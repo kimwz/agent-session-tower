@@ -434,6 +434,19 @@ async function rpc(socketPath: string, token: string, body: unknown): Promise<{ 
   });
 }
 
+test('a message sent to a worker that is closing was not taken, so it may be sent again', async t => {
+  let ended!: () => void;
+  const storageClosed = new Promise<void>(resolve => { ended = resolve; });
+  const f = await fixture(false, false, undefined, undefined, async () => ({ closeStorage: () => storageClosed }));
+  t.after(async () => { ended(); await f.cleanup(); });
+  const client = await f.connect();
+  const closing = f.host.close();
+  await assert.rejects(client.enqueue(f.session.id, 'Sent while it closes'), { statusCode: 503, disposition: 'not-admitted' });
+  assert.equal(f.starts(), 0);
+  assert.deepEqual(f.runs.list(), []);
+  ended(); await closing;
+});
+
 test('runner rejects unauthenticated cancellation and lifecycle method dispatch', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const client = await f.connect();

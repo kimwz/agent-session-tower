@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { SlackWorkflow } from '../../../shared/slack';
+import { useRead } from '../common/use-read';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import { towerOperation } from './trigger-helpers';
 
@@ -11,33 +12,15 @@ interface Conversation { id: string; status: string; repository: string; issue: 
  */
 export function GitHubReplyProposals({ token, sessionId, enabled }: { token: string; sessionId: string; enabled: boolean }) {
   const { t } = useI18n();
-  const [conversation, setConversation] = useState<Conversation | null>(null);
+  // Not a coordinator conversation (null): nothing to show or ask again. Any other failure is tried again.
+  const { value: conversation, renew } = useRead<Conversation | null>(enabled && token ? `github conversation ${sessionId}` : undefined, {
+    read: signal => towerOperation<{ conversation: Conversation }>(token, 'github.conversation', { sessionId }, undefined, signal).then(answer => answer.conversation,
+      cause => { if (/not a GitHub coordinator conversation/.test(String(cause))) return null; throw cause; }),
+    every: (value, failures) => value === null ? undefined : failures ? 8000 : 4000 });
   const [local, setLocal] = useState<Partial<Record<string, 'sending' | 'sent' | 'uncertain'>>>({});
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState(true);
   const locked = useRef(new Set<string>());
-  const [reload, setReload] = useState(0);
-  useEffect(() => {
-    setConversation(null);
-    if (!enabled || !token) return;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = async () => {
-      try {
-        const next = (await towerOperation<{ conversation: Conversation }>(token, 'github.conversation', { sessionId })).conversation;
-        if (disposed) return;
-        setConversation(next);
-        timer = setTimeout(() => void load(), 4000);
-      } catch (cause) {
-        if (disposed) return;
-        // Not a coordinator conversation: nothing to show or ask again. Anything else is tried again.
-        if (/not a GitHub coordinator conversation/.test(String(cause))) setConversation(null);
-        else timer = setTimeout(() => void load(), 8000);
-      }
-    };
-    void load();
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [token, sessionId, enabled, reload]);
   if (!conversation?.replies.length) return null;
   const approve = async (requestKey: string, text: string) => {
     if (!conversation || locked.current.has(requestKey)) return;
@@ -52,7 +35,7 @@ export function GitHubReplyProposals({ token, sessionId, enabled }: { token: str
       setLocal(previous => { const next = { ...previous }; delete next[requestKey]; return next; });
       locked.current.delete(requestKey);
       setError(cause instanceof Error ? cause.message : String(cause));
-      setReload(value => value + 1);
+      void renew();
     }
   };
   return <details className="slack-reply-proposals" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>

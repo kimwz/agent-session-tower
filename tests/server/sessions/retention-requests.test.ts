@@ -266,8 +266,8 @@ test('a descendant reopened while its family is being reserved stops the move be
   for (const id of ['master', 'child']) await writeFile(join(native, `${id}.jsonl`), `${id}\n`);
   const store = new RetentionStore(root, { storage: actualStorage(root) }); await store.start(now - 30 * day);
   // The reopen lands between selection and the move (written directly: the cycle holds the service queue).
-  const adapter = movingAdapter(native, originals, async () => { await store.setPolicy({ id: 'child', archiveRevision: 1, reopenedAt: new Date().toISOString() }); });
-  const service = new RetentionService({ store, archive: new RetentionArchive(join(path, 'bundles'), [native], [originals]), adapter, onError: () => {},
+  const adapter = movingAdapter(native, originals, async () => { await store.setPolicy({ id: 'child', archiveRevision: 1, reopenedAt: iso(now + 1) }); });
+  const service = new RetentionService({ store, now: () => now, archive: new RetentionArchive(join(path, 'bundles'), [native], [originals]), adapter, onError: () => {},
     observe: async () => observation([record('master'), record('child', 'master')]) });
   await service.start();
   try {
