@@ -29,7 +29,7 @@ import type { Run, Session, SessionCompaction, Snapshot } from '../../../shared/
  */
 const NODE = 'a'.repeat(32), CONTROLLER = 'controllera1b2c3d4e5f6', MASTER = 'fixture-master-secret', at = '2026-12-25T00:00:00.000Z';
 const run = (id: string, sessionId: string): Run => ({ id, sessionId, prompt: 'p', status: 'running', createdAt: at, output: '' });
-const LOG = { output: 'ready\n', totalBytes: 6, truncated: false };
+const LOG = { output: 'ready\n', truncated: false };
 type Did = unknown[];
 
 /** One computer's code behind the routes: what was asked of it, in order. `absent` cannot do any of it. */
@@ -70,7 +70,7 @@ function computer(folders: { open: string; secret: string }, absent: boolean) {
 }
 
 /** The owner's page on one computer, which has another joined to it over a real link. */
-async function towers(t: TestContext, { absent = false, linked = true } = {}) {
+async function towers(t: TestContext, { absent = false, linked = true, mutationsPerMinute = 1000 } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'tower-actions-'))), folders = { open: join(directory, 'open'), secret: join(directory, 'secret') };
   for (const folder of [...Object.values(folders), join(directory, 'state')]) await mkdir(folder);
   const here = computer(folders, absent), there = computer(folders, absent);
@@ -78,7 +78,7 @@ async function towers(t: TestContext, { absent = false, linked = true } = {}) {
   await exclusions.start(); await exclusions.add(folders.secret);
   const audit = new RemoteAudit(join(directory, 'audit'));
   await audit.start();
-  const router = createRemoteRouter({ backend: there.backend, exclusions, audit, mutationsPerMinute: 1000 });
+  const router = createRemoteRouter({ backend: there.backend, exclusions, audit, mutationsPerMinute });
   const joined = http2.createServer((req, res) => { void router.handle(req, res, { controllerId: CONTROLLER }); });
   await new Promise<void>(resolve => joined.listen(0, '127.0.0.1', resolve));
   const link = http2.connect(`http://127.0.0.1:${(joined.address() as { port: number }).port}`);
@@ -293,6 +293,14 @@ test('an agent is refused the owner’s actions however their path is written', 
     for (const headers of [agent, {}]) assert.equal((await side.send('runs/run-open/denials/a/%61pprove', {}, headers)).status, 404);
     assert.deepEqual(side.take(), []);
   }
+});
+
+test('reading a log is no change: it leaves the changes of a minute alone, here and on a joined computer', async t => {
+  const f = await towers(t, { mutationsPerMinute: 2 });
+  const statuses = async (side: { send: (path: string) => Promise<{ status: number }> }, action: string, times: number) => { const all: number[] = []; while (all.length < times) all.push((await side.send(`runs/run-open/tasks/a/${action}`)).status); return all; };
+  for (const side of [f.here, f.there]) assert.deepEqual(new Set(await statuses(side, 'output', 35)), new Set([200]));
+  assert.deepEqual(await statuses(f.there, 'stop', 3), [200, 200, 429], 'a joined computer still counts the changes');
+  assert.deepEqual((await statuses(f.here, 'stop', 28)).slice(-2), [200, 429], 'and so does this one: 30 a minute, those sent on included');
 });
 
 test('an action named for a joined computer never runs here', async t => {

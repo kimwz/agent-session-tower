@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { Bot, Eye, LoaderCircle, MessageSquare, RefreshCw, ScrollText, Square, SquareTerminal } from 'lucide-react';
+import { Bot, Eye, Layers, LoaderCircle, MessageSquare, RefreshCw, ScrollText, Square, SquareTerminal } from 'lucide-react';
 import type { BackgroundTask, TaskOutput } from '../../../shared/types';
 import { sendAction, useChange } from '../common/change';
 import { absoluteTime, clockTime } from '../common/lib';
@@ -9,15 +9,18 @@ import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 export type OpenAgent = (taskId: string) => (() => void) | undefined;
 interface Controls { runId: string; token: string; disabled: boolean; openAgent?: OpenAgent; onSnapshotRefresh: () => void }
 
-const KINDS = { command: SquareTerminal, monitor: Eye, agent: Bot };
-const kindLabel = (kind: BackgroundTask['kind']) => kind === 'agent' ? t('에이전트') : kind === 'monitor' ? t('모니터') : t('명령');
+const KINDS = { command: SquareTerminal, monitor: Eye, agent: Bot, other: Layers };
+const kindLabel = (kind: BackgroundTask['kind']) => kind === 'agent' ? t('에이전트') : kind === 'monitor' ? t('모니터') : kind === 'command' ? t('명령') : t('기타 작업');
 /** Colors and cursor moves mean something only in a terminal. */
 const plain = (output: string) => output.replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g, '');
 
-/** What runs in the background of a Claude turn, each to be read and stopped by itself. */
-export function BackgroundTasks({ tasks, ...controls }: Controls & { tasks: readonly BackgroundTask[] }) {
+/** What runs in the background of a Claude turn, each to be read and stopped by itself, and how many `more` are not listed. */
+export function BackgroundTasks({ tasks, more = 0, ...controls }: Controls & { tasks: readonly BackgroundTask[]; more?: number }) {
   useI18n();
-  return <ul className="background-tasks" aria-label={t('백그라운드 작업')}>{tasks.map(task => <TaskRow key={task.id} task={task} {...controls} />)}</ul>;
+  return <ul className="background-tasks" aria-label={t('백그라운드 작업')}>
+    {tasks.map(task => <TaskRow key={task.id} task={task} {...controls} />)}
+    {more > 0 && <li className="background-tasks-more">{t('외 {0}개', { 0: more })}</li>}
+  </ul>;
 }
 
 function TaskRow({ task, runId, token, disabled, openAgent, onSnapshotRefresh }: Controls & { task: BackgroundTask }) {
@@ -35,7 +38,7 @@ function TaskRow({ task, runId, token, disabled, openAgent, onSnapshotRefresh }:
       <small title={absoluteTime(task.startedAt)}>{kindLabel(task.kind)} · {clockTime(task.startedAt)}</small>
       <div className="run-control-actions">
         {open && <button type="button" onClick={open}><MessageSquare size={11} aria-hidden="true" />{t('대화 열기')}</button>}
-        {task.kind !== 'agent' && <button type="button" aria-expanded={!!log} disabled={disabled || !!busy} onClick={() => { if (log) setLog(undefined); else void read(); }}>{icon('log', ScrollText)}{t('로그')}</button>}
+        {(task.kind === 'command' || task.kind === 'monitor') && <button type="button" aria-expanded={!!log} disabled={disabled || !!busy} onClick={() => { if (log) setLog(undefined); else void read(); }}>{icon('log', ScrollText)}{t('로그')}</button>}
         <button type="button" aria-label={t('{0} 중지', { 0: task.label })} disabled={disabled || !!busy} onClick={() => { void stop(); }}>{icon('stop', Square, 10)}{busy === 'stop' ? t('중지 중…') : t('중지')}</button>
       </div>
     </div>

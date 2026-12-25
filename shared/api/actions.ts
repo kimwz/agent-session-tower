@@ -27,7 +27,7 @@ interface Action<Input, Kind extends keyof ActionAnswers> {
   refused?: string;
   /** What is said while this Tower cannot do it. */
   unavailable: string;
-  /** How a joined computer records it, and which way it went; never what was in it. None for what only reads. */
+  /** How a joined computer records it, and which way it went; never what was in it. None for what only reads (see `readsOnly`). */
   note?: RemoteAction;
   noteDetail?(input: Input): string;
   /** Starts work, so a joined computer asks for a request ID, and that the conversation's folder is still shared. */
@@ -105,6 +105,9 @@ export const ACTIONS = {
 export type ActionName = keyof typeof ACTIONS;
 export type ActionInput<Name extends ActionName> = ReturnType<typeof ACTIONS[Name]['body']>;
 export type ActionKind<Name extends ActionName> = typeof ACTIONS[Name]['answer'];
+
+/** Whether it changes nothing: it is recorded nowhere, and uses up nobody's changes a minute. */
+export const readsOnly = (name: ActionName): boolean => !ACTIONS[name].note;
 
 const ROUTES = (Object.keys(ACTIONS) as ActionName[]).map(name => ({ name, raw: ACTIONS[name].raw, pattern: new RegExp(`^/api/${ACTIONS[name].path.replace(/:\w+/g, '([^/]+)')}$`) }));
 /** The action a POST to this path asks for, and what it names. `pathname` is the path as sent, still encoded. */

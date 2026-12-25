@@ -26,11 +26,10 @@ const OPEN_ENDED_TYPES = new Set(['in_process_teammate']);
 type Kind = 'service' | 'work';
 /** A task as it is followed, with what the owner sees of it. */
 type Task = { kind: Kind; shown: BackgroundTask };
-/** Bash calls kept per conversation (main, subagents) to classify the tasks they start; the most recent ones are enough. */
+/** Bash and Monitor calls kept per conversation (main, subagents) to classify the tasks they start; the most recent ones are enough. */
 const MAX_COMMANDS = 200;
 const AGENT_CLI = /(?:^|[\s;&|(`/])(?:codex|claude|gemini|opencode|aider)(?=\s|$)/;
-/** What a page shows of the tasks: this many, and this much of what each is called. */
-const MAX_LISTED = 20;
+/** What a page shows of what a task is called. */
 const MAX_LABEL = 200;
 /** Longer commands (a heredoc prompt, a script) are not a service started on its own: work. */
 const MAX_SERVICE_COMMAND = 2000;
@@ -120,12 +119,12 @@ export class BackgroundTaskTracker {
 
   constructor(options: { now?: () => number } = {}) { this.now = options.now ?? Date.now; }
 
-  /** A command and a monitor start the same kind of task: only the call says which it was. */
+  /** A command and a monitor start the same type of task: only the call says which it was. */
   private taskOf(event: Message): Task {
     const commands = event.owned_by_subagent === true ? this.commands.subagent : this.commands.main, shell = event.task_type === 'local_bash';
     const call = shell && validId(event.tool_use_id) ? commands.get(event.tool_use_id) : undefined;
     return { kind: call?.kind ?? 'work', shown: { id: event.task_id, label: text(event.description, MAX_LABEL) ?? event.task_id,
-      kind: !shell ? 'agent' : call?.monitor ? 'monitor' : 'command', startedAt: new Date(this.now()).toISOString() } };
+      kind: shell ? call?.monitor ? 'monitor' : 'command' : event.task_type === 'local_agent' ? 'agent' : 'other', startedAt: new Date(this.now()).toISOString() } };
   }
 
   /** A Bash or Monitor call, the main conversation's or a subagent's, says what its task runs: a task starts after its tool use. */
@@ -164,8 +163,8 @@ export class BackgroundTaskTracker {
     this.foreground.delete(id);
     const tell = this.ownerStops.get(id), stopped = STOPPED.has(status);
     if (tell) { this.ownerStops.delete(id); tell(stopped); }
-    // Claude starts no turn for a command or monitor the owner stopped, so nobody waits for its notice. A stopped agent's
-    // it takes at once, in a turn of its own.
+    // Claude starts no turn for a command or monitor the owner stopped, so nobody waits for its notice: Tower handing it
+    // over would bring the stopped work back. Only a stopped agent's does Claude take at once, in a turn of its own.
     const quiet = tell && stopped && (this.running.get(id) ?? this.detached.get(id))?.shown.kind !== 'agent';
     // Its notice goes to the subagent that started it, which Claude then resumes as a task of its own. A notification
     // after its status update finds it gone and changes nothing.
@@ -215,7 +214,7 @@ export class BackgroundTaskTracker {
 
   /** What runs in the background now, waited for or not, oldest first. */
   list(): BackgroundTask[] {
-    return [...this.running.values(), ...this.detached.values()].map(task => ({ ...task.shown })).sort((a, b) => a.startedAt.localeCompare(b.startedAt)).slice(0, MAX_LISTED);
+    return [...this.running.values(), ...this.detached.values()].map(task => ({ ...task.shown })).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   }
 
   /** The owner stops this task: `ended` is told, once, whether it was stopped or had ended by itself. */

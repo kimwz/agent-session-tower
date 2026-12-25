@@ -327,7 +327,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       // Instructions queued behind this turn can be inserted now; the page is told without waiting for output.
       onReady: () => host.changed(state.last),
     });
-    owned.tasks = new ClaudeTasks(tasks, owned.claude);
+    owned.tasks = new ClaudeTasks(tasks, owned.claude, () => state.ended === true);
     owned.finishInput = () => dispatch({ type: 'settled' });
     /**
      * The conversation's next run goes into a kept process as a turn of its own, while no turn is under way here. A run

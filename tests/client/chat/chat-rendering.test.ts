@@ -63,11 +63,13 @@ test('a run that ended while its process keeps background work running offers to
 
 test('each background task of a run can be stopped, a command or monitor read, and an agent opened where its conversation is known', () => {
   const startedAt = '2026-09-15T00:00:00.000Z', run: Run = { id: 'run', sessionId: 'session', status: 'running', createdAt: startedAt, prompt: 'Build it', output: '',
-    backgroundTasks: [{ id: 'build', label: 'Build the app', kind: 'command', startedAt }, { id: 'watch', label: 'Watch the log', kind: 'monitor', startedAt }, { id: 'known', label: 'Review', kind: 'agent', startedAt }, { id: 'new', label: 'Test', kind: 'agent', startedAt }] };
+    backgroundTasks: [{ id: 'build', label: 'Build the app', kind: 'command', startedAt }, { id: 'watch', label: 'Watch the log', kind: 'monitor', startedAt }, { id: 'known', label: 'Review', kind: 'agent', startedAt }, { id: 'new', label: 'Test', kind: 'agent', startedAt }, { id: 'flow', label: 'Release', kind: 'other', startedAt }] };
   const render = (value: Run) => renderToStaticMarkup(createElement(RunControl, { run: value, onCancel: noop, onRetry: noop, cancelling: false, onSnapshotRefresh: noop, openAgent: id => id === 'known' ? noop : undefined }));
   const rows = render(run).split('<li>').slice(1);
   assert.deepEqual(rows.map(row => [/background-task-name"[^>]*>([^<]+)</.exec(row)![1], /<small[^>]*>(\S+)/.exec(row)![1], /aria-label="([^"]+)"/.exec(row)![1], [.../<\/svg>(로그|대화 열기|중지)</g[Symbol.matchAll](row)].map(match => match[1])]), [
-    ['Build the app', '명령', 'Build the app 중지', ['로그', '중지']], ['Watch the log', '모니터', 'Watch the log 중지', ['로그', '중지']], ['Review', '에이전트', 'Review 중지', ['대화 열기', '중지']], ['Test', '에이전트', 'Test 중지', ['중지']]]);
+    ['Build the app', '명령', 'Build the app 중지', ['로그', '중지']], ['Watch the log', '모니터', 'Watch the log 중지', ['로그', '중지']], ['Review', '에이전트', 'Review 중지', ['대화 열기', '중지']], ['Test', '에이전트', 'Test 중지', ['중지']], ['Release', '기타', 'Release 중지', ['중지']]]);
+  assert.doesNotMatch(render(run), /외 \d+개/);
+  assert.match(render({ ...run, moreBackgroundTasks: 3 }), />외 3개<\/li><\/ul>/);
   // The stop for the whole turn stays; a worker or computer that lists none shows what it did before.
   assert.match(render(run), /<\/svg>중지<\/button><\/div><\/div><ul/);
   assert.doesNotMatch(render({ ...run, backgroundTasks: undefined }), /background-task/);

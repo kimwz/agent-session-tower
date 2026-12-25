@@ -532,7 +532,7 @@ export class RunManager extends EventEmitter {
   get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
   /** `followedRun` among all runs. The coordinators ask it every second for every task they ever gave away, so only the answer is copied. */
   followed(id: string): Run | undefined { return followedRun([...this.runs.values()], id, run => this.copy(run)); }
-  private copy(run: Run): Run { const tasks = this.owned.get(run.id)?.tasks?.list(); return { ...shown(run), ...steerable(this.steering(run)), ...(tasks?.length ? { backgroundTasks: tasks } : {}), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...this.owned.get(run.id)?.tasks?.shown(), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) }; }
 

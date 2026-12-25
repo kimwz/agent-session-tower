@@ -25,7 +25,7 @@ import type { RemoteExclusionStore } from './exclusions.js';
 import { remoteJob, remoteJobVisible, remotePage, remoteRepository, remoteRun, remoteSession, remoteSessionIds, remoteSnapshot, type RemoteScope } from './visibility.js';
 import type { RepositoryAction } from '../../shared/repositories.js';
 import { isOperationName, joinedReach, OPERATIONS } from '../../shared/api/operations.js';
-import { ACTIONS, actionAt } from '../../shared/api/actions.js';
+import { ACTIONS, actionAt, readsOnly } from '../../shared/api/actions.js';
 import { HOST_TODO_HEADER, OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
 import { followedHostOrigin } from '../runs/origin.js';
@@ -470,7 +470,8 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       else { if (Object.keys(body).some(key => key !== 'cols' && key !== 'rows')) throw httpError(400, '터미널 요청 형식이 올바르지 않습니다.'); await terminals.resize(terminal[1], body.cols, body.rows); }
       return json(res, 200, { ok: true });
     }
-    limit(principal);
+    const asked = actionAt(url.pathname);
+    if (!asked || !readsOnly(asked.name)) limit(principal);
     if (terminal?.[2] === 'close') {
       if (!terminals) throw notFound();
       const { cwd } = await shell(terminal[1]);
@@ -533,7 +534,6 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       await stillVisible(found.id);
       return json(res, 202, { run: remoteRun(created) });
     }
-    const asked = actionAt(url.pathname);
     if (asked) {
       const { who, refused, startsWork, note: action, answer, status = 200 } = ACTIONS[asked.name];
       // The controller marks what its owner's own page asked; without the mark it may be an agent there.

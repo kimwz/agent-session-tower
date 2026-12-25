@@ -86,9 +86,13 @@ export class ClaudeControl {
     });
   }
 
-  /** Asks Claude something once the connection stands. It never fails the turn: an older Claude Code refuses what it does not know, or says nothing. */
-  request(request: Message, limitMs: number): Promise<ControlAnswer> {
-    return this.canSteer() ? new Promise(resolve => this.ask(request, limitMs, resolve)) : Promise.resolve({ kind: 'closed' });
+  /**
+   * Asks Claude something once the connection stands. It never fails the turn: an older Claude Code refuses what it does
+   * not know, or says nothing. `heard` is told in the very step that brings the answer (see `ask`), a promise only later.
+   */
+  request(request: Message, limitMs: number, heard?: (answer: ControlAnswer) => void): Promise<ControlAnswer> {
+    if (!this.canSteer()) return Promise.resolve({ kind: 'closed' });
+    return new Promise(resolve => this.ask(request, limitMs, answer => { heard?.(answer); resolve(answer); }));
   }
 
   /** `settle` is called once, in the step that brings the answer: what follows the answer in Claude's output comes after it. */

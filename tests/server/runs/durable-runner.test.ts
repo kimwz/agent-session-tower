@@ -2242,11 +2242,11 @@ test('one background task is stopped and read through the worker', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const asked: string[][] = [];
   f.runs.stopTask = async (id, taskId) => { asked.push(['stop', id, taskId]); throw new TowerError('not-found', 'It ended.'); };
-  f.runs.taskOutput = async (id, taskId) => { asked.push(['read', id, taskId]); return { output: 'ready\n', totalBytes: 6, truncated: false }; };
+  f.runs.taskOutput = async (id, taskId) => { asked.push(['read', id, taskId]); return { output: 'ready\n', truncated: false }; };
   const client = await f.connect();
   assert.equal(client.supports('backgroundTasks'), true);
   await assert.rejects(client.stopTask('run', 'build'), { kind: 'not-found', message: 'It ended.' });
-  assert.deepEqual(await client.taskOutput('run', 'build'), { output: 'ready\n', totalBytes: 6, truncated: false });
+  assert.deepEqual(await client.taskOutput('run', 'build'), { output: 'ready\n', truncated: false });
   assert.deepEqual(asked, [['stop', 'run', 'build'], ['read', 'run', 'build']]);
 });
 

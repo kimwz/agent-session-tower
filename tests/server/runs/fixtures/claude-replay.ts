@@ -41,7 +41,7 @@ export type On =
   | { send: string; insert?: true; by?: 'master' }
   /** The owner answers a permission request, or stops a run. */
   | { answer: string; with: 'allow' | 'deny' } | { stop: string }
-  /** The owner stops one background task of this run, reads the end of its log, or looks at all of them. */
+  /** The owner stops one background task of this run, reads the end of its log, or looks at those the page shows. */
   | { stopTask: string; of: string } | { readTask: string; of: string } | { tasksOf: string }
   /** Saves wait for a `save` each, or go through by themselves again, the one that waits included. */
   | { saves: 'held' | 'free' }
@@ -157,6 +157,8 @@ export class Replay {
   private readonly ids = { initialize: '', notice: '', conversation: NATIVE, asked: '' };
   private before: Seen = { input: 'open', timers: [], saving: null, runs: {} };
   private readonly outputs = new Map<string, string>();
+  /** What the page last received: each run as it was when a change was published. */
+  private readonly published = new Map<string, Run>();
   private closing = false;
 
   static async open(t: TestContext): Promise<Replay> {
@@ -169,6 +171,7 @@ export class Replay {
     replay.storage.save = (rows, write) => replay.saved(rows, write);
     replay.manager = new RunManager({ stateDir: replay.directory, storage: replay.storage.client, getSession: id => id === SESSION ? session : undefined, refreshSessions: async () => {},
       findExecutable: async () => '/fixture/claude', env: {}, spawnProcess: () => replay.spawn() });
+    replay.manager.on('change', () => { for (const run of replay.manager.list()) replay.published.set(run.id, run); });
     await replay.manager.start();
     return replay;
   }
@@ -223,8 +226,8 @@ export class Replay {
     } else if ('answer' in on) this.refused(this.manager.respondToApproval(this.manager.list().find(run => run.approvals?.some(item => item.id === on.answer))?.id ?? this.id('first'), on.answer, on.with));
     else if ('stop' in on) this.refused(this.manager.cancel(this.id(on.stop)));
     else if ('stopTask' in on) this.told(this.manager.stopTask(this.id(on.of), on.stopTask).then(() => `${on.stopTask} stopped`));
-    else if ('readTask' in on) this.told(this.manager.taskOutput(this.id(on.of), on.readTask).then(({ output, totalBytes }) => `${on.readTask} wrote ${totalBytes}: ${output}`));
-    else if ('tasksOf' in on) this.log.told = this.manager.get(this.id(on.tasksOf))!.backgroundTasks?.map(task => `${task.kind} ${task.id}: ${task.label}`) ?? ['none'];
+    else if ('readTask' in on) this.told(this.manager.taskOutput(this.id(on.of), on.readTask).then(({ output }) => `${on.readTask} wrote: ${output}`));
+    else if ('tasksOf' in on) this.log.told = this.published.get(this.id(on.tasksOf))!.backgroundTasks?.map(task => `${task.kind} ${task.id}: ${task.label}`) ?? ['none'];
     else if ('saves' in on) { this.held = on.saves === 'held'; if (!this.held && this.waiting) this.endSave('ok'); }
     else if ('save' in on) this.endSave(on.save);
     else this.refused(this.manager.resolveAdmission(this.manager.pendingAdmission()!.commandId));
