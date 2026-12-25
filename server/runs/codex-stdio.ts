@@ -43,7 +43,7 @@ export interface CodexStdioOptions {
   /** Asked when a turn ends with the thread's goal active: true keeps the run for the turn Codex starts next. */
   continueGoal?(): boolean;
   goalFollowMs?: number;
-  /** The owner asked for the thread's blocked or paused goal to go on. */
+  /** The owner asked for the thread's blocked or paused goal to go on; together with `afterLimit`, for one the limit stopped too. */
   resumeGoal?: boolean;
   /** The turn goes on after a usage limit, so a goal that limit stopped goes on with it. */
   afterLimit?: boolean;
@@ -556,7 +556,7 @@ class StdioRun implements CodexStdioRun {
     try { const found = await this.codex.request('thread/goal/get', { threadId }, false); status = record(found?.goal) ? found.goal.status : undefined; }
     catch (error) { this.options.onOutput(`[Tower] The goal could not be read: ${message(error)}\n`); return 'none'; }
     if (status === 'active') return 'keep';
-    if (typeof status === 'string' && RESUMABLE_GOAL.has(status)) return 'activate';
+    if (typeof status === 'string' && (RESUMABLE_GOAL.has(status) || (this.options.afterLimit && status === LIMITED_GOAL))) return 'activate';
     this.options.onOutput(`[Tower] No goal to resume${typeof status === 'string' ? ` (it is ${status})` : ''}. Nothing was sent.\n`);
     return 'none';
   }

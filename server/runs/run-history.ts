@@ -230,7 +230,7 @@ export class RunHistory {
  */
 export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string, RunInstructions>, now = Date.now(), options: { afterRetiredStage?: boolean } = {}): { runs: Run[]; restoredRetained: string[]; carried: string[] } {
   const runs: Run[] = [], restoredRetained: string[] = [], carried: string[] = [];
-  const valid = saved.slice(-1000).filter(isSavedRun);
+  const valid = saved.filter(isSavedRun);
   const marked = (value: Run, key: string) => (value as unknown as Record<string, unknown>)[key] === true;
   const finished = valid.filter(value => FINISHED.has(value.status) && !marked(value, RETAIN)).sort((a, b) => finishedTime(a) - finishedTime(b));
   const dropped = new Set(finished.slice(0, Math.max(0, finished.length - MAX_RUNS)));

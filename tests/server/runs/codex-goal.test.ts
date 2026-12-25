@@ -185,6 +185,10 @@ test('a goal the usage limit stopped goes on with the turn that continues after 
     assert.equal(plain.sent.some(frame => frame.method === 'thread/goal/set'), false, goal); assert.equal(plain.sent.some(frame => frame.method === 'turn/start'), true, goal);
   }
 });
+test('/goal resume that met the limit itself lifts the goal the limit stopped when it is sent again', async t => {
+  const f = await fixture(t, [{ work: true, goal: 'active', next: true }, { work: true, goal: 'complete' }], { resumedGoal: 'usageLimited', resumeGoal: true, afterLimit: true, startDelay: 30 });
+  await ended(f); assert.match(f.text(), /reply 1/);
+});
 test('only a first line of exactly /goal resume asks for it', () => {
   assert.equal(goalResumption('/goal resume'), 'Continue the goal.');
   assert.equal(goalResumption('/goal resume  \nFinish it'), 'Finish it');

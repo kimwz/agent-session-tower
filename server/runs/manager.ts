@@ -739,7 +739,7 @@ export class RunManager extends EventEmitter {
       // An accepted instruction replaces the continuation the agent planned; its next turn can schedule again.
       // Tower's own continuation after an update is not the agent's plan: it runs first, then this instruction. One that
       // waits for a usage limit gives way only to the owner's own words (`replaced`).
-      for (const other of this.runs.values()) if (other.sessionId === sessionId && other.status === 'queued' && other.scheduled
+      for (const other of this.runs.values()) if (other.sessionId === sessionId && other.status === 'queued' && !other.handedToApp && other.scheduled
         && (other.scheduled.resume === 'limit' ? replaced.includes(other) : other.scheduled.resume !== 'update' || other.permissionRequestIds?.length)) this.supersede(other, 'A newer instruction was sent before the scheduled time.');
       void this.pump();
       return shown(run);

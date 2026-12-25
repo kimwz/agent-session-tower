@@ -176,10 +176,11 @@ export class LimitContinuations {
 
   /**
    * The continuations an accepted message takes the place of: the owner's own words do. Work that came by itself (Slack,
-   * a trigger, another agent, Tower's reports) runs beside them, as neither is said to replace the other.
+   * a trigger, another agent, Tower's reports) runs beside them, as neither is said to replace the other. One the Codex
+   * app already has is under way: the app may start it whatever Tower says here.
    */
   replacedBy(message: Run): Run[] {
-    return ownerMessage(message) ? [...this.host.runs.values()].filter(run => run.sessionId === message.sessionId && run.status === 'queued' && run.scheduled?.resume === 'limit') : [];
+    return ownerMessage(message) ? [...this.host.runs.values()].filter(run => run.sessionId === message.sessionId && run.status === 'queued' && !run.handedToApp && run.scheduled?.resume === 'limit') : [];
   }
 
   /** Starts waiting continuations now, counted from the start again; returns how many. */

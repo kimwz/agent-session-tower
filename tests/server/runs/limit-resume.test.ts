@@ -219,13 +219,26 @@ test('a saved continuation keeps its files and count, and waits however long thi
   assert.equal(isSavedRun(saved), true);
   // An earlier version refuses every saved run over one `resume` or file it does not expect; it reads this as an agent's wakeup.
   assert.deepEqual([saved.attachments, (saved.scheduled as Run['scheduled'])?.resume], [undefined, undefined]);
+  // It knows nothing of the files either, so it is to end this one as missed rather than send the request without them.
+  const { usageLimit: _, ...known } = saved.scheduled as Record<string, unknown>;
+  const before = restoreRuns([{ ...saved, scheduled: known }], new Map(), NOW - 72 * HOUR).runs[0];
+  assert.equal(before.status, 'cancelled'); assert.match(before.error!, /not started/);
   const schedule = (usageLimit: unknown, extra = {}) => ({ ...saved, scheduled: { at: waiting.scheduled!.at, afterRunId: NEXT, ...extra, usageLimit } });
   assert.equal(isSavedRun(schedule({})), true);
-  for (const wrong of [null, 1, [], { limits: 0 }, { limits: MAX_LIMITS }, { limits: 1.5 }, { attachments: {} }, { attachments: [{ id: 'x' }] }, { attachments: Array(11).fill(FILE) }]) assert.equal(isSavedRun(schedule(wrong)), false, JSON.stringify(wrong));
+  for (const wrong of [null, 1, [], { limits: 0 }, { limits: MAX_LIMITS }, { limits: 1.5 }, { files: null }, { files: { attachments: [FILE] } },
+    ...[{}, [{ id: 'x' }], Array(11).fill(FILE), undefined].map(attachments => ({ files: { at: waiting.scheduled!.at, attachments } }))]) assert.equal(isSavedRun(schedule(wrong)), false, JSON.stringify(wrong));
   assert.equal(isSavedRun(schedule({}, { resume: 'update' })), false);
   assert.equal(isSavedRun({ ...schedule(undefined), attachments: [FILE] }), false, 'an agent\'s own wakeup brings no files');
   const [back] = restoreRuns([saved], new Map(), NOW).runs;
   assert.equal(back.status, 'queued'); assert.deepEqual(back.scheduled, waiting.scheduled); assert.deepEqual(back.attachments, [FILE]);
+});
+
+test('every waiting continuation comes back after a restart, however many a long limit gathered', () => {
+  const id = (kind: number, index: number) => `${kind}0000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+  const saved = Array.from({ length: 600 }, (_, index) => [record({ id: id(7, index), status: 'error', finishedAt: new Date(NOW).toISOString() }),
+    record({ id: id(8, index), status: 'queued', scheduled: { at: new Date(NOW + HOUR).toISOString(), afterRunId: id(7, index), resume: 'limit' } })]).flat();
+  const back = restoreRuns(saved.map(run => savedRun(run, { required: false, carried: false, retained: false })), new Map(), NOW).runs;
+  assert.equal(back.filter(run => run.status === 'queued').length, 600);
 });
 
 test('a continuation whose start is uncertain keeps the rule against a second start', () => {
@@ -317,7 +330,10 @@ test('the files of a repeated request reach the provider after the wait, through
   await f.manager.close();
   const { runs } = await fixtureDocuments(f.manager);
   assert.equal(runs.length, 2);
-  runs.find(run => run.id === next.id)!.scheduled!.at = new Date(Date.now() - 48 * HOUR).toISOString();
+  // Its row keeps the time with the files (see `savedLimit`).
+  const kept = runs.find(run => run.id === next.id)!.scheduled as unknown as { usageLimit: { files: { at: string } } };
+  assert.equal(kept.usageLimit.files.at, next.scheduled!.at);
+  kept.usageLimit.files.at = new Date(Date.now() - 48 * HOUR).toISOString();
   await fixtureReplaceRuns(f.manager, runs);
   const later = await fixture(t, [finished], { after: f });
   const store = (later.manager as unknown as { attachments: AttachmentStore; cleanupAttachments(): Promise<void> });
@@ -364,6 +380,16 @@ test('the owner\'s next message takes the place of the waiting continuation; wor
   assert.equal(f.run(next.id)?.status, 'cancelled');
   await until(() => f.run(message.id)?.status === 'completed');
   assert.equal(f.asked.length, 3);
+});
+
+test('a continuation the Codex app already has is under way: a new message goes behind it', async t => {
+  const f = await fixture(t, [[says('looking'), ...stopped()], finished]);
+  await f.manager.enqueue(SESSION, 'fix the build', {}, { origin: owner });
+  const next = await until(() => f.waiting()[0]);
+  const inner = f.manager as unknown as { runs: Map<string, Run> };
+  inner.runs.get(next.id)!.handedToApp = true;
+  await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
+  assert.equal(f.run(next.id)?.status, 'queued');
 });
 
 test('Tower\'s own turn in between does not count as the owner going on elsewhere; a message outside Tower does', async t => {
