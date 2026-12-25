@@ -10,6 +10,7 @@ const asking = (id: string, second: number, questions = [colour]): ChatMessage =
 const result = (id: string, text: string, second: number): ChatMessage => ({ id: `fco_${id}:result`, callId: id, role: 'tool', toolName: 'result', text, timestamp: at(second) });
 const said = (id: string, role: 'user' | 'assistant', text: string, second: number): ChatMessage => ({ id, role, text, timestamp: at(second) });
 const run = (id: string, fields: Partial<Run> = {}): Run => ({ id, sessionId: 's', prompt: 'Paint it', status: 'running', createdAt: at(0), startedAt: at(0), output: '', ...fields });
+const none = new Set<string>();
 const states = (messages: ChatMessage[], runs: Run[] = [], { delivered = new Set<string>(), sending = new Set<string>(), sent = {} as Record<string, string> } = {}) =>
   Object.fromEntries(questionStates('s', messages, runs, delivered, sending, sent));
 
@@ -36,12 +37,27 @@ test('a question counts as asked by its receipt alone, whatever words refuse it,
 test('a question asked just now is shown before the history has it, and once when it does', () => {
   const history = [said('u', 'user', 'Paint it', 0), said('a', 'assistant', 'Starting', 5)];
   const live = run('r', { asked: [{ id: 'call_old', askedAt: at(3), questions: [colour] }, { id: 'call_1', askedAt: at(6), questions: [colour, size] }] });
-  const shown = withAsked(history, [live]);
+  const shown = withAsked(history, [live], none);
   assert.deepEqual(shown.map(message => message.id), ['u', 'a', 'call_1'], 'one older than the loaded page is left to the history');
   assert.deepEqual(shown[2], { id: 'call_1', role: 'assistant', text: 'Which colour?\n- Red\n- Blue\n\nWhich size?', timestamp: at(6), questions: [colour, size] });
   const recorded = [...history, asking('call_1', 6)];
-  assert.equal(withAsked(recorded, [live]), recorded);
-  assert.equal(withAsked(history, [run('r')]), history);
+  assert.deepEqual(withAsked(recorded, [live], none), recorded);
+  assert.equal(withAsked(history, [run('r')], none), history);
+});
+
+test('a question the latest turn asked before the loaded page stands at the end until it is answered', () => {
+  const page = [said('w1', 'assistant', 'Working', 50), said('w2', 'assistant', 'Still working', 60)];
+  const turn = run('r', { asked: [{ id: 'call_1', askedAt: at(6), questions: [colour, size] }] });
+  const shown = (runs: Run[], history = page, delivered = none) => withAsked(history, runs, delivered).map(message => message.id);
+  assert.deepEqual(shown([turn]), ['w1', 'w2', 'call_1']);
+  const half = run('a1', { prompt: answerText(colour, 'Red'), createdAt: at(55), steering: { targetRunId: 'r' } as Run['steering'] }), rest = run('a2', { ...half, id: 'a2', prompt: answerText(size, 'Large') });
+  assert.deepEqual(shown([turn, half]), ['w1', 'w2', 'call_1'], 'one of its questions is still open');
+  assert.deepEqual(states([...withAsked(page, [turn, half], none)], [turn, half]), { 'call_1:0': { answer: 'Red' } });
+  assert.deepEqual(shown([turn, half, rest]), ['w1', 'w2']);
+  assert.deepEqual(shown([turn, half, { ...rest, status: 'cancelled', startedAt: undefined }]), ['w1', 'w2', 'call_1']);
+  const answered = [page[0], said('u', 'user', answerText(colour, 'Red'), 55), said('u2', 'user', answerText(size, 'Large'), 56), page[1]];
+  assert.deepEqual(shown([turn], answered), ['w1', 'u', 'u2', 'w2'], 'answered in the terminal');
+  assert.deepEqual(shown([turn, run('next', { startedAt: at(40) })]), ['w1', 'w2'], 'the conversation went on to another turn');
 });
 
 test('an answer in the history locks only the question it names', () => {
@@ -55,6 +71,14 @@ test('a question asked again is answered by what follows it, and the earlier one
   assert.deepEqual(states(messages), { 'call_2:0': { answer: 'Blue' } });
   // The run of that very message is no second answer.
   assert.deepEqual(states(messages, [run('r', { prompt: answerText(colour, 'Blue'), createdAt: at(3) })], { delivered: new Set(['r']) }), { 'call_2:0': { answer: 'Blue' } });
+});
+
+test('of two questions in the same words, choosing an option of the earlier locks that one and leaves the later open', () => {
+  const again: AgentQuestion = { title: colour.title, options: ['Green', 'White'] };
+  const messages = [asking('call_1', 1), asking('call_2', 2, [again])], reply = run('r', { prompt: answerText(colour, 'Red'), createdAt: at(3) });
+  assert.deepEqual(states(messages, [reply]), { 'call_1:0': { answer: 'Red' } });
+  assert.deepEqual(states([...messages, said('u', 'user', reply.prompt, 3)], [reply, run('r2', { prompt: answerText(again, 'Green'), createdAt: at(4) })], { delivered: new Set(['r']) }),
+    { 'call_1:0': { answer: 'Red' }, 'call_2:0': { answer: 'Green' } });
 });
 
 test('an answer still waiting to be delivered locks its question, and one that never went out does not', () => {

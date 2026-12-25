@@ -165,7 +165,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const approvalKey = controlRuns.flatMap(run => run.status === 'error' ? [] : run.approvals?.map(approval => `${run.id}:${approval.id}`) || []).join('|');
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
   const runProjection = useMemo(() => matchChatRuns(detail?.messages || emptyMessages, currentRuns, sessionId), [detail?.messages, currentRuns, sessionId]);
-  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, currentRuns), [detail?.messages, currentRuns]);
+  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, currentRuns, runProjection.matchedRunIds), [detail?.messages, currentRuns, runProjection]);
   const contextDescription = useId();
   const compactionSupported = host ? !!host.compaction : compactionReady;
   const compaction = useSessionCompaction(sessionId, token, reachable, compactionSupported, onNavigate);

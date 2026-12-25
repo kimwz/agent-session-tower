@@ -47,5 +47,21 @@ export function answerTo(question: AgentQuestion, text: string): string | undefi
   return end < 0 ? undefined : rest.slice(0, end);
 }
 
+/**
+ * Takes the questions `text` answers out of `open`, which is in the order they were asked. An answer names its question by
+ * the title alone: asked more than once in the same words, the latest that offers this very answer is meant, else the latest.
+ */
+export function takeAnswered<T extends { question: AgentQuestion }>(open: T[], text: string): { item: T; answer: string }[] {
+  const taken = new Map<string, { item: T; answer: string }>();
+  for (const item of open) {
+    const answer = answerTo(item.question, text);
+    if (answer === undefined) continue;
+    const before = taken.get(item.question.title);
+    if (!before || item.question.options?.includes(answer) || !before.item.question.options?.includes(answer)) taken.set(item.question.title, { item, answer });
+  }
+  for (const { item } of taken.values()) open.splice(open.indexOf(item), 1);
+  return [...taken.values()];
+}
+
 /** Whether a message ended before the agent had it: what it answered is still open. */
 export const unsentAnswer = (run: Run): boolean => (run.status === 'cancelled' || run.status === 'error') && !run.startedAt;

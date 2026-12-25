@@ -45,6 +45,8 @@ test('the push names the question and opens its conversation', () => {
   const [event] = pendingEvents([run('a', { asked: [asked('call_1', 1, [colour, size])] })], 0, new Set(), start + 60_000);
   assert.deepEqual(notificationMessage(event, context, 'ko'), { title: 'App · 답을 기다리는 질문', body: 'Paint\nWhich colour? / Which size?', url: '/?session=s1', tag: 'asked:s1:call_1' });
   assert.equal(notificationMessage(event, context, 'en').title, 'App · Question waiting for you');
+  const [linked] = pendingEvents([run('a', { asked: [asked('call_1', 1, [{ title: 'Approved on [the **device** page](https://device.test/auth?code=QW)?' }])] })], 0, new Set(), start + 60_000);
+  assert.equal(notificationMessage(linked, context, 'en').body, 'Paint\nApproved on the device page?');
 });
 
 test('a question is pushed once, not again after a restart, and none that an old history holds', async t => {
@@ -70,6 +72,7 @@ test('a question answered before it is told of, asked in the master\'s own chat,
     ['answered', [run('a', { asked: [asked('call_1', 1, [colour, size])] }), reply(colour, 2), reply(size, 2)], {}, 0],
     ['answered by a message that was stopped before it went out', [run('a', { asked: [asked('call_1', 1)] }), { ...reply(colour, 2), status: 'cancelled', startedAt: undefined }], {}, 1],
     ['answered by a turn that was stopped later', [run('a', { asked: [asked('call_1', 1)] }), { ...reply(colour, 2), status: 'cancelled' }], {}, 0],
+    ['another question in the same words was answered', [run('a', { asked: [asked('call_0', 0, [{ title: colour.title, options: ['Red', 'Green'] }]), asked('call_1', 1, [{ title: colour.title, options: ['Blue'] }])] }), reply(colour, 2)], {}, 1],
     ['asked again after an answer', [run('a', { asked: [asked('call_1', 3)] }), reply(colour, 2)], {}, 1],
     ['master', [run('a', { asked: [asked('call_1', 1)] })], { session: () => ({ ...session, master: true }) }, 0],
     ['stopped', [run('a', { asked: [asked('call_1', 1)], status: 'cancelled', finishedAt: at(2) })], {}, 0],

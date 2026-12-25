@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentQuestions, answerText, answerTo, MAX_OPTIONS, MAX_QUESTIONS, MAX_TEXT_CHARS, questionId, questionsText } from '../../shared/questions.js';
+import { agentQuestions, answerText, answerTo, MAX_OPTIONS, MAX_QUESTIONS, MAX_TEXT_CHARS, questionId, questionsText, takeAnswered } from '../../shared/questions.js';
 
 test('questions are read from untrusted values, and only whole ones are kept', () => {
   assert.deepEqual(agentQuestions([{ title: 'Which\r\ncolour?', options: ['Red', 'Blue'] }, { title: 'Anything else?', options: null }]),
@@ -41,4 +41,15 @@ test('an answer names its question, and only that question finds it', () => {
   const both = `${answerText(colour, 'the "warm" one')}\r\n${answerText(size, 'Large')}`;
   assert.equal(answerTo(colour, both), 'the "warm" one');
   assert.equal(answerTo(size, both), 'Large');
+});
+
+test('of questions in the same words, an answer is for the latest that offers it, else for the latest', () => {
+  const item = (id: string, title: string, options?: string[]) => ({ id, question: { title, ...(options ? { options } : {}) } });
+  const branch = 'Which branch?', asked = () => [item('first', branch, ['main', 'dev']), item('second', branch, ['release', 'main']), item('third', branch, ['staging']), item('other', 'Which size?')];
+  const taken = (answer: string) => { const open = asked(); return [takeAnswered(open, answerText({ title: branch }, answer)).map(({ item, answer }) => [item.id, answer]), open.map(item => item.id)]; };
+  assert.deepEqual(taken('dev'), [[['first', 'dev']], ['second', 'third', 'other']]);
+  assert.deepEqual(taken('main'), [[['second', 'main']], ['first', 'third', 'other']]);
+  assert.deepEqual(taken('my own'), [[['third', 'my own']], ['first', 'second', 'other']]);
+  const open = asked();
+  assert.deepEqual(takeAnswered(open, 'dev'), []); assert.equal(open.length, 4);
 });

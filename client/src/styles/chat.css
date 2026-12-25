@@ -951,11 +951,10 @@
   color:#a9b9cf
 }
 .agent-question-title {
-  margin:0;
-  font-size:var(--chat-font-size, 14px);
-  line-height:1.65;
-  white-space:pre-wrap;
   overflow-wrap:anywhere
+}
+.agent-question-title .markdown {
+  color:inherit
 }
 .agent-question-options {
   display:flex;
@@ -963,7 +962,7 @@
   gap:8px;
   margin-top:11px
 }
-.agent-question button {
+.agent-question .agent-question-button {
   display:inline-flex;
   align-items:center;
   gap:6px;
@@ -977,35 +976,35 @@
   line-height:1.4;
   text-align:left
 }
-.agent-question button>span {
+.agent-question .agent-question-button>span {
   min-width:0;
   white-space:pre-wrap;
   overflow-wrap:anywhere
 }
-.agent-question button>svg {
+.agent-question .agent-question-button>svg {
   flex-shrink:0
 }
-.agent-question button:hover:enabled {
+.agent-question .agent-question-button:hover:enabled {
   border-color:#94b5f6;
   background:#2c486c
 }
-.agent-question button:focus-visible,.agent-question-reply input:focus-visible {
+.agent-question .agent-question-button:focus-visible,.agent-question-reply input:focus-visible {
   outline:2px solid #94b5f6;
   outline-offset:2px
 }
-.agent-question button:disabled {
+.agent-question .agent-question-button:disabled {
   border-color:#31435b;
   background:transparent;
   color:#7f92ac;
   cursor:default
 }
-.agent-question button.chosen:disabled {
+.agent-question .agent-question-button.chosen:disabled {
   border-color:#5f8b80;
   background:#1b332f;
   color:#bfe6da;
   opacity:1
 }
-.agent-question button.agent-question-write {
+.agent-question .agent-question-write {
   min-height:30px;
   margin:6px 0 -6px;
   padding:4px 2px;
@@ -1014,7 +1013,7 @@
   color:#94b5f6;
   font-size:calc(var(--chat-font-size, 14px) - 2px)
 }
-.agent-question button.agent-question-write:hover:enabled {
+.agent-question .agent-question-write:hover:enabled {
   background:transparent;
   text-decoration:underline
 }
@@ -1034,7 +1033,7 @@
   color:#d8e0ec;
   font-size:calc(var(--chat-font-size, 14px) - 1px)
 }
-.agent-question-reply button {
+.agent-question-reply .agent-question-button {
   flex-shrink:0
 }
 .agent-question-state {
@@ -1055,10 +1054,10 @@
   .agent-question-options {
     flex-direction:column
   }
-  .agent-question button {
+  .agent-question .agent-question-button {
     min-height:44px
   }
-  .agent-question button.agent-question-write {
+  .agent-question .agent-question-write {
     min-height:40px
   }
   .agent-question-reply input {

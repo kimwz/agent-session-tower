@@ -1,5 +1,5 @@
-import type { AgentQuestion, ChatMessage, Run } from '../../../shared/types';
-import { answerText, answerTo, QUESTION_TOOL, questionId, questionsText, unsentAnswer } from '../../../shared/questions';
+import type { AgentQuestion, AskedQuestions, ChatMessage, Run } from '../../../shared/types';
+import { answerText, QUESTION_TOOL, questionId, questionsText, takeAnswered, unsentAnswer } from '../../../shared/questions';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { api } from '../common/lib';
 import { nodeHeaders, nodeOf, pathFor, scopedId, settleRequest } from '../remote/scope';
@@ -35,34 +35,39 @@ export function settledQuestions(messages: readonly ChatMessage[]): readonly Cha
   });
 }
 
-/** The loaded history with the questions its turns asked since, until it holds them itself. */
-export function withAsked(messages: readonly ChatMessage[], runs: readonly Run[]): readonly ChatMessage[] {
-  const known = new Set(messages.map(message => message.id)), last = messages.length ? Date.parse(messages[messages.length - 1].timestamp) : -Infinity;
-  const live = runs.flatMap(run => run.asked ?? []).filter(asked => Date.parse(asked.askedAt) >= last && !known.has(asked.id) && known.add(asked.id))
-    .sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt));
-  return live.length ? [...messages, ...live.map(asked => ({ id: asked.id, role: 'assistant' as const, text: questionsText(asked.questions), timestamp: asked.askedAt, questions: asked.questions }))] : messages;
+const asMessage = ({ id, askedAt, questions }: AskedQuestions): ChatMessage => ({ id, role: 'assistant', text: questionsText(questions), timestamp: askedAt, questions });
+
+/**
+ * The loaded history with its questions settled, and at the end those only the run list has: what was asked since, until
+ * the history holds it, and what the latest turn asked before the loaded page began while it still waits for an answer.
+ */
+export function withAsked(history: readonly ChatMessage[], runs: readonly Run[], delivered: ReadonlySet<string>): readonly ChatMessage[] {
+  const messages = settledQuestions(history), known = new Set(history.map(message => message.id));
+  const first = history.length ? Date.parse(history[0].timestamp) : -Infinity, last = history.length ? Date.parse(history[history.length - 1].timestamp) : -Infinity;
+  const turn = runs.filter(run => run.startedAt && !run.steering).sort((a, b) => Date.parse(b.startedAt!) - Date.parse(a.startedAt!))[0];
+  const asked = runs.flatMap(run => run.asked ?? []).filter(item => !known.has(item.id) && known.add(item.id)).sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt));
+  const before = asked.filter(item => Date.parse(item.askedAt) < first && turn?.asked?.some(({ id }) => id === item.id)).map(asMessage);
+  const states = before.length ? questionStates('', [...before, ...messages], runs, delivered, new Set(), {}) : undefined;
+  const waiting = before.filter(message => message.questions!.some((_, index) => !states!.has(questionId(message.id, index))));
+  const since = asked.filter(item => Date.parse(item.askedAt) >= last).map(asMessage);
+  return waiting.length + since.length ? [...messages, ...waiting, ...since] : messages;
 }
 
 /**
- * The questions that are answered or being answered. An answer names its question, so only that one is locked; asked
- * twice in the same words, the later one is meant. `delivered` are the runs whose message the history already shows,
- * `sent` the run each answer sent here became, by question, which counts until the run list has that run.
+ * The questions that are answered or being answered: only what an answer names is locked (see takeAnswered). `delivered`
+ * are the runs whose message the history already shows, `sent` the run each answer sent here became, by question, which
+ * counts until the run list has that run.
  */
 export function questionStates(sessionId: string, messages: readonly ChatMessage[], runs: readonly Run[], delivered: ReadonlySet<string>, sending: ReadonlySet<string>, sent: Readonly<Record<string, string>>): Map<string, QuestionState> {
   const states = new Map<string, QuestionState>();
   const open: { id: string; question: AgentQuestion; at: number }[] = [];
   const settle = (text: string, at = Infinity) => {
-    const answered = new Set<string>();
-    for (let index = open.length - 1; index >= 0; index--) {
-      const { id, question, at: asked } = open[index];
-      const answer = asked > at || answered.has(question.title) ? undefined : answerTo(question, text);
-      if (answer === undefined) continue;
-      answered.add(question.title);
-      states.set(id, { answer });
-      open.splice(index, 1);
-    }
+    const asked = open.filter(item => item.at <= at);
+    for (const { item, answer } of takeAnswered(asked, text)) { states.set(item.id, { answer }); open.splice(open.indexOf(item), 1); }
   };
-  for (const message of messages) {
+  if (!messages.some(message => message.questions)) return states;
+  // By time, since an open question of an earlier page stands at the end.
+  for (const message of [...messages].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))) {
     if (message.role === 'user') settle(message.text);
     else message.questions?.forEach((question, index) => open.push({ id: questionId(message.id, index), question, at: Date.parse(message.timestamp) }));
   }

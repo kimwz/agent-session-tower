@@ -4,6 +4,7 @@ import type { AgentQuestion, ChatMessage, Run } from '../../../shared/types';
 import { questionId } from '../../../shared/questions';
 import { translate as t, useI18n } from '../i18n/i18n';
 import { absoluteTime } from '../common/lib';
+import { Markdown } from './Markdown';
 import { questionStates, sendAnswer, sendingAnswers, subscribeSending, type QuestionState } from './chat-questions';
 
 interface Answering { states: ReadonlyMap<string, QuestionState>; answer?: (id: string, question: AgentQuestion, answer: string) => void }
@@ -37,18 +38,18 @@ function Question({ id, question }: { id: string; question: AgentQuestion }) {
   const state = states.get(id), options = question.options ?? [];
   const locked = !!state || !answer;
   const chosen = (option: string) => state?.answer === option;
-  const written = text.replace(/\s+/g, ' ').trim();
+  const written = text.trim();
   return <section className={`agent-question ${state ? 'answered' : ''}`} aria-busy={!!state?.sending}>
-    <p className="agent-question-title">{question.title}</p>
+    <div className="agent-question-title"><Markdown lineBreaks>{question.title}</Markdown></div>
     {options.length > 0 && <div className="agent-question-options" role="group" aria-label={question.title}>
-      {options.map(option => <button key={option} type="button" className={chosen(option) ? 'chosen' : ''} aria-pressed={chosen(option)} disabled={locked} onClick={() => answer?.(id, question, option)}>{chosen(option) && <Check size={14} aria-hidden="true" />}<span>{option}</span></button>)}
+      {options.map(option => <button key={option} type="button" className={`agent-question-button ${chosen(option) ? 'chosen' : ''}`} aria-pressed={chosen(option)} disabled={locked} onClick={() => answer?.(id, question, option)}>{chosen(option) && <Check size={14} aria-hidden="true" />}<span>{option}</span></button>)}
     </div>}
     {!locked && (writing || !options.length
       ? <form className="agent-question-reply" onSubmit={event => { event.preventDefault(); if (written) answer(id, question, written); }}>
         <input type="text" value={text} maxLength={MAX_ANSWER_CHARS} autoFocus={writing} autoComplete="off" aria-label={t('답변')} placeholder={t('답을 쓰세요')} onChange={event => setText(event.target.value)} />
-        <button type="submit" disabled={!written}>{t('보내기')}</button>
+        <button type="submit" className="agent-question-button" disabled={!written}>{t('보내기')}</button>
       </form>
-      : <button type="button" className="agent-question-write" onClick={() => setWriting(true)}>{t('직접 입력')}</button>)}
+      : <button type="button" className="agent-question-button agent-question-write" onClick={() => setWriting(true)}>{t('직접 입력')}</button>)}
     {state && <p className="agent-question-state" role="status">{state.sending ? <><LoaderCircle size={12} className="spin" aria-hidden="true" />{t('답을 보내는 중…')}</>
       : <><Check size={12} aria-hidden="true" />{state.answer === undefined || options.some(chosen) ? t('답을 보냈습니다.') : t('내 답: {0}', { 0: state.answer })}</>}</p>}
   </section>;

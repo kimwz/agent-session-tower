@@ -53,6 +53,17 @@ test('one tap sends the answer as an ordinary message with the composer\'s choic
   assert.deepEqual([button('Red')!.disabled, button('Blue')!.disabled], [true, true]);
 });
 
+test('a question shows its links, and a written answer goes out as it was written', async t => {
+  const linked: AgentQuestion = { title: 'Did you approve it on [the **device** page](https://device.test/auth?code=QW)?' };
+  const f = chat(t, 'codex:linked', [{ ...asking('call_1'), questions: [linked] }], () => accepted('run-1'));
+  await f.show();
+  assert.equal(page.find('a')[0].href, 'https://device.test/auth?code=QW');
+  await page.fire(page.find('input')[0], 'onChange', { target: { value: '  Report  Final.pdf ' } });
+  await page.fire(page.find('form')[0], 'onSubmit', { preventDefault() {} });
+  await until(() => f.requests.length === 1);
+  assert.deepEqual(f.requests[0].body, { prompt: `"${linked.title}" → "Report  Final.pdf"` });
+});
+
 test('a question without options takes a written answer', async t => {
   const f = chat(t, 'codex:write', [{ ...asking('call_1'), questions: [size] }], () => accepted('run-1'));
   await f.show();
