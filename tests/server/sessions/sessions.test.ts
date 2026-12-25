@@ -637,7 +637,7 @@ test('an open Claude window waiting for input while its background shell runs is
 });
 
 /** What Claude Code's registry file held while a terminal session waited, was answered, and went on. */
-const terminal = (status: string, more: object = {}) => ({ pid: process.pid, sessionId: rootId, cwd: '/work/game', version: '2.1.355', kind: 'interactive', status, ...more });
+const terminal = (status: string, more: object = {}) => ({ pid: process.pid, sessionId: rootId, cwd: '/work/game', version: '2.1.355', kind: 'interactive', entrypoint: 'cli', status, ...more });
 
 test('a terminal session whose permission prompt is open waits for an approval, until the registry says it goes on', async (t) => {
   const { service, claude, claudeHome } = await fixture(t);
@@ -668,6 +668,10 @@ test('a terminal session whose permission prompt is open waits for an approval, 
   await registry(terminal('waiting', { waitingFor: 'input needed', statusUpdatedAt: start + 6_000 }));
   await service.refresh(true);
   assert.deepEqual(session().waiting, { for: 'answer', since: new Date(start + 6_000).toISOString() });
+  // `claude -p`, as Tower's own turns, writes the same while its approval card is open: no terminal can answer that.
+  await registry(terminal('waiting', { waitingFor: 'input needed', statusUpdatedAt: start + 6_000, entrypoint: 'sdk-cli' }));
+  await service.refresh(true);
+  assert.equal(session().waiting, undefined);
   // A process that is gone waits for nobody, whatever its file still says.
   await rm(join(claudeHome, 'sessions', `${process.pid}.json`));
   await registry(terminal('waiting', { waitingFor: 'input needed', statusUpdatedAt: start + 6_000 }), 2147483647);
@@ -688,20 +692,28 @@ test('what each registry state of a terminal session says of waiting', () => {
     ['waiting', 'dialog open', undefined], ['waiting', 'something newer', undefined], ['waiting', undefined, undefined], ['waiting', 'constructor', undefined],
     ['busy', 'permission prompt', undefined], ['idle', undefined, undefined], ['shell', undefined, undefined], [undefined, undefined, undefined],
   ] as const) assert.equal(read(state(), { status, waitingFor, updatedAt: clock })?.for, expected, `${status} for ${waitingFor}`);
+  for (const [entrypoint, expected] of [['cli', 'answer'], ['claude-vscode', 'answer'], ['sdk-cli', undefined], ['sdk-ts', undefined], ['sdk-py', undefined]] as const)
+    assert.equal(read(state(), { status: 'waiting', waitingFor: 'input needed', entrypoint })?.for, expected, entrypoint);
   assert.equal(read(state(true), { status: 'waiting', waitingFor: 'input needed' }), undefined, 'an archived session waits for nobody');
 
   const one = state();
   one.activity = 'completed'; one.activityAt = clock + 9_000; one.session.status = 'completed';
   assert.deepEqual(read(one, { status: 'waiting', waitingFor: 'worker request', updatedAt: clock }), { for: 'approval', since: first }, 'the main answer is over; its subagent waits');
   assert.equal(one.session.status, 'working');
-  // Without a time of its own it is the first sight of it that counts, and a time written again later moves nothing.
+  // Without a time of its own it is the first sight of it that counts.
   assert.equal(read(one, { status: 'waiting', waitingFor: 'worker request' }, clock + 8_000)?.since, first);
-  assert.equal(read(one, { status: 'waiting', waitingFor: 'worker request', statusUpdatedAt: clock + 16_000 }, clock + 16_000)?.since, first);
   assert.deepEqual(read(one, { status: 'waiting', waitingFor: 'input needed' }, clock + 24_000), { for: 'answer', since: new Date(clock + 24_000).toISOString() }, 'another thing to wait for is another wait');
   assert.equal(read(one, { status: 'busy', updatedAt: clock + 32_000 }, clock + 32_000), undefined);
   assert.equal(read(one, { status: 'waiting', waitingFor: 'input needed' }, clock + 40_000)?.since, new Date(clock + 40_000).toISOString(), 'asked again after going on, it is a new wait');
   assert.equal(read(one, undefined, clock + 48_000), undefined, 'its process is gone');
-  assert.equal(read(state(), { status: 'waiting', waitingFor: 'input needed', statusUpdatedAt: clock + 3_600_000 })?.since, first, 'a time ahead of the clock is not taken');
+
+  const two = state(), prompt = (statusUpdatedAt: number): LiveSession => ({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt });
+  const since = (seconds: number) => new Date(clock + seconds * 1000).toISOString();
+  assert.equal(read(two, prompt(clock), clock + 4_000)?.since, first);
+  assert.equal(read(two, prompt(clock), clock + 12_000)?.since, first, 'one wait keeps its time');
+  assert.equal(read(two, prompt(clock + 15_000), clock + 20_000)?.since, since(15), 'approved and asked again between two readings: the next prompt');
+  assert.equal(read(two, prompt(clock + 3_600_000), clock + 28_000)?.since, since(15), 'a time ahead of the clock tells nothing');
+  assert.equal(read(state(), prompt(clock + 3_600_000))?.since, first);
 });
 
 test('a slash command Claude answers is the request and its answer the work, as with a typed request', async (t) => {

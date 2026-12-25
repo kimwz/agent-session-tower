@@ -880,7 +880,6 @@
 .chat-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; }
 .chat-images .chat-image { min-width: 0; }
 
-/* The task the conversation works on now, above the message box; opened, every task it worked on above it, newest lowest. */
 /* A session that waits in a terminal, above the composer that cannot answer it. */
 .terminal-wait-note {
   display:flex;
@@ -899,6 +898,7 @@
   flex:none;
   margin-top:2px
 }
+/* The task the conversation works on now, above the message box; opened, every task it worked on above it, newest lowest. */
 .session-tasks {
   margin-bottom:10px;
   border:1px solid #2a3b53;

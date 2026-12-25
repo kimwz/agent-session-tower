@@ -10,7 +10,7 @@ import { generateVapidKeys, sendPush, type PushResult, type PushTarget, type Vap
 import type { TurnAttention, TurnAttentionInput } from './attention.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
-import type { LoginState } from '../../shared/link.js';
+import type { LoginReading } from '../../shared/link.js';
 import { loginMessage, LoginWatch, savedLoginMarks, type LoginMark } from './logins.js';
 
 export type NotificationKind = keyof NotificationEvents;
@@ -43,14 +43,16 @@ export interface NotificationContext {
   /**
    * This computer and every joined one within reach, as they are now. What waits on the owner there outside the turns
    * Tower runs (a sign-in that ends, a terminal session that asks) is told here for all of them; a computer that follows
-   * a host leaves its own to it.
+   * a host leaves its own to it, but for what that host cannot see.
    */
   computers?(): readonly WatchedComputer[];
 }
 /** `id` is a joined computer's; this one has none. Of its sessions those that wait are enough. */
 export interface WatchedComputer { id?: string; name: string; snapshot: Pick<Snapshot, 'providers' | 'sessions' | 'groups'>;
-  /** What the last reading of Codex itself said of its sign-in, not a quota shown from before. */
-  codexLogin: LoginState }
+  /** The last reading of Codex itself, not a quota shown from before; none from a joined computer that predates saying so. */
+  codexLogin?: LoginReading;
+  /** Sessions among these that the Tower this computer follows does not get to see, such as in a folder kept out of sharing. */
+  unshared?: ReadonlySet<string> }
 /** A joined computer that follows this Tower, as its link mirrors it. */
 export interface FollowingComputer { id: string; name: string; snapshot: Snapshot }
 interface Device extends NotificationDevice { endpoint: string; keys: PushTarget['keys'] }
@@ -68,8 +70,12 @@ const ARRIVAL_MS = 60_000;
 /** A judgment that takes longer than this is skipped and the turn announced as before. */
 const ATTENTION_MS = 6_000;
 const CLOSE_WAIT_MS = 2_000;
-/** A terminal session's owner is often at that terminal: they are told only once it has waited this long. */
-const TERMINAL_WAIT_MS = 60_000;
+/**
+ * A terminal session's owner is often at that terminal: they are told only once it has waited a minute. The registry that
+ * says so is read about every 8 seconds and takes a moment to arrive here, so a check right at the minute could tell of one
+ * answered before it; with a quarter of a minute more, what it sees was read after the minute.
+ */
+const TERMINAL_WAIT_MS = 75_000;
 const B64URL = /^[A-Za-z0-9_-]+$/;
 
 export const deviceId = (endpoint: string) => createHash('sha256').update(endpoint).digest('hex');
@@ -389,17 +395,18 @@ export class NotificationService {
   private checkComputers(): void {
     const now = this.now(), computers = this.context.computers?.() ?? [];
     // What the followed Tower tells of this computer is settled here without a push, so it is not told late should this one stop following.
-    const tell = async (computer: WatchedComputer, message: (language: NotificationLanguage) => NotificationPayload) => {
-      if (computer.id || !this.context.followedHost?.()) await this.tellOwner(message);
+    const tell = async (computer: WatchedComputer, message: (language: NotificationLanguage) => NotificationPayload, unshared = false) => {
+      if (computer.id || unshared || !this.context.followedHost?.()) await this.tellOwner(message);
     };
     for (const notice of this.logins.due(computers, now)) {
       if (this.judging.has(notice.key)) continue;
+      // Back to a saved account whose stage was told before another one was in use: nobody signed in again.
+      if (this.delivered.has(notice.key)) { this.logins.told(notice); continue; }
       this.track(notice.key, now, async () => {
         await tell(notice.computer, language => loginMessage(notice, language, now));
         this.logins.told(notice);
       });
     }
-    // What is told is what waits at this very check, so one answered in time is never told of.
     let next = Infinity;
     for (const computer of computers) for (const there of computer.snapshot.sessions) {
       const since = Date.parse(there.waiting?.since ?? '');
@@ -410,7 +417,7 @@ export class NotificationService {
       if (this.delivered.delete(key)) this.delivered.add(key);
       else if (this.judging.has(key)) continue;
       else if (now - since < TERMINAL_WAIT_MS) next = Math.min(next, since + TERMINAL_WAIT_MS - now);
-      else this.track(key, now, () => tell(computer, language => terminalWaitMessage(session, computer.id ? projectThere(computer, session) : this.context.project(session), key, language)));
+      else this.track(key, now, () => tell(computer, language => terminalWaitMessage(session, computer.id ? projectThere(computer, session) : this.context.project(session), key, language), computer.unshared?.has(there.id)));
     }
     clearTimeout(this.recheck);
     // A joined computer's clock may run ahead, so no longer than a wait lasts.

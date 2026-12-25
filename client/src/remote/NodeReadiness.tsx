@@ -23,7 +23,6 @@ export function NodeReadiness({ token, node, claudeLoginEndsAt, busy, run }: { t
   const follow = followState(node);
   const sync = syncView(node);
   const logins = loginStates(node, claudeLoginEndsAt);
-  const until = (tool: LoginTool, state: LoginState) => (tool === 'claude' && state !== 'missing' && claudeLoginEndsAt ? calendarDay(claudeLoginEndsAt) : '');
   const secrets = secretState(node);
   const setFollow = (value: boolean) => void run(() => post(token, `/api/link/nodes/${node.id}/follow`, { follow: value }));
   const notes: Record<typeof follow, string> = {
@@ -47,8 +46,9 @@ export function NodeReadiness({ token, node, claudeLoginEndsAt, busy, run }: { t
           {sync.sections.length > 0 && <ul>{sync.sections.map(([section, message]) => <li key={section}><strong>{sections[section] ?? section}</strong>: {translateMessage(message)}</li>)}</ul>}</>}
     </div>}
     {logins && <ul className="remote-logins" aria-label={t('로그인 상태')}>{logins.map(([tool, state]) => {
-      const day = until(tool, state);
-      return <li key={tool} className={day && loginStage(claudeLoginEndsAt, Date.now()) ? `${state} ending` : state}><span>{tools[tool]}</span><small>{states[state]}{day && ` · ${t('{0}까지', { 0: day })}`}</small></li>;
+      // Its end is stated whatever the last report says of the sign-in: that can be about something else, such as no usage to show.
+      const day = tool === 'claude' && claudeLoginEndsAt ? calendarDay(claudeLoginEndsAt) : '';
+      return <li key={tool} className={day && state !== 'missing' && loginStage(claudeLoginEndsAt, Date.now()) ? `${state} ending` : state}><span>{tools[tool]}</span><small>{states[state]}{day && ` · ${t('만료 {0}', { 0: day })}`}</small></li>;
     })}</ul>}
     {secrets && <p className={`remote-secrets ${secrets.state}`} role="status"><strong>{t('시크릿')}</strong> · {{
       connected: t('연결됨 · 사용 가능 {0}개', { 0: String(secrets.available ?? 0) }),

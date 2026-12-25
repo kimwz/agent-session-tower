@@ -81,7 +81,8 @@ import { FollowedHostStore } from './link/follow.js';
 import { ManagedSettingsReceiver, ManagedSettingsSync, announcingHost } from './link/managed-settings.js';
 import { remoteUrlOf } from './repositories/remote-url.js';
 import { cloneAction, workspaceAction } from './repositories/clone.js';
-import { GhLogin, providerLogin } from './link/readiness.js';
+import { GhLogin, loginReading, providerLogin } from './link/readiness.js';
+import { unsharedSessions } from './remote/visibility.js';
 import type { ManagedFolder } from '../shared/managed.js';
 import { runLinkCommand } from './link/cli.js';
 import { runModelsCommand } from './models/cli.js';
@@ -97,7 +98,7 @@ import { diskFree, handoffHeld, heldWorkerEntry, managedByService, runUpdateHelp
 import { LatestReleases } from './updates/latest.js';
 import { TowerAutoUpdate } from './updates/tower.js';
 import { autoUpdateEnabled, publicToolUpdates, readToolUpdates, unlessUpdating } from './updates/tools.js';
-import type { AutoUpdateStatus, LoginState } from '../shared/link.js';
+import type { AutoUpdateStatus } from '../shared/link.js';
 import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run } from '../shared/types.js';
 import { defaultStateDir, isDefaultStateDir } from './state-dir.js';
 import { PublicListener } from './public-agents/listener.js';
@@ -384,7 +385,7 @@ async function main() {
   const capabilities = new ProviderCapabilities(providers, { health: getProviderHealth, onChange: () => { changed(); readingChanged(); }, stateDir, unlessUpdating: (provider, read) => unlessUpdating(stateDir, provider, read),
     ...(claudeAccountsOff ? {} : { onClaudeReading: (credential: ClaudeCredential, usage: ProviderUsage) => claudeAccounts.observe(credential, usage) }) });
   // How long Codex stays signed out is counted from this, here or on a controlling Tower: only what a reading itself said.
-  const codexLogin = (): LoginState => { const reading = capabilities.reading('codex'); return reading ? providerLogin(reading) : 'unknown'; };
+  const codexLogin = () => { const reading = loginReading(capabilities.reading('codex')); return reading ? { codexLogin: reading } : {}; };
   // This Tower keeps itself current when it runs as the service; its worker keeps Claude Code and Codex current.
   let pairedControllers = (): number => 0;
   const latestReleases = new LatestReleases();
@@ -493,8 +494,9 @@ async function main() {
     following: () => followingComputers(),
     followedHost: () => followedHostId(),
     computers: () => {
-      const waiting = runs.waitingSessions();
-      return [{ name: hostname(), snapshot: { providers: capabilities.list(), sessions: waiting.length ? sessionViews(waiting) : [] }, codexLogin: codexLogin() }, ...joinedComputers()];
+      const waiting = runs.waitingSessions(), coordinators = runs.coordinators();
+      const unshared = waiting.length && followedHostId() ? unsharedSessions(waiting, runs.sessionList(), coordinators && { matcher: exclusions.matcher(), coordinators }) : undefined;
+      return [{ name: hostname(), snapshot: { providers: capabilities.list(), sessions: waiting.length ? sessionViews(waiting) : [] }, ...codexLogin(), ...(unshared ? { unshared } : {}) }, ...joinedComputers()];
     },
     secretShares: () => [...runs.secretShares(), ...followingSecrets?.notices() ?? []].map(notice => ({ ...notice, ...(followerName(notice.nodeId) ? { nodeName: followerName(notice.nodeId) } : {}) })),
     attention: async (input, signal) => {
@@ -734,7 +736,8 @@ async function main() {
         return { versions: { web: APP_VERSION, ...(worker ? { worker } : {}), ...(terminalHost ? { terminalHost } : {}) }, service: updates.managed,
           ...(update ? { update } : {}), ...(free !== undefined ? { diskFree: free } : {}), autoUpdate: autoUpdate(),
           // Whether new work can start here, and how far the followed Tower's settings reached.
-          logins: { claude: providerLogin(capabilities.list().find(item => item.provider === 'claude')), codex: codexLogin(), gh },
+          logins: { claude: providerLogin(capabilities.list().find(item => item.provider === 'claude')), codex: providerLogin(capabilities.list().find(item => item.provider === 'codex')), gh },
+          ...codexLogin(),
           ...(managedReceiver.applied() ? { managed: managedReceiver.applied() } : {}) };
       },
     } });
@@ -775,7 +778,7 @@ async function main() {
       const live = new Set(nodes.list().filter(node => node.streaming).map(node => node.id));
       return links.list().flatMap(node => {
         const snapshot = live.has(node.id) ? nodes.snapshot(node.id) : undefined;
-        return snapshot ? [{ id: node.id, name: node.label || node.name, snapshot, codexLogin: node.report?.logins?.codex ?? 'unknown' }] : [];
+        return snapshot ? [{ id: node.id, name: node.label || node.name, snapshot, ...(node.report?.codexLogin ? { codexLogin: node.report.codexLogin } : {}) }] : [];
       });
     };
     remoteNodes.on('change', () => notifications.changed());

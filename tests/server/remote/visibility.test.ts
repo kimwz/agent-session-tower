@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AutoPromptJob, Run, Session, Snapshot } from '../../../shared/types.js';
 import type { ExclusionMatcher } from '../../../server/remote/exclusions.js';
-import { remotePage, remoteSnapshot, remoteWorkingSnapshot, type RemoteScope } from '../../../server/remote/visibility.js';
+import { remotePage, remoteSnapshot, remoteWorkingSnapshot, unsharedSessions, type RemoteScope } from '../../../server/remote/visibility.js';
 
 const now = '2026-09-24T00:00:00.000Z';
 const session = (id: string, cwd: string, extra: Partial<Session> = {}): Session => ({ id, nativeId: id.split(':')[1], provider: 'codex', title: id, cwd, project: 'p',
@@ -80,6 +80,12 @@ test('that a terminal session there waits on the owner reaches the controller, w
   snapshot.sessions[0].waiting = { for: 'approval', since: now };
   const view = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').sessions;
   assert.deepEqual(view.find(session => session.id === snapshot.sessions[0].id)?.waiting, { for: 'approval', since: now });
+});
+
+test('the sessions no controller gets to see are known here, so this computer can speak for them itself', () => {
+  const { sessions } = base(), of = (...ids: string[]) => sessions.filter(item => ids.includes(item.id));
+  assert.deepEqual([...unsharedSessions(of('codex:open', 'codex:secret', 'codex:coordinator'), sessions, scope(['codex:coordinator']))], ['codex:secret', 'codex:coordinator']);
+  assert.deepEqual([...unsharedSessions(of('codex:open'), sessions, undefined)], ['codex:open'], 'without a scope nothing is served to a controller');
 });
 
 test('of a sign-in only the day it ends reaches the controller, which tells the owner in time', () => {

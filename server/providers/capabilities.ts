@@ -150,7 +150,8 @@ export function credentialOf(oauth: Record<string, unknown> | undefined, now = D
   const plan = planId(oauth.subscriptionType);
   const loginEndsAt = isoTime(oauth.refreshTokenExpiresAt);
   const stored = { account, stored: true, ...(plan ? { plan } : {}), ...(loginEndsAt ? { loginEndsAt } : {}), ...(typeof oauth.expiresAt === 'number' && oauth.expiresAt - now <= RENEWS_WITHIN ? { renews: true as const } : {}) };
-  if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= now) return { reason: 'not_signed_in', ...stored };
+  // Out of a usable token until the next Claude Code renews it; without a day of its end, nothing says the sign-in still can be.
+  if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= now) return { reason: loginEndsAt && Date.parse(loginEndsAt) > now ? 'no_data' : 'not_signed_in', ...stored };
   if (!Array.isArray(oauth.scopes) || !oauth.scopes.includes('user:profile')) return { reason: 'not_supported', ...stored };
   return { token: oauth.accessToken, ...stored };
 }
@@ -343,6 +344,12 @@ type CapabilityOptions = {
   now?: () => number;
 };
 
+/** The CLIs are read this often, and up to so many times slower while a reading fails. */
+const READING_MS = 60_000, MAX_SLOWDOWN = 5;
+export const SLOWEST_READING_MS = READING_MS * MAX_SLOWDOWN;
+/** One reading of a CLI, and when it began. */
+export interface ProviderReading { at: number; health: ProviderHealth }
+
 /** In-memory cache with one bounded read per provider, including on initial load. */
 export class ProviderCapabilities {
   private providers: ProviderHealth[];
@@ -357,7 +364,7 @@ export class ProviderCapabilities {
   /** Fingerprint of the account the shown Claude quota belongs to; undefined when unknown. */
   private claudeAccount?: string;
   private readonly claudeModels: ClaudeModelCatalog;
-  private readonly readings = new Map<Provider, ProviderHealth>();
+  private readonly readings = new Map<Provider, ProviderReading>();
   private readonly loaded?: Promise<void>;
   private saving: Promise<void> = Promise.resolve();
   private saved = '';
@@ -457,7 +464,7 @@ export class ProviderCapabilities {
    * What the last reading itself said of a CLI, before `list` keeps earlier quota beside it: a quota shown from before says
    * nothing about the sign-in now. Undefined while there is none; without usage when the CLI could not be asked.
    */
-  reading(provider: Provider): ProviderHealth | undefined { return this.readings.get(provider); }
+  reading(provider: Provider): ProviderReading | undefined { return this.readings.get(provider); }
   start(): void { void this.refresh(); }
   refresh(): Promise<void> {
     if (this.stopped) return Promise.resolve();
@@ -465,7 +472,7 @@ export class ProviderCapabilities {
     return this.refreshing ||= this.read().finally(() => {
       this.refreshing = undefined;
       if (!this.stopped) {
-        this.timer = setTimeout(() => { this.timer = undefined; void this.refresh(); }, (this.options.intervalMs || 60_000) * Math.min(5, 2 ** this.failures));
+        this.timer = setTimeout(() => { this.timer = undefined; void this.refresh(); }, (this.options.intervalMs || READING_MS) * Math.min(MAX_SLOWDOWN, 2 ** this.failures));
         this.timer.unref();
       }
     });
@@ -482,7 +489,7 @@ export class ProviderCapabilities {
     if (this.stopped) return;
     this.controller = new AbortController();
     const timeout = setTimeout(() => this.controller?.abort(), this.options.timeoutMs || 12_000); timeout.unref();
-    const signal = this.controller.signal;
+    const signal = this.controller.signal, began = this.now();
     try {
       const health = await this.options.health();
       const results = await Promise.all(health.map(async provider => {
@@ -507,7 +514,7 @@ export class ProviderCapabilities {
             capabilities = { usage, ...(claude.account ? { account: claude.account } : {}), ...(claude.loginEndsAt ? { loginEndsAt: claude.loginEndsAt } : {}), models: this.claudeModels.models.map(copyModel), efforts: CLAUDE_EFFORTS.map(effort => ({ ...effort })), ...(defaultEffort ? { defaultEffort } : {}) };
           }
         } catch { capabilities = { usage: unavailable('unreachable') }; sameAccount = provider.provider !== 'claude'; }
-        this.readings.set(provider.provider, asked ? { ...provider, ...capabilities } : provider);
+        this.readings.set(provider.provider, { at: began, health: asked ? { ...provider, ...capabilities } : provider });
         const previous = this.providers.find(item => item.provider === provider.provider);
         // Usage this sign-in cannot show (an API key, another provider) must not keep an earlier account's quota;
         // a CLI missing for a moment (while it updates) says nothing about the account.

@@ -57,13 +57,17 @@ test('sign-ins show for each CLI; a missing one offers a terminal there, and a f
 test('the Claude chip says until when that computer is signed in, and asks for a new sign-in once that day has passed', () => {
   setLanguage('ko');
   const report = (claude: 'ok' | 'missing' | 'unknown') => node({ report: { versions: { web: '1.192.0' }, service: true, logins: { claude, codex: 'ok', gh: 'ok' } } });
-  const day = 86_400_000, from = (days: number) => new Date(Date.now() + days * day).toISOString();
+  // Each day is made once: made again for what is expected, it could be the next one.
+  const now = Date.now(), [later, soon, past] = [20, 3, -1].map(days => new Date(now + days * 86_400_000).toISOString());
   const text = (endsAt: string) => new Date(endsAt).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' });
-  assert.match(card(report('ok'), from(20)), new RegExp(`<li class="ok"><span>Claude Code</span><small>로그인됨 · ${text(from(20))}까지</small>`));
-  assert.match(card(report('ok'), from(3)), new RegExp(`<li class="ok ending"><span>Claude Code</span><small>로그인됨 · ${text(from(3))}까지</small>`));
-  assert.match(card(report('ok'), from(-1)), /<li class="missing"><span>Claude Code<\/span><small>로그인 필요<\/small>/, 'its report may still say it is signed in');
-  assert.match(card(report('ok'), from(-1)), /터미널 열기/);
-  assert.match(card(report('missing'), from(3)), /<li class="missing"><span>Claude Code<\/span><small>로그인 필요<\/small>/);
+  const chip = (state: string, words: string) => new RegExp(`<li class="${state}"><span>Claude Code</span><small>${words}</small>`);
+  assert.match(card(report('ok'), later), chip('ok', `로그인됨 · 만료 ${text(later)}`));
+  assert.match(card(report('ok'), soon), chip('ok ending', `로그인됨 · 만료 ${text(soon)}`));
+  assert.match(card(report('ok'), past), chip('missing', `로그인 필요 · 만료 ${text(past)}`), 'its report may still say it is signed in');
+  assert.match(card(report('ok'), past), /터미널 열기/);
+  // The day is known whatever was said of the sign-in.
+  assert.match(card(report('missing'), soon), chip('missing', `로그인 필요 · 만료 ${text(soon)}`));
+  assert.match(card(report('unknown'), later), chip('unknown', `확인 안 됨 · 만료 ${text(later)}`));
   assert.match(card(report('ok')), /<li class="ok"><span>Claude Code<\/span><small>로그인됨<\/small>/, 'an older computer states no day');
 });
 

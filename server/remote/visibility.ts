@@ -30,6 +30,12 @@ export function remoteSessionIds(sessions: readonly Session[], scope: RemoteScop
   return new Set(sessions.filter(session => visible(session)).map(session => session.id));
 }
 
+/** Of these sessions, the ones no controller gets to see; all of them without a scope, when nothing is served. */
+export function unsharedSessions(these: readonly Session[], all: readonly Session[], scope: RemoteScope | undefined): Set<string> {
+  const shared = scope ? remoteSessionIds(all, scope) : new Set<string>();
+  return new Set(these.map(session => session.id).filter(id => !shared.has(id)));
+}
+
 /** An Auto Prompt job is visible only when every folder and session it touched is. */
 export function remoteJobVisible(job: AutoPromptJob, scope: RemoteScope, sessions: ReadonlySet<string>, controllerId?: string): boolean {
   if (job.cwd && scope.matcher.excludes(job.cwd)) return false;

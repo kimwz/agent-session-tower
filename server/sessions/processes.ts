@@ -7,9 +7,11 @@ const execute = promisify(execFile);
 
 export interface LiveSession {
   status?: string;
-  /** What a `waiting` session waits for, and when its status last changed. */
+  /** What a `waiting` session waits for, and when its status last changed: the same for as long as one wait goes on. */
   waitingFor?: string;
   statusUpdatedAt?: number;
+  /** How it was started: `cli` in a terminal, `sdk-cli` as `claude -p`. */
+  entrypoint?: string;
   name?: string;
   updatedAt?: number;
 }
@@ -120,6 +122,7 @@ export async function inspectProcesses(claudeHome: string, codexHome: string): P
           status: typeof data.status === 'string' ? data.status : undefined,
           waitingFor: typeof data.waitingFor === 'string' ? data.waitingFor : undefined,
           statusUpdatedAt: typeof data.statusUpdatedAt === 'number' ? data.statusUpdatedAt : undefined,
+          entrypoint: typeof data.entrypoint === 'string' ? data.entrypoint : undefined,
           name: typeof data.name === 'string' ? data.name : undefined,
           updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : undefined,
         });

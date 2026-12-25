@@ -514,12 +514,15 @@ export function applyStatus(state: RecordState, processes: ProcessSnapshot, now:
   }
   // A prompt stays open whatever is recorded meanwhile (another tool's result, or the main answer's end while a subagent
   // asks), so until the registry is read again its word stands even against newer records.
-  const wait = registry?.status === 'waiting' ? WAITS.get(registry.waitingFor) : undefined;
+  // `claude -p` says it waits too, but no terminal answers it: whoever started it does (Tower with its approval cards).
+  const wait = registry?.status === 'waiting' && !registry.entrypoint?.startsWith('sdk') ? WAITS.get(registry.waitingFor) : undefined;
   if (wait) {
     s.status = 'working';
     s.statusReason = wait === 'approval' ? 'Claude process is waiting for an approval in its terminal' : 'Claude process is waiting for an answer in its terminal';
-    // The registry's own time is the same after a new worker reads it; once seen, the start of a wait never moves.
-    s.waiting = { for: wait, since: before?.for === wait ? before.since : new Date(Math.min(registry!.statusUpdatedAt || now, now)).toISOString() };
+    // The registry's own time tells one prompt from the next, also when what came between was never seen, and is the same
+    // after a new worker reads it. Without one (or ahead of the clock) it is the first sight of this kind of wait.
+    const changed = registry!.statusUpdatedAt;
+    s.waiting = { for: wait, since: changed && changed <= now ? new Date(changed).toISOString() : before?.for === wait ? before.since : new Date(now).toISOString() };
     return;
   }
   // Process discovery is cached. An older idle registry cannot override a newly started

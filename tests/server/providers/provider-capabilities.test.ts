@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { settle, until } from '../../helpers/until.js';
 import { join } from 'node:path';
 import { parseClaudeUsage, parseCodexUsage, parseCodexModels, parseCodexConfig, readClaudeDefaultEffort, claudeStorage, readClaudeCredential, readClaudeUsage, readCodexCapabilities, ProviderCapabilities, parseSavedUsage, maskEmail, parseCodexAccount, readClaudeEmail } from '../../../server/providers/capabilities.js';
-import { providerLogin } from '../../../server/link/readiness.js';
+import { loginReading, providerLogin } from '../../../server/link/readiness.js';
 import type { ProviderHealth, ProviderUsage } from '../../../shared/types.js';
 
 const now = Date.parse('2026-09-15T00:00:00Z');
@@ -452,7 +452,11 @@ test('when a Claude sign-in ends is read from its own record, and nothing else o
   assert.equal((await read()).loginEndsAt, at);
   await write({ expiresAt: 1 });
   const waiting = await read();
-  assert.deepEqual([waiting.reason, waiting.loginEndsAt], ['not_signed_in', at], 'an access token that only waits to be renewed ends no sign-in');
+  assert.deepEqual([waiting.token, waiting.reason, waiting.loginEndsAt], [undefined, 'no_data', at], 'an access token that only waits to be renewed ends no sign-in');
+  await write({ expiresAt: 1, refreshTokenExpiresAt: 2 });
+  assert.equal((await read()).reason, 'not_signed_in', 'neither can be used any more');
+  await write({ expiresAt: 1, refreshTokenExpiresAt: undefined });
+  assert.equal((await read()).reason, 'not_signed_in', 'nothing says it can still be renewed');
   for (const refreshTokenExpiresAt of [undefined, null, 'soon', 0, -1, Number.MAX_VALUE]) {
     await write({ refreshTokenExpiresAt });
     assert.equal((await read()).loginEndsAt, undefined, `${refreshTokenExpiresAt} is no date`);
@@ -469,24 +473,31 @@ test('when a Claude sign-in ends is read from its own record, and nothing else o
   await cache.refresh(); await cache.stop();
   assert.equal(cache.list()[0].loginEndsAt, at, 'known even when the quota is not');
   assert.doesNotMatch(JSON.stringify([cache.list(), cache.reading('claude')]), /private-|[a-f0-9]{16}/);
+
+  await write({ expiresAt: 1 });
+  const waits = new ProviderCapabilities(initial, { health: async () => initial, onChange: () => {}, env, claudeCredential: signal => readClaudeCredential({ platform: 'linux', signal, env }) });
+  await waits.refresh(); await waits.stop();
+  assert.notEqual(providerLogin(waits.list()[0]), 'missing', 'the computer\'s card asks for no new sign-in');
+  assert.equal(waits.list()[0].loginEndsAt, at);
 });
 
 test('what a reading itself says of a sign-in is told apart from the quota still shown beside it', async t => {
   const initial: ProviderHealth[] = [{ provider: 'codex', available: true, executable: '/fixture/codex', sessionCount: 0 }];
   let answer: () => Promise<{ usage: ProviderUsage }> = async () => ({ usage: parseCodexUsage({ rateLimits: { primary: { usedPercent: 45 } } }) });
-  let health = async () => initial;
-  const cache = new ProviderCapabilities(initial, { health: () => health(), onChange: () => {}, read: () => answer() });
+  let health = async () => initial, now = Date.parse('2026-12-25T00:00:00Z');
+  const cache = new ProviderCapabilities(initial, { health: () => health(), onChange: () => {}, read: () => answer(), now: () => now });
   t.after(() => cache.stop());
   assert.equal(cache.reading('codex'), undefined, 'nothing was read yet');
   await cache.refresh();
-  assert.equal(providerLogin(cache.reading('codex')), 'ok');
-  answer = async () => { throw new Error('unreachable'); };
+  assert.deepEqual(loginReading(cache.reading('codex')), { state: 'ok', readAt: '2026-12-25T00:00:00.000Z' });
+  answer = async () => { now += 5_000; throw new Error('unreachable'); };
+  now += 60_000;
   await cache.refresh();
   assert.equal(providerLogin(cache.list()[0]), 'ok', 'the quota read before is still shown');
-  assert.equal(providerLogin(cache.reading('codex')), 'unknown', 'which says nothing about the sign-in now');
+  assert.deepEqual(loginReading(cache.reading('codex')), { state: 'unknown', readAt: '2026-12-25T00:01:00.000Z' }, 'which says nothing about the sign-in now');
   answer = async () => ({ usage: { status: 'unavailable', windows: [], reason: 'not_signed_in' } });
   await cache.refresh();
-  assert.equal(providerLogin(cache.reading('codex')), 'missing');
+  assert.equal(loginReading(cache.reading('codex'))?.state, 'missing');
   health = async () => { throw new Error('no health'); };
   await cache.refresh();
   assert.equal(cache.reading('codex'), undefined, 'a round that failed as a whole leaves no older observation');
@@ -494,8 +505,13 @@ test('what a reading itself says of a sign-in is told apart from the quota still
 
 test('a Codex that is being updated is not asked, so it neither is signed in nor signed out', async t => {
   const initial: ProviderHealth[] = [{ provider: 'codex', available: true, executable: '/fixture/codex', sessionCount: 0 }];
-  const cache = new ProviderCapabilities(initial, { health: async () => initial, onChange: () => {}, unlessUpdating: async () => undefined });
+  let answer: { usage: ProviderUsage } | undefined = { usage: { status: 'unavailable', windows: [], reason: 'not_signed_in' } };
+  const cache = new ProviderCapabilities(initial, { health: async () => initial, onChange: () => {}, unlessUpdating: async () => answer as never });
   t.after(() => cache.stop());
   await cache.refresh();
-  assert.equal(providerLogin(cache.reading('codex')), 'unknown');
+  assert.equal(loginReading(cache.reading('codex'))?.state, 'missing');
+  answer = undefined;
+  await cache.refresh();
+  assert.equal(providerLogin(cache.list()[0]), 'missing', 'what was read before is still shown');
+  assert.equal(loginReading(cache.reading('codex'))?.state, 'unknown');
 });

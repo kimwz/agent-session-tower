@@ -1538,6 +1538,7 @@ export const english: Record<string, string> = {
   '{0} 계정 사용량': '{0} account usage',
   '연결된 계정: {0}': 'Signed in as {0}',
   '로그인 {0}까지': 'Signed in until {0}',
+  '만료 {0}': 'expiry {0}',
   '로그인이 {0}에 끝났습니다. 다시 로그인하세요.': 'The sign-in ended on {0}. Sign in again.',
   'API 키': 'API key',
   '모든 기기에서 공유하는 계정 한도입니다.': 'Account limits are shared across all machines.',
