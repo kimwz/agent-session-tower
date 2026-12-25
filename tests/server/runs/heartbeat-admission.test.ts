@@ -55,11 +55,11 @@ test('local target stop, native approval or disappearance during preparation blo
     const pending = h.manager.enqueue(h.native.id, h.prompt, {}, { origin: { kind: 'agent' }, heartbeat: h.guard });
     await h.preparing;
     const original = h.manager.list.bind(h.manager);
-    if (protection === 'stop' || protection === 'approval') h.manager.list = () => [...original(), {
+    if (protection === 'stop' || protection === 'approval') h.manager.list = id => [...original(id), ...[{
       id: 'target-run', sessionId: h.target.id, createdAt: new Date().toISOString(), prompt: 'target work', output: '',
       status: protection === 'stop' ? 'cancelled' : 'running',
       ...(protection === 'stop' ? { ownerStopped: true as const } : { approvals: [{ id: 'approval', toolName: 'native approval', input: {} }] }),
-    }];
+    } satisfies Run].filter(run => id === undefined || run.sessionId === id)];
     if (protection === 'missing') h.guard.sessionIds.push('codex:missing');
     h.release(); await assert.rejects(pending, /preconditions changed/, protection); assert.equal(original().length, 0);
   }
@@ -89,7 +89,8 @@ test('actual worker RPC rechecks a corrective target watermark after async prepa
     const continuation: Run = { ...original, id: 'target-continuation', createdAt: new Date(Date.now() - 1000).toISOString(), scheduled: { at: original.createdAt, afterRunId: original.id, resume: 'permission' } };
     const exposed = [parent, ...(change === 'ancestor stop' ? [original, continuation] : [])];
     if (change === 'ancestor stop') parent.heartbeat!.targets![0].latestRunId = continuation.id;
-    h.manager.list = () => [...actual(), ...exposed];
+    h.manager.list = sessionId => [...actual(), ...exposed].filter(run => sessionId === undefined || run.sessionId === sessionId);
+    h.manager.get = id => h.manager.list().find(run => run.id === id);
     const capabilities = new CapabilityRegistry();
     const host = await startRunnerHost({ stateDir: h.native.cwd, sessions, runs: h.manager, capabilities, api: { heartbeatBlocked: () => false } as unknown as TowerApi });
     const client = new DurableRunManager({ stateDir: h.native.cwd });

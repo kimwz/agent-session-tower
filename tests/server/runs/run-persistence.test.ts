@@ -8,7 +8,8 @@ import { RunManager } from '../../../server/runs/manager.js';
 import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns, RETIRED_STAGE_NOT_STARTED, savedRun, SCHEDULED_OUTPUT, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import { checkedInstructions } from '../../../server/runs/turn-notes.js';
-import { UUID, type CreatedSession } from '../../../server/runs/saved-state.js';
+import { isSavedRun, UUID, type CreatedSession } from '../../../server/runs/saved-state.js';
+import { inheritedRunFields, noticeAdmission } from '../../../server/runs/continuations.js';
 import type { Run, Session } from '../../../shared/types.js';
 import { actualStorage, fixtureCommandError, stopFixtureWriter } from './sql-fixture.js';
 import { retainedReceipts } from '../../../server/runs/permission-continuation.js';
@@ -291,6 +292,20 @@ test('a wakeup continuation, an update resume and a permission continuation inhe
   const permission = await f.manager.permissionDecision(request, 'Approved.');
   assert.deepEqual(inherited(f.internals.runs.get(permission.id)), expected);
   assert.equal(f.internals.runs.get(permission.id)?.codexApprovalsReviewer, 'user', 'only the permission continuation keeps the reviewer');
+});
+
+test('what carries a run’s work on speaks of its controlling Tower’s todo as the run that work was given to', () => {
+  const run = (id: string, hostTodo?: Run['hostTodo']): Run => ({ id, sessionId: `codex:${ID}`, origin: { kind: 'owner', controllerId: 'c'.repeat(32) }, prompt: 'Work', status: 'completed', createdAt: '2026-10-01T00:00:00.000Z', output: '', ...(hostTodo ? { hostTodo } : {}) });
+  const [given, next] = ['50000000-0000-4000-8000-000000000031', '50000000-0000-4000-8000-000000000032'];
+  const assignment = '50000000-0000-4000-8000-000000000033', carried = { assignment, todo: 'issue', runId: given };
+  for (const follow of [inheritedRunFields, noticeAdmission]) {
+    assert.deepEqual(follow(run(given, { assignment, todo: 'issue' })).hostTodo, carried);
+    assert.deepEqual(follow(run(next, carried)).hostTodo, carried, 'one after another');
+    assert.equal(follow(run(given)).hostTodo, undefined);
+  }
+  assert.equal(restoreRuns([run(given, carried)], new Map()).runs.length, 1);
+  for (const forged of [{ assignment: 'x', todo: 'issue' }, { assignment, todo: '../issue' }, { ...carried, runId: 'x' }]) assert.equal(isSavedRun(run(given, forged)), false, JSON.stringify(forged));
+  assert.equal(isSavedRun(run(given, carried)), true);
 });
 
 test('restoreRuns keeps a scheduled continuation within its hour of grace and ends one past it', () => {

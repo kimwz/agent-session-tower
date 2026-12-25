@@ -3,35 +3,42 @@ import { createHash } from 'node:crypto';
 import { validModelId } from '../providers/models.js';
 import type { SlackRule, SlackWorkflow, SlackMention, SlackMessage } from '../../shared/slack.js';
 import { canonical, object, type ExternalCodec, type ExternalRow } from '../remote/storage-rows.js';
-const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
-const MAX_RULE_BYTES=100_000, MAX_REACTIONS=20, MAX_FOLLOW_UPS=100, MAX_FOLLOW_UP_TEXT=8_000, MAX_WORKING_MARKS=101;
-const validEmoji = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_+'-]{1,100}$/.test(v);
+export const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+export const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+const MAX_RULE_BYTES = 100_000;
+/** What the coordinator keeps to and a saved row may hold. */
+export const MAX_REACTIONS = 20, MAX_FOLLOW_UPS = 100, MAX_FOLLOW_UP_TEXT = 8_000, MAX_WORKING_MARKS = MAX_FOLLOW_UPS + 1;
+/** The reactions GitHub accepts on an issue. */
+export const GITHUB_REACTIONS = ['+1', '-1', 'laugh', 'confused', 'heart', 'hooray', 'rocket', 'eyes'];
+export const validEmoji = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_+'-]{1,100}$/.test(v);
 export type WorkflowChannel = 'slack' | 'github';
-export function validateSlackRules(value: unknown): asserts value is SlackRule[] {
+export const validReaction = (channel: WorkflowChannel, name: unknown): name is string => channel === 'github' ? GITHUB_REACTIONS.includes(name as string) : validEmoji(name);
+export function validateSlackRules(value: unknown, label = 'Slack'): asserts value is SlackRule[] {
   if (!Array.isArray(value) || value.length > 100 || value.some(rule => !record(rule) || !text(rule.id, 100)
     || !text(rule.name, 200) || typeof rule.enabled !== 'boolean' || !text(rule.condition, 4000)
     || !text(rule.instructions, 8000) || !text(rule.replyInstructions, 4000) || !['claude', 'codex'].includes(String(rule.provider))
     || (rule.model !== undefined && !validModelId(rule.model)) || (rule.autoReply !== undefined && typeof rule.autoReply !== 'boolean')
     || (rule.cwd !== undefined && (typeof rule.cwd !== 'string' || !isAbsolute(rule.cwd) || rule.cwd.includes('\0') || rule.cwd.length > 4096)))
-    || new Set(value.map(rule => rule.id)).size !== value.length) throw new Error('Slack 처리 지침이 올바르지 않습니다.');
-  if (Buffer.byteLength(JSON.stringify(value)) > MAX_RULE_BYTES) throw new Error('Slack 처리 지침은 합계 100 KB 이하여야 합니다.');
+    || new Set(value.map(rule => rule.id)).size !== value.length) throw new Error(`${label} 처리 지침이 올바르지 않습니다.`);
+  if (Buffer.byteLength(JSON.stringify(value)) > MAX_RULE_BYTES) throw new Error(`${label} 처리 지침은 합계 100 KB 이하여야 합니다.`);
 }
-function validMention(value: unknown): value is SlackMention {
+export function validMention(value: unknown): value is SlackMention {
   return record(value) && ['id', 'teamId', 'channel', 'user', 'ts', 'threadTs'].every(key => text(value[key], 200)) && text(value.text, 40_000);
 }
-function validThread(value: unknown): value is SlackMessage[] {
+/** A thread as a channel gives it. */
+export function validThread(value: unknown): value is SlackMessage[] {
   return Array.isArray(value) && value.length > 0 && value.length <= 1000 && value.every(item => record(item)
-    && typeof item.text === 'string' && item.text.length <= 40_000 && text(item.user, 200) && text(item.ts, 200)
-    && (item.files === undefined || (Array.isArray(item.files) && item.files.length <= 20 && item.files.every(file => record(file) && text(file.id, 200)
-      && text(file.name, 500) && typeof file.mimetype === 'string' && file.mimetype.length <= 200 && Number.isSafeInteger(file.size) && (file.size as number) >= 0))));
+    && typeof item.text === 'string' && item.text.length <= 40_000 && text(item.user, 200) && text(item.ts, 200));
 }
+/** A saved thread is bounded in its files too. */
+const validSavedThread = (value: unknown) => validThread(value) && value.every(({ files }) => files === undefined
+  || (Array.isArray(files) && files.length <= 20 && files.every((file: unknown) => record(file) && text(file.id, 200)
+    && text(file.name, 500) && typeof file.mimetype === 'string' && file.mimetype.length <= 200 && Number.isSafeInteger(file.size) && (file.size as number) >= 0)));
 export function slackRequestId(mention: SlackMention): string {
   const hex = createHash('sha256').update(JSON.stringify([mention.teamId, mention.id])).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 export function validateAutomationSource(saved:unknown,channel:WorkflowChannel): asserts saved is { rules:SlackRule[];workflows:SlackWorkflow[] } {
-const validReaction=channel==='github'?(name:unknown)=>typeof name==='string'&&['+1','-1','laugh','confused','heart','hooray','rocket','eyes'].includes(name):validEmoji;
       if (!record(saved) || !Array.isArray(saved.workflows) || saved.workflows.length > 10_000) throw new Error('Saved Slack automation state is invalid.');
       validateSlackRules(saved.rules);
       for (const item of saved.workflows) {
@@ -60,7 +67,7 @@ const validReaction=channel==='github'?(name:unknown)=>typeof name==='string'&&[
             || (consent.evidence !== undefined && !text(consent.evidence, 4000))) throw new Error('Saved Slack conditional authorization is invalid.');
         }
         if (item.reactions !== undefined && (!Array.isArray(item.reactions) || item.reactions.length > MAX_REACTIONS || item.reactions.some(reaction => !record(reaction)
-          || !(typeof reaction.name === 'string' && (validReaction)(reaction.name)) || !['add', 'remove'].includes(String(reaction.action)) || !text(reaction.at, 100)))) throw new Error('Saved Slack reactions are invalid.');
+          || !validReaction(channel, reaction.name) || !['add', 'remove'].includes(String(reaction.action)) || !text(reaction.at, 100)))) throw new Error('Saved Slack reactions are invalid.');
         if (item.followUps !== undefined && (!Array.isArray(item.followUps) || item.followUps.length > MAX_FOLLOW_UPS || item.followUps.some(followUp => !record(followUp)
           || !text(followUp.ts, 200) || !text(followUp.user, 200) || typeof followUp.text !== 'string' || followUp.text.length > MAX_FOLLOW_UP_TEXT || !text(followUp.receivedAt, 100)
           || !['received', 'pending', 'delivering', 'delivered', 'skipped', 'error', 'uncertain'].includes(String(followUp.status))
@@ -74,7 +81,7 @@ const validReaction=channel==='github'?(name:unknown)=>typeof name==='string'&&[
           || (mark.error !== undefined && !text(mark.error, 1500))))) throw new Error('Saved Slack working marks are invalid.');
         validateSlackRules(item.rules);
         if (item.rule) validateSlackRules([item.rule]);
-        if (item.thread !== undefined && !validThread(item.thread)) throw new Error('Saved Slack thread is invalid.');
+        if (item.thread !== undefined && !validSavedThread(item.thread)) throw new Error('Saved Slack thread is invalid.');
       }
 }
 

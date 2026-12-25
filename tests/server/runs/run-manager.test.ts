@@ -289,6 +289,11 @@ test('Claude retains exact root context, persists it, and enriches only the matc
   assert.equal(f.manager.sessionList([f.session])[0]?.contextUsage?.contextWindow, 200_000);
   result.contextUsage!.contextWindow = 1;
   assert.equal(f.manager.list().find(run => run.id === accepted.id)?.contextUsage?.contextWindow, 200_000);
+  const alone = f.manager.get(accepted.id)!;
+  assert.deepEqual(alone, f.manager.list()[0], 'one run reads as the list has it');
+  alone.contextUsage!.contextWindow = 1;
+  assert.equal(f.manager.get(accepted.id)?.contextUsage?.contextWindow, 200_000, 'and is a copy too');
+  assert.equal(f.manager.get('unknown'), undefined);
   await f.manager.close();
   const saved = JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs));
   assert.equal(saved[0].contextUsage.contextWindow, 200_000);
@@ -906,11 +911,13 @@ test('Claude may call the todo tools without asking wherever the turn has them, 
   const servers = new Map<string, Record<string, { command: string; args: string[] }> | undefined>();
   const f = await fixture({ provider: 'claude', resolveRunTools: (_run, session) => ({ servers: servers.get(session.id), required: false }) });
   t.after(f.cleanup);
-  const withTodos = await claudeConversation(f, 0), without = await claudeConversation(f, 1);
+  const withTodos = await claudeConversation(f, 0), without = await claudeConversation(f, 1), handed = await claudeConversation(f, 2);
+  servers.set(handed.id, { tower_host_todo: { command: '/fixture/node', args: [] } });
   servers.set(withTodos.id, { tower_todos: { command: '/fixture/node', args: ['index.js', '--todos-mcp', '/state'] } });
   servers.set(without.id, { tower_sessions: { command: '/fixture/node', args: ['index.js', '--sessions-mcp', '/state'] } });
-  for (const session of [withTodos, without]) assert.equal((await finished(f.manager, (await f.manager.enqueue(session.id, 'Add a todo')).id)).status, 'completed');
+  for (const session of [withTodos, without, handed]) assert.equal((await finished(f.manager, (await f.manager.enqueue(session.id, 'Add a todo')).id)).status, 'completed');
   assert.ok(launchOf(f, withTodos).args.includes('--allowedTools=mcp__tower_todos'));
+  assert.ok(launchOf(f, handed).args.includes('--allowedTools=mcp__tower_host_todo'), 'nor the todo of the Tower that sent the work');
   assert.ok(!launchOf(f, without).args.some(arg => arg.startsWith('--allowedTools')));
 });
 

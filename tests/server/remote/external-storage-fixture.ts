@@ -2,7 +2,7 @@ import { TriggersRepository } from '../../../server/triggers/storage-repository.
 import { triggerBackupOf } from '../../../server/triggers/backup.js';
 import { serializeState, type EngineState } from '../../../server/triggers/state.js';
 import { changesOf, rowsOf as triggerRowsOf } from '../../../server/triggers/storage-codec.js';
-import { slackRequestId, workflowRows } from '../../../server/slack/storage-codec.js';
+import { slackRequestId, workflowRows } from '../../../server/coordinator/storage-codec.js';
 import { randomUUID } from 'node:crypto';
 import { PermissionsRepository } from '../../../server/permissions/storage-repository.js';
 import { permissionRows, type PermissionChange } from '../../../server/permissions/storage-codec.js';
@@ -14,7 +14,7 @@ import type { TestContext } from 'node:test';
 import { mkdir, realpath } from 'node:fs/promises';
 import { RemoteRepository } from '../../../server/remote/storage-repository.js';
 import { AutoPromptRepository } from '../../../server/auto-prompt/storage-repository.js';
-import { WorkflowRepository } from '../../../server/slack/storage-repository.js';
+import { WorkflowRepository } from '../../../server/coordinator/storage-repository.js';
 import * as productStorage from '../../../server/storage/index.js';
 import type { StorageClient } from '../../../server/storage/client.js';
 import { currentStorage } from '../../helpers/current-storage.js';
@@ -70,7 +70,7 @@ export async function readWorkflowFixture(repository:WorkflowRepository,channel:
  return JSON.stringify(repository.source(await repository.loadRows(),channel));
 }
 export async function writeWorkflowFixture(repository:WorkflowRepository,json:string,channel:'slack'|'github'='slack'):Promise<void> {
- const {workflowRows}=await import('../../../server/slack/storage-codec.js');
+ const {workflowRows}=await import('../../../server/coordinator/storage-codec.js');
  const current=(await repository.loadRows()).filter(row=>row.channel===channel),next=workflowRows(JSON.parse(json),channel);
  const changes=next.map(row=>({...row,previous:current.find(old=>old.id===row.id&&old.kind===row.kind)?.json??null}));
  for(const old of current) if(!next.some(row=>row.id===old.id&&row.kind===old.kind)) changes.push({...old,previous:old.json,remove:true} as typeof changes[number]);

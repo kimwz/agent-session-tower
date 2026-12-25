@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 import type { Attachment, AutoPromptJob, AutoPromptDecision } from '../../shared/types.js';
 import { attachmentMetadata } from '../stores/attachments.js';
 import { validEffort, validModelId } from '../providers/models.js';
-import { isSavedDelegation } from '../runs/saved-state.js';
+import { isSavedDelegation, isSavedHostTodo } from '../runs/saved-state.js';
 import { parseRunOrigin, parseRunSenderMaster } from '../runs/origin.js';
 import { pickProblem } from '../../shared/models.js';
 import { canonical, object as requiredObject, type ExternalRow, type ExternalCodec } from '../remote/storage-rows.js';
@@ -33,6 +33,7 @@ export function validEntry(value: unknown): value is Entry {
     && !!job && typeof entry?.fingerprint === 'string' && /^[a-f\d]{64}$/.test(entry.fingerprint)
     && Array.isArray(entry.staged) && entry.staged.length <= 10 && entry.staged.every(item => attachmentMetadata(item))
     && (job.delegation === undefined || isSavedDelegation(job.delegation))
+    && (job.hostTodo === undefined || isSavedHostTodo(job.hostTodo))
     // Jobs saved by 1.129–1.132 may carry `brokerOwnerAuthorized`; it is read and ignored.
     && (job.brokerOwnerAuthorized === undefined || typeof job.brokerOwnerAuthorized === 'boolean')
     && (job.origin === undefined || !!parseRunOrigin(job.origin))

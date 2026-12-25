@@ -40,6 +40,7 @@ async function fixture(t: TestContext) {
   const hooks = {
     create: async (input: CreateSessionRequest) => ({ session: session(`issue-${sequence}`, input.cwd) }),
     requestArchive: async (_ids: string[]) => {},
+    reopen: async (_id: string) => {},
   };
   const agents = new TodoAgents({
     stateDir: dir, store,
@@ -47,7 +48,7 @@ async function fixture(t: TestContext) {
     run: id => runs.get(id),
     jobs: () => jobs,
     reopen: async id => {
-      calls.push(`reopen ${id}`);
+      calls.push(`reopen ${id}`); await hooks.reopen(id);
       if (cold.has(id)) { sessions.push(cold.get(id)!); cold.delete(id); }
       const found = sessions.find(item => item.id === id);
       if (found) { found.closed = false; delete found.archiveRequested; }
@@ -490,6 +491,25 @@ test('after a restart, an open todo\'s master is taken back from retention once,
   await again.schedule();
   await again.schedule();
   assert.deepEqual(calls, ['guide a', 'reopen m']);
+});
+
+test('a reopened todo lets go of a master that can never come back from storage, and keeps one that only cannot yet', async t => {
+  const { store, agents, sessions, hooks, apply, tick } = await fixture(t);
+  for (const [id, refusal] of [['lost', 'gone'], ['busy', 'conflict']] as const) {
+    apply({ op: 'task.create', id, content: id });
+    const { sessionId } = await agents.begin(id, 'go');
+    apply(complete(id, `c-${id}`)); await agents.schedule();
+    sessions.splice(sessions.findIndex(item => item.id === sessionId), 1);
+    hooks.reopen = async () => { throw new TowerError(refusal, 'It could not be brought back.', { disposition: 'not-admitted' }); };
+    apply({ op: 'task.uncomplete', id, completionId: `c-${id}` });
+    await agents.schedule();
+    assert.equal(store.agent(id)?.sessionId, sessionId, 'its session may only not be listed yet');
+    tick(TODO_AGENT_START_WAIT_MS + 1000);
+    await agents.schedule();
+    assert.equal(store.agent(id)?.sessionId, refusal === 'gone' ? undefined : sessionId);
+    if (refusal === 'gone') assert.equal((await agents.begin(id, 'again')).state, 'active');
+    hooks.reopen = async () => {};
+  }
 });
 
 test('a closed master\'s family record waits for a session recorded but not listed yet, and for its master\'s own work', async t => {

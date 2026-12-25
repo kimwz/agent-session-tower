@@ -102,7 +102,13 @@ export function newestIssueMaster<T extends IssueMasterCandidate>(stateDir: stri
 
 /** Sessions marked as the master's (and its subagents'). */
 export function markMaster(sessions: Session[], stateDir: string): Session[] {
-  return sessions.map(session => inMasterFolder(stateDir, session.cwd) ? { ...session, master: true } : session);
+  // Thousands of sessions share a few hundred folders.
+  const folders = new Map<string, boolean>();
+  return sessions.map(session => {
+    let master = folders.get(session.cwd);
+    if (master === undefined) folders.set(session.cwd, master = inMasterFolder(stateDir, session.cwd));
+    return master ? { ...session, master: true } : session;
+  });
 }
 /** Folder settings without the master's folder, which is never shown as a project. */
 export const withoutMasterFolder = <T extends { cwd: string }>(groups: T[], stateDir: string): T[] => groups.filter(group => !inMasterFolder(stateDir, group.cwd));

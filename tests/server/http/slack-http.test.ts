@@ -25,7 +25,7 @@ async function follower(t: import('node:test').TestContext) {
   const calls: unknown[][] = [];
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
-    detail: async () => undefined, enqueue: async () => { throw new Error('Native execution forbidden'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => { throw new Error('Native execution forbidden'); }, subscribe: () => () => {},
     slackOverview: async () => held,
     slackSummary: async etag => tagged(summarizeSlackStatus(held), etag),
     slackWorkflow: async (id, etag) => { const found = held.events.find(item => item.id === id); if (!found) throw new TowerError('not-found', '이 멘션 기록을 찾을 수 없습니다.'); return tagged(found, etag); },
@@ -81,7 +81,7 @@ test('Slack settings and credentials require existing authentication, origin, CS
   const mutations: { action: string; body: Record<string, unknown> }[] = [];
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
-    detail: async () => undefined, enqueue: async () => { throw new Error('Native execution forbidden'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => { throw new Error('Native execution forbidden'); }, subscribe: () => () => {},
     slackOverview: async () => status,
     slackMutate: async (action, body) => { mutations.push({ action, body }); return status; },
   } });

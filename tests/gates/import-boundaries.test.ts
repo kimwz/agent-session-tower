@@ -7,7 +7,8 @@ import { parse, sourceFiles } from '../helpers/source-scan.js';
 /**
  * Which part of the code may import which. Shared code stands alone, the page never imports the server, HTTP plumbing
  * stays behind the HTTP layer and its edge, domains do not speak HTTP, and backup reaches into domains, never the other
- * way round. Exceptions are listed one by one, so the lists can only shrink: a new offender and a stale entry both fail.
+ * way round. Slack and GitHub conversations share server/coordinator, which knows neither of them, and GitHub does not
+ * go through Slack. Exceptions are listed one by one, so the lists can only shrink: a new offender and a stale entry both fail.
  */
 const BACKUP_COORDINATORS = new Set(['server/index.ts', 'server/runs/worker.ts', 'server/runs/durable-runner.ts']);
 
@@ -17,6 +18,8 @@ export function boundaryViolation(from: string, to: string): string | undefined 
   if (from.startsWith('client/') && to.startsWith('server/')) return 'R2 the page does not import the server';
   if (from.startsWith('server/') && to.startsWith('server/http/') && !from.startsWith('server/http/') && from !== 'server/index' && !EDGE.has(`${from}.ts`)) return 'R3 only the HTTP layer and its edge import server/http';
   if (from.startsWith('server/') && to.startsWith('server/backup/') && !from.startsWith('server/backup/') && !BACKUP_COORDINATORS.has(`${from}.ts`)) return 'R4 domains do not import backup';
+  if (from.startsWith('server/coordinator/') && (to.startsWith('server/slack/') || to.startsWith('server/triggers/'))) return 'R6 the coordinator knows no channel';
+  if (from.startsWith('server/triggers/') && to.startsWith('server/slack/')) return 'R6 GitHub conversations do not go through Slack';
   return undefined;
 }
 
@@ -47,7 +50,7 @@ const ALLOWED: ReadonlyArray<readonly [edge: string, reason: string]> = [];
  */
 export const EDGE: ReadonlyMap<string, string> = new Map([
   ['server/index.ts', 'composition: mounts the routes and answers the update request with its status'],
-  ['server/http/auth.ts', 'web server'], ['server/http/chat-images.ts', 'web server'], ['server/http/compression.ts', 'web server'], ['server/http/link-reopen.ts', 'web server'],
+  ['server/http/actions.ts', 'web server: reads and answers what a page asks of one conversation or run'], ['server/http/auth.ts', 'web server'], ['server/http/chat-images.ts', 'web server'], ['server/http/compression.ts', 'web server'], ['server/http/link-reopen.ts', 'web server'],
   ['server/http/requests.ts', 'web server: reads requests, answers errors with their status'], ['server/http/server.ts', 'web server'],
   ['server/http/sinks.ts', 'web server: the heads of audio and event streams'],
   ['server/http/terminal-socket.ts', "web server: terminal sockets, and their relay to a joined computer's routes over the link"],
@@ -57,6 +60,7 @@ export const EDGE: ReadonlyMap<string, string> = new Map([
   ['server/link/controller.ts', 'link transport'], ['server/link/managed-settings.ts', 'link client and routes of the managed settings a followed Tower keeps'], ['server/link/mirror.ts', 'link transport'], ['server/link/node.ts', "a node's own listener"],
   ['server/link/nodes.ts', 'link transport'], ['server/link/proxy.ts', 'link proxy'], ['server/link/routes.ts', 'link routes'],
   ['server/link/secret-relay.ts', 'link client of the secret relay'], ['server/link/secret-routes.ts', 'link routes of the secret relay'],
+  ['server/link/todo-relay.ts', 'link client and routes of the todos handed to joined computers'],
   ['server/link/transport.ts', 'link transport'],
   ['server/master/client.ts', 'web side of the master host wire'], ['server/master/host.ts', 'master host listener and wire'], ['server/master/routes.ts', 'master routes'],
   ['server/mcp/endpoint.ts', "the execution worker's listener for its turns' tools"], ['server/mcp/stdio.ts', 'MCP stdio bridge to Tower over HTTP'], ['server/owner-mcp/tools.ts', 'owner MCP client of Tower over HTTP'],
@@ -182,6 +186,12 @@ test('boundary rules: allowed and forbidden cases', () => {
     ['server/master/host', 'server/http/sinks', undefined],
     ['server/master/session', 'server/http/sinks', 'R3'],
     ['server/decisions/service', 'server/http/requests', 'R3'],
+    ['server/slack/service', 'server/coordinator/conversations', undefined],
+    ['server/triggers/github-coordinator', 'server/coordinator/conversations', undefined],
+    ['server/coordinator/conversations', 'server/coordinator/policy', undefined],
+    ['server/coordinator/conversations', 'server/slack/follow-up', 'R6'],
+    ['server/coordinator/conversations', 'server/triggers/github', 'R6'],
+    ['server/triggers/github-coordinator', 'server/slack/channel', 'R6'],
   ];
   for (const [from, to, rule] of cases) assert.equal(boundaryViolation(from, to)?.slice(0, 2), rule, `${from} -> ${to}`);
 });

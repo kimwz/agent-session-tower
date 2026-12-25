@@ -215,6 +215,10 @@ test('an issue master\'s tool call goes as the main master\'s do, naming its tod
   // A call for a todo with no open issue master still goes, naming its todo.
   await h.issues().call('task-z', 'tower_api', { method: 'POST', path: '/api/sessions/codex:x/messages', body: { prompt: 'still goes' } });
   assert.deepEqual(h.headers.at(-1), { path: '/api/sessions/codex:x/messages', master: SECRET, issue: 'task-z', sender: 'todo:task-z' });
+  // Work on a joined computer names the todo too, for this Tower to hand it over with; who asks stays here.
+  const node = 'c'.repeat(32);
+  await h.issues().call('task-a', 'session_message', { sessionId: 'codex:x', prompt: 'there', node });
+  assert.deepEqual(h.headers.at(-1), { path: `/api/nodes/${node}/sessions/codex%3Ax/messages`, master: SECRET, issue: 'task-a' });
 });
 
 test('the newest open session of a todo is its master; subfolders and subagents are not; a closed one stops and its file is cleared away after 30 days', async t => {

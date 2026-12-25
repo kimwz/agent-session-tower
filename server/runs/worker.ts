@@ -2,7 +2,7 @@ import { collectAutomationSettings, restoreAutomationSettings, guardSlackConnect
 import type { WorkerSqlSettings } from '../backup/payload.js';
 import { RemoteRepository } from '../remote/storage-repository.js';
 import { AutoPromptRepository } from '../auto-prompt/storage-repository.js';
-import { WorkflowRepository } from '../slack/storage-repository.js';
+import { WorkflowRepository } from '../coordinator/storage-repository.js';
 import { privateFile } from '../storage/paths.js';
 import { PermissionsRepository } from '../permissions/storage-repository.js';
 import { OPERATIONS, type OperationName } from '../../shared/api/operations.js';
@@ -15,6 +15,7 @@ import type { HeartbeatAdmission } from '../../shared/master.js';
 import { newWorkerSession } from '../models/worker.js';
 import { latestNativeUserMessage } from './native-user-message.js';
 import { heartbeatRunProtected, noticeAdmission, noticeTiming } from './continuations.js';
+import { isSavedHostTodo } from './saved-state.js';
 import { installLaunchShims, launchMarksDir } from '../sessions/launch-marks.js';
 import { finishedAutomationSessionIds } from '../../shared/automation-sessions.js';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -40,6 +41,8 @@ import { SessionTitleStore } from '../stores/session-titles.js';
 import { WorktreeJanitor } from '../worktrees/janitor.js';
 import { openCodexBridgeRun } from './codex-bridge.js';
 import { RunManager, type RunAdmission } from './manager.js';
+import { OwnRequests } from './own-requests.js';
+import { shown } from './run-records.js';
 import { inMasterFolder, withoutMasterFolder } from './subscription.js';
 import { parseRunOrigin, parseRunSenderMaster, PUBLIC_TRIGGER_PREFIX } from './origin.js';
 import { autoUpdateEnabled, ToolUpdates } from '../updates/tools.js';
@@ -56,6 +59,7 @@ import { DecisionService } from '../decisions/service.js';
 import { relatedSessionNotes } from '../sessions/related.js';
 import { runToolResolver, sessionBrowsers } from '../api/run-tools.js';
 import { heldByTurn, turnTools } from '../api/turn-tools.js';
+import { HostTodoRequests } from '../todo/host-tools.js';
 import { openToolEndpoint, type ToolEndpoint } from '../mcp/endpoint.js';
 import { browserNote } from '../browser/tools.js';
 import { RemoteExclusionStore } from '../remote/exclusions.js';
@@ -98,7 +102,17 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'hostTodoCall', 'compactionGet']);
+/** Whether a request is a Tower operation that only reads. */
+const typedRead = (method: string, args: readonly unknown[]): boolean =>
+  method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
+/**
+ * Whether a reply goes without a snapshot, which holds every session: the caller gets its answer, and what else changed
+ * reaches the web with its next poll. The check of a joined computer's conversation (server/remote/router.ts) reads the
+ * permission requests and then the runs, which must be as they are now.
+ */
+const withoutSnapshot = (method: string, args: readonly unknown[]): boolean =>
+  SNAPSHOT_FREE_OPERATIONS.has(method) || typedRead(method, args) && args[0] !== 'permissions.overview';
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -238,14 +252,14 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     const secretBlocks = options.secretBlocks?.() ?? [];
     const secretShares = options.secretShares?.() ?? [];
     return { instance, process: self, revision: ++revision, runs: options.runs.list(), sessions,
-      nativeIds: Object.fromEntries(sessions.map(session => [session.id, options.runs.nativeSessionId(session.id)])),
+      nativeIds: Object.fromEntries(sessions.map(session => [session.id, options.runs.nativeSessionId(session.id)]).filter(([id, native]) => id !== native)),
       settled: [...options.runs.settledRunIds()], autoPrompts: options.autoPrompts?.list() ?? [], version: APP_VERSION,
       capabilities: RUNNER_CAPABILITIES.filter(capability => capability !== 'workerClosed' || !!options.closedSessions).filter(capability => capability !== 'retention' || !!options.retention)
         .filter(capability => capability !== 'sessionSearch' || !!options.pageSearch),
       ...(options.storage ? { storage: options.storage() } : {}),
       ...(options.restoring ? { restoring: true as const } : {}),
       ...(options.closedSessions ? { closedIds: [...options.closedSessions.closedIds()] } : {}),
-      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds() } : {}),
+      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds(), restoreProblems: options.retention.service.restoreProblems() } : {}),
       ...(options.handoffNonce ? { handoff: options.handoffNonce } : {}),
       ...(options.triggers ? { triggers: options.triggers.overview() } : {}),
       coordinators: [...new Set([...(options.slack?.coordinatorSessionIds() ?? []), ...(options.github?.coordinatorSessionIds() ?? [])])],
@@ -263,12 +277,15 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     if (!options.ledger || !admitted.requestId) throw new TowerError('invalid', '원격 요청에는 요청 ID가 필요합니다.');
     return options.ledger.once(controllerId, operation, admitted.requestId, content, execute, record, replay);
   };
-  const findRun = (id: string) => options.runs.list().find(run => run.id === id);
+  const ownRequests = new OwnRequests(id => options.runs.requested(id));
+  const findRun = (id: string) => options.runs.get(id);
   /** The run a calling-turn credential serves now: the one its Claude process serves (see RunManager.servingRun). */
   const callerRun = (id: string) => options.runs.servingRun(id);
   // Kept on each delegated turn when it is admitted, so its later turns keep their secret tools after its callers leave history.
   // Read at each use: a worker that started on its diagnostic host gets its secrets only when it is activated.
   const publicChain = (delegation: RunDelegation) => options.secrets?.publicChain(delegation);
+  /** What turns here ask of a controlling Tower's todo; a file is sent only from a folder that is shared as it is asked. */
+  const hostTodo = new HostTodoRequests({ run: callerRun, excluded: async path => { await options.exclusions?.reload(); return !options.exclusions || options.exclusions.excludesNow(path); } });
   let temporaryFailure: string | undefined;
   const temporaryOverview = () => {
     const overview = options.retention?.temporary?.overview();
@@ -291,7 +308,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       if (corrective) {
         const current = findRun(callingRun!.id);
         const target = targetSessionId && options.runs.getSession(targetSessionId);
-        const turns = target ? options.runs.list().filter(run => run.sessionId === target.id) : [];
+        const turns = target ? options.runs.list(target.id) : [];
         const latest = [...turns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
         const selected = corrective.targets?.find(item => !item.node && item.sessionId === targetSessionId);
         if (!target || !current || current.origin?.kind !== 'agent' || current.origin.controllerId || current.ownerStopped || current.approvals?.length
@@ -314,8 +331,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     }
     if (method === 'storageRetry') { if (draining) throw new TowerError('unavailable', 'Worker handoff is underway.'); return options.retryStorage?.(); }
     const storage = options.storage?.();
-    const typedRead = method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && OPERATIONS[args[0] as OperationName].write === false;
-    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !typedRead || typedRead && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
+    const reads = typedRead(method, args);
+    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !reads || reads && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
       throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
     }
     if (storage && !storage.sessionsAvailable && (method === 'sessionHistory' || method === 'sessionSearch')) throw new TowerError('unavailable', storage.reason);
@@ -367,7 +384,11 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       case 'setClosed': {
         if (!options.closedSessions) throw new TowerError('unavailable', 'Session closure is unavailable.');
         if (typeof args[0] !== 'string' || typeof args[1] !== 'boolean') throw new TowerError('invalid', 'Invalid session closure request.');
-        if (!args[1] && options.retention) await options.retention.service.restoreSession(args[0]);
+        // One still listed needs nothing brought back, whatever retention holds of it.
+        if (!args[1] && options.retention && !(options.runs.getSession(args[0]) && options.sessions.get(options.runs.nativeSessionId(args[0])))) {
+          try { await options.retention.service.restoreSession(args[0]); }
+          finally { changed(); }
+        }
         const session = options.runs.getSession(args[0]);
         if (!session) return undefined;
         if (!args[1]) {
@@ -404,7 +425,12 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       }
       case 'create': {
         const admitted = admit(args[1]);
-        return remote(admitted, 'create', args[0], undefined, async () => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), admitted),
+        const create = async (once: RunAdmission) => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), once);
+        if (!admitted.origin?.controllerId) return ownRequests.once(admitted, ['create', args[0]], create, run => {
+          const session = options.runs.getSession(run.sessionId);
+          return session && { session, run: shown(run) };
+        });
+        return remote(admitted, 'create', args[0], undefined, () => create(admitted),
           value => ({ kind: 'session', sessionId: value.session.id, runId: value.run.id }),
           result => {
             if (result.kind !== 'session') return undefined;
@@ -420,15 +446,16 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         }
         // Only the owner's own message may carry Slack send approval; the origin decides, never a correlation ID.
         const owner = admitted.origin?.kind === 'owner' && !admitted.delegation;
-        const enqueueOwner = async () => {
+        const enqueueOwner = async (once: RunAdmission) => {
         const slackTurn = options.slack && owner ? await options.slack.ownerChat(args[0] as string, args[1] as string) : { prompt: args[1] as string };
         // The same holds in a GitHub coordinator conversation: only the owner's message can approve a comment.
         const turn = options.github && owner ? await options.github.ownerChat(args[0] as string, slackTurn.prompt) : slackTurn;
         // The receipts Tower adds reach the agent as instructions the conversation does not show, and never without them.
         const instructions = [slackTurn.instructions, turn === slackTurn ? undefined : turn.instructions].filter(Boolean).join('\n\n');
-        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...admitted, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...once, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
         };
-        return options.slack && owner ? options.slack.withOwnerTurnAdmission(enqueueOwner) : enqueueOwner();
+        // Asked before the approval is read: once its run is saved, a message sent again approves nothing a second time.
+        return ownRequests.once(admitted, ['enqueue', args[0], args[1], args[2]], once => options.slack && owner ? options.slack.withOwnerTurnAdmission(() => enqueueOwner(once)) : enqueueOwner(once), shown);
       }
       case 'steer': {
         const target = (args[1] as { targetRunId?: unknown } | undefined)?.targetRunId;
@@ -436,6 +463,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
+      case 'takeBack': return options.runs.takeBack(args[0] as string);
       case 'resumeLimited': {
         const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
         if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);
@@ -470,10 +498,11 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         const admitted = admit(args[1]);
         const autoPrompts = options.autoPrompts;
         const request = args[0] as AutoPromptInput;
-        return remote(admitted, 'autoPrompt', request, undefined, async () => { context ??= await runnerContext(options); await context.refresh(); return autoPrompts.submit(request, { origin: admitted.origin, ...(admitted.delegation ? { delegation: admitted.delegation } : {}), ...(admitted.sender ? { sender: admitted.sender } : {}), ...(admitted.senderMaster ? { senderMaster: admitted.senderMaster } : {}), ...(admitted.validate ? { validate: admitted.validate } : {}) }); },
+        return remote(admitted, 'autoPrompt', request, undefined, async () => { context ??= await runnerContext(options); await context.refresh(); return autoPrompts.submit(request, { origin: admitted.origin, ...(admitted.delegation ? { delegation: admitted.delegation } : {}), ...(admitted.sender ? { sender: admitted.sender } : {}), ...(admitted.senderMaster ? { senderMaster: admitted.senderMaster } : {}), ...(admitted.hostTodo ? { hostTodo: admitted.hostTodo } : {}), ...(admitted.validate ? { validate: admitted.validate } : {}) }); },
           value => ({ kind: 'autoPrompt', jobId: value.id }), result => result.kind === 'autoPrompt' ? autoPrompts.get(result.jobId) : undefined);
       } break;
       case 'cancelAutoPrompt': if (options.autoPrompts) return options.autoPrompts.cancel(args[0] as string); break;
+      case 'hostTodoCall': return hostTodo.relay(args[0], args[1], args[2], args[3], args[4]);
       case 'secretCall': {
         const secrets = options.secrets; if (!secrets) break;
         const operation = args[0];
@@ -592,7 +621,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       return await handleMcpRequest(mcp, credential, body) ?? null;
     } finally { toolCalls--; }
   };
-  const tools = turnTools({ stateDir: options.stateDir, context: mcp, ask: answerTool });
+  const tools = turnTools({ stateDir: options.stateDir, context: mcp, hostTodo, ask: answerTool });
   let toolEndpoint: ToolEndpoint | undefined;
   const giveTools = (endpoint: ToolEndpoint) => options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, endpoint, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
   const host = localHost<RunnerReply>({
@@ -615,8 +644,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         const code = failure instanceof TowerError && typeof value.code === 'string' && /^[a-z][a-z-]{0,63}$/.test(value.code) ? value.code : undefined;
         Object.assign(reply.error, { ...(value.disposition ? { disposition: value.disposition } : {}), ...(code ? { code } : {}), ...(value.identity ? { admission: value.identity } : {}), ...(value.commitDisposition ? { commitDisposition: value.commitDisposition } : {}) });
       }
-      // Reads do not change run state. Keep their replies small; the regular snapshot poll publishes engine changes.
-      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !SNAPSHOT_FREE_OPERATIONS.has(request.method))) reply.snapshot = snapshot();
+      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !withoutSnapshot(request.method, request.args as unknown[]))) reply.snapshot = snapshot();
     },
   });
   options.runs.on('change', changed);
@@ -764,7 +792,7 @@ async function sessionHistory(sessions: SessionService, [nativeId, before, limit
  * turn's agent asked for. Trigger and Slack origins are assigned inside the worker, never over RPC.
  */
 function admission(value: unknown): RunAdmission {
-  const input = value && typeof value === 'object' ? value as { autoPromptId?: string; origin?: unknown; requestId?: unknown; heartbeat?: unknown; sender?: unknown; senderMaster?: unknown } : {};
+  const input = value && typeof value === 'object' ? value as { autoPromptId?: string; origin?: unknown; requestId?: unknown; heartbeat?: unknown; sender?: unknown; senderMaster?: unknown; hostTodo?: unknown } : {};
   const origin = input.origin === undefined ? { kind: 'owner' as const } : parseRunOrigin(input.origin);
   if (!origin || (origin.kind !== 'owner' && origin.kind !== 'agent')) throw new TowerError('invalid', 'The web connection can only admit owner or agent work.');
   if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !/^[a-f\d-]{36}$/i.test(input.requestId))) throw new TowerError('invalid', 'Invalid request ID.');
@@ -773,6 +801,8 @@ function admission(value: unknown): RunAdmission {
   // Which master's own tool call it was; only with the master's mark.
   const senderMaster = parseRunSenderMaster(input.senderMaster);
   if (input.senderMaster !== undefined && (!senderMaster || input.sender !== 'master')) throw new TowerError('invalid', 'Invalid sender master.');
+  const hostTodo = input.hostTodo;
+  if (hostTodo !== undefined && (!origin.controllerId || !isSavedHostTodo(hostTodo))) throw new TowerError('invalid', 'Only a controlling computer names its todo.');
   let heartbeat: HeartbeatAdmission | undefined;
   if (input.heartbeat !== undefined) {
     const value = record(input.heartbeat);
@@ -793,7 +823,8 @@ function admission(value: unknown): RunAdmission {
     heartbeat = value as unknown as HeartbeatAdmission;
   }
   return { ...(heartbeat ? { heartbeat } : {}), ...(input.autoPromptId !== undefined ? { autoPromptId: input.autoPromptId } : {}), origin,
-    ...(typeof input.requestId === 'string' ? { requestId: input.requestId.toLowerCase() } : {}), ...(input.sender === 'master' ? { sender: 'master' as const } : {}), ...(senderMaster ? { senderMaster } : {}) };
+    ...(typeof input.requestId === 'string' ? { requestId: input.requestId.toLowerCase() } : {}), ...(input.sender === 'master' ? { sender: 'master' as const } : {}), ...(senderMaster ? { senderMaster } : {}),
+    ...(hostTodo ? { hostTodo: { assignment: hostTodo.assignment, todo: hostTodo.todo } } : {}) };
 }
 
 
@@ -812,7 +843,7 @@ async function runnerContext({ stateDir, runs, sessions, slack, exclusions }: Pi
   const projectedSessions = () => projectSessionStates(runs.sessionList(sessions.list()), runs.list(), runs.settledRunIds());
   const visibleSessions = () => {
     const projected = projectedSessions();
-    const finished = finishedAutomationSessionIds(slack?.automation.list() ?? [], projected, runs.list());
+    const finished = finishedAutomationSessionIds(slack?.automation.workflows() ?? [], projected, runs.list());
     const coordinators = new Set(slack?.coordinatorSessionIds() ?? []);
     return projected.filter(session => !finished.has(session.id) && !coordinators.has(session.id)).map(session => closed.apply(titles.apply(session)));
   };
@@ -1101,15 +1132,18 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     runs.setRetentionLineage(allMembers,sessions.retentionRecords().launchers);
     const members = allMembers.filter(member => member.state === 'cold');
     sessions.setColdRegistry(members.flatMap(member => [member.originalPath, ...(member.coldPath ? [member.coldPath] : [])]), allMembers.filter(member => member.state !== 'restored').map(member => `${member.provider}:${member.nativeId}`), async () => { if (storageStatus.state !== 'ready') return { complete: false, issues: ['storage-held'] }; await initializedRetention?.reconcileCold(); const issues = initializedRetention?.coldInspectionIssues() || (retentionBootstrapError ? ['cold-registry-bootstrap-failed'] : retentionBootstrapIssues); return { complete: !issues.length, issues }; });
-    runs.setColdSessions(members.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
+    // One in conflict whose record is not read here either is as far away: a message brings it back, or says why it cannot.
+    const away = allMembers.filter(member => member.state === 'cold' || member.state === 'conflict' && !sessions.get(`${member.provider}:${member.nativeId}`));
+    runs.setColdSessions(away.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
   };
   republishCold = publishCold;
   let temporaryReferences = (): string[] => [];
   const temporary = new TemporaryCollector({ protection: async () => {
     const inspected = await inspectTemporaryProtection();
+    const underway = new Set(runs.list().filter(run => run.status === 'queued' || run.status === 'running').map(run => run.sessionId));
     return { complete: inspected.complete && !sessions.scanning,
     issues: [...inspected.issues, ...(sessions.scanning ? ['session-scan-in-progress'] : [])], openedPaths: inspected.openedPaths, paths: [...inspected.paths, ...temporaryReferences(), stateDir, paths.directory,
-      ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || runs.list().some(run => run.sessionId === session.id && ['queued', 'running'].includes(run.status))).map(session => session.cwd)] }; } });
+      ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || underway.has(session.id)).map(session => session.cwd)] }; } });
   try {
     await closedSessions.start();
     try {
@@ -1213,7 +1247,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       model: (request, options) => runAutoPromptModel(request, { stateDir, timeoutMs: options.timeoutMs, beforeSpawn: options.beforeSpawn }),
       sources: {
         subject: context => {
-          const origin = runs.list().find(item => item.id === context.runId)?.origin ?? runs.sessionOrigin(context.sessionId);
+          const origin = runs.get(context.runId)?.origin ?? runs.sessionOrigin(context.sessionId);
           return { ...(origin ? { origin: { kind: origin.kind, workflowId: origin.workflowId, triggerId: origin.triggerId, controllerId: origin.controllerId } } : {}), outsideInput: runs.sessionOrigin(context.sessionId)?.untrustedInput === true };
         },
         // One page from the end: the review reads only the last few messages.
@@ -1326,7 +1360,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         || request.provider && request.provider !== (current.provider === 'codex' ? 'codex' : 'claude')) throw new TowerError('forbidden', 'Permission current conversation/provider refused.');
       if (request.decidedBy === 'auto') {
         const origin = runs.sessionOrigin(request.sessionId);
-        const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
+        const run = request.runId ? runs.get(request.runId) : undefined;
         if (origin?.untrustedInput || [origin?.triggerId, run?.origin?.triggerId].some(id => id?.startsWith(PUBLIC_TRIGGER_PREFIX))) throw new TowerError('forbidden', 'Permission source policy refused.');
       }
     };
@@ -1335,10 +1369,10 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       const now = permissions.overview().requests.find(item => item.id === request.id);
       if (!now?.run || now.run.delivered || !now.run.notify) return 'done';
       // The result reaches the conversation as the work it already was; a turn that can no longer be found is not guessed at.
-      const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
+      const run = request.runId ? runs.get(request.runId) : undefined;
       // Nobody left to tell, or the owner closed the conversation: nothing is sent, and it is not tried again.
       if (!run?.origin || !runs.getSession(request.sessionId) || await closedNow(request.sessionId)) { await permissions.markTold(request.id); return 'done'; }
-      const timing = noticeTiming(runs.list().filter(item => item.sessionId === request.sessionId));
+      const timing = noticeTiming(runs.list(request.sessionId));
       if (timing === 'later') return 'later';
       if (timing === 'unneeded') { await permissions.markTold(request.id); return 'done'; }
       const result = now.run.status === 'failed' ? `실패: ${now.run.error ?? '알 수 없는 이유'}` : now.run.timedOut ? '시간 제한으로 중단됨' : `종료 코드 ${now.run.exitCode ?? now.run.signal ?? '?'}${now.run.error ? `, ${now.run.error}` : ''}`;
@@ -1378,11 +1412,11 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       requestGate: async request => { await closedSessions.start(); permissionAdmission(request); }, requestAdmission: permissionAdmission, session: id => runs.getSession(id), globalCodex: isDefaultStateDir(stateDir),
       decision: async (request, prompt, options) => runs.permissionDecision(request, prompt, { ...options, closed: await closedNow(request.sessionId) }),
       // Told to the work that asked, with its authority and review; a run no longer known is told as the owner's, as before.
-      resume: async (request, prompt) => { await runs.enqueue(request.sessionId, prompt, {}, noticeAdmission(request.runId ? runs.list().find(item => item.id === request.runId) : undefined)); },
+      resume: async (request, prompt) => { await runs.enqueue(request.sessionId, prompt, {}, noticeAdmission(request.runId ? runs.get(request.runId) : undefined)); },
       // A public agent's requests always wait for the owner: its conversations carry outsiders' words.
       autoReviewSkip: request => {
         const origin = runs.sessionOrigin(request.sessionId);
-        const run = request.runId ? runs.list().find(item => item.id === request.runId) : undefined;
+        const run = request.runId ? runs.get(request.runId) : undefined;
         if ([origin?.triggerId, run?.origin?.triggerId].some(id => id?.startsWith(PUBLIC_TRIGGER_PREFIX))) return '공개 에이전트의 요청은 소유자가 정합니다.';
         return undefined;
       },
@@ -1445,7 +1479,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         hostPrecedents: cwd => permissions.hostPrecedents(cwd),
       },
       // The decision reaches the conversation as the work it already was: the requesting turn's origin and approvals.
-      reachable: request => Boolean(request.runId && runs.list().find(item => item.id === request.runId)?.origin),
+      reachable: request => Boolean(request.runId && runs.get(request.runId)?.origin),
       notify: (request, message, options) => runs.permissionDecision(request, `${TOWER_NOTICE} ${message}`, options).then(() => undefined) });
     let startupComplete = false;
     registerStorageHold(() => { reviewer.hold(); }, () => { if (startupComplete) reviewer.release(); }, () => reviewer.inFlight());
@@ -1463,7 +1497,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     // Worktrees a conversation made are removed once the owner closes it or automation finishes it.
     const worktrees = new WorktreeJanitor({ stateDir, sessions: () => visible.allSessions(), runs: () => runs.list(),
       closedIds: async () => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds(); },
-      finishedAutomation: () => finishedAutomationSessionIds(slack.automation.list(), visible.allSessions(), runs.list()),
+      finishedAutomation: () => finishedAutomationSessionIds(slack.automation.workflows(), visible.allSessions(), runs.list()),
       // Folders a trigger works in, and projects the owner pinned, are in use even with no conversation open there.
       // Pins are read from the web's saved file each time: this worker's copy is only read when it starts.
       reserved: async () => { const groups = new ProjectGroupStore(stateDir); await groups.start();

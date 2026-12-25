@@ -19,7 +19,7 @@ test('the app shell installs without signing in, while notification settings nee
   const overview: NotificationOverview = { publicKey: 'key', devices: [] };
   const record = (name: string) => async (body: Record<string, unknown>) => { calls.push([name, body]); return overview; };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins },
-    backend: { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 't', version: 't', updatedAt: '' }), detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 't', version: 't', updatedAt: '' }), detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
     notifications: { overview: () => overview, subscribe: record('subscribe'), update: record('update'), remove: record('remove'), test: record('test') } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;

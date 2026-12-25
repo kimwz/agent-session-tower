@@ -188,8 +188,9 @@ test('the Tower tool server lists and calls tools through the worker with its ca
   await importFixtureRuns(f.storage);
   const runs = new RunManager({ stateDir: f.stateDir, storage: f.storage, getSession: () => undefined, refreshSessions: async () => {}, pollMs: 60_000, findExecutable: async () => undefined });
   await runs.start();
-  const list = runs.list.bind(runs);
+  const list = runs.list.bind(runs), get = runs.get.bind(runs);
   runs.list = () => [...list(), ...f.runs];
+  runs.get = id => get(id) ?? f.runs.find(run => run.id === id);
   const sessions = Object.assign(new EventEmitter(), { list: () => [] }) as unknown as import('../../../server/sessions/service.js').SessionService;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions, runs, api: f.api, capabilities: f.capabilities });
   const previous = process.env.TOWER_MCP_CAPABILITY;

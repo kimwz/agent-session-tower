@@ -1,7 +1,7 @@
 import { permissionsSchema } from '../../../server/permissions/storage-schema.js';
 import { remoteSchema } from '../../../server/remote/storage-schema.js';
 import { autoPromptSchema } from '../../../server/auto-prompt/storage-schema.js';
-import { workflowsSchema } from '../../../server/slack/storage-schema.js';
+import { workflowsSchema } from '../../../server/coordinator/storage-schema.js';
 import { triggersSchema } from '../../../server/triggers/storage-schema.js';
 import { triggersDomain } from '../../../server/triggers/storage-commands.js';
 import { runsSchema } from '../../../server/runs/storage-schema.js';

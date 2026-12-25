@@ -21,6 +21,8 @@ export interface TodoBackend {
   issueSession?(taskId: string, sessionId: string): void;
   /** An Auto Prompt job an issue master sent: a new session it makes joins that todo's family. */
   issueJob?(taskId: string, jobId: string): void;
+  /** Records work an issue master sends to a joined computer for its todo; what tells that computer (HOST_TODO_HEADER), if it is to be told. */
+  handOver?(nodeId: string, requestId: unknown, taskId: string): string | undefined;
   /** The sessions of open issue masters' families, with their todo. */
   agentSessions?(): Record<string, { taskId: string; title: string }>;
   /** The empty issue chat's first-message buttons: the saved list, or null for the defaults. */

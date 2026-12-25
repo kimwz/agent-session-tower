@@ -183,7 +183,7 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
 
       {restored && <div className="restored-draft" role="status"><History size={15} aria-hidden="true" />
         <div><p>{!sameStart(sent, session) ? t('쓰던 내용을 불러왔습니다.')
-          : sent!.request ? t('이 세션을 시작한 결과를 확인하지 못했습니다. 고치지 않고 다시 시작하면 한 번만 시작됩니다.')
+          : sent!.machine && sent!.request ? t('이 세션을 시작한 결과를 확인하지 못했습니다. 고치지 않고 다시 시작하면 한 번만 시작됩니다.')
           : t('이 세션을 시작한 결과를 확인하지 못했습니다. 세션 목록에 없을 때만 다시 시작하세요.')}</p></div>
         <button type="button" disabled={submitting} onClick={startOver}>{t('비우고 새로 쓰기')}</button>
       </div>}

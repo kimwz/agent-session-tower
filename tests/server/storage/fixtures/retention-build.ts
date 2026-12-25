@@ -12,7 +12,7 @@ import { triggersSchema } from '../../../../server/triggers/storage-schema.js';
 import { permissionsSchema } from '../../../../server/permissions/storage-schema.js';
 import { remoteSchema } from '../../../../server/remote/storage-schema.js';
 import { autoPromptSchema } from '../../../../server/auto-prompt/storage-schema.js';
-import { workflowsSchema } from '../../../../server/slack/storage-schema.js';
+import { workflowsSchema } from '../../../../server/coordinator/storage-schema.js';
 import { runsSchema } from '../../../../server/runs/storage-schema.js';
 import { buildIdentityModule, buildIdentityPlugin, STORAGE_BUNDLE_FORMAT, type StorageThreadArtifact } from '../../../../server/storage/thread-bundle.mjs';
 import type * as Parent from './parent.js';
@@ -84,7 +84,7 @@ import { triggersDomain } from './server/triggers/storage-commands.js';
 ${includePermissions ? `import { permissionsDomain } from './server/permissions/storage-commands.js';` : ''}
 ${externalDomains ? `import { remoteDomain } from './server/remote/storage-commands.js';
 import { autoPromptDomain } from './server/auto-prompt/storage-commands.js';
-import { workflowsDomain } from './server/slack/storage-commands.js';` : ''}
+import { workflowsDomain } from './server/coordinator/storage-commands.js';` : ''}
 ${threadFaultDomain ? `import { fixtureDomain, fault } from './tests/server/storage/fixtures/fixture-domain.js';
 const postFault = parentPort.postMessage.bind(parentPort);
 parentPort.postMessage = message => { if (fault.dieBeforeAnswer) process.exit(9); postFault(message); };` : ''}

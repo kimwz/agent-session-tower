@@ -30,6 +30,12 @@ export function remoteSessionIds(sessions: readonly Session[], scope: RemoteScop
   return new Set(sessions.filter(session => visible(session)).map(session => session.id));
 }
 
+/** Of these sessions, the ones no controller gets to see; all of them without a scope, when nothing is served. */
+export function unsharedSessions(these: readonly Session[], all: readonly Session[], scope: RemoteScope | undefined): Set<string> {
+  const shared = scope ? remoteSessionIds(all, scope) : new Set<string>();
+  return new Set(these.map(session => session.id).filter(id => !shared.has(id)));
+}
+
 /** An Auto Prompt job is visible only when every folder and session it touched is. */
 export function remoteJobVisible(job: AutoPromptJob, scope: RemoteScope, sessions: ReadonlySet<string>, controllerId?: string): boolean {
   if (job.cwd && scope.matcher.excludes(job.cwd)) return false;
@@ -61,10 +67,10 @@ const pick = <T extends object, K extends keyof T>(value: T, keys: readonly K[])
   return result;
 };
 const SESSION_FIELDS = ['id', 'nativeId', 'provider', 'title', 'customTitle', 'closed', 'archiveRequested', 'creationPending', 'cwd', 'project', 'parentId', 'parentLink',
-  'launchedByAgent', 'master', 'launchedBy', 'agentName', 'model', 'effort', 'contextUsage', 'status', 'statusReason', 'createdAt', 'updatedAt', 'lastRequestAt',
+  'launchedByAgent', 'master', 'launchedBy', 'agentName', 'model', 'effort', 'contextUsage', 'status', 'statusReason', 'waiting', 'createdAt', 'updatedAt', 'lastRequestAt',
   'lastCompletedAt', 'lastMessage', 'messageCount', 'readRevision', 'isSubagent', 'resumable', 'activeProcess', 'scheduledAt', 'tasks'] as const satisfies readonly (keyof Session)[];
 const RUN_FIELDS = ['id', 'sessionId', 'unattended', 'towerTools', 'prompt', 'status', 'createdAt', 'startedAt', 'finishedAt', 'output', 'error', 'attachments', 'model',
-  'effort', 'codexApprovalsReviewer', 'autoPromptId', 'contextUsage', 'approvals', 'denied', 'canSteer', 'steerBlocked', 'steering', 'scheduled', 'permissionNotice', 'updateWrapUp', 'asked'] as const satisfies readonly (keyof Run)[];
+  'effort', 'codexApprovalsReviewer', 'autoPromptId', 'contextUsage', 'approvals', 'denied', 'canSteer', 'steerBlocked', 'editable', 'steering', 'scheduled', 'permissionNotice', 'updateWrapUp', 'asked'] as const satisfies readonly (keyof Run)[];
 const JOB_FIELDS = ['id', 'unattended', 'untrustedInput', 'sessionMode', 'model', 'effort', 'provider', 'cwd', 'prompt', 'codexApprovalsReviewer', 'routerModel', 'routerProvider', 'routerEffort',
   'status', 'stage', 'createdAt', 'updatedAt', 'attachments', 'sessionId', 'runId', 'error'] as const satisfies readonly (keyof AutoPromptJob)[];
 
@@ -95,6 +101,8 @@ function remoteGroup(group: ProjectGroup): ProjectGroup { return { cwd: group.cw
 const USAGE_REASONS = new Set(['not_signed_in', 'not_supported', 'credentials_unavailable', 'rate_limited', 'unreachable', 'no_data']);
 function remoteProvider(provider: ProviderHealth, sessionCount: number): ProviderHealth {
   return { provider: provider.provider, available: provider.available, sessionCount,
+    // Of the sign-in only the day it ends, so its controller can say so in time.
+    ...(provider.loginEndsAt ? { loginEndsAt: provider.loginEndsAt } : {}),
     ...(provider.usage ? { usage: { status: provider.usage.status, windows: provider.usage.windows.map(window => pick(window, ['id', 'usedPercent', 'windowMinutes', 'resetsAt'] as const)),
       ...(provider.usage.updatedAt ? { updatedAt: provider.usage.updatedAt } : {}), ...(provider.usage.stale ? { stale: true } : {}),
       ...(provider.usage.reason && USAGE_REASONS.has(provider.usage.reason) ? { reason: provider.usage.reason } : {}) } } : {}),

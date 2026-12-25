@@ -1,0 +1,19 @@
+import type { CoordinatorChannel } from './policy.js';
+
+export interface ConversationTool { name: string; description: string; inputSchema: { type: string; properties: Record<string, unknown>; required: string[]; additionalProperties: boolean } }
+
+export const requestKey = { type: 'string', minLength: 1, maxLength: 100, description: 'A stable unique key for this operation. Reuse the same key when checking or retrying the same operation.' };
+export const toolInput = (properties: Record<string, unknown>, required: string[] = []): ConversationTool['inputSchema'] => ({ type: 'object', properties, required, additionalProperties: false });
+
+/** The tools of a coordinator conversation. Sending, reactions and reading the thread differ with the channel, which writes its own. */
+export function coordinatorTools({ key, label }: Pick<CoordinatorChannel, 'key' | 'label'>, own: Record<'send' | 'react' | 'thread', Omit<ConversationTool, 'name'>>): ConversationTool[] {
+  return [
+    { name: 'tower_auto_prompt', description: 'Delegate a goal to the project agent through Tower Auto Prompt; let it plan and execute using project-local context and instructions. Returns a job; use tower_task_status to read its outcome before claiming completion. Codex uses Auto approval review.', inputSchema: toolInput({ requestKey, ruleId: { type: 'string', description: 'Matched owner rule ID. Tower applies its configured provider, model, and working directory.' }, prompt: { type: 'string', minLength: 1, maxLength: 32000, description: `Concise goal, relevant facts, target repository (owner/repo or its link: Tower works in its folder here, or clones it), actual authorized scope, explicit owner constraints (for example read-only), and expected outcome. Preserve owner requirements; leave implementation methods, commands, and checklists to the project agent. Omit parent conversation mechanics and ${label} reply/approval policy unless those are the requested project task.` }, cwd: { type: 'string', description: 'Only without a ruleId: a project folder Tower knows. A matched rule decides its own folder.' }, model: { type: 'string', description: 'Execution model from the matched owner rule, when configured.' }, provider: { type: 'string', enum: ['codex', 'claude'] } }, ['requestKey', 'prompt']) },
+    { name: 'tower_task_status', description: `Read the status and output of a task delegated by this ${label} conversation.`, inputSchema: toolInput({ requestKey }, ['requestKey']) },
+    { name: 'tower_task_complete', description: 'Consume existing owner conditional reply authorization after verifying a delegated task outcome. Never creates permission. For composed authorization provide text following the owner instruction; otherwise preserve the exact approved text. Completed process status alone is not success; provide actual evidence or mark failed/uncertain.', inputSchema: toolInput({ requestId: requestKey, runId: requestKey, text: { type: 'string', minLength: 1, maxLength: 4000 }, outcome: { type: 'string', enum: ['succeeded', 'failed', 'uncertain'] }, evidence: { type: 'string', minLength: 1, maxLength: 4000 } }, ['requestId', 'outcome', 'evidence']) },
+    { name: `${key}_send`, ...own.send },
+    { name: `${key}_react`, ...own.react },
+    { name: `${key}_thread`, ...own.thread },
+    { name: `${key}_reply`, description: `Save an immutable reply proposal for review in Tower chat. This NEVER sends to ${label}. Display each option using the returned stable proposalNumber and discuss with the owner; never renumber revised proposals. The owner can approve a saved proposal through chat or button, or authorize an agent-composed reply through chat (use ${key}_send or tower_task_complete then). Reply guidelines are proposal guidance, not permission. Reuse requestKey for the same proposal.`, inputSchema: toolInput({ requestKey, text: { type: 'string', minLength: 1, maxLength: 4000 } }, ['requestKey', 'text']) },
+  ];
+}

@@ -17,7 +17,7 @@ test('an agent of the owner\'s on this computer has a budget for changes apart f
   const dir = await mkdtemp(join(tmpdir(), 'tower-local-agent-http-'));
   const { auth, origins, cookie, fetch: remoteFetch } = await createRemoteAuthFixture(dir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
@@ -42,7 +42,7 @@ test('changes the owner\'s agents send to a joined computer keep to half of what
   const dir = await mkdtemp(join(tmpdir(), 'tower-local-agent-node-'));
   const { auth, origins } = await createRemoteAuthFixture(dir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
@@ -65,7 +65,7 @@ test('submission provenance comes only from a local reporting header, never body
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins },
     backend: { snapshot: () => snapshot, detail: async () => undefined,
       enqueue: async (_id, _prompt, _attachments, context) => { calls.push(context); return { id: 'child', sessionId: 'codex:child', prompt: '', status: 'queued', createdAt: '', output: '' }; },
-      cancel: async () => {}, subscribe: () => () => {} } });
+      subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });

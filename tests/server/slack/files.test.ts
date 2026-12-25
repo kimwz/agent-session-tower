@@ -1,3 +1,4 @@
+import { followedRun } from '../../../server/runs/continuations.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -5,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { externalStorageFixture } from '../remote/external-storage-fixture.js';
 import { SlackApiError } from '../../../server/slack/client.js';
-import { collectSlackFiles, MAX_FILE_NOTE, type SlackFileRef } from '../../../server/slack/files.js';
+import { collectSlackFiles, MAX_FILE_NOTE } from '../../../server/slack/files.js';
+import type { SlackFileRef } from '../../../server/coordinator/messages.js';
 import { SlackService } from '../../../server/slack/service.js';
 import type { SlackSocketOptions } from '../../../server/slack/socket.js';
 import type { DecisionEngine } from '../../../server/decisions/engine.js';
@@ -145,7 +147,7 @@ test('Slack conversations get the files of their thread, and follow-ups those po
     F9: { name: 'later.pdf', mimetype: 'application/pdf', error: 'missing_scope' } });
   const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {},
     followUpEngine: async () => engine,
-    runs: { list: () => runs,
+    runs: { list: () => runs, followed: id => followedRun(runs, id),
       create: (async (request: { prompt: string; attachments?: AttachmentInput[] }) => { const run = { id: 'coordinator-run', sessionId: 'coordinator', prompt: request.prompt, status: 'completed', createdAt: '', output: '' } as Run; runs.push(run); turns.push(request); return { session: { id: run.sessionId }, run }; }) as never,
       enqueue: (async (sessionId: string, prompt: string, options: { attachments?: AttachmentInput[] }, internal: { autoPromptId: string }) => { const run = { id: `turn-${runs.length}`, sessionId, prompt, status: 'completed', createdAt: '', output: '', autoPromptId: internal.autoPromptId } as Run; runs.push(run); turns.push({ prompt, attachments: options.attachments }); return run; }) as never },
   }, {

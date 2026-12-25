@@ -129,14 +129,17 @@ export const TODO_SCHEMA: readonly TodoSchemaStep[] = [
   ` },
   // The Slack thread a task came from (TodoTask.slackThread), as JSON; NULL for none.
   { sql: 'ALTER TABLE todo_tasks ADD COLUMN slack_thread TEXT;' },
+  // Work an issue master handed to a joined computer, by the request that sent it, while its todo is open: what lets the
+  // run it was given to (known once it asks) read the todo and comment on it (server/todo/handed-work.ts).
+  { sql: 'CREATE TABLE todo_handovers (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, node_id TEXT NOT NULL, run_id TEXT, created_at TEXT NOT NULL) STRICT;' },
 ];
 
 export const TODO_SCHEMA_STEP = TODO_SCHEMA.length;
 
 /**
  * The tables a backup holds, parents before children: everything but the file's own bookkeeping (`todo_meta`), request
- * answers (`todo_requests`) and issue masters (`todo_agents`, `todo_agent_sessions`), which stay with the file they
- * belong to.
+ * answers (`todo_requests`), issue masters (`todo_agents`, `todo_agent_sessions`) and the work they handed to joined
+ * computers (`todo_handovers`), which stay with the file they belong to.
  */
 export const TODO_DATA_TABLES = ['todo_projects', 'todo_sections', 'todo_labels', 'todo_tasks', 'todo_task_labels', 'todo_links', 'todo_comments',
   'todo_completions', 'todo_events', 'todo_files', 'todo_github_bindings', 'todo_github_issues', 'todo_github_comments', 'todo_github_files'] as const;

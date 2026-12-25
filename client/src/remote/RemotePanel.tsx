@@ -4,6 +4,7 @@ import { SettingsFrameContext, SettingsPane } from '../settings/SettingsPane';
 import { Check, Copy, FolderX, LoaderCircle, Monitor, Plus, Radio, RefreshCw, Trash2 } from 'lucide-react';
 import type { ControllerSummary, LinkInvite, LinkOverview, NodeSummary, RemoteAction, RemoteChange, UpdateFailure, UpdateStage } from '../../../shared/link';
 import type { TriggerAuditEntry } from '../../../shared/triggers';
+import type { TriggerComputer } from '../triggers/TriggerPanel';
 import { sendChange, useChange } from '../common/change';
 import { absoluteTime, copyText, relativeTime } from '../common/lib';
 import { useRead } from '../common/use-read';
@@ -15,8 +16,8 @@ import { NodeReadiness } from './NodeReadiness';
 export type RemoteTab = 'nodes' | 'controllers' | 'exclusions';
 const TABS: RemoteTab[] = ['nodes', 'controllers', 'exclusions'];
 
-/** Remote computers: the ones this computer controls, the ones that control it, and what it never shares. */
-export function RemotePanel({ token, projects, initialTab = 'nodes', controlledBy = [] }: { token: string; projects: [string, string][]; initialTab?: RemoteTab; controlledBy?: string[] }) {
+/** Remote computers: the ones this computer controls (`computers` is their mirrored state), the ones that control it, and what it never shares. */
+export function RemotePanel({ token, projects, computers = [], initialTab = 'nodes', controlledBy = [] }: { token: string; projects: [string, string][]; computers?: TriggerComputer[]; initialTab?: RemoteTab; controlledBy?: string[] }) {
   const { t } = useI18n();
   const { active } = useContext(SettingsFrameContext);
   const [tab, setTab] = useState<RemoteTab>(initialTab);
@@ -39,7 +40,7 @@ export function RemotePanel({ token, projects, initialTab = 'nodes', controlledB
     {shownError && <p role="alert" className="slack-error">{translateMessage(shownError)}</p>}
     {overview?.errors?.map(message => <p key={message} role="alert" className="slack-error">{translateMessage(message)}</p>)}
     {!overview ? <LoaderCircle className="spin" aria-label={t('불러오는 중')} />
-      : tab === 'nodes' ? <Nodes token={token} overview={overview} busy={busy} run={run} invite={invite} known={known.current} onInvite={createInvite} />
+      : tab === 'nodes' ? <Nodes token={token} overview={overview} computers={computers} busy={busy} run={run} invite={invite} known={known.current} onInvite={createInvite} />
       : tab === 'controllers' ? <Controllers token={token} overview={overview} busy={busy} run={run} />
       : <Exclusions token={token} overview={overview} projects={projects} busy={busy} run={run} />}
     {overview && <p className="remote-identity">{t('이 컴퓨터의 지문')}: <code>{overview.identity.fingerprint}</code></p>}
@@ -48,7 +49,7 @@ export function RemotePanel({ token, projects, initialTab = 'nodes', controlledB
 
 type Run = (work: () => Promise<unknown>) => Promise<boolean>;
 
-function Nodes({ token, overview, busy, run, invite, known, onInvite }: { token: string; overview: LinkOverview; busy: boolean; run: Run; invite: LinkInvite | null; known: ReadonlySet<string>; onInvite: () => void }) {
+function Nodes({ token, overview, computers, busy, run, invite, known, onInvite }: { token: string; overview: LinkOverview; computers: TriggerComputer[]; busy: boolean; run: Run; invite: LinkInvite | null; known: ReadonlySet<string>; onInvite: () => void }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState<'command' | 'code' | ''>('');
   const [now, setNow] = useState(Date.now());
@@ -92,7 +93,8 @@ function Nodes({ token, overview, busy, run, invite, known, onInvite }: { token:
         </div>}
     </div>}
     <h3 className="remote-heading">{t('연결된 컴퓨터')} <span className="auth-count">{overview.nodes.length}</span></h3>
-    {overview.nodes.length ? <><ol className="slack-rule-list">{overview.nodes.map(node => <NodeRow key={node.id} token={token} node={node} version={overview.identity.version} busy={busy} run={run} />)}</ol>
+    {overview.nodes.length ? <><ol className="slack-rule-list">{overview.nodes.map(node => <NodeRow key={node.id} token={token} node={node} version={overview.identity.version}
+      claudeLoginEndsAt={computers.find(item => item.node === node.id)?.providers.find(item => item.provider === 'claude')?.loginEndsAt} busy={busy} run={run} />)}</ol>
       <p className="trigger-note">{t('연결된 컴퓨터와 그 세션은 캔버스에 컴퓨터별로 나타납니다. 세션 목록의 컴퓨터 필터로 한 컴퓨터만 볼 수 있습니다.')}</p></>
       : <p className="slack-empty">{t('아직 연결된 컴퓨터가 없습니다.')}</p>}
   </section>;
@@ -125,7 +127,7 @@ export function UpdateLine({ token, node, version, busy, run }: { token: string;
   return <div className="remote-update"><p>{t('이 Tower(v{0})보다 이전 버전입니다.', { 0: version })}</p>{ask(t('지금 업데이트'))}</div>;
 }
 
-function NodeRow({ token, node, version, busy, run }: { token: string; node: NodeSummary; version: string; busy: boolean; run: Run }) {
+function NodeRow({ token, node, version, claudeLoginEndsAt, busy, run }: { token: string; node: NodeSummary; version: string; claudeLoginEndsAt?: string; busy: boolean; run: Run }) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   const [label, setLabel] = useState(node.label ?? '');
@@ -149,7 +151,7 @@ function NodeRow({ token, node, version, busy, run }: { token: string; node: Nod
       <small>{status}{node.version ? ` · v${node.version}` : ''}{worker ? ` · ${t('작업 실행기 v{0} (진행 중인 작업이 끝나면 바뀜)', { 0: worker })}` : ''}{terminalHost ? ` · ${t('터미널 호스트 v{0} (열린 터미널이 모두 닫히면 바뀜)', { 0: terminalHost })}` : ''} · {t('지문')} {node.fingerprint}{node.status !== 'connected' && node.lastSeenAt ? ` · ${t('마지막 연결')} ${relativeTime(node.lastSeenAt)}` : ''}{lowDisk ? ` · ${t('디스크 여유 {0}GB', { 0: lowDisk })}` : ''}</small>
       <UpdateLine token={token} node={node} version={version} busy={busy} run={run} />
       <NodeTools autoUpdate={node.report?.autoUpdate} />
-      <NodeReadiness token={token} node={node} busy={busy} run={run} />
+      <NodeReadiness token={token} node={node} claudeLoginEndsAt={claudeLoginEndsAt} busy={busy} run={run} />
     </div>
     {!editing && <button type="button" className="secondary-button" disabled={busy} onClick={() => setEditing(true)}>{t('이름 변경')}</button>}
     <button type="button" className="icon-button" aria-label={t('{0} 연결 해제', { 0: name })} title={t('연결 해제')} disabled={busy}
@@ -188,7 +190,7 @@ export function RemoteChanges({ initial }: { initial?: RemoteChange[] }) {
   const changes = initial ?? value?.changes;
   const [shown, setShown] = useState(20);
   const actions: Record<RemoteAction, string> = { joined: t('제어를 시작함'), update: t('업데이트 요청'), session: t('새 세션'), message: t('메시지 보냄'), title: t('제목 변경'), close: t('세션 닫음'),
-    reopen: t('세션 다시 엶'), acknowledge: t('확인했음으로 표시'), approval: t('승인 요청에 답함'), steer: t('요청 끼워넣음'), resume: t('한도 대기 작업을 바로 이어감'), cancel: t('작업 중지'), dismiss: t('실패 기록 지움'), 'auto-prompt': t('Auto Prompt'),
+    reopen: t('세션 다시 엶'), acknowledge: t('확인했음으로 표시'), approval: t('승인 요청에 답함'), steer: t('요청 끼워넣음'), 'take-back': t('대기 메시지 되돌림'), resume: t('한도 대기 작업을 바로 이어감'), cancel: t('작업 중지'), dismiss: t('실패 기록 지움'), 'auto-prompt': t('Auto Prompt'),
     'auto-prompt-cancel': t('Auto Prompt 취소'), compact: t('세션 압축'), 'compact-cancel': t('세션 압축 취소'), repository: t('저장소 동기화'), 'folder-name': t('폴더 이름 변경'), file: t('파일 저장'), directory: t('폴더 만듦'),
     'terminal-open': t('터미널 엶'), 'terminal-close': t('터미널 끝냄'), trigger: t('트리거 변경'), 'claude-account': t('Claude 계정') };
   const accountChanges: Record<string, string> = { switch: t('전환함'), remove: t('목록에서 지움'), add: t('추가 시작') };

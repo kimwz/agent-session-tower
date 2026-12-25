@@ -22,7 +22,7 @@ export const OLD_WORKER_OPERATIONS: ReadonlySet<string> = new Set(['snapshot', '
  * Optional operations this worker build serves. A web asks only about those newer than `MIN_WORKER_VERSION`; the rest
  * stay listed for an older web that an undone update leaves on this worker, which checks each one before it calls.
  */
-export const RUNNER_CAPABILITIES = ['heartbeatAdmission', 'sessionHistory', 'origins', 'handoff', 'triggers', 'toolCapabilities', 'remoteOrigins', 'remoteTriggers', 'publicAgents', 'autoPromptTargets', 'steerTargets', 'subscriptionOnly', 'skills', 'towerSkills', 'skillTargets', 'forceUpdate', 'backup', 'models', 'delegation', 'masterWorker', 'secrets', 'attachmentReferences', 'workerClosed', 'retention', 'compaction', 'storage', 'secretSharing', 'secretExclusions', 'secretValueView', 'managedSettings', 'secretMachines', 'masterOrigin', 'slackSummary', 'sessionSearch', 'deniedRetry', 'limitResume'] as const;
+export const RUNNER_CAPABILITIES = ['heartbeatAdmission', 'sessionHistory', 'origins', 'handoff', 'triggers', 'toolCapabilities', 'remoteOrigins', 'remoteTriggers', 'publicAgents', 'autoPromptTargets', 'steerTargets', 'subscriptionOnly', 'skills', 'towerSkills', 'skillTargets', 'forceUpdate', 'backup', 'models', 'delegation', 'masterWorker', 'secrets', 'attachmentReferences', 'workerClosed', 'retention', 'compaction', 'storage', 'secretSharing', 'secretExclusions', 'secretValueView', 'managedSettings', 'secretMachines', 'masterOrigin', 'slackSummary', 'sessionSearch', 'deniedRetry', 'limitResume', 'hostTodo', 'takeBack'] as const;
 export type RunnerCapability = typeof RUNNER_CAPABILITIES[number];
 /** One page of a native conversation, read by the worker that already indexes native history. */
 export type SessionHistoryPage = Pick<SessionDetail, 'messages' | 'hasMore' | 'nextBefore' | 'nextAfter' | 'previousUser' | 'skipped'>;
@@ -36,11 +36,14 @@ export interface RunnerSnapshot {
   revision: number;
   runs: Run[];
   sessions: Session[];
+  /** The provider's own IDs of the sessions listed under another one; older workers name every session's. */
   nativeIds: Record<string, string>;
   /** The execution worker owns closure writes when workerClosed is advertised. */
   closedIds?: string[];
   /** Sessions with a pending archive request (retention's archiveWhenIdle); absent from workers that predate it. */
   archiveRequestedIds?: string[];
+  /** Why an archived conversation asked back could not come, by session; absent from workers that predate it. */
+  restoreProblems?: Record<string, string>;
   settled: string[];
   autoPrompts: AutoPromptJob[];
   /** Absent from workers that predate version reporting. */

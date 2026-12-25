@@ -1,11 +1,13 @@
-import type { Run } from '../../../shared/types';
+import type { Attachment, Run } from '../../../shared/types';
+import { MAX_ATTACHMENTS } from '../../../shared/attachments';
 import { clearDrafts, dropDraft, readDraft, saveDraft } from '../common/draft-storage';
-import { nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
+import { translate as t } from '../i18n/i18n';
+import { forgetRequest, forgetRequests, nodeHeaders, nodeOf, pendingRequest, refusedBeforeRunning, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
 import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
 export interface ChatDraft { prompt: string; attachments: DraftAttachment[]; model?: string; effort?: string }
-/** A message on its way or without an answer. One to this computer has no request ID; its conversation is looked at instead (`confirmSend`). */
+/** A message on its way or without an answer; its conversation may show that it arrived (`confirmSend`). */
 interface SentMessage extends Unconfirmed {
   /** Fingerprint of the text, which the conversation's run repeats. */
   text: string;
@@ -18,21 +20,25 @@ interface SentMessage extends Unconfirmed {
 }
 interface ComposerState {
   draft: ChatDraft;
-  stage?: 'preparing' | 'sending';
+  stage?: 'preparing' | 'sending' | 'taking';
   error: string;
   /** The request on its way. */
   sending?: SentMessage;
   /** One sent earlier that may have been accepted. */
   unconfirmed?: SentMessage;
-  /** The draft came back after a reload; `files` names what was attached, which is not kept. */
+  /** The draft came back after a reload; `files` names what was attached from this device, which is not kept. */
   restored?: { files: string[] };
+  /** While `taking`: the draft holds a message still waiting as `run`, `before` is what it held, `asks` how often the message was asked back. */
+  taking?: { run: string; before: ComposerState; asks: number };
 }
+/** As much as one request holds. */
+export const MAX_PROMPT = 32_000;
 const emptyDraft = (model?: string, effort?: string): ChatDraft => ({ prompt: '', attachments: [], ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
 const emptyState: ComposerState = { draft: emptyDraft(), error: '' };
 const states = new Map<string, ComposerState>();
 const listeners = new Map<string, Set<() => void>>();
 
-/** Under what name a conversation's message to a joined computer keeps its request ID. */
+/** Under what name a conversation's message keeps its request ID. */
 const messageKey = (id: string) => `message:${id}`;
 
 export function getComposerState(id: string): ComposerState { return states.get(id) || emptyState; }
@@ -46,29 +52,42 @@ function update(id: string, state: ComposerState) {
   if (value) saveDraft(id, value); else dropDraft(id);
 }
 
-interface KeptChat { prompt: string; model?: string; effort?: string; files?: string[]; sent?: SentMessage }
+/** `files` names what is only on this device; `saved` is on the computer already, so it can go with the words again. */
+interface KeptChat { prompt: string; model?: string; effort?: string; files?: string[]; saved?: Attachment[]; sent?: SentMessage; taking?: { run: string; before?: KeptChat } }
 const choiceOf = ({ model = '', effort = '' }: Pick<ChatDraft, 'model' | 'effort'>) => `${model} ${effort}`;
-const attachedNames = ({ draft }: ComposerState) => draft.attachments.map(file => file.name);
+/** The files of a draft by name, with those a reload lost until the owner says otherwise. */
+const fileNames = ({ draft, restored }: ComposerState) => [...new Set([...restored?.files ?? [], ...draft.attachments.map(file => file.name)])];
 const unwritten = (draft: ChatDraft) => !draft.prompt.trim() && !draft.attachments.length;
-/** What a reload brings back: the words and choices, the names of the files, and the request that may be under way. */
+/** What a reload brings back: the words and choices, the files or their names, and the request that may be under way. */
 function keptValue(state: ComposerState): KeptChat | undefined {
-  const { prompt, model, effort } = state.draft, files = [...new Set([...(state.restored?.files ?? []), ...attachedNames(state)])], sent = state.sending ?? state.unconfirmed;
-  if (!prompt.trim() && !files.length) return undefined;
-  return { prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(files.length ? { files } : {}), ...(sent ? { sent } : {}) };
+  const { draft: { prompt, model, effort, attachments }, taking } = state, sent = state.sending ?? state.unconfirmed;
+  const saved = attachments.flatMap(({ attachmentId, name, mimeType, size }) => attachmentId ? [{ id: attachmentId, name, mimeType, size }] : []);
+  const files = fileNames({ ...state, draft: { prompt, attachments: attachments.filter(file => !file.attachmentId) } });
+  if (!prompt.trim() && !files.length && !saved.length) return undefined;
+  const before = taking && keptValue(taking.before);
+  return { prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(files.length ? { files } : {}), ...(saved.length ? { saved } : {}), ...(sent ? { sent } : {}),
+    ...(taking ? { taking: { run: taking.run, ...(before ? { before } : {}) } } : {}) };
 }
 const text = (value: unknown) => typeof value === 'string' && value ? value : undefined;
+function keptState(kept: Partial<KeptChat> | undefined): ComposerState | undefined {
+  if (typeof kept?.prompt !== 'string') return undefined;
+  const attachments = Array.isArray(kept.saved) ? kept.saved.filter(file => text(file?.id) && text(file.name)).map(savedAttachmentDraft) : [];
+  const draft: ChatDraft = { ...emptyDraft(text(kept.model), text(kept.effort)), prompt: kept.prompt, attachments };
+  const files = Array.isArray(kept.files) ? kept.files.filter(name => typeof name === 'string') : [];
+  const sent = stillUnconfirmed(kept.sent), run = text(kept.taking?.run);
+  return { draft, error: '', restored: { files }, ...(sent ? { unconfirmed: sent } : {}),
+    // The page may have asked for it just before it went.
+    ...(run ? { stage: 'taking', taking: { run, before: keptState(kept.taking?.before) ?? emptyState, asks: 1 } } : {}) };
+}
 function restore(id: string) {
   if (states.has(id)) return;
-  const saved = readDraft(id) as Partial<KeptChat> | undefined;
-  if (typeof saved?.prompt !== 'string') return;
-  const draft: ChatDraft = { ...emptyDraft(text(saved.model), text(saved.effort)), prompt: saved.prompt };
-  const files = Array.isArray(saved.files) ? saved.files.filter(name => typeof name === 'string') : [];
-  const sent = stillUnconfirmed(saved.sent);
-  show(id, { draft, error: '', restored: { files }, ...(sent ? { unconfirmed: sent } : {}) });
+  const state = keptState(readDraft(id) as Partial<KeptChat> | undefined);
+  if (state) show(id, state);
 }
-/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back. */
+/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back; the same words later are a new request. */
 export function forgetDrafts(): void {
   clearDrafts();
+  forgetRequests();
   states.clear();
   for (const subscribers of listeners.values()) subscribers.forEach(listener => listener());
 }
@@ -89,15 +108,25 @@ export function restoreComposerEffort(id: string, runs: Run[], supported: (effor
 }
 export function setComposerDraft(id: string, draft: ChatDraft) {
   const { restored, unconfirmed, ...current } = getComposerState(id);
-  // Once emptied, the composer has nothing left to say about what it held.
+  // Once emptied, the composer has nothing left to say about what it held, and the same words later are a new request.
   const emptied = unwritten(draft) && !unwritten(current.draft);
+  if (emptied) forgetRequest(nodeOf(id), messageKey(id));
   update(id, { ...current, draft, ...(restored && !emptied ? { restored } : {}), ...(unconfirmed && !emptied ? { unconfirmed } : {}) });
 }
 export function setComposerError(id: string, error: string) { update(id, { ...getComposerState(id), error }); }
 
-/** Retrying restores the submitted model and effort, including the absence of an override. */
-export function draftFromRun(run: Run): ChatDraft {
+/** What `run` asked, with its model and effort, or without where none was chosen. */
+function draftFromRun(run: Run): ChatDraft {
   return { prompt: run.prompt, attachments: (run.attachments || []).map(savedAttachmentDraft), ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) };
+}
+
+/**
+ * Puts what `run` asked back in the composer, with its model and effort or the absence of a choice. It is asked anew:
+ * whatever was sent before, also this very request, is not what is sent next.
+ */
+export function writeAgain(id: string, run: Run) {
+  forgetRequest(nodeOf(id), messageKey(id));
+  update(id, { draft: draftFromRun(run), error: '' });
 }
 
 export function startComposerSend(id: string): ChatDraft | undefined {
@@ -132,12 +161,14 @@ export function finishComposerSend(id: string, submitted: ChatDraft, error = '',
   update(id, { ...current, error, ...(error && restored ? { restored } : {}), ...(open ? { unconfirmed: open } : {}) });
 }
 
-const sameFiles = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
-/** Whether the composer still holds what was sent. After a reload the files are the ones that went with it until others are attached. */
+const sameFiles = (a: readonly string[], b: readonly string[]) => JSON.stringify([...new Set(a)].sort()) === JSON.stringify([...new Set(b)].sort());
+/** Whether the composer still holds what was sent. */
 function unchanged(state: ComposerState): boolean {
-  const { draft, unconfirmed, restored } = state;
-  return !!unconfirmed && requestFingerprint(draft.prompt.trim()) === unconfirmed.text && sameFiles(draft.attachments.length ? attachedNames(state) : restored?.files ?? [], unconfirmed.files);
+  const { draft, unconfirmed } = state;
+  return !!unconfirmed && requestFingerprint(draft.prompt.trim()) === unconfirmed.text && sameFiles(fileNames(state), unconfirmed.files);
 }
+/** Whether `run` can be what was sent: its words and choice, made since. */
+const madeBy = (run: Run, sent: SentMessage) => requestFingerprint(run.prompt.trim()) === sent.text && choiceOf(run) === sent.choice && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after));
 /**
  * The conversation shows the request whose answer never came: it was accepted, so its copy leaves the composer before it
  * is sent a second time. A draft changed since stays, and so does one with files: another tab may have sent the same words
@@ -146,18 +177,60 @@ function unchanged(state: ComposerState): boolean {
 export function confirmSend(id: string, runs: readonly Run[]): void {
   const { unconfirmed: sent, ...current } = getComposerState(id);
   if (!sent || sent.files.length || current.stage) return;
-  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && choiceOf(run) === sent.choice && !run.attachments?.length
-    && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after)))) return;
+  if (!runs.some(run => run.sessionId === id && madeBy(run, sent) && !run.attachments?.length)) return;
   settleRequest(nodeOf(id), messageKey(id));
   update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
 }
 
-/** What the owner should know about a draft that came back after a reload, if anything. */
-export function restoredNotice(state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
+/**
+ * Puts a message that still waits into the composer, before what is written there, to be asked back (`takeBack`). It is
+ * kept first, so from here on neither a lost answer nor a closed page loses its words or the earlier ones.
+ */
+export function startTakeBack(id: string, run: Run): void {
+  const { stage, ...held } = getComposerState(id), before: ComposerState = { ...held, error: '' };
+  if (stage) return;
+  const taken = draftFromRun(run);
+  // Left there by a send whose answer was lost, it is this very message. Anything else is another, however alike it looks.
+  const again = unchanged(before) && madeBy(run, before.unconfirmed!) && sameFiles(before.unconfirmed!.files, taken.attachments.map(file => file.name))
+    && before.draft.attachments.length <= taken.attachments.length;
+  const written = again ? emptyDraft() : before.draft;
+  const prompt = [taken.prompt, written.prompt].filter(words => words.trim()).join('\n\n');
+  const attachments = [...taken.attachments, ...written.attachments.filter(file => !taken.attachments.some(item => item.key === file.key))];
+  if (prompt.length > MAX_PROMPT || attachments.length > MAX_ATTACHMENTS) {
+    setComposerError(id, t('입력칸에 쓰던 내용과 합치면 {0}자나 파일 {1}개를 넘습니다. 입력칸을 비운 뒤 다시 눌러 주세요.', { 0: MAX_PROMPT.toLocaleString(), 1: MAX_ATTACHMENTS }));
+    return;
+  }
+  update(id, { draft: { ...taken, prompt, attachments }, stage: 'taking', error: '', ...(before.restored && !again ? { restored: before.restored } : {}), taking: { run: run.id, before, asks: 0 } });
+}
+/** Asks for the message with `ask`. False while nobody can tell what became of it: asked again, it gets the same answer. */
+export async function takeBack(id: string, ask: (run: string) => Promise<unknown>): Promise<boolean> {
+  const state = getComposerState(id), run = state.taking?.run;
+  if (!run) return true;
+  update(id, { ...state, taking: { ...state.taking!, asks: state.taking!.asks + 1 } });
+  let failure: { status?: number; disposition?: string; message?: string } | undefined;
+  try { await ask(run); } catch (error) { failure = error as Error; }
+  const { taking, stage: _stage, ...current } = getComposerState(id);
+  if (taking?.run !== run) return true;
+  const once = taking.asks === 1, error = failure?.message ?? '';
+  // Gone after it was asked for before: nothing says that it ran, so its words stay.
+  if (!failure || failure.status === 404 && !once) {
+    // Sent again, the same words are a new request: a joined computer would answer the old one with the message taken back.
+    forgetRequest(nodeOf(id), messageKey(id));
+    update(id, { ...current, error: '' });
+    return true;
+  }
+  // It has begun, or this one time it was asked for did not get there.
+  if (failure.status === 409 && !failure.disposition || once && refusedBeforeRunning(failure)) { update(id, { ...taking.before, error }); return true; }
+  setComposerError(id, error);
+  return false;
+}
+
+/** What the owner should know about the draft that came back to `id` after a reload, if anything. */
+export function restoredNotice(id: string, state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
   if (!state.restored || state.stage) return undefined;
   const { files } = state.restored;
   const { unconfirmed, draft } = state;
-  const sent = unconfirmed && unchanged(state) ? unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
+  const sent = unconfirmed && unchanged(state) ? nodeOf(id) && unconfirmed.request && !unconfirmed.files.length && unconfirmed.choice === choiceOf(draft) ? 'once' : 'unknown' : undefined;
   return files.length || sent ? { files, ...(sent ? { sent } : {}) } : undefined;
 }
 export function dismissRestoredNotice(id: string) {

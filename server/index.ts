@@ -16,7 +16,6 @@ import { withoutMasterFolder } from './runs/subscription.js';
 import { asListed } from './sessions/page-search.js';
 import { SessionTitleStore } from './stores/session-titles.js';
 import { DismissedRunStore } from './stores/dismissed-runs.js';
-import { worktreeCleanupFor, worktreeCleanupVisible } from './worktrees/janitor.js';
 import { ProjectGroupStore } from './stores/project-groups.js';
 import { TodoStore } from './todo/store.js';
 import { TodoFiles } from './todo/files.js';
@@ -28,6 +27,7 @@ import { removeTodoMasterGuide, writeTodoMasterGuide } from './master/guide.js';
 import { DurableRunManager } from './runs/durable-runner.js';
 import { limitedBefore } from './runs/limit-resume.js';
 import { runRunnerWorker } from './runs/worker.js';
+import { sessionDetails } from './runs/session-detail.js';
 import { runTerminalHost } from './terminals/host.js';
 import { TerminalHostClient } from './terminals/client.js';
 import { runMasterHost } from './master/host.js';
@@ -64,6 +64,8 @@ import { answerTodoTools } from './todo/agent-tools.js';
 import { startSecretsMcp } from './secrets/runtime.js';
 import { runSecretsCommand } from './secrets/cli.js';
 import { SecretRelay } from './link/secret-relay.js';
+import { handleTodoLink, TodoRelay } from './link/todo-relay.js';
+import { answerHandedWork } from './todo/handed-work.js';
 import { folderSources, handleSecretLink, nodeSecretLink, ownerSecretControl } from './link/secret-routes.js';
 import { FollowingSecrets } from './link/secret-follow.js';
 import { SECRET_EXCLUSIONS_FEATURE, SECRET_MACHINES_FEATURE, SECRET_SHARING_FEATURE } from './secrets/folders.js';
@@ -73,6 +75,7 @@ import { overlapsRepository } from '../shared/repositories.js';
 import { RemoteExclusionStore } from './remote/exclusions.js';
 import { createRemoteRouter } from './remote/router.js';
 import type { RequestContext } from './http/request-context.js';
+import { actionPath } from '../shared/api/actions.js';
 import { errorDisposition } from './http/requests.js';
 import type { Backend } from './http/server.js';
 import { loadLinkIdentity } from './link/identity.js';
@@ -82,7 +85,8 @@ import { FollowedHostStore } from './link/follow.js';
 import { ManagedSettingsReceiver, ManagedSettingsSync, announcingHost } from './link/managed-settings.js';
 import { remoteUrlOf } from './repositories/remote-url.js';
 import { cloneAction, workspaceAction } from './repositories/clone.js';
-import { GhLogin, providerLogin } from './link/readiness.js';
+import { GhLogin, loginReading, providerLogin } from './link/readiness.js';
+import { unsharedSessions } from './remote/visibility.js';
 import type { ManagedFolder } from '../shared/managed.js';
 import { runLinkCommand } from './link/cli.js';
 import { runModelsCommand } from './models/cli.js';
@@ -98,11 +102,11 @@ import { diskFree, handoffHeld, heldWorkerEntry, managedByService, runUpdateHelp
 import { LatestReleases } from './updates/latest.js';
 import { TowerAutoUpdate } from './updates/tower.js';
 import { autoUpdateEnabled, publicToolUpdates, readToolUpdates, unlessUpdating } from './updates/tools.js';
-import type { AutoUpdateStatus } from '../shared/link.js';
+import { HOST_TODO_FEATURE, type AutoUpdateStatus } from '../shared/link.js';
 import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run } from '../shared/types.js';
 import { defaultStateDir, isDefaultStateDir } from './state-dir.js';
 import { PublicListener } from './public-agents/listener.js';
-import { NotificationService, type FollowingComputer } from './notifications/service.js';
+import { NotificationService, type FollowingComputer, type WatchedComputer } from './notifications/service.js';
 import { judgeTurn } from './notifications/attention.js';
 import { DecisionService } from './decisions/service.js';
 import { SessionOutcomes } from './sessions/outcomes.js';
@@ -293,6 +297,12 @@ async function main() {
       todoSync.nudge();
       return attached.file;
     },
+    attachPieces: async (...input: Parameters<TodoFiles['attachPieces']>) => {
+      const attached = await todoFiles.attachPieces(...input);
+      changed();
+      todoSync.nudge();
+      return attached.file;
+    },
     // A todo brought in from a GitHub issue moves pages and issue masters as any added todo does.
     importIssue: async (request: Parameters<TodoGitHubSync['importIssue']>[0], taskId: string) => {
       const result = await todoSync.importIssue(request, taskId);
@@ -365,7 +375,7 @@ async function main() {
       catch { await new Promise(resolve => setTimeout(resolve, 15_000).unref()); } // best-effort: the worker's own sweep catches the rest
     }
   };
-  const admit = (context?: RequestContext) => ({ ...(context?.heartbeat ? { heartbeat: context.heartbeat } : {}), origin: context?.origin ?? OWNER, ...(context?.callerCapability ? { callerCapability: context.callerCapability } : {}), ...(context?.requestId ? { requestId: context.requestId } : {}), ...(context?.sender ? { sender: context.sender } : {}), ...(context?.senderMaster ? { senderMaster: context.senderMaster } : {}) });
+  const admit = (context?: RequestContext) => ({ ...(context?.heartbeat ? { heartbeat: context.heartbeat } : {}), origin: context?.origin ?? OWNER, ...(context?.callerCapability ? { callerCapability: context.callerCapability } : {}), ...(context?.requestId ? { requestId: context.requestId } : {}), ...(context?.sender ? { sender: context.sender } : {}), ...(context?.senderMaster ? { senderMaster: context.senderMaster } : {}), ...(context?.hostTodo ? { hostTodo: context.hostTodo } : {}) });
   const listeners = new Set<() => void>();
   const changed = () => { for (const listener of listeners) listener(); };
   let componentVersions: ComponentVersions | undefined;
@@ -382,8 +392,11 @@ async function main() {
   const claudeLogin = new ClaudeLogin({ directory: claudeAccounts.directory, adopt: directory => claudeAccounts.adopt(directory), onChange: changed });
   const claudeAccountRoutes: ClaudeAccountRoutes = { accounts: claudeAccounts, login: claudeLogin, unavailable: () => claudeAccountsOff };
   // The probes start the CLIs, so they never run while this account's CLI is being updated.
-  const capabilities = new ProviderCapabilities(providers, { health: getProviderHealth, onChange: changed, stateDir, unlessUpdating: (provider, read) => unlessUpdating(stateDir, provider, read),
+  let readingChanged = (): void => {};
+  const capabilities = new ProviderCapabilities(providers, { health: getProviderHealth, onChange: () => { changed(); readingChanged(); }, stateDir, unlessUpdating: (provider, read) => unlessUpdating(stateDir, provider, read),
     ...(claudeAccountsOff ? {} : { onClaudeReading: (credential: ClaudeCredential, usage: ProviderUsage) => claudeAccounts.observe(credential, usage) }) });
+  // How long Codex stays signed out is counted from this, here or on a controlling Tower: only what a reading itself said.
+  const codexLogin = () => { const reading = loginReading(capabilities.reading('codex')); return reading ? { codexLogin: reading } : {}; };
   // This Tower keeps itself current when it runs as the service; its worker keeps Claude Code and Codex current.
   let pairedControllers = (): number => 0;
   const latestReleases = new LatestReleases();
@@ -413,6 +426,8 @@ async function main() {
   // Pushes for work this Tower sent to computers that follow it come from here; on a computer that follows one, from there.
   let followingComputers = (): { self: string; computers: FollowingComputer[] } | undefined => undefined;
   let followedHostId = (): string | undefined => undefined;
+  // The joined computers whose state arrives now, for what is told of them here.
+  let joinedComputers = (): WatchedComputer[] => [];
   let controllerJoined = (): { name: string; at: string } | undefined => undefined;
   let remoteNodes: RemoteNodes | undefined;
   let secretRouteKnown = (_direction: string, _id: string) => false;
@@ -463,16 +478,7 @@ async function main() {
       updatedAt: new Date().toISOString(),
     };
   };
-  const detail = async (id: string, before?: number, limit?: number, after?: number) => {
-    const session = runs.getSession(id);
-    if (!session) return undefined;
-    const page = await runs.sessionHistory(runs.nativeSessionId(id), before, limit, after);
-    // What became of the worktrees it made, once its work was over; the worker records it. Why one was kept only holds while
-    // the conversation stays closed (or its automated work finished).
-    const over = worktreeCleanupVisible(session, id => runs.getSession(id), root => Boolean(runs.applyClosed(root).closed));
-    const worktrees = before === undefined && after === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
-    return { ...(page || { messages: [], hasMore: false }), session: runs.applyClosed(titles.apply(session)), ...(worktrees.length ? { worktrees } : {}) };
-  };
+  const detail = sessionDetails(runs, titles, stateDir);
   // A retried request returns the message it already queued; that message is judged once only.
   const judgedMessages = { ids: new Set<string>(), claim(id: string) {
     if (this.ids.has(id)) return false;
@@ -489,6 +495,11 @@ async function main() {
     secretBlocks: () => runs.secretBlocks(),
     following: () => followingComputers(),
     followedHost: () => followedHostId(),
+    computers: () => {
+      const waiting = runs.waitingSessions(), coordinators = runs.coordinators();
+      const unshared = waiting.length && followedHostId() ? unsharedSessions(waiting, runs.sessionList(), coordinators && { matcher: exclusions.matcher(), coordinators }) : undefined;
+      return [{ name: hostname(), snapshot: { providers: capabilities.list(), sessions: waiting.length ? sessionViews(waiting) : [] }, ...codexLogin(), ...(unshared ? { unshared } : {}) }, ...joinedComputers()];
+    },
     secretShares: () => [...runs.secretShares(), ...followingSecrets?.notices() ?? []].map(notice => ({ ...notice, ...(followerName(notice.nodeId) ? { nodeName: followerName(notice.nodeId) } : {}) })),
     attention: async (input, signal) => {
       const engine = decisions.engine('attentionNotifications');
@@ -506,41 +517,67 @@ async function main() {
     },
   });
   runs.on('change', () => notifications.changed());
+  readingChanged = () => notifications.changed();
   // Visitor pages of public agents, on their own port bound to this computer only; a tunnel publishes them.
   const publicListener = new PublicListener({ stateDir, backend: runs, reservedPorts: () => [port] });
   /** A conversation as the lists show it: by the name the owner gave it, and whether it was closed. */
   const listed = (id: string) => { const found = runs.getSession(id); return found && runs.applyClosed(titles.apply(found)); };
+  const setClosed = async (id: string, closed: boolean) => {
+    const session = runs.getSession(id);
+    if (closed) { if (!session) return undefined; await runs.secretCall('close-session', [session.id]); }
+    // Reopening is the worker's to answer: it brings back a session moved to compressed storage, which this web does not list.
+    const updated = await runs.setClosed(session?.id ?? id, closed);
+    if (!updated) return undefined;
+    // Closing a conversation also stops what its agent planned to do in it later.
+    if (closed) for (const run of runs.list()) if (run.sessionId === updated.id && run.status === 'queued' && run.scheduled) await runs.cancel(run.id).catch(() => {});
+    // Its rules for this conversation go now. A worker busy handing off is asked again for a few minutes.
+    if (closed) void forgetConversation(updated.id);
+    changed();
+    return titles.apply(updated);
+  };
+  const compaction = (action: 'start' | 'get' | 'cancel', id: string, context?: RequestContext) => {
+    // The title the owner sees, which may be one only this web process keeps.
+    const session = runs.getSession(id);
+    const title = session && titles.apply(session);
+    return runs.compaction(action, id, title ? { title: title.customTitle || title.title } : {}, admit(context));
+  };
   const backend: Backend = {
     storageStatus: () => runs.storageStatus(), storageRetry: () => runs.storageRetry(), storageRecovery: (action, input) => runs.storageRecovery(action, input),
     snapshot, detail, sessionSearch: async input => asListed(await runs.sessionSearch(input), listed),
     retention: (action, value, extra) => runs.retention(action, value, extra),
     session: listed,
     coordinators: () => runs.coordinators(),
-    setTitle: async (id, title) => {
-      const session = runs.getSession(id);
-      if (!session) return undefined;
-      const updated = await titles.set(session, title);
-      changed();
-      return runs.applyClosed(updated);
-    },
-    setClosed: async (id, closed) => {
-      const session = runs.getSession(id);
-      if (closed) { if (!session) return undefined; await runs.secretCall('close-session', [session.id]); }
-      // Reopening is the worker's to answer: it brings back a session moved to compressed storage, which this web does not list.
-      const updated = await runs.setClosed(session?.id ?? id, closed);
-      if (!updated) return undefined;
-      // Closing a conversation also stops what its agent planned to do in it later.
-      if (closed) for (const run of runs.list()) if (run.sessionId === updated.id && run.status === 'queued' && run.scheduled) await runs.cancel(run.id).catch(() => {});
-      // Its rules for this conversation go now. A worker busy handing off is asked again for a few minutes.
-      if (closed) void forgetConversation(updated.id);
-      changed();
-      return titles.apply(updated);
-    },
-    acknowledgeOutcome: async id => {
-      const session = sessionViews().find(item => item.id === id);
-      if (!session) return undefined;
-      if (outcomes.acknowledge(session)) changed();
-      return outcomes.apply(session);
+    actions: {
+      'sessions.setTitle': async ([id], title) => {
+        const session = runs.getSession(id);
+        if (!session) return undefined;
+        const updated = await titles.set(session, title);
+        changed();
+        return runs.applyClosed(updated);
+      },
+      'sessions.close': ([id]) => setClosed(id, true),
+      'sessions.reopen': ([id]) => setClosed(id, false),
+      'sessions.acknowledge': async ([id]) => {
+        const session = sessionViews().find(item => item.id === id);
+        if (!session) return undefined;
+        if (outcomes.acknowledge(session)) changed();
+        return outcomes.apply(session);
+      },
+      'sessions.compact': ([id], _, context) => compaction('start', id, context),
+      'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
+      'runs.cancel': ([id]) => runs.cancel(id),
+      'runs.steer': ([id], target) => runs.steer(id, target),
+      'runs.takeBack': ([id]) => runs.takeBack(id),
+      'runs.resume': ([id]) => runs.resumeLimited(id),
+      'runs.dismiss': async ([id]) => {
+        const list = runs.list(), run = list.find(item => item.id === id);
+        await dismissedRuns.dismiss(id, run);
+        // The page showed this one in place of the turns the usage limit ended before it; they do not come back for it.
+        for (const before of limitedBefore(list, run)) await dismissedRuns.dismiss(before.id, before);
+        changed();
+      },
+      'runs.answerApproval': ([id, approvalId], response) => runs.respondToApproval(id, approvalId, response),
+      'runs.retryDenied': ([id, denialId]) => runs.approveDenied(id, denialId),
     },
     createSession: async (input, context) => {
       await repositories.prepareRun(input.cwd);
@@ -549,12 +586,7 @@ async function main() {
       todoAgents.recordFamily(created.run);
       return created;
     },
-    compaction: async (action, id, context) => {
-      // The title the owner sees, which may be one only this web process keeps.
-      const session = runs.getSession(id);
-      const title = session && titles.apply(session);
-      return runs.compaction(action, id, title ? { title: title.customTitle || title.title } : {}, admit(context));
-    },
+    compaction: id => compaction('get', id),
     startAutoPrompt: (input, context) => runs.submitAutoPrompt(input, admit(context)),
     getAutoPrompt: id => runs.getAutoPrompt(id),
     cancelAutoPrompt: id => runs.cancelAutoPrompt(id),
@@ -594,6 +626,7 @@ async function main() {
       startAgent: (id, text) => todoAgents.begin(id, text),
       issueSession: (taskId, sessionId) => todoAgents.recordIssueSession(taskId, sessionId),
       issueJob: (taskId, jobId) => todoAgents.recordIssueJob(taskId, jobId),
+      handOver: (nodeId, requestId, taskId) => todoRelay?.handOver(nodeId, requestId, taskId),
       agentSessions: () => todos.agentSessions(),
       chatPresets: () => todos.chatPresets(),
       setChatPresets: presets => { const saved = todos.setChatPresets(presets); changed(); return saved; },
@@ -623,16 +656,6 @@ async function main() {
       return run;
     },
     repositoryAction: (cwd, action) => repositories.act(cwd, action),
-    cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options), resumeRun: id => runs.resumeLimited(id),
-    respondToApproval: (runId, approvalId, decision) => runs.respondToApproval(runId, approvalId, decision),
-    approveDenied: (runId, denialId) => runs.approveDenied(runId, denialId),
-    dismiss: async id => {
-      const list = runs.list(), run = list.find(item => item.id === id);
-      await dismissedRuns.dismiss(id, run);
-      // The page showed this one in place of the turns the usage limit ended before it; they do not come back for it.
-      for (const before of limitedBefore(list, run)) await dismissedRuns.dismiss(before.id, before);
-      changed();
-    },
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };
   // Issue masters follow their todos (todo/agents.ts): their sessions are handed to retention and taken back here.
@@ -642,7 +665,7 @@ async function main() {
     sessions: () => runs.sessionsKnown() ? sessionViews() : undefined,
     run: id => runs.list().find(run => run.id === id),
     jobs: () => runs.autoPromptList(),
-    reopen: id => backend.setClosed!(id, false),
+    reopen: id => setClosed(id, false),
     // The worker's retention moves them (and their sub-agents) to compressed storage once their work is over.
     requestArchive: ids => runs.retention('requestArchive', ids),
     withdrawArchive: ids => runs.retention('withdrawRequest', ids),
@@ -711,12 +734,13 @@ async function main() {
   const nodeLinks = identity && new NodeLinks({ stateDir, identity, version: APP_VERSION, hostname, follow: followedHost,
     // What this computer can do for a controller depends on the worker it runs with right now; reporting on itself
     // and updating do not.
-    features: () => [...runs.coordinators() ? ['read', 'workspace', 'followHost', ...runs.fullService() ? ['work', 'triggers', 'models', 'secrets', SECRET_SHARING_FEATURE, SECRET_EXCLUSIONS_FEATURE, 'compaction', 'managedSettings', SECRET_MACHINES_FEATURE] : []] : [], 'status', ...updates.managed ? ['update'] : [], 'claudeAccounts'],
+    features: () => [...runs.coordinators() ? ['read', 'workspace', 'followHost', ...runs.fullService() ? ['work', 'triggers', 'models', 'secrets', SECRET_SHARING_FEATURE, SECRET_EXCLUSIONS_FEATURE, 'compaction', 'managedSettings', SECRET_MACHINES_FEATURE, ...runs.supports('hostTodo') ? [HOST_TODO_FEATURE] : []] : []] : [], 'status', ...updates.managed ? ['update'] : [], 'claudeAccounts'],
     handle: async (req, res, principal) => {
       if (await managedReceiver.handle(req, res, principal)) return;
       // Its saved Claude accounts, managed from the controller's owner page; each change is recorded for this computer's owner.
       if (await claudeAccountLink(req, res, claudeAccountRoutes, change => { remoteChanges.record({ controllerId: principal.controllerId, action: 'claude-account', detail: change }); changed(); })) return;
       if (await handleSecretLink(req, res, principal.controllerId, runs, { excluded: path => exclusions.excludesNow(path), follows: async id => await followedHost.reload() === id })) return;
+      if (await handleTodoLink(req, res, principal.controllerId, runs)) return;
       return remoteRouter.handle(req, res, principal);
     },
     update: {
@@ -730,6 +754,7 @@ async function main() {
           ...(update ? { update } : {}), ...(free !== undefined ? { diskFree: free } : {}), autoUpdate: autoUpdate(),
           // Whether new work can start here, and how far the followed Tower's settings reached.
           logins: { claude: providerLogin(capabilities.list().find(item => item.provider === 'claude')), codex: providerLogin(capabilities.list().find(item => item.provider === 'codex')), gh },
+          ...codexLogin(),
           ...(managedReceiver.applied() ? { managed: managedReceiver.applied() } : {}) };
       },
     } });
@@ -756,16 +781,24 @@ async function main() {
     };
   }
   let secretRelay: SecretRelay | undefined;
+  let todoRelay: TodoRelay | undefined;
   const nodeViews = new NodeViewStore(stateDir);
   await nodeViews.start().catch(error => console.error(`Remote folder views were not loaded: ${error instanceof Error ? error.message : String(error)}`));
   if (controllerLinks) {
     remoteNodes = new RemoteNodes(controllerLinks, nodeViews);
-    remoteNodes.on('summary', changed);
+    remoteNodes.on('summary', () => { changed(); notifications.changed(); });
     const nodes = remoteNodes, links = controllerLinks, self = identity?.id;
     followingComputers = () => self ? { self, computers: links.list().filter(node => node.following).flatMap(node => {
       const snapshot = nodes.snapshot(node.id);
       return snapshot ? [{ id: node.id, name: node.label || node.name, snapshot }] : [];
     }) } : undefined;
+    joinedComputers = () => {
+      const live = new Set(nodes.list().filter(node => node.streaming).map(node => node.id));
+      return links.list().flatMap(node => {
+        const snapshot = live.has(node.id) ? nodes.snapshot(node.id) : undefined;
+        return snapshot ? [{ id: node.id, name: node.label || node.name, snapshot, ...(node.report?.codexLogin ? { codexLogin: node.report.codexLogin } : {}) }] : [];
+      });
+    };
     remoteNodes.on('change', () => notifications.changed());
     followingSecrets = new FollowingSecrets({ controller: controllerLinks, worker: runs, link: nodeSecretLink(nodes), canonical: (node, path) => folderSources(nodes, runs).ask(node, path), folders: id => managedSync?.folders(id) ?? [] });
     followingSecrets.on('change', changed);
@@ -818,7 +851,7 @@ async function main() {
         const session = nodes.session(nodeId);
         if (!session) throw Object.assign(new Error('The joined computer is not connected.'), { disposition: 'rejected' });
         let answer: { status: number; json: unknown };
-        try { answer = await linkRequest(session, 'POST', `/api/runs/${encodeURIComponent(runId)}/steer`, { targetRunId }, 30_000); }
+        try { answer = await linkRequest(session, 'POST', actionPath('runs.steer', runId), { targetRunId }, 30_000); }
         catch (error) { throw Object.assign(new Error(`The joined computer did not confirm the insert: ${error instanceof Error ? error.message : String(error)}`), { disposition: 'uncertain' }); }
         const body = (answer.json ?? {}) as { run?: Run; error?: string; disposition?: string };
         if (answer.status === 200 && body.run) return body.run;
@@ -915,6 +948,8 @@ async function main() {
       },
       onLocked: id => followingSecrets?.locked(id) });
     secretRelay.start();
+    todoRelay = new TodoRelay({ nodes: remoteNodes, store: todos, answer: (nodeId, request, piece) => answerHandedWork({ todos: todoCalls, store: todos, attach: todoCalls.attachPieces }, nodeId, request, piece) });
+    todoRelay.start();
   }
   capabilities.start();
   if (!claudeAccountsOff) claudeAccounts.start();
@@ -940,6 +975,7 @@ async function main() {
     managedSync?.close();
     followingSecrets?.close();
     secretRelay?.close();
+    todoRelay?.close();
     const stoppingLinks = Promise.all([nodeLinks?.close(), controllerLinks?.close()]).then(() => { remoteRouter.dispose(); return nodeViews.flush(); });
     const stoppingCapabilities = Promise.all([capabilities.stop(), claudeAccounts.stop(), claudeLogin.stop()]);
     const stoppingRepositories = repositories.stop();

@@ -42,7 +42,7 @@ async function fixture(t: test.TestContext, remote = false) {
   const workspaceTerminals = new WorkspaceTerminals({ spawnPty: () => pty });
   const authFixture = remote ? await createRemoteAuthFixture(dir) : undefined;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, workspaceTerminals, ...(authFixture ? { auth: authFixture.auth, remote: { origins: authFixture.origins } } : {}),
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
@@ -409,7 +409,7 @@ for (const way of ['socket', 'stream']) test(`after the web server restarted, a 
   const snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: new Date().toISOString(), groups: [] } as unknown as Snapshot;
   const start = async () => {
     const { server, dispose, token } = createMonitorServer({ port: 0, clientDir: dir, workspaceTerminals,
-      backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} } });
+      backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} } });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const stop = async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => { server.close(() => resolve()); }); };
     return { host: `127.0.0.1:${(server.address() as { port: number }).port}`, token, stop };

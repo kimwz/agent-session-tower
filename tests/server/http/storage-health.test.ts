@@ -18,7 +18,7 @@ test('health answers 503 only for a worker storage 503 or a refused web runtime;
     storageRefusal: async () => webRefusal,
     backend: {
       snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: new Date().toISOString() }),
-      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, cancel: async () => {}, subscribe: () => () => {},
+      detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, subscribe: () => () => {},
       storageRecovery: async (action, input) => { recoveries.push({ action, input }); return { forwarded: true }; },
       storageStatus: () => status, storageRetry: async () => { retries++; return status; },
     } });
@@ -76,7 +76,7 @@ test('health without a worker storage diagnosis is 200 with no storage', async t
   const dir = await mkdtemp(join(tmpdir(), 'tower-storage-health-'));
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, storageRefusal: async () => undefined, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: new Date().toISOString() }),
-    detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => { throw new Error('No intake allowed.'); }, subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });

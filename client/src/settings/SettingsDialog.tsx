@@ -126,7 +126,7 @@ export function SettingsDialog({ place, sections, attention, context, onPlace, o
       case 'permissions': return <PermissionsPanel token={context.token} cwd={cwd} projects={context.projects.map(([key]) => key)} computers={context.computers} targets={context.targets}
         pending={attention.permissions} waitingOn={attention.permissionsOn} onClearFolder={clearFolder} onChanged={onChanged} onOpenSession={openSession} />;
       case 'decisions': return <DecisionPanel token={context.token} />;
-      case 'remote': return <RemotePanel token={context.token} projects={context.projects} controlledBy={context.controlledBy} initialTab={place.remoteTab} />;
+      case 'remote': return <RemotePanel token={context.token} projects={context.projects} computers={context.computers} controlledBy={context.controlledBy} initialTab={place.remoteTab} />;
       case 'mcp': return <RemoteMcpPanel token={context.token} />;
       case 'notifications': return <NotificationPanel token={context.token} />;
       case 'secrets': return <SecretsPanel token={context.token} computers={context.computers} canvas={context.secretCanvas} focus={place.section === 'secrets' ? place.secretId : undefined} />;

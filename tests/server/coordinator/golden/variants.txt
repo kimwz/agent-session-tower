@@ -1,0 +1,26 @@
+=== slack: start in English: language
+[Tower conversation language: English] Write explanations, progress updates, results, and reply proposals in English unless the owner requests otherwise. Internal policy language does not change this preference. Preserve quoted Slack messages, code, identifiers, and the exact wording approved for sending without translation or alteration.
+
+=== slack: start in English: approvals
+All Codex tasks use Auto approval review.
+
+=== slack: turn
+{
+ "provider": "codex",
+ "model": "gpt-6-astra",
+ "title": "Slack: Please review",
+ "codexApprovalsReviewer": "auto_review"
+}
+
+=== github: start in English: language
+[Tower conversation language: English] Write explanations, progress updates, results, and reply proposals in English unless the owner requests otherwise. Internal policy language does not change this preference. Preserve quoted GitHub messages, code, identifiers, and the exact wording approved for sending without translation or alteration.
+
+=== github: start in English: approvals
+Codex tasks wait for the owner’s approvals in Tower.
+
+=== github: turn
+{
+ "provider": "codex",
+ "model": "gpt-6-astra",
+ "title": "GitHub: octo/app#2 Please review It crashes."
+}

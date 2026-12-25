@@ -19,7 +19,7 @@ test('only the owner\'s own page starts an issue master; badges read the open fa
   const unused = () => { throw new Error('unused'); };
   const masterSecret = 'm'.repeat(64);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, master: { callerSecret: masterSecret, handle: async () => false }, backend: {
-    snapshot, detail: async () => undefined, enqueue: async () => unused(), cancel: async () => {}, subscribe: () => () => {},
+    snapshot, detail: async () => undefined, enqueue: async () => unused(), subscribe: () => () => {},
     todos: {
       overview: unused, detail: unused, completed: unused, search: unused, apply: unused,
       startAgent: async (id, text) => {
@@ -68,7 +68,7 @@ test('an issue master creates sessions as the main master does, and only the ver
   let count = 0;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, master: { callerSecret: masterSecret, handle: async () => false }, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString(), todoRevision: 0 }),
-    detail: async () => undefined, enqueue: async () => unused(), cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => unused(), subscribe: () => () => {},
     createSession: async (_input, context) => {
       contexts.push(context);
       const id = `s${++count}`;

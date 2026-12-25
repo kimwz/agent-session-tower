@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { draftFromRun, finishComposerSend, getComposerState, setComposerDraft, startComposerSend } from '../../../client/src/chat/chat-drafts.js';
+import { finishComposerSend, getComposerState, setComposerDraft, startComposerSend, writeAgain } from '../../../client/src/chat/chat-drafts.js';
 import { EffortPicker, modelChoices, modelEfforts, ModelPicker, supportedEffort } from '../../../client/src/chat/ModelPicker.js';
 import { setLanguage } from '../../../client/src/i18n/i18n.js';
 import type { ProviderHealth, Run } from '../../../shared/types.js';
@@ -52,11 +52,11 @@ test('model choices survive successful sends, panel navigation, and failed-send 
 test('retry restores the original run model even after a different selection, including original no-override requests', () => {
   const id = `retry-${crypto.randomUUID()}`;
   setComposerDraft(id, { prompt: 'newer', attachments: [], model: 'model-b' });
-  setComposerDraft(id, draftFromRun(run('model-a')));
+  writeAgain(id, run('model-a'));
   assert.equal(getComposerState(id).draft.model, 'model-a');
   assert.equal(startComposerSend(id)?.model, 'model-a');
   finishComposerSend(id, getComposerState(id).draft);
-  setComposerDraft(id, draftFromRun(run()));
+  writeAgain(id, run());
   assert.equal(getComposerState(id).draft.model, undefined);
   assert.equal(Object.hasOwn(getComposerState(id).draft, 'model'), false);
 });
@@ -99,9 +99,9 @@ test('the chosen effort survives a successful send and retry restores the origin
   const submitted = startComposerSend(id)!;
   finishComposerSend(id, submitted);
   assert.deepEqual(getComposerState(id).draft, { prompt: '', attachments: [], model: 'model-a', effort: 'xhigh' });
-  setComposerDraft(id, draftFromRun({ ...run('model-b'), effort: 'low' }));
+  writeAgain(id, { ...run('model-b'), effort: 'low' });
   assert.equal(getComposerState(id).draft.effort, 'low');
-  setComposerDraft(id, draftFromRun(run()));
+  writeAgain(id, run());
   assert.equal(Object.hasOwn(getComposerState(id).draft, 'effort'), false);
 });
 

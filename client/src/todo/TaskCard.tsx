@@ -1,10 +1,10 @@
 import { useContext, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowRight, CalendarDays, Check, ChevronRight, Clock3, Flag, Github, MessageCircle, MessageSquare, MoreHorizontal, Paperclip, Repeat } from 'lucide-react';
 import type { TodoAgent, TodoTask } from '../../../shared/todo/types';
-import { statusLabels } from '../common/lib';
+import { sessionState } from '../common/lib';
 import { translate as t, translateMessage } from '../i18n/i18n';
 import { SessionContextIcon } from '../sessions/SessionContextIcon';
-import { agentLook, TodoAgentContext } from './todo-agents';
+import { agentLook, atWork, TodoAgentContext } from './todo-agents';
 
 const stop = (event: { stopPropagation(): void }) => event.stopPropagation();
 /**
@@ -87,7 +87,7 @@ export function AgentIcon({ agent }: { agent: TodoAgent }) {
   const { session, running } = useContext(TodoAgentContext);
   const description = useId();
   const look = agentLook(agent, agent.sessionId ? session(agent.sessionId) : undefined, running(agent.taskId));
-  const label = [t('이슈 마스터'), statusLabels[look.status], ...(look.running ? [t('맡긴 작업 {0}개 진행 중', { 0: look.running })] : [])].join(' · ');
+  const label = [t('이슈 마스터'), sessionState(look).label, ...(look.running ? [t('맡긴 작업 {0}개 진행 중', { 0: look.running })] : [])].join(' · ');
   return <span className={`chat-context-icon todo-agent-icon ${look.status}`}>
     <SessionContextIcon provider={look.provider} usage={look.usage} descriptionId={description} compact label={label} />
     {look.flag && <i className={`todo-agent-flag ${look.flag}`} aria-hidden="true" />}
@@ -102,7 +102,7 @@ export function AgentIcon({ agent }: { agent: TodoAgent }) {
 function AgentActivity({ agent }: { agent: TodoAgent }) {
   const { session, running } = useContext(TodoAgentContext);
   const look = agentLook(agent, agent.sessionId ? session(agent.sessionId) : undefined, running(agent.taskId));
-  return look.status === 'working' ? <span className="agent-activity-border" aria-hidden="true" /> : null;
+  return atWork(look) ? <span className="agent-activity-border" aria-hidden="true" /> : null;
 }
 
 export interface TaskCardProps {
@@ -211,7 +211,7 @@ function LiveSubtasks(props: CardSubtasksProps) {
   const { session, running } = useContext(TodoAgentContext);
   const working = (child: TodoTask) => {
     const agent = props.world.agents[child.id];
-    return !!agent && agentLook(agent, agent.sessionId ? session(agent.sessionId) : undefined, running(child.id)).status === 'working';
+    return !!agent && atWork(agentLook(agent, agent.sessionId ? session(agent.sessionId) : undefined, running(child.id)));
   };
   return <CardSubtasks {...props} working={working} />;
 }

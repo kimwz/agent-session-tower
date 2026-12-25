@@ -9,7 +9,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { until } from '../../helpers/until.js';
 import { test, type TestContext } from 'node:test';
-import { SlackAutomationManager, type CoordinatorChannel, type SlackAutomationOptions } from '../../../server/slack/automation.js';
+import { ConversationCoordinator, type ConversationOptions } from '../../../server/coordinator/conversations.js';
+import type { CoordinatorChannel } from '../../../server/coordinator/policy.js';
+import { SLACK_CHANNEL } from '../../../server/slack/channel.js';
 import type { SlackMention, SlackRule } from '../../../shared/slack.js';
 import type { AutoPromptJob, AutoPromptRequest, Run } from '../../../shared/types.js';
 
@@ -22,8 +24,8 @@ async function fixture(t: TestContext, expectedCapacityFlushFailure = false) {
   let sends = 0, submissions = 0, fetches = 0;
   const submitted: AutoPromptRequest[] = [];
   const storage = await externalStorageFixture(t, directory, true, 'normal', false);
-  const options: SlackAutomationOptions & { repository: typeof storage.workflows } = {
-    repository: storage.workflows, effectGate: storage.effectGate, stateDir: directory,
+  const options: ConversationOptions & { repository: typeof storage.workflows } = {
+    repository: storage.workflows, effectGate: storage.effectGate, channel: SLACK_CHANNEL,
     fetchThread: async () => { fetches++; return [{ user: 'U2', ts: '1.0', text: 'Review PR 5 for Verse8' }]; },
     match: async () => ({ ruleId: 'review', reason: 'PR review request' }),
     submitAutoPrompt: async input => { submissions++; submitted.push(input); job = { id: input.requestId, provider: input.provider, prompt: input.prompt, routerModel: 'test', status: 'completed', createdAt: '', updatedAt: '', runId: run.id, sessionId: run.sessionId }; return job; },
@@ -32,7 +34,7 @@ async function fixture(t: TestContext, expectedCapacityFlushFailure = false) {
     composeReply: async input => { assert.equal(input.output, run.output); return { text: '확인 했습니다.' }; },
     sendReply: async () => { sends++; return { ts: '2.0' }; },
   };
-  const manager = new SlackAutomationManager(options); await manager.start(); await manager.startRuntimeEffects(); await manager.setRules([rule]);
+  const manager = new ConversationCoordinator(options); await manager.start(); await manager.startRuntimeEffects(); await manager.setRules([rule]);
   t.after(async () => {
     if (expectedCapacityFlushFailure) await assert.rejects(manager.flush(), error => error instanceof storage.captured.storage.StorageCommandError
       && error.code === 'domain-failed' && error.disposition === 'not-committed'
@@ -65,7 +67,7 @@ test('admission does no network/model work; dedup and actual execution completio
 test('rule snapshots remain immutable after settings change and restart', async t => {
   const f = await fixture(t); await f.manager.ingest(mention);
   await f.manager.setRules([{ ...rule, instructions: 'Changed instruction' }]);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(restarted.list()[0].rule?.instructions, 'Review the PR');
   assert.ok(restarted.list()[0].prompt?.includes('Do not send Slack messages yourself'));
   f.finish(); await restarted.tick(); assert.equal(f.counts().submissions, 1);
@@ -95,7 +97,7 @@ test('uncertain sends are not retried, including restart during sending', async 
   const path = join(f.directory, 'slack-automation.json');
   const saved = JSON.parse(await readWorkflowFixture(f.options.repository)); saved.workflows[0].status = 'sending';
   await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(attempts, 1); assert.equal(restarted.list()[0].status, 'reply-uncertain');
 });
 test('read failure and unconfirmed completion fail closed without posting', async t => {
@@ -113,7 +115,7 @@ test('terminal SQL history compacts on capacity pressure while retaining dedup I
   saved.workflows[0].thread = Array.from({ length: 250 }, (_, i) => ({ user: 'U2', ts: String(i), text: 'a'.repeat(39_800) }));
   saved.workflows[0].thread.push({user: 'U2', ts: 'last', text: 'a'.repeat(9_990_000-Buffer.byteLength(JSON.stringify(saved)))});
   await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
-  const restarted = new SlackAutomationManager(f.options); await restarted.load(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.load(); await restarted.startRuntimeEffects();
   await restarted.ingest({...mention, id: 'pressure', text: 'b'.repeat(40_000)});
   assert.equal(restarted.list()[0].thread, undefined);
   await restarted.ingest(mention); assert.equal(restarted.list().filter(item=>item.id===f.manager.list()[0].id).length,1);
@@ -125,7 +127,7 @@ test('SQL storage capacity refuses oversized unfinished context without changing
   const original = await readWorkflowFixture(f.options.repository), saved = JSON.parse(original);
   saved.workflows[0].thread = Array.from({ length: 900 }, (_, i) => ({ user: 'U2', ts: String(i), text: 'a'.repeat(12_000) }));
   await assert.rejects(writeWorkflowFixture(f.options.repository, JSON.stringify(saved)), /저장 용량/);
-  const heldRead = await readWorkflowFixture(new (await import('../../../server/slack/storage-repository.js')).WorkflowRepository(f.options.repository.storage));
+  const heldRead = await readWorkflowFixture(new (await import('../../../server/coordinator/storage-repository.js')).WorkflowRepository(f.options.repository.storage));
   assert.equal(heldRead, original);
   await assert.rejects(f.manager.setRules(Array.from({ length: 20 }, (_, i) => ({ ...rule, id: String(i), instructions: 'a'.repeat(8000) }))), /100 KB/);
   assert.deepEqual(f.manager.rules(), [rule]);
@@ -141,10 +143,10 @@ test('overbudget event admission rolls back and remains unacknowledged', async t
   assert.ok(padding > 0 && padding < 40_000);
   saved.workflows[0].thread.at(-1).text = 'a'.repeat(padding);
   await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await assert.rejects(restarted.ingest({ ...mention, id: 'too-large', text: 'b'.repeat(40_000) }), /저장 용량/);
   assert.equal(restarted.list().length, 1);
-  const again = new SlackAutomationManager(f.options); await again.start(); await again.startRuntimeEffects();
+  const again = new ConversationCoordinator(f.options); await again.start(); await again.startRuntimeEffects();
   assert.equal(again.list().length, 1); assert.equal(again.list()[0].thread?.length, 251);
 });
 
@@ -176,7 +178,7 @@ test('conversation tools scope task reads and deduplicate delegation with Auto r
   await Promise.all([f.manager.tool(id, 'tower_auto_prompt', args), f.manager.tool(id, 'tower_auto_prompt', args)]);
   assert.equal(f.counts().submissions, 1); assert.equal(f.submitted[0].codexApprovalsReviewer, 'auto_review');
   assert.equal(f.submitted[0].prompt, args.prompt, 'preserve the task and owner constraints without injecting coordinator policy');
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await restarted.tool(id, 'tower_auto_prompt', args);
   assert.equal(f.counts().submissions, 1);
   const followup = chatText(await restarted.ownerChat('session', '다음 PR도 같은 범위로 검토해주세요'));
@@ -193,7 +195,7 @@ test('uncertain conversational send persists across restart and never resends', 
   await f.manager.tool(id, 'slack_reply', { requestKey: 'r', text: 'Result' });
   assert.equal(attempts, 0);
   await assert.rejects(f.manager.approveReply(id, 'r', 'Result'), /lost response/);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   const result = await restarted.tool(id, 'slack_reply', { requestKey: 'r', text: 'Result' }) as { status: string };
   assert.equal(result.status, 'uncertain'); assert.equal(attempts, 1);
   await restarted.tool(id, 'slack_reply', { requestKey: 'other', text: 'Result' });
@@ -207,7 +209,7 @@ test('claimed conversation creation recovers correlated run without spawning twi
   const path = join(f.directory, 'slack-automation.json'); const saved = JSON.parse(await readWorkflowFixture(f.options.repository));
   saved.workflows[0].status = 'dispatching'; await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
   f.options.findConversation = () => ({ sessionId: 'session', runId: 'run' });
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(restarted.list()[0].sessionId, 'session'); assert.equal(attempts, 1);
 });
 
@@ -228,7 +230,7 @@ test('delegated completion resumes an idle coordinator once and does not occupy 
   f.finish(); await f.manager.tick(); assert.equal(resumes, 0, 'do not enqueue while coordinator is still active');
   coordinator.status = 'completed'; await f.manager.tick(); assert.equal(resumes, 1);
   await f.manager.tick(); assert.equal(resumes, 1);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(resumes, 1); assert.equal(restarted.list()[0].delegatedTasks?.[0].notifiedRunId, 'notification');
 });
 
@@ -260,7 +262,7 @@ test('rejected delegation becomes a durable visible error and the same key can r
   const args = { requestKey: 'retry', prompt: 'Review' };
   await assert.rejects(f.manager.tool(id, 'tower_auto_prompt', args), /Queue full/);
   assert.equal(f.manager.list()[0].status, 'error'); assert.equal(f.manager.hasPending(), false);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   assert.match(restarted.list()[0].delegatedTasks![0].submissionError!, /Queue full/);
   f.options.submitAutoPrompt = submit;
   await restarted.tool(id, 'tower_auto_prompt', args);
@@ -326,7 +328,7 @@ test('persisted legacy composing work produces only an approval proposal after r
   const f = await fixture(t); await f.manager.ingest(mention); await f.manager.tick(); f.finish();
   const path = join(f.directory, 'slack-automation.json'); const saved = JSON.parse(await readWorkflowFixture(f.options.repository));
   saved.workflows[0].status = 'composing'; await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   const item = restarted.list()[0]; assert.equal(f.counts().sends, 0); assert.equal(item.replies![0].status, 'proposed');
   await restarted.approveReply(item.id, item.replies![0].requestKey, item.replies![0].text);
   assert.equal(f.counts().sends, 1);
@@ -349,7 +351,7 @@ test('configured models survive snapshot restart and delegate through matched ru
   await f.manager.setRules([{ ...rule, model: 'gpt-6-astra' }]);
   await f.manager.ingest(mention);
   await f.manager.setRules([{ ...rule, model: 'gpt-5.6-sol' }]);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(f.submitted[0].model, 'gpt-6-astra');
   f.options.getAutoPrompt = () => undefined;
   f.options.startConversation = async () => ({ sessionId: 'coordinator', runId: 'coordinator-run' });
@@ -395,9 +397,9 @@ test('created delegate provenance and completion survive restart and routing his
     assert.equal(f.manager.list()[0].delegatedTasks![0].delegatedFinished, undefined);
     f.options.getAutoPrompt = () => undefined;
     run = { ...run, status: 'completed' };
-    const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+    const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
     assert.equal(restarted.list()[0].delegatedTasks![0].delegatedFinished, action === 'create' ? true : undefined);
-    const again = new SlackAutomationManager(f.options); await again.start(); await again.startRuntimeEffects();
+    const again = new ConversationCoordinator(f.options); await again.start(); await again.startRuntimeEffects();
     assert.deepEqual(again.list()[0].delegatedTasks, restarted.list()[0].delegatedTasks);
   }
 });
@@ -410,7 +412,7 @@ test('owner chat selects exact saved wording and explicit approval sends once ac
   for (const [index, text] of ['First', 'Second', 'Third'].entries()) await f.manager.tool(id, 'slack_reply', { requestKey: `r${index}`, text });
   chatText(await f.manager.ownerChat('owner-chat', '3번'));
   assert.equal(f.counts().sends, 0);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   assert.match(chatText(await restarted.ownerChat('owner-chat', '승인합니다')), /status: sent/);
   chatText(await restarted.ownerChat('owner-chat', '승인합니다'));
   assert.equal(f.counts().sends, 1);
@@ -524,7 +526,7 @@ test('conditional owner authorization survives restart and sends exact text only
   await f.manager.tool(f.id, 'tower_task_complete', args);
   assert.equal(f.counts().sends, 0);
   f.run.status = 'completed';
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await restarted.tick(); assert.equal(f.counts().sends, 0);
   await Promise.all([restarted.tool(f.id, 'tower_task_complete', args), restarted.tool(f.id, 'tower_task_complete', args)]);
   assert.equal(f.counts().sends, 1); assert.equal(restarted.list()[0].reply, '배포됐습니다');
@@ -550,7 +552,7 @@ test('owner cancellation is serialized before completion and uncertain delivery 
   const g = await conditionalFixture(t); chatText(await g.manager.ownerChat('owner-chat', conditionalCommand)); g.run.status = 'completed';
   let attempts = 0; g.options.sendReply = async () => { attempts++; throw Error('uncertain'); };
   await g.manager.tool(g.id, 'tower_task_complete', { ...args, requestId: g.task.requestId });
-  const restarted = new SlackAutomationManager(g.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(g.options); await restarted.start(); await restarted.startRuntimeEffects();
   await restarted.tool(g.id, 'tower_task_complete', { ...args, requestId: g.task.requestId });
   assert.equal(attempts, 1); assert.equal(restarted.list()[0].ownerConditionalReply?.status, 'uncertain');
 });
@@ -614,7 +616,7 @@ test('composed owner consent during work survives restart and sends once without
   const args = { requestId: f.task.requestId, runId: f.run.id, outcome: 'succeeded', evidence: 'Verified deployment.', text: '배포를 마쳤습니다. 확인 부탁드립니다.' };
   await f.manager.tool(f.id, 'tower_task_complete', args); assert.equal(f.counts().sends, 0);
   f.run.status = 'completed';
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await Promise.all([restarted.tool(f.id, 'tower_task_complete', args), restarted.tool(f.id, 'tower_task_complete', args)]);
   assert.equal(f.counts().sends, 1); assert.equal(restarted.list()[0].reply, args.text);
 });
@@ -677,7 +679,7 @@ test('an immediate owner permission is used by the next reply; a retry of a call
   await f.manager.tool(id, 'slack_send', { text: '반영했습니다.', requestKey: 'b' });
   // A new permission in between does not make a retry of the same call a new reply.
   assert.match(chatText(await f.manager.ownerChat('owner-chat', '이 문구로 슬랙에 보내주세요')), /authorization saved/);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await restarted.tool(id, 'slack_send', { text: '반영했습니다.', requestKey: 'b' });
   assert.equal(f.counts().sends, 1);
   assert.equal(restarted.list()[0].ownerConditionalReply?.status, 'pending');
@@ -697,7 +699,7 @@ test('the owner telling Tower not to send holds open replies and automatic repor
   await assert.rejects(f.manager.tool(id, 'slack_send', { text: 'Done', requestKey: 'done' }), /asked not to send/);
   await f.manager.tool(id, 'tower_auto_prompt', { requestKey: 'deploy', ruleId: 'review', prompt: 'Deploy the fix' });
   assert.equal(f.manager.list()[0].ownerConditionalReply, undefined, 'no standing report while held');
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await assert.rejects(restarted.tool(id, 'slack_send', { text: 'Done', requestKey: 'done' }), /asked not to send/);
   // A failed approval changes nothing.
   await assert.rejects(restarted.approveReply(id, 'proposal', 'Changed text'));
@@ -734,7 +736,7 @@ test('a permission bound to a task is not reported while an unclear owner messag
   chatText(await f.manager.ownerChat('owner-chat', '잠깐, 결과는 내가 직접 전할게요'));
   f.run.status = 'completed';
   const args = { requestId: f.task.requestId, runId: f.run.id, outcome: 'succeeded', evidence: 'Verified deployment.', text: '배포를 마쳤습니다.' };
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   assert.equal((await restarted.tool(f.id, 'tower_task_complete', args) as { status: string }).status, 'blocked');
   assert.equal(restarted.list()[0].ownerConditionalReply?.status, 'pending', 'the permission waits');
   assert.equal(f.counts().sends, 0);
@@ -909,7 +911,7 @@ test('autoReply rule delegation grants one truthful report and participant menti
   const args = { requestId: task.requestId, runId: run.id, outcome: 'succeeded', evidence: 'Review completed.', text: '<@U2> 확인 했습니다.' };
   assert.equal((await f.manager.tool(id, 'tower_task_complete', args) as { status: string }).status, 'blocked');
   run.status = 'completed';
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   await Promise.all([restarted.tool(id, 'tower_task_complete', args), restarted.tool(id, 'tower_task_complete', args)]);
   assert.equal(mentionables.length, 1);
   assert.deepEqual(mentionables[0], ['U2']);
@@ -945,7 +947,7 @@ test('while the worker hands off, new mentions are saved but only the successor 
   assert.equal(f.manager.hasPending(), true, 'it is still accepted work');
   assert.deepEqual(f.counts(), { sends: 0, submissions: 0, fetches: 0 });
   await f.manager.flush();
-  const successor = new SlackAutomationManager(f.options); await successor.start(); await successor.startRuntimeEffects(); await successor.tick();
+  const successor = new ConversationCoordinator(f.options); await successor.start(); await successor.startRuntimeEffects(); await successor.tick();
   assert.equal(successor.list()[0].status, 'running');
   assert.equal(f.counts().submissions, 1);
 });
@@ -976,13 +978,14 @@ test('a handoff flush checks actual SQL readiness while stale legacy paths are i
 
 test('the same coordinator serves another channel under its own name, tools and state file', async t => {
   const f = await fixture(t);
-  const channel: CoordinatorChannel = { label: 'GitHub', tools: 'github', file: 'github-automation.json', validReaction: name => ['+1', 'eyes', 'rocket'].includes(name),
-    aliases: ['깃허브', 'GitHub'], mentionGuide: 'To mention someone, write @login.' };
+  const names = '(?:깃허브|GitHub)';
+  const channel: CoordinatorChannel = { key: 'github', label: 'GitHub', korean: '깃허브', names: { any: names, english: names, notify: names },
+    person: user => `@${user}`, followsThread: false, mentionGuide: 'To mention someone, write @login.', openReplies: false };
   let prompt = '';
   const reacted: string[] = [];
-  const options: SlackAutomationOptions = { ...f.options, channel, startConversation: async (_workflow, text, instructions) => { prompt = `${instructions}\n${text}`; return { sessionId: 'gh-session', runId: 'run' }; },
+  const options: ConversationOptions = { ...f.options, channel, startConversation: async (_workflow, text, instructions) => { prompt = `${instructions}\n${text}`; return { sessionId: 'gh-session', runId: 'run' }; },
     react: async (_mention, name) => { reacted.push(name); } };
-  const github = new SlackAutomationManager(options);
+  const github = new ConversationCoordinator(options);
   await github.start(); await github.startRuntimeEffects();
   // Rules and issue text are passed exactly as written, even where they name Slack.
   await github.setRules([{ ...rule, id: 'slack_review', instructions: 'Fix slack_send in Slack' }]);
@@ -1012,12 +1015,12 @@ test('the same coordinator serves another channel under its own name, tools and 
   await github.tool(id, 'github_react', { name: 'rocket', action: 'add' });
   assert.deepEqual(reacted, ['eyes', 'rocket']);
   // Each channel keeps its own state and restarts from it, reactions included.
-  const again = new SlackAutomationManager(options);
+  const again = new ConversationCoordinator(options);
   await again.start(); await again.startRuntimeEffects();
   assert.equal(again.list()[0].mention.channel, 'octo/app');
   assert.equal(again.rules()[0].id, 'slack_review');
   await f.manager.ingest(mention);
-  const slack = new SlackAutomationManager(f.options);
+  const slack = new ConversationCoordinator(f.options);
   await slack.start(); await slack.startRuntimeEffects();
   assert.equal(slack.rules()[0].id, 'review');
   assert.deepEqual(slack.list().map(item => item.mention.channel), ['C1'], 'Slack restarts with only its own workflow');
@@ -1064,7 +1067,7 @@ test('a later thread message for the owner continues the conversation once; othe
   assert.equal(followUps[1].addressed, 0.1); assert.equal(followUps[2].addressed, 0.9); assert.equal(followUps[3].addressed, undefined, 'a mention is not judged');
   assert.equal(followUps[2].runId, 'follow-up-1');
   f.runs[1].status = 'completed';
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick(); await restarted.tick();
   assert.equal(f.resumed.length, 1, 'nothing is handed over twice');
 });
 
@@ -1094,9 +1097,9 @@ test('follow-ups are left alone without a judgment, and a claimed delivery is se
   const saved = JSON.parse(await readWorkflowFixture(f.options.repository));
   saved.workflows[0].followUps.push({ ts: '4.0', user: 'U2', text: '<@U1> merge?', mentioned: true, status: 'delivering', receivedAt: new Date().toISOString() });
   await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
-  const correlation = (await import('../../../server/slack/automation.js')).slackRequestId({ ...mention, id: JSON.stringify(['follow-up', saved.workflows[0].id, '4.0']) });
+  const correlation = (await import('../../../server/coordinator/storage-codec.js')).slackRequestId({ ...mention, id: JSON.stringify(['follow-up', saved.workflows[0].id, '4.0']) });
   f.runs.push({ ...f.coordinator, id: 'delivered-before-restart', autoPromptId: correlation });
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(restarted.list()[0].followUps![1].status, 'delivered'); assert.equal(restarted.list()[0].followUps![1].runId, 'delivered-before-restart');
   assert.equal(f.resumed.length, 0);
 });
@@ -1178,12 +1181,12 @@ test('working reactions whose outcome is uncertain are taken off with a real cal
   saved.workflows[0].workingMarks = [{ ts: '2.1', name: 'loading', state: 'add' }, { ts: '2.2', name: 'eyes', state: 'on' }];
   await writeWorkflowFixture(f.options.repository, JSON.stringify(saved));
   calls.length = 0;
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick(); await restarted.tick();
   assert.deepEqual(calls, ['remove:loading:2.1', 'remove:eyes:2.2']);
   assert.deepEqual(restarted.list()[0].workingMarks?.map(mark => mark.state), ['off', 'off']);
   saved.workflows[0].workingMarks = [{ ts: '2.1', name: 'not an emoji', state: 'add' }];
   await assert.rejects(writeWorkflowFixture(f.options.repository, JSON.stringify(saved)), /working marks are invalid/);
-  await new SlackAutomationManager(f.options).load();
+  await new ConversationCoordinator(f.options).load();
 });
 
 test('a follow-up for the owner gets the working reaction on its own message before it reaches the conversation', async t => {
@@ -1231,7 +1234,7 @@ test('slack_react can mark a follow-up the conversation received, and nothing el
   await assert.rejects(f.manager.tool(id, 'slack_react', { name: 'x', action: 'add', ts: '9.9' }), /ts must be/);
   assert.deepEqual(targets, ['add:loading:3.0', `add:white_check_mark:${request.ts}`]);
   assert.deepEqual(f.manager.list()[1].reactions?.map(reaction => reaction.ts), ['3.0', undefined, '1.0']);
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects();
   assert.equal(restarted.list()[1].reactions?.length, 3);
 });
 
@@ -1326,7 +1329,7 @@ test('unknown admission keeps the Slack claim without a retry or a confirmed err
   await f.manager.ingest(mention); await f.manager.tick();
   assert.equal(f.manager.list()[0].status,'admission-uncertain');
   await f.manager.tick();
-  const restarted = new SlackAutomationManager(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
+  const restarted = new ConversationCoordinator(f.options); await restarted.start(); await restarted.startRuntimeEffects(); await restarted.tick();
   assert.equal(restarted.list()[0].status,'admission-uncertain'); assert.equal(submissions,1); assert.equal(f.counts().sends,0);
 });
 

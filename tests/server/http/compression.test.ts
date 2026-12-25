@@ -153,7 +153,7 @@ test('the web server compresses the snapshot, its event stream and caches build-
   }));
   const snapshot: Snapshot = { sessions, runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: now };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
-    snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });

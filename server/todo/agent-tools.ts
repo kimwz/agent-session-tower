@@ -73,7 +73,13 @@ const NextInput = AddInput;
 const MAX_COMMENTS = 50;
 const MAX_COMMENT_CHARS = 2000;
 /** Files one comment takes from an agent. */
-const MAX_COMMENT_FILES = 10;
+export const MAX_COMMENT_FILES = 10;
+/** What a comment takes, on a todo here or on the todo a controlling Tower handed work for (host-tools.ts). */
+export const COMMENT_INPUT = {
+  body: z.string().trim().min(1).max(15_000),
+  files: z.array(z.string().min(1).max(4096)).max(MAX_COMMENT_FILES).optional()
+    .describe(`Absolute paths on this computer, at most ${MAX_COMMENT_FILES}, 100MB each: ${LOCAL_MEDIA}. Images show first, then recordings and audio, each kind in this order.`),
+};
 /** Every op the page can send, with its fields, read from the schema itself so a new op shows here by itself. */
 const OP_SHAPES = TodoOpSchema.options.map(option => option.shape as Record<string, z.ZodType>);
 const OP_NAMES = OP_SHAPES.map(shape => (shape.op as z.ZodLiteral<string>).value) as [string, ...string[]];
@@ -376,9 +382,7 @@ const TOOLS: Tool[] = [
   tool({
     name: 'todos_comment',
     description: 'Adds a comment (Markdown) to a task, with files from this computer shown in it: screenshots, screen recordings or audio, which the owner sees and plays in the comment from any device. When you report work on a todo whose result can be seen and you have real captures of it, attach them: before and after screenshots, or a short recording (H.264 mp4 plays everywhere). It is optional; attach only what you actually captured, never a made-up "before", and say so when you only have the "after".',
-    input: z.object({ id, body: z.string().trim().min(1).max(15_000),
-      files: z.array(z.string().min(1).max(4096)).max(MAX_COMMENT_FILES).optional()
-        .describe(`Absolute paths on this computer, at most ${MAX_COMMENT_FILES}, 100MB each: ${LOCAL_MEDIA}. Images show first, then recordings and audio, each kind in this order.`) }).strict(),
+    input: z.object({ id, ...COMMENT_INPUT }).strict(),
     run: async ({ id: taskId, body, files = [] }, context) => {
       if (files.length && !context.store.attachFile) throw new TowerError('unavailable', 'Attachments cannot be kept on this computer now; comment without files.');
       // Every file is checked first, so a wrong path is told before the comment is made.
@@ -420,13 +424,14 @@ function readable(store: TodoToolStore): TodoToolStore {
   } };
 }
 
-/** The tools as MCP lists them. */
-export function todoToolList(): unknown[] {
-  return TOOLS.map(item => {
+/** Tools as MCP lists them. */
+export function listedTools(tools: readonly { name: string; description: string; input: z.ZodType }[]): unknown[] {
+  return tools.map(item => {
     const { $schema: _schema, ...inputSchema } = z.toJSONSchema(item.input, { io: 'input' }) as Record<string, unknown>;
     return { name: item.name, description: item.description, inputSchema };
   });
 }
+export const todoToolList = (): unknown[] => listedTools(TOOLS);
 
 /** Runs one tool; an input that does not fit, or a change the store refuses, is an error with the reason. */
 export function callTodoTool(store: TodoToolStore, name: string, args: unknown, options: { now?: Date; newId?: () => string; slackThread?: TodoSlackThread } = {}): unknown {
