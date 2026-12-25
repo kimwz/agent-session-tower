@@ -3,7 +3,11 @@ import type { StorageClient } from '../storage/client.js';
 import { RowRepository, type WriteIdentity } from '../storage/row-repository.js';
 import { externalFormat, type ExternalChange, type ExternalCodec, type ExternalRow } from './storage-rows.js';
 
-/** One owner of external effects: its writes keep their order, and an uncertain or half-staged one holds all later ones. */
+/**
+ * One owner of external effects: its writes keep their order, and one that did not go through can hold all later ones.
+ * A write whose answer was lost holds them until its receipt is looked up (`resolvePending`, which no product code calls
+ * here yet), a staged one that was refused for as long as this repository lives. A refused `apply` holds nothing.
+ */
 export class ExternalRowRepository extends RowRepository<ExternalRow> {
   private failure?: unknown;
   private operations: Promise<void> = Promise.resolve();

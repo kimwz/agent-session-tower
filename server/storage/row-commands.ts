@@ -1,7 +1,7 @@
 import type { SQLInputValue } from 'node:sqlite';
 import type { StorageDomainSchema } from './contract.js';
 import { defineStorageDomain, type DomainCommand, type DomainReadContext, type DomainWriteContext, type StorageDomain } from './domain.js';
-import { canonical, object, replacesRows, requestDigest, rowKey, rowsDigest, sha256, ROW_CHUNK_BYTES, ROW_STAGE_COUNT, ROW_STAGE_INTENTS, type RowFormat, type RowHead, type RowRequest, type StoredRow } from './rows.js';
+import { canonical, object, requestDigest, rowKey, rowsDigest, sha256, ROW_CHUNK_BYTES, ROW_STAGE_COUNT, ROW_STAGE_INTENTS, type RowFormat, type RowHead, type RowRequest, type StoredRow } from './rows.js';
 import { strandedStageCommands } from './stranded-stage-commands.js';
 import { authorityOf, type AuthorityRow } from './thread/authority.js';
 
@@ -103,8 +103,7 @@ export function rowDomain<Row extends StoredRow>(store: RowStore<Row>, schema = 
     }
     if (requestDigest(request, [body]) !== requestSha256) refuse(`${label} canonical request hash mismatch.`);
     const apply: Parameters<NonNullable<typeof store.write>>[2] = written => {
-      const replacing = replacesRows(request.mode), seen = new Set<string>();
-      if (replacing) context.prepare(`DELETE FROM ${rowTable}`).run();
+      const seen = new Set<string>();
       for (let start = 0; start < body.length;) {
         const next = body.indexOf(10, start) + 1, line = body.subarray(start, next), text = line.toString('utf8');
         start = next;
@@ -117,13 +116,13 @@ export function rowDomain<Row extends StoredRow>(store: RowStore<Row>, schema = 
         const previous = context.prepare(byKey).get(...values) as unknown as Row | undefined;
         if (row.previousSha256 === null ? previous : !previous || sha256(previous.json) !== row.previousSha256) refuse(`${label} row changed before guarded write.`);
         if (row.remove === true) {
-          if (replacing || !previous) refuse(`Invalid ${store.scope} deletion.`);
+          if (!previous) refuse(`Invalid ${store.scope} deletion.`);
           store.columns(row);
           context.prepare(`DELETE FROM ${rowTable} WHERE ${where([...collection, 'id'])}`).run(...values);
         } else putRow(context, store, row);
         written?.(row, previous);
       }
-      if (replacing && rowsDigest(store, context.prepare(`SELECT ${selected} FROM ${rowTable} ORDER BY rowid`).iterate() as unknown as Iterable<StoredRow>) !== documentsSha256) refuse(`${label} restore/import row digest mismatch.`);
+      if (request.mode === 'import' && rowsDigest(store, context.prepare(`SELECT ${selected} FROM ${rowTable} ORDER BY rowid`).iterate() as unknown as Iterable<StoredRow>) !== documentsSha256) refuse(`${label} import row digest mismatch.`);
     };
     const details = store.write?.(context, request, apply) ?? (apply(), {});
     const state = { revision: previousRevision + 1, ...details.state }, names = Object.keys(state);

@@ -5,7 +5,7 @@ import { codexReviewer } from './approval-policy.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
 import { ReplyLog } from './replies.js';
-import { errorMessage, FINISHED, RunError } from './run-records.js';
+import { FINISHED, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers } from './session-mcp.js';
 import { turnEnv } from './turn-env.js';
@@ -74,7 +74,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
       }
       // The message follows this. When it is false, the turn was stopped, which the adapter knows.
       try { await host.runSaved(run); }
-      catch (error) { throw new Error(`Cannot save the ${creating ? 'new conversation identity' : 'start of this turn'}, so no message was submitted: ${errorMessage(error)}`); }
+      catch (error) { throw new Error(startNotSaved(error, creating ? 'new conversation identity' : undefined)); }
     },
     onStarted: (_turnId, startedAt) => {
       if (FINISHED.has(run.status)) return;

@@ -56,6 +56,7 @@ try {
   const storage = await dist('storage/index.js');
   const { initializeStorageDomains } = await dist('storage/initialize.js');
   const { RunsRepository } = await dist('runs/storage-repository.js');
+  const { canonical } = await dist('runs/storage-codec.js');
   const bundle = await storage.captureStorageBundle();
   const context = storage.storageBuildContext(bundle);
   assert.equal(context.ok, true, 'actual compiled SDK must be trusted');
@@ -69,7 +70,7 @@ try {
     await seed.prepare({ allowMigration: true });
     const domains = await initializeStorageDomains(seed, stateDir);
     assert.deepEqual(domains.map(domain => domain.result), domains.map(() => 'created'));
-    await new RunsRepository(seed).restore({ runs: [failedRun], created: [], instructions: {} }, 'standalone-run-seed');
+    await new RunsRepository(seed).update([{ kind: 'run', id: failedRun.id, json: canonical(failedRun), previous: null }], 'standalone-run-seed');
   } finally { await seed.close(); }
   /** The run history as stored, through a read-only connection beside the executable's worker (never a second writer). */
   function storedRuns() {

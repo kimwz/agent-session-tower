@@ -86,7 +86,7 @@ for (const subject of subjects) {
     await f.save('second', large, 'large');
     assert.deepEqual(f.sent(), ['begin', 'stage', 'stage', 'commit']); assert.equal(f.staged(), 0);
     assert.ok(f.holds(large));
-    // Either receipt answers a repeat of its ID, without another command; a release that only knew `commit` reads the same fields.
+    // Either receipt answers a repeat of its ID, without another command.
     await f.save('first', 'second', 'small'); await f.save('second', large, 'large');
     assert.deepEqual(f.sent(), []);
     const fields = await Promise.all(['small-commit', 'large-commit'].map(async id => { const found = await f.client.receipt(id); return found.found && found.receipt.result.state === 'included' ? Object.keys(found.receipt.result.value as object) : []; }));

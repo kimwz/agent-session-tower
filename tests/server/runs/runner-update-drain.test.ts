@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { RunManager, fixtureDocuments } from './sql-fixture.js';
+import { restoreRuns } from '../../../server/runs/run-history.js';
 import { SteeringError } from '../../../server/runs/steering.js';
 import { continuedRun, continuedRunById } from '../../../server/runs/continuations.js';
 import type { Run, Session } from '../../../shared/types.js';
@@ -392,14 +393,14 @@ async function bridgeFixture() {
   const session: Session = { id: `codex:${nativeId}`, nativeId, provider: 'codex', title: 'Bridge fixture', cwd: directory,
     project: 'fixture', status: 'idle', statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     lastMessage: '', messageCount: 1, isSubagent: false, resumable: true, activeProcess: true };
-  const bridges: Array<{ finish(result: { status: 'completed' | 'cancelled'; withdrawn?: boolean }): void; withdrawn: number }> = [];
+  const bridges: Array<{ finish(result: { status: 'completed' | 'cancelled'; withdrawn?: boolean }): void; withdrawn: number; started: number }> = [];
   const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined,
     refreshSessions: async () => {}, findExecutable: async () => '/fixture/codex', pollMs: 10,
     spawnProcess: () => { throw new Error('fixture: no provider process'); },
     openCodexBridge: async options => {
-      const state = { withdrawn: 0, finish: (result: { status: 'completed' | 'cancelled'; withdrawn?: boolean }) => options.onFinished(result) };
+      const state = { withdrawn: 0, started: 0, finish: (result: { status: 'completed' | 'cancelled'; withdrawn?: boolean }) => options.onFinished(result) };
       bridges.push(state);
-      return { done: new Promise<void>(() => {}), start: async () => {}, cancel: async () => { options.onFinished({ status: 'cancelled' }); }, close: () => {},
+      return { done: new Promise<void>(() => {}), start: async () => { state.started++; }, cancel: async () => { options.onFinished({ status: 'cancelled' }); }, close: () => {},
         withdraw: async () => { state.withdrawn++; options.onFinished({ status: 'cancelled', withdrawn: true }); return 'withdrawn' as const; } };
     } });
   await manager.start();
@@ -421,10 +422,15 @@ test('updateDrainStatus counts running targets and Codex app submissions not yet
 test('a Codex app submission withdrawn for the update waits for the new worker', async t => {
   const b = await bridgeFixture(); t.after(b.cleanup);
   const submitted = await b.manager.enqueue(b.session.id, 'Sent to the desktop app', {}, { origin: owner });
-  await until(() => b.bridges.length === 1 && b.manager.busy());
+  await until(() => b.bridges[0]?.started === 1);
+  // A save committed while this reads refuses the read, never the other way round.
+  const stored = async () => restoreRuns((await until(() => fixtureDocuments(b.manager).catch(() => undefined))).runs, new Map()).runs[0];
+  assert.equal((await stored()).status, 'cancelled', 'the app may run it: no later worker starts it');
   b.manager.beginUpdateDrain(Date.now() + 60_000, () => false);
   b.manager.driveUpdateDrain();
   await until(() => b.bridges[0].withdrawn === 1);
+  await b.manager.flushState();
+  assert.equal((await stored()).status, 'queued', 'the app gave it back: the new worker starts it');
   const waiting = b.manager.list().find(run => run.id === submitted.id)!;
   assert.equal(waiting.status, 'queued');
   assert.equal(waiting.output, 'Waiting: Tower is switching to its new version; this starts right after.');

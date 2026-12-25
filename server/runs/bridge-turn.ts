@@ -2,7 +2,7 @@ import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import type { CodexBridgeRun } from './codex-bridge.js';
 import { ownerOrigin } from './origin.js';
-import { FINISHED } from './run-records.js';
+import { FINISHED, startNotSaved } from './run-records.js';
 import type { Prepared, TurnExit, TurnHost } from './turn-host.js';
 
 /**
@@ -51,8 +51,16 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
       // The desktop app runs the turn with its own tools; Tower's cannot be attached there.
       if (tools.towerTools) run.towerTools = tools.servers ? 'desktop-app' : tools.towerTools;
       run.output = '열려 있는 Codex 앱의 기존 세션으로 요청을 전달하고 있습니다.';
+      // The run stays queued until the app starts it, so this mark is what keeps a later worker from sending it again.
+      run.handedToApp = true;
       host.changed(run);
-      try { await bridge.start(); }
+      try {
+        const saved = await host.runSaved(run).catch(error => { throw new Error(startNotSaved(error)); });
+        // Stopped, or taken back for an update, before it went out.
+        if (reported) return;
+        if (!saved || run.status !== 'queued') { bridge.close(); return; }
+        await bridge.start();
+      }
       catch (error) {
         if (!reported) { reported = true; host.exited({ kind: 'bridge-start-failed', run, session, handle: bridge, error }); }
         else bridge.close();

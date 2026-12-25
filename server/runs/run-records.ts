@@ -22,6 +22,8 @@ export const finishedTime = (run: Run) => Date.parse(run.finishedAt ?? run.creat
 /** A run as anything outside the worker sees it: without its hidden instructions. */
 export function shown(run: Run): Run { const { instructions: _hidden, ...rest } = run; return { ...rest }; }
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+/** Why a turn ended before its provider got the prompt (see TurnHost.runSaved). */
+export const startNotSaved = (error: unknown, what = 'start of this turn'): string => `Cannot save the ${what}, so no message was submitted: ${errorMessage(error)}`;
 
 /** A receipt is required before this request may launch or be retried. */
 export class RunAdmissionUncertain extends RunError {

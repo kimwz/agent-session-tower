@@ -315,6 +315,8 @@ export interface Run {
   permissionRequestedAt?: string;
   /** Durable evidence of an explicit owner stop, distinct from provider/update cancellation. */
   ownerStopped?: true;
+  /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
+  handedToApp?: true;
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;
     /** Tower's own continuation for a turn a forced worker update ended; watchers of `afterRunId` follow it. */
     resume?: 'update' | 'permission' };

@@ -43,11 +43,9 @@ export function canonical(value: unknown): string {
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
 }
 
-/** `import` creates the domain's authority and `restore` keeps it; both replace every row. */
-export const replacesRows = (mode: string): boolean => mode === 'import' || mode === 'restore';
 export const rowKey = (format: RowFormat, row: StoredRow): string => canonical([...format.collection.map(column => row[column]), row.id]);
 
-/** The digest of a whole replacement, over the rows in the order they were sent, which is the order they are stored in. */
+/** The digest of a whole import, over the rows in the order they were sent, which is the order they are stored in. */
 export function rowsDigest(format: RowFormat, rows: Iterable<StoredRow>): string {
   const hash = createHash('sha256');
   for (const row of rows) hash.update(canonical([...format.collection.map(column => row[column]), row.id, ...(format.order === 'owner' ? [row.ordinal] : [])])).update('\n').update(row.json).update('\n');

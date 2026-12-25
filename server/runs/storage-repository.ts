@@ -26,7 +26,6 @@ export class RunsRepository extends RowRepository<RunRow> {
     if (!changes.length) { await this.head(); return undefined; }
     return this.write({ id, request: { mode: 'update', ...(triggerLinks?.length ? { triggerLinks } : {}) }, rows: changes });
   }
-  async restore(documents: RunDocuments, id: string, expectedGeneration?: number): Promise<WriteIdentity> { return this.restoreRows(rowsOf(documents), id, expectedGeneration); }
   async importPrepared(documents: RunDocuments, manifestSha256: string, id: string, verifyBeforeCommit?: () => Promise<void>): Promise<WriteIdentity> {
     return this.importRows(rowsOf(documents), manifestSha256, id, verifyBeforeCommit);
   }

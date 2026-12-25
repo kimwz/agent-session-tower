@@ -13,7 +13,7 @@ import { BackgroundTaskTracker, messageText, type FinishedTask } from './backgro
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
 import { ReplyLog } from './replies.js';
-import { errorMessage, MAX_PROMPT, RunError } from './run-records.js';
+import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers, privateMcpConfig } from './session-mcp.js';
 import { checkClaudeSubscription, MASTER_APPROVED_TOOLS, MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
@@ -572,7 +572,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     owned.claude.start(input);
     // Saved while Claude Code initializes, so the prompt rarely waits for it.
     void host.runSaved(run).then(saved => { if (saved) owned.claude?.allowPrompt(); }, error => {
-      streamError = `Cannot save the start of this turn, so no message was submitted: ${errorMessage(error)}`;
+      streamError = startNotSaved(error);
       host.stop(last.id, owned);
     });
   };

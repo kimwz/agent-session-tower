@@ -6,7 +6,7 @@ import { runsSchema } from './storage-schema.js';
 import { runsFormat, RUN_SOURCE_BYTES, RUN_DEPENDENCY_BYTES, validateRow, type RunRow } from './storage-codec.js';
 
 const runsStore: RowStore<RunRow> = {
-  ...runsFormat, schema: runsSchema, prefix: 'runs', rowTable: 'runs_rows', modes: ['update', 'restore'],
+  ...runsFormat, schema: runsSchema, prefix: 'runs', rowTable: 'runs_rows', modes: ['update'],
   columns(row) {
     validateRow(row);
     const run = row.kind === 'run' ? object(JSON.parse(row.json)) : undefined;

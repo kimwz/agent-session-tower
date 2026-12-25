@@ -27,6 +27,7 @@ const RETAIN = 'retain';
 /** A scheduled continuation Tower was not running for is still delivered this long after its time. */
 const SCHEDULE_GRACE_MS = 60 * 60 * 1000;
 export const SCHEDULED_OUTPUT = 'Scheduled by the agent. Tower resumes this conversation at the scheduled time.';
+export const HANDED_TO_APP_NOT_RESTARTED = 'Agent Session Tower stopped after it handed this task to the open Codex app, which may have run it. It was not started again; check the conversation first, then send an instruction to continue.';
 export const RETIRED_STAGE_NOT_STARTED = 'Agent Session Tower stopped while saving this computer\'s run records, so this queued task may already have started. It was not started again; check the conversation and send an instruction to continue.';
 export const UPDATE_RESUME_WAIT = 'Tower resumes this conversation on its new version.';
 
@@ -68,8 +69,10 @@ export class RunHistory {
 
   /**
    * Bind exactly the worker's SDK, before restoration. The repository survives its close/reopen. `afterRetiredStage`:
-   * this start removed a runs write an earlier worker never finished (see server/storage/stranded-stages.ts), so the
-   * last committed state may predate a run having started; restore then starts no queued run by itself.
+   * this start removed a runs write an earlier worker never finished (see server/storage/stranded-stages.ts). A worker
+   * up to 1.190.0 may have left it while a run was starting, so restore then starts no queued run by itself. This build
+   * sends nothing before the start is committed (TurnHost.runSaved); its own stages, of large saves, cancel the same way
+   * because a stage does not say which build left it.
    */
   useStorage(storage: StorageClient, options: { afterRetiredStage?: boolean } = {}): void {
     if (this.repository && this.repository.storage !== storage) throw new Error('Runs already belongs to another storage owner.');
@@ -249,8 +252,14 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
     if (context) run.contextUsage = context; else delete run.contextUsage;
     // A continuation that has not started is only a time and the agent's own prompt; it waits again, unless it needed
     // instructions, which did not survive the restart.
-    if (run.status === 'queued' && options.afterRetiredStage) {
-      // Its start may have been the write that never finished: starting it again could send the same request twice.
+    if (run.status === 'queued' && (run.ownerStopped || run.handedToApp)) {
+      // Stopping saves the owner's word before the outcome, so it can be all that reached the disk.
+      run.status = 'cancelled';
+      run.finishedAt = new Date().toISOString();
+      if (run.handedToApp) run.error = HANDED_TO_APP_NOT_RESTARTED;
+      delete run.handedToApp;
+    } else if (run.status === 'queued' && options.afterRetiredStage) {
+      // Releases up to 1.190.0 sent the prompt while the start was still being staged, so a stage they left may be one.
       run.status = 'cancelled';
       run.error = RETIRED_STAGE_NOT_STARTED;
       run.finishedAt = new Date().toISOString();

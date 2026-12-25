@@ -49,23 +49,8 @@ function budget(context: DomainWriteContext, limit: number): number {
   if (size > limit && size > (storedBytes(context) ?? 0)) refuse('Trigger logical history is full.');
   return size;
 }
-/** A restore may add history, but never take back what shows that a trigger already ran. */
-function requireEvidence(context: DomainWriteContext, evidence: readonly TriggerRow[]): void {
-  const same = (a: unknown, b: unknown) => canonical(a ?? null) === canonical(b ?? null);
-  for (const previous of evidence) {
-    const row = context.prepare('SELECT json FROM triggers_rows WHERE kind = ? AND id = ?').get(previous.kind,previous.id) as { json: string } | undefined;
-    const old = JSON.parse(previous.json), next = row ? JSON.parse(row.json) : undefined;
-    if (previous.kind === 'onceConsumed' || previous.kind === 'fired' || previous.kind === 'recentFires') {
-      if (!row || !same(old,next)) refuse('Restore would retreat trigger execution evidence.');
-    } else if (previous.kind === 'events') {
-      if (!next || ['requestId','dedupKey','triggerId','status','claimedAt','dispatch','issueActions'].some(key => !same(old[key],next[key])))
-        refuse('Restore would retreat trigger dispatch or cancellation evidence.');
-    } else if (['polling','github','lastSlot','turnedOffAt'].some(key => old[key] !== undefined && !same(old[key],next?.[key])))
-      refuse('Restore would retreat trigger cursor execution evidence.');
-  }
-}
 const triggersStore: RowStore<TriggerRow> = {
-  ...triggersFormat,schema: triggersSchema,prefix: 'triggers',rowTable: 'triggers_rows',modes: ['grow','settle','restore'],
+  ...triggersFormat,schema: triggersSchema,prefix: 'triggers',rowTable: 'triggers_rows',modes: ['grow','settle'],
   columns(row) {
     validateRow(row);
     const value = JSON.parse(row.json);
@@ -77,18 +62,12 @@ const triggersStore: RowStore<TriggerRow> = {
     };
   },
   write(context,{ mode },apply) {
-    const evidence = mode === 'restore' ? context.prepare("SELECT kind,id,ordinal,json FROM triggers_rows WHERE kind IN ('onceConsumed','fired','events','cursors','recentFires')").all() as unknown as TriggerRow[] : [];
-    const currentEventIds = new Set(evidence.filter(row => row.kind === 'events').map(row => row.id));
     const changed: TriggerRow[] = [], consumed = new Set<string>();
     apply((row,previous) => {
       if (previous && previous.ordinal !== row.previousOrdinal) refuse('Triggers row changed before guarded write.');
-      // Absence after pruning proves nothing about whether an event was already dispatched.
-      if (mode === 'restore' && row.kind === 'events' && !currentEventIds.has(row.id) && ['queued','claimed','running'].includes(JSON.parse(row.json).status))
-        refuse('Restore would resurrect an absent unfinished trigger event.');
       if (row.kind === 'onceConsumed') consumed.add(row.id);
       if (!row.remove) changed.push(row);
     });
-    requireEvidence(context,evidence);
     // Recompute only changed rows and definitions affected by changed independent consumption.
     const ledger = consumed.size || changed.some(row => ['triggers','tombstones','revisions'].includes(row.kind))
       ? Object.fromEntries((context.prepare("SELECT id,json FROM triggers_rows WHERE kind = 'onceConsumed'").all() as { id: string; json: string }[]).map(row => [row.id,JSON.parse(row.json)])) : {};

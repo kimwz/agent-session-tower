@@ -59,8 +59,9 @@ export interface TurnHost {
   flush(): Promise<void>;
   /**
    * Waits until what was reported of the run so far is on disk, through the receipt of a write whose answer was lost;
-   * false means it was stopped meanwhile. A provider gets the prompt only after this for the run's start: a run still
-   * saved as queued may be started again by a later worker (see restoreRuns). Also used for a new conversation's identity.
+   * false means it was stopped meanwhile. A provider gets the prompt only after this for the run's start, which is
+   * `running` or, for the open Codex app, `handedToApp`: a run saved as plain `queued` may be started again by a later
+   * worker (see restoreRuns). Also used for a new conversation's identity.
    */
   runSaved(run: Run): Promise<boolean>;
   stopping(): boolean;

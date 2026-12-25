@@ -1,6 +1,6 @@
 import type { StorageClient } from './client.js';
 import { StorageCommandError, type CommitDisposition, type ReceiptRecord } from './contract.js';
-import { canonical, object, replacesRows, requestDigest, rowLines, rowsDigest, sha256, ROW_CHUNK_BYTES, type RowChange, type RowFormat, type RowHead, type RowRequest, type StoredRow } from './rows.js';
+import { canonical, object, requestDigest, rowLines, rowsDigest, sha256, ROW_CHUNK_BYTES, type RowChange, type RowFormat, type RowHead, type RowRequest, type StoredRow } from './rows.js';
 
 /** `staged`: the intent went through `begin`, `stage` and `commit` instead of one `apply`. */
 export interface WriteIdentity { id: string; commandId: string; sha256: string; staged: boolean }
@@ -19,8 +19,9 @@ const FINAL = ['commit', 'apply'];
 export const FENCE_ATTEMPTS = 3;
 
 /**
- * One domain's only writer on the worker's storage client. A write whose answer was lost holds the domain here, also
- * across a reopen, until `resolvePending` reads its receipt; it is never sent again and gets no new ID.
+ * Reads and writes one domain on the worker's storage client. A write whose answer was lost holds this repository, also
+ * across a reopen, until `resolvePending` reads its receipt; it is never sent again and gets no new ID. The hold is not
+ * the domain's: another repository of it (retention has two) goes on, and each write is still guarded by its revision.
  */
 export class RowRepository<Row extends StoredRow, Head extends RowHead = RowHead> {
   private uncertain?: PendingWrite;
@@ -88,12 +89,6 @@ export class RowRepository<Row extends StoredRow, Head extends RowHead = RowHead
     return { rows, head };
   }
 
-  /** Replaces every row of the current authority. The same ID with the same rows is the same restore. */
-  protected async restoreRows(rows: readonly Row[], id: string, expectedGeneration?: number): Promise<WriteIdentity> {
-    const { fence } = await this.fence();
-    if (expectedGeneration !== undefined && fence.generation !== expectedGeneration) throw new Error(`${this.format.label} restore belongs to another authority generation.`);
-    return this.write({ id, request: { mode: 'restore' }, rows });
-  }
   /** The domain's first authority. Refused once it has one, and by a build whose manifest has no cutover for it. */
   protected async importRows(rows: readonly Row[], manifestSha256: string, id: string, verifyBeforeCommit?: () => Promise<void>): Promise<WriteIdentity> {
     if (!this.storage.context?.manifest.domains.find(domain => domain.scope === this.format.scope)?.cutover) throw new Error(`${this.format.label} preparation has no cutover contract.`);
@@ -114,7 +109,7 @@ export class RowRepository<Row extends StoredRow, Head extends RowHead = RowHead
     }
     const fence = request.mode === 'import' ? { revision: null, generation: null, manifestSha256 } : (await this.fence()).fence;
     if (expectedRevision !== undefined && fence.revision !== expectedRevision) throw new Error(`${label} changed after admission readback; draft was not saved.`);
-    const header = { ...request, ...fence, requestSha256, ...(replacesRows(request.mode) ? { documentsSha256: rowsDigest(this.format, rows) } : {}) };
+    const header = { ...request, ...fence, requestSha256, ...(request.mode === 'import' ? { documentsSha256: rowsDigest(this.format, rows) } : {}) };
     const bytes = Buffer.concat([Buffer.from(`${canonical(header)}\n`), ...lines]);
     const identity = { id, commandId, sha256: sha256(bytes), staged: mustStage === true || bytes.length > ROW_CHUNK_BYTES };
     this.resolved = undefined; this.lastIntent = identity;

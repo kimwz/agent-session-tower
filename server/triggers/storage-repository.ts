@@ -24,7 +24,6 @@ export class TriggersRepository extends RowRepository<TriggerRow, TriggersHead> 
     if (!changes.length) { await this.head(); return undefined; }
     return this.write({ id, request: { mode }, rows: changes, expectedRevision });
   }
-  async restore(documents: EngineState, id: string, expectedGeneration?: number): Promise<WriteIdentity> { return this.restoreRows(rowsOf(documents), id, expectedGeneration); }
   async importPrepared(documents: EngineState, manifestSha256: string, id: string, verifyBeforeCommit?: () => Promise<void>): Promise<WriteIdentity> {
     return this.importRows(rowsOf(documents), manifestSha256, id, verifyBeforeCommit);
   }

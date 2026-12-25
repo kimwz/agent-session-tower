@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { RunManager } from '../../../server/runs/manager.js';
-import { restoreRuns, RETIRED_STAGE_NOT_STARTED, SCHEDULED_OUTPUT, serializeRuns, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
+import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns, RETIRED_STAGE_NOT_STARTED, SCHEDULED_OUTPUT, serializeRuns, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import { checkedInstructions } from '../../../server/runs/turn-notes.js';
 import { UUID, type CreatedSession } from '../../../server/runs/saved-state.js';
@@ -309,6 +309,21 @@ test('restoreRuns keeps a scheduled continuation within its hour of grace and en
   assert.deepEqual(runs.map(run => run.status), ['queued', 'cancelled']);
   assert.equal(runs[0].output, SCHEDULED_OUTPUT);
   assert.deepEqual([carried, restoredRetained], [[], []]);
+});
+
+test('restoreRuns starts no run the owner stopped or that was handed to the Codex app, whatever would restart it', () => {
+  const now = Date.parse('2026-01-01T12:00:00.000Z'), at = new Date(now).toISOString();
+  const restart = [{ scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001' } }, { scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001', resume: 'update' } },
+    { scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001', resume: 'permission' } }, { keepQueued: true }];
+  const saved = (mark: object) => restart.map((rule, index) => ({ id: `50000000-0000-4000-8000-00000000000${index}`, sessionId: 'codex:one', prompt: 'p', status: 'queued', createdAt: at, output: '', ...rule, ...mark }));
+  assert.deepEqual(restoreRuns(saved({}), new Map(), now).runs.map(run => run.status), restart.map(() => 'queued'));
+  const stopped = restoreRuns(saved({ ownerStopped: true }), new Map(), now);
+  assert.deepEqual([stopped.carried, stopped.runs.map(run => [run.status, run.error, run.finishedAt !== undefined])], [[], restart.map(() => ['cancelled', undefined, true])]);
+  for (const mark of [{ handedToApp: true }, { handedToApp: true, ownerStopped: true }]) {
+    const handed = restoreRuns(saved(mark), new Map(), now);
+    assert.deepEqual([handed.carried, handed.runs.map(run => [run.status, run.error, run.handedToApp])], [[], restart.map(() => ['cancelled', HANDED_TO_APP_NOT_RESTARTED, undefined])]);
+  }
+  assert.match(HANDED_TO_APP_NOT_RESTARTED, /check the conversation/);
 });
 
 test('restoreRuns after a retired runs stage starts no queued run by itself: each may already have started', () => {

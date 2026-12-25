@@ -417,7 +417,12 @@ export class RunManager extends EventEmitter {
     for (;;) {
       try { await this.flush(); return true; }
       catch (error) {
-        if (!admissionUncertain(error)) throw error;
+        if (!admissionUncertain(error)) {
+          // Another conversation's refused save: this run's own rows are on disk.
+          const { runIds, createdIds } = this.history.retryRows();
+          if (!runIds.includes(run.id) && !createdIds.includes(run.sessionId)) return true;
+          throw error;
+        }
         const pending = this.history.pendingAdmission();
         if (!pending) throw error;
         if (this.stopping || this.ownerStopped.has(run.id) || run.status === 'cancelled' || FINISHED.has(run.status)) return false;
@@ -432,8 +437,8 @@ export class RunManager extends EventEmitter {
           } });
         });
         if (!saved) return false;
-        // Resolution saves the live run again: the lost receipt may belong
-        // to an earlier write that blocked this run's queued save.
+        // Whatever the receipt said, this run's own state was queued for saving again: the write may
+        // have been another conversation's, or this one's and not committed.
       }
     }
   }
@@ -465,10 +470,10 @@ export class RunManager extends EventEmitter {
     this.touch(...resolved.touchedRunIds, ...runIds);
     for (const id of resolved.touchedCreatedIds) this.registry.touch(id);
     this.changed();
-    // Queue the current state before waking waiters: this receipt may cover an older projection.
-    for (const waiter of [...this.saveWaiters.values()]) if (waiter.commandId === commandId) {
-      waiter.settle(resolved.disposition === 'committed', resolved.disposition === 'not-committed'
-        ? new Error('The write was not committed. No receipt authorized delivery.') : undefined);
+    // The current state is queued by now: a waiter goes on with its save, and only a run whose admission was undone ends.
+    for (const [id, waiter] of [...this.saveWaiters]) if (waiter.commandId === commandId) {
+      if (this.runs.has(id)) waiter.settle(true);
+      else waiter.settle(false, new Error('The write was not committed. No receipt authorized delivery.'));
     }
     await this.flush();
     return { disposition: resolved.disposition, runIds };
@@ -1381,7 +1386,7 @@ export class RunManager extends EventEmitter {
       this.reservedSessions.delete(session.id);
       // Taken back out of the app's queue before it started: it waits in Tower's queue for the new worker.
       if ((result.withdrawn || exit.heldForUpdate) && !started && run.status === 'queued' && !this.ownerStopped.has(run.id)) {
-        run.output = UPDATE_WAIT; delete run.towerTools;
+        run.output = UPDATE_WAIT; delete run.towerTools; delete run.handedToApp;
         this.changed(run);
         return;
       }
