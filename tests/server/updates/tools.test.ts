@@ -11,7 +11,7 @@ import { until } from '../../helpers/until.ts';
 const HOUR = 60 * 60_000;
 
 /** A native Claude Code, a global npm Codex and the Node and npm that run Tower, laid out as their installers do. */
-async function fixture(t: TestContext, options: { claude?: 'native' | 'npm' | 'other'; codex?: boolean; uid?: number } = {}) {
+async function fixture(t: TestContext, options: { claude?: 'native' | 'bundle' | 'npm' | 'other'; codex?: boolean; uid?: number } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-tools-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const stateDir = join(root, 'state');
@@ -22,6 +22,12 @@ async function fixture(t: TestContext, options: { claude?: 'native' | 'npm' | 'o
   if (options.claude === 'native' || options.claude === undefined) {
     await file(join(root, 'home/.local/share/claude/versions/2.1.280'));
     await link(join(root, 'home/.local/share/claude/versions/2.1.280'), executables.claude = join(root, 'home/.local/bin/claude'));
+  } else if (options.claude === 'bundle') {
+    // As on macOS: the command leads to the version's link, and that to the program inside an app bundle.
+    const versions = join(root, 'home/.local/share/claude/versions');
+    await file(join(versions, 'bundles/2.1.280@ade3ec381d7f.5a4ea25b/claude.app/Contents/MacOS/claude'));
+    await link('bundles/2.1.280@ade3ec381d7f.5a4ea25b/claude.app/Contents/MacOS/claude', join(versions, '2.1.280'));
+    await link(join(versions, '2.1.280'), executables.claude = join(root, 'home/.local/bin/claude'));
   } else if (options.claude === 'npm') {
     await file(join(root, 'prefix/lib/node_modules/@anthropic-ai/claude-code/cli.js'));
     await link(join(root, 'prefix/lib/node_modules/@anthropic-ai/claude-code/cli.js'), executables.claude = join(root, 'prefix/bin/claude'));
@@ -85,10 +91,22 @@ async function fixture(t: TestContext, options: { claude?: 'native' | 'npm' | 'o
 
 test('installs are recognised by where their command leads', () => {
   assert.deepEqual(classifyInstall('claude', '/Users/me/.local/share/claude/versions/2.1.280'), { method: 'native' });
+  assert.deepEqual(classifyInstall('claude', '/Users/me/.local/share/claude/versions/bundles/2.1.355@ade3ec381d7f.5a4ea25b/claude.app/Contents/MacOS/claude'), { method: 'native' });
+  assert.deepEqual(classifyInstall('claude', '/opt/claude/bin/claude'), { method: 'unsupported' });
   assert.deepEqual(classifyInstall('claude', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js'), { method: 'npm', prefix: '/usr' });
   assert.deepEqual(classifyInstall('codex', '/Users/me/.local/lib/node_modules/@openai/codex/bin/codex.js'), { method: 'npm', prefix: '/Users/me/.local' });
   assert.deepEqual(classifyInstall('codex', '/opt/homebrew/Caskroom/codex/0.156.1/codex'), { method: 'unsupported' });
   assert.deepEqual(classifyInstall('codex', '/Users/me/.local/share/claude/versions/2.1.280'), { method: 'unsupported' });
+});
+
+test('a Claude Code installed as an app bundle is updated by its own installer', async t => {
+  const f = await fixture(t, { claude: 'bundle', codex: false });
+  await f.updates.check();
+  assert.deepEqual(f.calls, [[f.executables.claude, 'update']]);
+  const { claude } = await f.status();
+  assert.equal(claude?.method, 'native');
+  assert.equal(claude?.state, 'current');
+  assert.equal(claude?.version, '2.1.281');
 });
 
 test('a CLI behind its latest release is updated by its own installer while Tower holds its launches, then recorded current', async t => {
