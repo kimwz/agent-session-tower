@@ -29,6 +29,7 @@ import type { Run, Session, SessionCompaction, Snapshot } from '../../../shared/
  */
 const NODE = 'a'.repeat(32), CONTROLLER = 'controllera1b2c3d4e5f6', MASTER = 'fixture-master-secret', at = '2026-12-25T00:00:00.000Z';
 const run = (id: string, sessionId: string): Run => ({ id, sessionId, prompt: 'p', status: 'running', createdAt: at, output: '' });
+const LOG = { output: 'ready\n', totalBytes: 6, truncated: false };
 type Did = unknown[];
 
 /** One computer's code behind the routes: what was asked of it, in order. `absent` cannot do any of it. */
@@ -57,6 +58,8 @@ function computer(folders: { open: string; secret: string }, absent: boolean) {
       'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
       'runs.answerApproval': async ([id, approval], response) => { await act('approve', id, approval, response); return runs[0]; },
       'runs.retryDenied': async ([id, denial]) => { await act('retry', id, denial); return runs[0]; },
+      'runs.stopTask': async ([id, task]) => act('stop task', id, task),
+      'runs.taskOutput': async ([id, task]) => { await act('read task', id, task); return LOG; },
       'runs.steer': async ([id], target) => { await act('steer', id, target); return runs[0]; },
       'runs.takeBack': async ([id]) => { await act('take back', id); return runs[0]; },
       'runs.resume': async ([id]) => { await act('resume', id); return runs[0]; },
@@ -113,7 +116,7 @@ async function towers(t: TestContext, { absent = false, linked = true } = {}) {
 
 const OWNER = { kind: 'owner', controllerId: CONTROLLER }, NO_API = 'API 경로를 찾을 수 없습니다.', NOTHING = '찾을 수 없습니다.', NO_SESSION = '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.', NOT_JSON = '올바른 JSON 형식이 아닙니다.';
 const STEER = '끼워넣기 요청의 내용은 변경할 수 없습니다.', COMPACT = '압축 요청의 본문은 비워 두세요.', APPROVAL = '승인 응답 형식이 올바르지 않습니다. 실행 내용은 변경할 수 없습니다.', TITLE = '제목은 120자 이하의 문자열이어야 합니다.', RETRY = '재시도 승인 요청의 본문은 비워 두세요.';
-const COMPACT_OWNER = '세션 압축은 소유자만 할 수 있습니다.', RETRY_OWNER = '거부된 동작의 재시도는 소유자의 화면에서만 승인할 수 있습니다.';
+const COMPACT_OWNER = '세션 압축은 소유자만 할 수 있습니다.', RETRY_OWNER = '거부된 동작의 재시도는 소유자의 화면에서만 승인할 수 있습니다.', TASK_OWNER = '백그라운드 작업은 소유자의 화면에서만 다룰 수 있습니다.', NO_TASKS = '이 실행기는 백그라운드 작업을 하나씩 다룰 수 없습니다.';
 const ignored = [[{ extra: 1 }, undefined]] as const;
 interface Pinned {
   about: 'sessions' | 'runs';
@@ -122,15 +125,15 @@ interface Pinned {
   body?: unknown;
   /** What this computer's code hears besides the id; `there`, where a joined computer's hears more. */
   did: Did; there?: Did;
-  answer: 'session' | 'run' | 'compaction' | 'ok'; status?: number;
+  answer: 'session' | 'run' | 'compaction' | 'log' | 'ok'; status?: number;
   /** Other bodies: refused with these words, or taken like the good one. `bodiesThere` where a joined computer differs. */
   bodies: readonly (readonly [unknown, string | undefined])[]; bodiesThere?: Pinned['bodies'];
   /** Words of the 503 while this computer cannot do it. */
   absent?: string;
   /** Who is refused, with which words: every agent, or whatever is not the owner's own page. */
   owner?: ['agents' | 'all but the page', string];
-  /** Its record on a joined computer. */
-  note: { action: string; detail?: string };
+  /** Its record on a joined computer; none for what changes nothing there. */
+  note?: { action: string; detail?: string };
   /** What is answered when sharing ends while it runs. */
   unshared: 404 | 200;
   /** Refused without a request ID on a joined computer. */
@@ -151,6 +154,8 @@ const PINNED: Record<string, Pinned> = {
     absent: '이 실행기의 승인 요청을 처리할 수 없습니다.', note: { action: 'approval', detail: 'allow' }, unshared: 404 },
   retry: { about: 'runs', path: 'denials/item%2F1/approve', did: ['retry', 'item/1'], answer: 'run', bodies: [[{ extra: 1 }, RETRY]],
     absent: '이 실행기의 승인 요청을 처리할 수 없습니다.', owner: ['all but the page', RETRY_OWNER], note: { action: 'approval', detail: 'retry' }, unshared: 404 },
+  'stop task': { about: 'runs', path: 'tasks/item%2F1/stop', did: ['stop task', 'item/1'], answer: 'ok', bodies: ignored, absent: NO_TASKS, owner: ['all but the page', TASK_OWNER], note: { action: 'task-stop' }, unshared: 200 },
+  'read task': { about: 'runs', path: 'tasks/item%2F1/output', did: ['read task', 'item/1'], answer: 'log', bodies: ignored, absent: NO_TASKS, owner: ['all but the page', TASK_OWNER], unshared: 404 },
   steer: { about: 'runs', path: 'steer', did: ['steer'], answer: 'run', bodies: [[{ extra: 1 }, STEER], [{ targetRunId: 'turn' }, STEER]], bodiesThere: [[{ extra: 1 }, STEER], [{ targetRunId: 5 }, STEER], [{ targetRunId: '' }, STEER], [{ targetRunId: 'turn', extra: 1 }, STEER]],
     absent: '이 실행기는 요청 끼워넣기를 지원하지 않습니다.', note: { action: 'steer' }, unshared: 404 },
   'take back': { about: 'runs', path: 'take-back', did: ['take back'], answer: 'run', bodies: ignored, absent: '이 실행기는 대기 메시지 수정을 지원하지 않습니다.',
@@ -173,6 +178,7 @@ for (const [name, action] of Object.entries(PINNED)) {
     if (action.answer === 'session') assert.deepEqual([answer.json.session.id, answer.json.session.filePath], ['codex:open', undefined]);
     if (action.answer === 'run') assert.equal(answer.json.run.id, 'run-open');
     if (action.answer === 'compaction') assert.equal(answer.json.compaction.id, 'job');
+    if (action.answer === 'log') assert.deepEqual(answer.json.log, LOG);
   };
 
   test(`${name}: what is asked, answered and recorded, here and on a joined computer`, async t => {
@@ -181,14 +187,14 @@ for (const [name, action] of Object.entries(PINNED)) {
     assert.deepEqual(f.here.take(), [heard(action.did, id)]);
     answered(await f.there.send(path(id), action.body, { 'x-tower-request-id': requestId }));
     assert.deepEqual(f.there.take(), [heard(JSON.parse(JSON.stringify(action.there ?? action.did).replace('"given"', JSON.stringify(requestId))) as Did, id)]);
-    const record = { action: action.note.action, session: 'codex:open', target: f.folders.open, ...(action.note.detail ? { detail: action.note.detail } : {}) };
-    assert.deepEqual(f.records(), [record]);
+    const records = action.note ? [{ action: action.note.action, session: 'codex:open', target: f.folders.open, ...(action.note.detail ? { detail: action.note.detail } : {}) }] : [];
+    assert.deepEqual(f.records(), records);
     const [gone, missing] = await Promise.all([f.here.send(path(SHARED_GONE[action.about]), action.body), f.there.send(path(SHARED_GONE[action.about]), action.body)]);
     if (action.about === 'runs') assert.deepEqual([gone, missing].map(item => [item.status, item.json.error]), [[409, 'It changed meanwhile.'], [409, 'It changed meanwhile.']]);
     else if (action.answer === 'session') assert.deepEqual([gone, missing].map(item => [item.status, item.json.error]), [[404, NO_SESSION], [404, NOTHING]]);
     f.here.take(); f.there.take();
     const failed = action.answer === 'compaction' ? 1 : 0;
-    assert.equal(f.records().length, 1 + failed, 'what did not happen is not recorded');
+    assert.equal(f.records().length, records.length + failed, 'what did not happen is not recorded');
     // Whether it exists there is never said of what is not shared.
     for (const other of [SECRET[action.about], 'nothing']) assert.deepEqual(await f.there.send(path(other), action.body), { status: 404, json: { error: NOTHING } });
     assert.deepEqual(f.there.take(), []);
@@ -225,7 +231,7 @@ for (const [name, action] of Object.entries(PINNED)) {
     if (action.owner) assert.deepEqual([forged.status, forged.json.error], [403, action.owner[1]]); else answered(forged);
     f.there.take();
     if (action.owner?.[0] === 'all but the page') {
-      assert.deepEqual(await f.there.direct(path(id), { 'x-tower-request-id': randomUUID() }), { status: 403, json: { error: RETRY_OWNER } }, 'a controller from before the check');
+      assert.deepEqual(await f.there.direct(path(id), { 'x-tower-request-id': randomUUID() }), { status: 403, json: { error: action.owner[1] } }, 'a controller from before the check');
       assert.deepEqual(f.there.take(), []);
     }
     const unnamed = await f.there.send(path(id), action.body, { 'x-tower-request-id': undefined });
@@ -245,7 +251,7 @@ for (const [name, action] of Object.entries(PINNED)) {
     f.during(async () => { await f.exclusions.add(f.folders.open); });
     const answer = await f.there.send(path(id), action.body);
     if (action.unshared === 404) assert.deepEqual(answer, { status: 404, json: { error: NOTHING } }); else answered(answer);
-    assert.equal(f.records().length, 1, 'it was done, so it is recorded');
+    assert.equal(f.records().length, action.note ? 1 : 0, 'it was done, so it is recorded');
   });
 }
 
@@ -261,7 +267,7 @@ test('an approval is recorded by how it was answered, never by what', async t =>
   assert.deepEqual(f.records().map(item => item.detail), ['deny', 'answers', 'accept']);
 });
 
-test('a path means the same however it is written, except that only an approval’s and a refusal’s own ids may hold a slash', async t => {
+test('a path means the same however it is written, except that only an approval’s, a refusal’s and a background task’s own ids may hold a slash', async t => {
   const f = await towers(t), body = { title: 'x' };
   const same = { 'sessions/codex%3Aopen/title': ['title', 'codex:open', 'x'], 'sessions/codex:open/t%69tle': ['title', 'codex:open', 'x'], 's%65ssions/codex:open/%72eopen': ['reopen', 'codex:open'], 'runs/run%2Dopen/%63ancel': ['cancel', 'run-open'],
     'runs/run-open/d%69smiss': ['dismiss', 'run-open'], 'runs/run-open/%73teer': ['steer', 'run-open'], 'runs/run-open/r%65sume': ['resume', 'run-open'], 'sessions/codex:open/compaction/c%61ncel': ['compaction', 'codex:open', 'cancel'] };
@@ -270,7 +276,7 @@ test('a path means the same however it is written, except that only an approval�
     assert.deepEqual(side.take().map(call => call.filter(item => !(item as RequestContext).origin)), [did], path);
   }
   const f2 = await towers(t);
-  for (const side of [f2.here, f2.there]) for (const path of ['sessions/codex%2Fopen/title', 'sessions/codex:open%2Ftitle/close', 'runs/run%2Fopen/cancel', 'runs/run-open/%61pprovals/a', 'runs/run-open/denials/a/%61pprove', 'runs/run-open/%64enials/a/approve',
+  for (const side of [f2.here, f2.there]) for (const path of ['sessions/codex%2Fopen/title', 'sessions/codex:open%2Ftitle/close', 'runs/run%2Fopen/cancel', 'runs/run-open/%61pprovals/a', 'runs/run-open/denials/a/%61pprove', 'runs/run-open/%64enials/a/approve', 'runs/run-open/%74asks/a/stop',
     'runs/run-open/approvals/a/b', 'sessions/codex:open/title/', 'sessions/codex:open/Title', 'sessions/codex:open/archive']) {
     const answer = await side.send(path, path.includes('approvals') ? { decision: 'allow' } : body);
     assert.deepEqual([answer.status, answer.json.error, side.take()], [404, side === f2.here ? NO_API : NOTHING, []], path);
@@ -282,6 +288,7 @@ test('an agent is refused the owner’s actions however their path is written', 
   for (const side of [f.here, f.there]) {
     for (const path of ['sessions/codex:open/%63ompaction', 'sessions/codex%3Aopen/compaction', 'sessions/codex:open/compaction/%63ancel']) assert.deepEqual(await side.send(path, {}, agent), { status: 403, json: { error: COMPACT_OWNER } }, path);
     for (const path of ['runs/run-open/denials/a%2Fb/approve', 'runs/run%2Dopen/denials/a/approve']) assert.deepEqual(await side.send(path, {}, agent), { status: 403, json: { error: RETRY_OWNER } }, path);
+    for (const path of ['runs/run-open/tasks/a%2Fb/stop', 'runs/run%2Dopen/tasks/a/stop', 'runs/run-open/tasks/a/output']) assert.deepEqual(await side.send(path, {}, agent), { status: 403, json: { error: TASK_OWNER } }, path);
     // Written so, it is no path at all: nothing is done, whoever asks.
     for (const headers of [agent, {}]) assert.equal((await side.send('runs/run-open/denials/a/%61pprove', {}, headers)).status, 404);
     assert.deepEqual(side.take(), []);

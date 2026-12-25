@@ -547,7 +547,7 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
         return context(principal, requestId(req));
       });
       if (answer === 'session' && !done) throw notFound();
-      note(action, { ...about(session), detail });
+      if (action) note(action, { ...about(session), detail });
       if (answer === 'ok') return json(res, status, { ok: true });
       await stillVisible(session.id);
       return json(res, status, { [answer]: answer === 'session' ? remoteSession(done as Session) : answer === 'run' ? remoteRun(done as Run) : done });

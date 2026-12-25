@@ -157,6 +157,38 @@ test('an unresponsive initialization times out before the first user message', a
   assert.equal(f.errors.length, 1); assert.equal(f.written.length, 1);
 });
 
+test('what Tower asks Claude is answered by its ID, whatever the order, and only once', async t => {
+  const f = fixture(); t.after(() => f.control.close());
+  assert.deepEqual(await f.control.request({ subtype: 'stop_task' }, 5000), { kind: 'closed' }, 'nothing is asked before the connection stands');
+  f.initialize();
+  const answers = ['one', 'two', 'three'].map(id => f.control.request({ subtype: 'get_task_output', task_id: id }, 5000));
+  const asked = f.written.slice(2);
+  assert.deepEqual(asked.map(message => [message.type, message.request]), ['one', 'two', 'three'].map(id => ['control_request', { subtype: 'get_task_output', task_id: id }]));
+  assert.equal(new Set(asked.map(message => message.request_id)).size, 3);
+  const answer = (index: number, response: object) => f.control.handle({ type: 'control_response', response: { request_id: asked[index].request_id, ...response } });
+  answer(2, { subtype: 'error', error: 'Unsupported control request subtype: get_task_output' });
+  answer(0, { subtype: 'success', response: { output: 'first' } });
+  answer(0, { subtype: 'error', error: 'again' });
+  answer(1, { subtype: 'success' });
+  assert.equal(f.control.handle({ type: 'control_response', response: { subtype: 'success', request_id: 'nobody asked' } }), true);
+  assert.deepEqual(await Promise.all(answers), [{ kind: 'answered', response: { output: 'first' } }, { kind: 'answered', response: {} }, { kind: 'refused' }]);
+  assert.deepEqual(f.errors, []);
+});
+
+test('a request Claude never answers, cannot be sent, or outlives its process ends by itself and breaks nothing', async () => {
+  const f = fixture(); f.initialize();
+  let silent: object | undefined;
+  void f.control.request({ subtype: 'stop_task' }, 10).then(answer => { silent = answer; });
+  assert.deepEqual(await until(() => silent), { kind: 'silent' });
+  const waiting = f.control.request({ subtype: 'stop_task' }, 5000);
+  f.failWrites();
+  assert.deepEqual(await f.control.request({ subtype: 'stop_task' }, 5000), { kind: 'closed' });
+  assert.equal(f.control.canSteer(), true, 'the turn goes on');
+  f.control.close();
+  assert.deepEqual(await waiting, { kind: 'closed' });
+  assert.deepEqual(f.errors, []);
+});
+
 test('steering sends once at next priority and waits for the matching conversation replay', async t => {
   const f = fixture(); t.after(() => f.control.close());
   const input = { ...f.input, uuid: 'steer-1', priority: 'now' };

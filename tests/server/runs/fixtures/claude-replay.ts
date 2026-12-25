@@ -20,7 +20,8 @@ import { until } from '../../../helpers/until.js';
 export type Frame = Record<string, unknown>;
 /**
  * What happens to the turn, from outside. In a frame `@initialize`, `@conversation`, `@notice` and `@<name>` stand for the
- * ID of Tower's first request, of the conversation, of the last notice Tower sent and of the run called `<name>`.
+ * ID of Tower's first request, of the conversation, of the last notice Tower sent and of the run called `<name>`, and
+ * `@asked` for that of the last thing asked about a background task.
  */
 export type On =
   /** The first run, called `first`. `new`: its conversation is a new one. `saves: 'held'`: from its start on, as below. */
@@ -40,6 +41,8 @@ export type On =
   | { send: string; insert?: true; by?: 'master' }
   /** The owner answers a permission request, or stops a run. */
   | { answer: string; with: 'allow' | 'deny' } | { stop: string }
+  /** The owner stops one background task of this run, reads the end of its log, or looks at all of them. */
+  | { stopTask: string; of: string } | { readTask: string; of: string } | { tasksOf: string }
   /** Saves wait for a `save` each, or go through by themselves again, the one that waits included. */
   | { saves: 'held' | 'free' }
   /** How the save that waits ends. `lost`: its answer never came; `settle` then looks its receipt up. */
@@ -67,8 +70,9 @@ export interface Then {
   runs?: Record<string, RunChange>;
   /** Runs a later worker would read otherwise than the page shows them, while nothing holds the saves; none, if absent. */
   unsaved?: string[];
-  /** What the owner's own action was refused with. */
+  /** What the owner's own action was refused with; what one about a background task brought. */
   refusedAction?: string[];
+  told?: string[];
 }
 export interface Step { on: On; then?: Then }
 /** `from`: the pull request or test whose order of events it keeps. `note`: what to know about today's behaviour. */
@@ -149,8 +153,8 @@ export class Replay {
   private get process(): FakeChild | undefined { return this.processes.at(-1); }
   private held = false;
   private waiting?: { rows: string[]; end(how: 'ok' | 'refused' | 'lost' | 'lost, but written'): void };
-  private log: { sent: string[]; signals: string[]; refusedAction: string[] } = { sent: [], signals: [], refusedAction: [] };
-  private readonly ids = { initialize: '', notice: '', conversation: NATIVE };
+  private log: { sent: string[]; signals: string[]; refusedAction: string[]; told: string[] } = { sent: [], signals: [], refusedAction: [], told: [] };
+  private readonly ids = { initialize: '', notice: '', conversation: NATIVE, asked: '' };
   private before: Seen = { input: 'open', timers: [], saving: null, runs: {} };
   private readonly outputs = new Map<string, string>();
   private closing = false;
@@ -171,7 +175,7 @@ export class Replay {
 
   /** What `on` changed outside. */
   async step(on: On): Promise<Then> {
-    this.log = { sent: [], signals: [], refusedAction: [] };
+    this.log = { sent: [], signals: [], refusedAction: [], told: [] };
     await this.act(on);
     await this.quiet();
     const now = this.look(), before = this.before;
@@ -188,6 +192,7 @@ export class Replay {
     }));
     if (Object.keys(runs).length) then.runs = runs;
     if (this.log.refusedAction.length) then.refusedAction = this.log.refusedAction;
+    if (this.log.told.length) then.told = this.log.told;
     const unsaved = this.held ? [] : this.unsaved();
     if (unsaved.length) then.unsaved = unsaved;
     return then;
@@ -217,6 +222,9 @@ export class Replay {
       if (on.insert) this.refused(this.manager.steer(run.id));
     } else if ('answer' in on) this.refused(this.manager.respondToApproval(this.manager.list().find(run => run.approvals?.some(item => item.id === on.answer))?.id ?? this.id('first'), on.answer, on.with));
     else if ('stop' in on) this.refused(this.manager.cancel(this.id(on.stop)));
+    else if ('stopTask' in on) this.told(this.manager.stopTask(this.id(on.of), on.stopTask).then(() => `${on.stopTask} stopped`));
+    else if ('readTask' in on) this.told(this.manager.taskOutput(this.id(on.of), on.readTask).then(({ output, totalBytes }) => `${on.readTask} wrote ${totalBytes}: ${output}`));
+    else if ('tasksOf' in on) this.log.told = this.manager.get(this.id(on.tasksOf))!.backgroundTasks?.map(task => `${task.kind} ${task.id}: ${task.label}`) ?? ['none'];
     else if ('saves' in on) { this.held = on.saves === 'held'; if (!this.held && this.waiting) this.endSave('ok'); }
     else if ('save' in on) this.endSave(on.save);
     else this.refused(this.manager.resolveAdmission(this.manager.pendingAdmission()!.commandId));
@@ -272,7 +280,7 @@ export class Replay {
 
   /** What Tower wrote to Claude, in a few words. */
   private received(frame: Record<string, any>): string {
-    if (frame.type === 'control_request') { if (frame.request.subtype === 'initialize') this.ids.initialize = frame.request_id; return frame.request.subtype; }
+    if (frame.type === 'control_request') { if (frame.request.subtype === 'initialize') this.ids.initialize = frame.request_id; if (!frame.request.task_id) return frame.request.subtype; this.ids.asked = frame.request_id; return `${frame.request.subtype} ${frame.request.task_id}`; }
     if (frame.type === 'control_response') {
       const { request_id: id, response, error } = frame.response;
       return `answer ${id}: ${error ?? response.behavior}${response?.message ? ` (${response.message})` : ''}`;
@@ -341,6 +349,8 @@ export class Replay {
     if (Array.isArray(value)) return value.map(item => this.named(item)) as T;
     return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, this.named(item)])) as T : value;
   }
+  /** What it brings may come several steps later, and is told with that step. */
+  private told(action: Promise<string>): void { action.then(what => { this.log.told.push(what); }, error => { this.log.refusedAction.push((error as Error).message); }); }
   private refused(action: Promise<unknown>): void { const { log } = this; action.catch(error => { log.refusedAction.push((error as Error).message); }); }
 
   private async close(): Promise<void> {

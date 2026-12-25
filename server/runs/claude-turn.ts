@@ -11,6 +11,7 @@ import { BackgroundTaskTracker, messageText, type FinishedTask } from './backgro
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
 import { ClaudeOutput } from './claude-output.js';
+import { ClaudeTasks } from './claude-tasks.js';
 import { dueTimes, reduceClaudeTurn, servedRun, setAside, startedTurn, takesNextRun, turnError, turnUnderWay, TURN_TIMERS, type Facts, type TurnEffect, type TurnError, type TurnEvent, type TurnTimer } from './claude-turn-state.js';
 import { ClaudeDenials } from './denials.js';
 import { ClaudeLimitWatch } from './limit-resume.js';
@@ -248,7 +249,8 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       dispatch({ type: 'notice taken', id: event.uuid });
       tasks.observeReplay(event); wakeups.observeReplay(replayed);
     }
-    if (own && tasks.observe(event)) dispatch({ type: 'work changed' });
+    // The page lists the tasks, which are not among what the turn's own effects report.
+    if (own && tasks.observe(event)) { dispatch({ type: 'work changed' }); host.changed(state.last); }
     if (own && event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded === false) owned.claude?.foregroundStarted();
     if (main) wakeups.observe(event);
     const served = servedRun(state);
@@ -325,6 +327,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       // Instructions queued behind this turn can be inserted now; the page is told without waiting for output.
       onReady: () => host.changed(state.last),
     });
+    owned.tasks = new ClaudeTasks(tasks, owned.claude);
     owned.finishInput = () => dispatch({ type: 'settled' });
     /**
      * The conversation's next run goes into a kept process as a turn of its own, while no turn is under way here. A run

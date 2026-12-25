@@ -10,13 +10,14 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock } from '../../shared/types.js';
+import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock, TaskOutput } from '../../shared/types.js';
 import { attachmentPrompt, AttachmentStore, claudeImageBlocks, imagePaths } from '../stores/attachments.js';
 import { normalizeSessionTitle } from '../../shared/session-title.js';
 import type { CodexBridgeRun, CodexBridgeOptions } from './codex-bridge.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
 import { movesForegroundAside, SteeringError } from './steering.js';
 import { ClaudeControl } from './claude-control.js';
+import { taskGone, type ClaudeTasks } from './claude-tasks.js';
 import type { CodexStdioOptions, CodexStdioRun } from './codex-stdio.js';
 import { retryClosed } from './denials.js';
 import { withNativeContext } from '../sessions/context.js';
@@ -531,7 +532,7 @@ export class RunManager extends EventEmitter {
   get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
   /** `followedRun` among all runs. The coordinators ask it every second for every task they ever gave away, so only the answer is copied. */
   followed(id: string): Run | undefined { return followedRun([...this.runs.values()], id, run => this.copy(run)); }
-  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  private copy(run: Run): Run { const tasks = this.owned.get(run.id)?.tasks?.list(); return { ...shown(run), ...steerable(this.steering(run)), ...(tasks?.length ? { backgroundTasks: tasks } : {}), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) }; }
 
@@ -1106,6 +1107,16 @@ export class RunManager extends EventEmitter {
     if (run.denied) run.denied = run.denied.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
     this.changed(run);
     return this.get(runId)!;
+  }
+
+  /** The owner stops one background task of the run's Claude process, also once another run took the process over. Whose request this is, the web decides (`ownerPage`). */
+  async stopTask(runId: string, taskId: string): Promise<void> { await this.tasksOf(runId).stop(taskId); }
+  /** The end of such a task's log, for the owner's page alone: it is kept nowhere. */
+  async taskOutput(runId: string, taskId: string): Promise<TaskOutput> { return this.tasksOf(runId).output(taskId); }
+  private tasksOf(runId: string): ClaudeTasks {
+    const tasks = this.owned.get(this.servedBy(runId))?.tasks;
+    if (!tasks) throw taskGone();
+    return tasks;
   }
 
   /** The state lock cannot be released while this store still deletes published originals. */

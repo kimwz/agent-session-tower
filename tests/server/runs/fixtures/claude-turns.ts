@@ -24,6 +24,11 @@ const command = (task: string, run: string): Frame[] => [assistant([{ type: 'too
 const server = command('server', 'npm run dev');
 const update = (task: string, patch: Frame): Frame => ({ type: 'system', subtype: 'task_updated', task_id: task, patch });
 const ended = (task: string, status = 'completed'): Frame => ({ type: 'system', subtype: 'task_notification', task_id: task, status, summary: `${task} is over`, output_file: `/tmp/${task}.out` });
+/** The same for one that was stopped, as Claude Code 2.1.355 reports it before it answers whoever asked for it. */
+const stoppedTask = (task: string): Frame[] => [update(task, { status: 'killed' }), ended(task, 'stopped')];
+/** Claude's answer to what was last asked about a task: its plain yes says nothing of whether there was one. */
+const answers = (response: Frame = {}): Frame => ({ type: 'control_response', response: { subtype: 'success', request_id: '@asked', response } });
+const refuses = (error: string): Frame => ({ type: 'control_response', response: { subtype: 'error', request_id: '@asked', error } });
 const asks = (id: string): Frame => ({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'git push' }, tool_use_id: `call-${id}` } });
 const limit = (status: string, extra: Frame = {}): Frame => ({ type: 'rate_limit_event', rate_limit_info: { status, rateLimitType: 'five_hour', resetsAt: Date.UTC(2026, 11, 1, 3) / 1000, ...extra } });
 
@@ -53,6 +58,8 @@ const PAST_LIMIT_UNREAD = 'The turn answered, but Claude did not take the result
 const LOST_WORK = 'Claude Code exited before it took the results of background work it started in this turn.';
 const NEVER_TAKEN = 'Delivery could not be confirmed. Check the conversation before sending again. Claude Code has not acknowledged this instruction. Delivery is uncertain; it will not be sent again automatically.';
 const CLOSED_FIRST = 'Delivery could not be confirmed. Check the conversation before sending again. Claude Code closed before acknowledging the instruction. Delivery is uncertain.';
+const NO_TASK_STOP = '이 Claude Code에서는 작업 하나만 따로 중지할 수 없습니다. Claude Code를 업데이트한 뒤 시작한 작업에서 쓸 수 있습니다.';
+const NO_SUCH_TASK = '이미 끝났거나 이 요청에 없는 작업입니다.';
 /** The process died with work Claude had not reported: Tower goes on in a new one. */
 const RECOVERY: RunChange = { status: 'queued', after: 'first', why: 'recovery 1', starts: 15 * SECOND, prompt: '[Agent Session Tower] The previous Claude process exited while background work s…' };
 
@@ -396,6 +403,57 @@ export const CASES: Case[] = [
     { on: { wait: 2 * HOUR - MINUTE }, then: { timers: [GRACE], runs: { first: { status: 'error', error: PAST_LIMIT_UNREAD, says: `${UNANSWERED}${LIMIT_UNREAD}`, wait: null } } } },
     { on: { wait: GRACE }, then: { input: 'closed', timers: [] } },
     { on: { exit: 'SIGKILL' } }] },
+
+  // ---- One background task, stopped or read by the owner --------------------------------------------------------------
+  { name: 'the owner stops one of two tasks: the turn goes on, and the other is waited for and taken as ever', steps: [...working(),
+    { on: { out: [...command('build', 'npm run build'), agent('review')] }, then: { runs: { first: { says: '[Bash]\n' } } } },
+    { on: { tasksOf: 'first' }, then: { told: ['command build: Review', 'agent review: Review'] } },
+    { on: { stopTask: 'build', of: 'first' }, then: { sent: ['stop_task build'], timers: [5 * SECOND] } },
+    { on: { out: [...stoppedTask('build'), answers()] }, then: { timers: [], told: ['build stopped'] } },
+    { on: { tasksOf: 'first' }, then: { told: ['agent review: Review'] } },
+    { on: { out: [says('I will report.'), result()] }, then: { timers: [2 * HOUR], runs: { first: { says: `I will report.\n\n${WAITS}`, wait: { tasks: 1 } } } } },
+    { on: { out: [ended('review'), notice('review'), says('All passed.'), result()] }, then: { timers: [GRACE], runs: { first: { says: 'All passed.\n\n', wait: null } } } }, closes, completes] },
+  { name: 'the last command a run waited for, stopped by the owner, ends the run: Claude is not asked to go on', steps: [...working(),
+    { on: { out: [...command('build', 'npm run build'), says('I will report.'), result()] }, then: { timers: [2 * HOUR], runs: { first: { says: `[Bash]\nI will report.\n\n${WAITS}`, wait: { tasks: 1 } } } } },
+    { on: { stopTask: 'build', of: 'first' }, then: { sent: ['stop_task build'], timers: [5 * SECOND, 2 * HOUR] } },
+    { on: { out: [...stoppedTask('build'), answers()] }, then: { timers: [GRACE, 2 * HOUR], told: ['build stopped'] } },
+    { on: { wait: GRACE }, then: { input: 'closed', timers: [], runs: { first: { wait: null } } } }, completes] },
+  { name: 'after an agent is stopped the run ends once Claude has answered it, in the turn it begins by itself', steps: [...waiting(),
+    { on: { stopTask: 'review', of: 'first' }, then: { sent: ['stop_task review'], timers: [5 * SECOND, 2 * HOUR] } },
+    { on: { out: [...stoppedTask('review'), answers()] }, then: { timers: [MINUTE, 2 * HOUR], told: ['review stopped'], runs: { first: { wait: { tasks: 0 } } } } },
+    { on: { out: [says('The review was stopped.'), result()] }, then: { timers: [GRACE], runs: { first: { says: 'The review was stopped.\n\n', wait: null } } } }, closes, completes] },
+  { name: "Claude's yes without the task's end stops nothing", steps: [...waiting(),
+    { on: { stopTask: 'review', of: 'first' }, then: { sent: ['stop_task review'], timers: [5 * SECOND, 2 * HOUR] } },
+    { on: { out: [answers()] }, then: { timers: [2 * HOUR], refusedAction: ['작업이 중지됐는지 확인하지 못했습니다. 목록에 계속 남아 있으면 다시 시도하세요.'] } },
+    { on: { tasksOf: 'first' }, then: { told: ['agent review: Review'] } }] },
+  { name: 'a Claude Code that refuses to, or says nothing for five seconds, leaves the turn as it was', steps: [...waiting(),
+    { on: { stopTask: 'review', of: 'first' }, then: { sent: ['stop_task review'], timers: [5 * SECOND, 2 * HOUR] } },
+    { on: { out: [refuses('Unsupported control request subtype: stop_task')] }, then: { timers: [2 * HOUR], refusedAction: [NO_TASK_STOP] } },
+    { on: { stopTask: 'review', of: 'first' }, then: { sent: ['stop_task review'], timers: [5 * SECOND, 2 * HOUR] } },
+    { on: { wait: 5 * SECOND }, then: { timers: [2 * HOUR - 5 * SECOND], refusedAction: [NO_TASK_STOP] } }] },
+  { name: "a finished run's server is read and stopped, which ends its kept process", steps: [...kept,
+    { on: { readTask: 'server', of: 'first' }, then: { sent: ['get_task_output server'], timers: [5 * SECOND] } },
+    { on: { out: [answers({ output: 'ready\n', total_bytes: 6, truncated: false })] }, then: { timers: [], told: ['server wrote 6: ready\n'] } },
+    { on: { stopTask: 'server', of: 'first' }, then: { sent: ['stop_task server'], timers: [5 * SECOND] } },
+    { on: { out: [...stoppedTask('server'), answers()] }, then: { timers: [GRACE], told: ['server stopped'], runs: { first: { wait: { tasks: 0, work: 0 } } } } },
+    { on: { wait: GRACE }, then: { input: 'closed', timers: [], runs: { first: { wait: null } } } },
+    { on: { exit: 0 } },
+    { on: { stopTask: 'server', of: 'first' }, then: { refusedAction: [NO_SUCH_TASK] } }] },
+  { name: 'a kept process is listed on the run it serves now, and its task is still found through the run that started it', steps: [...kept,
+    { on: { send: 'second' }, then: { sent: ['message second'], timers: [15 * SECOND], runs: { first: { wait: null }, second: { status: 'running' } } } },
+    { on: { out: [taken('@second', 'Message second')] }, then: { timers: [] } },
+    { on: { tasksOf: 'first' }, then: { told: ['none'] } },
+    { on: { tasksOf: 'second' }, then: { told: ['command server: Review'] } },
+    { on: { stopTask: 'server', of: 'first' }, then: { sent: ['stop_task server'], timers: [5 * SECOND] } },
+    { on: { out: [...stoppedTask('server'), answers()] }, then: { timers: [], told: ['server stopped'] } },
+    { on: { out: [says('Here it is.'), result()] }, then: { timers: [GRACE], runs: { second: { says: 'Here it is.\n\n' } } } }, closes,
+    { on: { exit: 0 }, then: { runs: { second: { status: 'completed' } } } }] },
+  { name: "a task that is not this run's is not found, and Claude is not asked", steps: [...waiting(),
+    { on: { stopTask: 'other', of: 'first' }, then: { refusedAction: [NO_SUCH_TASK] } },
+    { on: { readTask: 'other', of: 'first' }, then: { refusedAction: [NO_SUCH_TASK] } }] },
+  { name: 'a process that ends before it answers had the task end with it', steps: [...kept,
+    { on: { readTask: 'server', of: 'first' }, then: { sent: ['get_task_output server'], timers: [5 * SECOND] } },
+    { on: { exit: 1 }, then: { input: 'closed', timers: [], refusedAction: [NO_SUCH_TASK], runs: { first: { wait: null } } } }] },
 
   // ---- Messages into a running turn (#240) ---------------------------------------------------------------------------
   { name: 'a message inserted now moves the foreground aside, again for what starts before Claude takes it', from: '#240', steps: [...working(),
