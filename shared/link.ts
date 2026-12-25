@@ -112,6 +112,10 @@ export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title'
  * serves account requests only with it, so a controller from before that check (1.183 and older) cannot pass them on.
  */
 export const CLAUDE_ACCOUNTS_CHECKED = 'x-tower-claude-accounts-owner';
+/** The same mark for the other things only the owner's own page may ask of a joined computer: today `DENIED_RETRY_PATH`. */
+export const OWNER_PAGE_CHECKED = 'x-tower-owner-page';
+/** Approves one retry of a refused action: the run, then the refusal, both still URL-encoded. */
+export const DENIED_RETRY_PATH = /^\/api\/runs\/([^/]+)\/denials\/([^/]+)\/approve$/;
 
 export interface RemoteChange {
   at: string; controllerId: string; action: RemoteAction;
@@ -125,7 +129,7 @@ export interface RemoteChange {
   name?: string;
   /**
    * What was done: pull or push; what was done to a trigger (as in its change history); allow, deny, answered,
-   * accept, decline or cancel for an approval; the version asked for by an update.
+   * accept, decline, cancel or retry (of a refused action) for an approval; the version asked for by an update.
    */
   detail?: string;
 }

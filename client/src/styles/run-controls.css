@@ -43,6 +43,24 @@
   overflow:auto;
   overscroll-behavior:contain
 }
+.run-approval-reason {
+  margin:6px 0 0;
+  max-height:96px;
+  overflow:auto;
+  color:#cdb783;
+  font-size:11px;
+  line-height:1.5;
+  overflow-wrap:anywhere
+}
+.run-approval-reason>strong {
+  margin-right:5px;
+  color:#f0dcae;
+  font-weight:600
+}
+.run-approval-reason>code {
+  color:#d4dfef;
+  font:10px/1.5 var(--font-mono,monospace)
+}
 .run-approval-description {
   margin:0 0 5px;
   white-space:pre-wrap;

@@ -4,6 +4,7 @@ import { attachmentMetadata } from '../stores/attachments.js';
 import { validEffort, validModelId } from '../providers/models.js';
 import { PROVIDERS } from '../providers/discovery.js';
 import type { SessionOrigin } from './origin.js';
+import { isSavedDenials } from './denials.js';
 
 /** Nothing restored from disk is trusted: these guards decide what may re-enter the queue. */
 export const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
@@ -37,6 +38,7 @@ export function isSavedRun(value: unknown): value is Run {
     && (run.delegation === undefined || isSavedDelegation(run.delegation))
     && (run.steering === undefined || isSavedSteering(run.steering, run))
     && (run.ownerStopped === undefined || run.ownerStopped === true)
+    && (run.denied === undefined || isSavedDenials(run.denied))
     && (run.permissionRequestedAt === undefined || (typeof run.permissionRequestedAt === 'string' && Number.isFinite(Date.parse(run.permissionRequestedAt))))
     && (run.permissionDecisionRevisions === undefined || (typeof run.permissionDecisionRevisions === 'object' && run.permissionDecisionRevisions !== null && Object.entries(run.permissionDecisionRevisions).every(([id, revision]) => UUID.test(id) && typeof revision === 'string')))
     && (run.permissionRequestIds === undefined || (Array.isArray(run.permissionRequestIds) && run.permissionRequestIds.every(id => typeof id === 'string' && UUID.test(id))))

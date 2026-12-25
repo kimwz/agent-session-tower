@@ -12,6 +12,7 @@ import { automaticApprovals, claudeStartMode } from './approval-policy.js';
 import { BackgroundTaskTracker, messageText, type FinishedTask } from './background-tasks.js';
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
+import { ClaudeDenials } from './denials.js';
 import { ReplyLog } from './replies.js';
 import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
@@ -156,6 +157,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
   /** A new conversation's identity is being saved: no run of it may succeed before that is durable. */
   let identitySaving = false;
   const wakeups = new WakeupTracker(MAX_PROMPT);
+  const denials = new ClaudeDenials(id => owned.claude?.refused(id));
   // A turn ends at its result, but background work it started keeps running in this process. Input stays open while
   // it runs; the run itself stays until the work it waits for has ended and Claude has taken each notice in a
   // follow-up turn of this same run.
@@ -478,6 +480,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       if (mainContext && event.type === 'system' && event.subtype === 'compact_boundary') contextInput = undefined;
       if (event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded === false && (event.session_id === undefined || event.session_id === session.nativeId)) owned.claude?.foregroundStarted();
       if (mainContext) wakeups.observe(event);
+      if (current && (event.session_id === undefined || event.session_id === session.nativeId) && denials.observe(current, event)) host.changed(current);
       if (mainContext && event.type === 'stream_event' && event.event?.type === 'message_start') tasks.observeReply(event.event.message?.id);
       if (mainContext && event.type === 'assistant' && !event.isMeta && !event.is_meta) {
         const model = event.message?.model;

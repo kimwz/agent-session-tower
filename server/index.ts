@@ -623,6 +623,7 @@ async function main() {
     repositoryAction: (cwd, action) => repositories.act(cwd, action),
     cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options),
     respondToApproval: (runId, approvalId, decision) => runs.respondToApproval(runId, approvalId, decision),
+    approveDenied: (runId, denialId) => runs.approveDenied(runId, denialId),
     dismiss: async id => {
       await dismissedRuns.dismiss(id, runs.list().find(run => run.id === id));
       changed();

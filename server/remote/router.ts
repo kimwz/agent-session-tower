@@ -8,7 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import type { Backend } from '../http/server.js';
 import type { RequestContext } from '../http/request-context.js';
-import { attachmentUploadRoute, approvalResponse, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
+import { attachmentUploadRoute, approvalResponse, DENIED_RETRY_OWNER_ONLY, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
 import { publicSnapshot } from '../http/public-snapshot.js';
 import { SnapshotStream } from '../http/snapshot-stream.js';
 import { SseClient } from '../http/sse-client.js';
@@ -24,7 +24,7 @@ import type { RemoteExclusionStore } from './exclusions.js';
 import { remoteJob, remoteJobVisible, remotePage, remoteRepository, remoteRun, remoteSession, remoteSessionIds, remoteSnapshot, type RemoteScope } from './visibility.js';
 import type { RepositoryAction } from '../../shared/repositories.js';
 import { FOLLOWED_OPERATIONS, isOperationName, OPERATIONS, REMOTE_PAGE_OPERATIONS } from '../../shared/api/operations.js';
-import type { RemoteAction, RemoteChange } from '../../shared/link.js';
+import { DENIED_RETRY_PATH, OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
 import { followedHostOrigin } from '../runs/origin.js';
 import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from '../http/sinks.js';
@@ -584,6 +584,18 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       if (!backend.respondToApproval) throw httpError(503, '이 실행기의 승인 요청을 처리할 수 없습니다.');
       const answered = await backend.respondToApproval(found.id, decodeURIComponent(approval[2]), response);
       note('approval', { ...about(backend.session?.(found.sessionId)), detail: answerKind(response) });
+      await stillVisible(found.sessionId);
+      return json(res, 200, { run: remoteRun(answered) });
+    }
+    const denied = url.pathname.match(DENIED_RETRY_PATH);
+    if (denied) {
+      // The controller marks what its owner's own page asked; without the mark it may be an agent there.
+      if (req.headers[OWNER_PAGE_CHECKED] !== '1') throw httpError(403, DENIED_RETRY_OWNER_ONLY);
+      const found = await run(decodeURIComponent(denied[1]));
+      if (Object.keys(await readJson(req)).length) throw httpError(400, '재시도 승인 요청의 본문은 비워 두세요.');
+      if (!backend.approveDenied) throw httpError(503, '이 실행기의 승인 요청을 처리할 수 없습니다.');
+      const answered = await backend.approveDenied(found.id, decodeURIComponent(denied[2]));
+      note('approval', { ...about(backend.session?.(found.sessionId)), detail: 'retry' });
       await stillVisible(found.sessionId);
       return json(res, 200, { run: remoteRun(answered) });
     }

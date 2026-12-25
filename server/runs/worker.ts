@@ -438,6 +438,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
       case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
+      case 'approveDenied': return options.runs.approveDenied(args[0] as string, args[1] as string);
       case 'sessionHistory': return sessionHistory(options.sessions, args);
       case 'sessionSearch':
         if (!options.pageSearch) break;

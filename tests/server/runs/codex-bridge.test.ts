@@ -107,7 +107,7 @@ async function open(fake: Fake, runId = 'monitor-run', imagePaths?: string[], mo
   const started: string[] = [];
   const output: string[] = [];
   const finished: Parameters<CodexBridgeOptions['onFinished']>[0][] = [];
-  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', runId, prompt: 'Exact prompt: $(never execute)\n새 요청', imagePaths, model, effort, ...extra, onStarted: id => { started.push(id); }, onOutput: text => { output.push(text); }, onFinished: result => { finished.push(result); } });
+  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', cwd: '/conversation', runId, prompt: 'Exact prompt: $(never execute)\n새 요청', imagePaths, model, effort, ...extra, onStarted: id => { started.push(id); }, onOutput: text => { output.push(text); }, onFinished: result => { finished.push(result); } });
   assert.ok(bridge);
   return { bridge, started, output, finished };
 }
@@ -203,7 +203,7 @@ test('native queue input preserves image paths as localImage blocks in the same 
 test('opening is read-only and never resumes or creates an unloaded thread', async t => {
   const fake = await fixture(t);
   fake.loaded = [];
-  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', runId: 'monitor-run', prompt: 'unused', onStarted() {}, onOutput() {}, onFinished() {} });
+  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', cwd: '/conversation', runId: 'monitor-run', prompt: 'unused', onStarted() {}, onOutput() {}, onFinished() {} });
   assert.equal(bridge, undefined);
   assert.deepEqual(fake.requests.map(request => request.method), ['initialize', 'initialized', 'thread/loaded/list']);
 });
@@ -653,3 +653,16 @@ for (const mode of ['ok', 'rejected', 'mismatch', 'lost', 'timeout']) {
     assert.equal(fake.requests.filter(request => request.method === 'turn/steer').length, 1);
   });
 }
+
+test('a refusal by the reviewer in the Codex app is reported for the owner\'s own turn', async t => {
+  const fake = await fixture(t);
+  const denied: string[] = [];
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { onDenied: denial => { denied.push(`${denial.id} ${denial.detail} ${denial.cwd}`); } });
+  await run.bridge!.start();
+  const review = (reviewId: string, turnId: string, status = 'denied') => fake.notice('item/autoApprovalReview/completed', { threadId: 'thread', turnId, reviewId, review: { status, rationale: 'No.' }, action: { type: 'command', source: 'shell', command: `touch ${reviewId}`, cwd: '/w' } });
+  review('other', 'another-turn'); review('fine', fake.turns[0]!.id, 'approved'); review('mine', fake.turns[0]!.id);
+  await until(() => denied.length > 0);
+  assert.deepEqual(denied, ['mine touch mine /w']);
+  fake.complete(fake.turns[0]!, 'Done');
+  await run.bridge!.done;
+});

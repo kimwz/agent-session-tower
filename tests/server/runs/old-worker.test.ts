@@ -94,3 +94,11 @@ test('a worker that says no version is served like an old one, and is neither ha
   await f.client.cancel('running');
   assert.deepEqual(f.asked(), ['cancel']);
 });
+
+test('a worker from before refusals were listed is not asked to have one retried', async t => {
+  const f = await attached(t, '1.190.0', {}, { version: '1.190.0' });
+  assert.equal(f.client.fullService(), true);
+  assert.equal(f.client.list()[0]!.denied, undefined);
+  await assert.rejects(f.client.approveDenied('running', 'review'), { kind: 'conflict' });
+  assert.deepEqual(f.asked(), []);
+});
