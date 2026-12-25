@@ -253,7 +253,7 @@ test('Claude events that change what the model reads, or say something ran, stop
   const [status] = CLAUDE_STATUS;
   for (const frame of [
     { ...status, subtype: 'status', status: 'compacting' }, { ...status, subtype: 'status', status: null, compact_result: 'success' }, { ...status, subtype: 'status', status: null, compact_error: 'Too long.' },
-    { ...status, subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 1000 } },
+    { ...status, subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 1000 } }, { ...status, subtype: 'microcompact_boundary' },
     { ...status, subtype: 'memory_recall', mode: 'select', memories: [{ path: '/private/memory.md', scope: 'personal' }] },
     { ...status, subtype: 'hook_started', hook_name: 'fixture' }, { ...status, subtype: 'task_started', task_id: 'fixture' },
     { ...status, subtype: 'model_fallback', original_model: 'fixture-a', fallback_model: 'fixture-b' }, { ...status, subtype: undefined }, { ...status, type: 'tool_progress', tool_name: 'Bash' },
@@ -396,7 +396,9 @@ test('the permission reviewer gets only Tower\'s read-only file tools: Codex wit
   assert.deepEqual(await runAutoPromptModel({ ...f.request, readTools: READ_TOOLS }, f.dependencies), DECISION);
   const args = f.launched().args;
   for (const config of ['features.shell_tool=false', 'features.unified_exec=false', 'features.code_mode=true', 'features.code_mode_host=true',
-    'mcp_servers.tower_review.command="/fixture/node"', `mcp_servers.tower_review.args=${JSON.stringify(READ_TOOLS.args)}`]) assert.ok(args.includes(config), config);
+    'mcp_servers.tower_review.command="/fixture/node"', `mcp_servers.tower_review.args=${JSON.stringify(READ_TOOLS.args)}`,
+    // Else Codex decides without the files when their server is slow to start, or does not start at all.
+    'mcp_servers.tower_review.required=true']) assert.ok(args.includes(config), config);
   assert.ok(!args.includes('features.code_mode=false') && !args.includes('features.code_mode_host=false'), 'a later false would win');
   assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
   const coded = await fixture(t, 'codex', 'review-code-mode');

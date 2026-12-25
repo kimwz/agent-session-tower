@@ -1,0 +1,73 @@
+name: CLI contract
+# Tower updates Claude Code and Codex by itself, so their newest versions are tried here before they surprise it. Not
+# part of ci.yml's gate: a new CLI must not hold up an unrelated change.
+on:
+  schedule:
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/cli-contract.yml'
+      - 'scripts/cli-contract.ts'
+      - 'scripts/cli-contract/**'
+      - 'server/auto-prompt/native.ts'
+      - 'server/providers/capabilities.ts'
+      - 'server/runs/claude-*.ts'
+      - 'server/runs/codex-*.ts'
+      - 'server/sessions/retention/codex-maintenance.ts'
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: '26.0.0' }
+      - run: npm ci
+      - name: Install the newest Codex and Claude Code
+        # The versions are the report until the check writes its own.
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cli" @openai/codex@latest @anthropic-ai/claude-code@latest
+          npm ls --prefix "$RUNNER_TEMP/cli" | tee "$RUNNER_TEMP/cli-contract.txt"
+      - name: Run Tower's provider code against them
+        run: >
+          npx tsx scripts/cli-contract.ts --report "$RUNNER_TEMP/cli-contract.txt"
+          --codex "$RUNNER_TEMP/cli/node_modules/.bin/codex" --claude "$RUNNER_TEMP/cli/node_modules/.bin/claude"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-contract
+          path: ${{ runner.temp }}/cli-contract.txt
+          if-no-files-found: ignore
+          overwrite: true
+  report:
+    # Apart from the job that runs the CLIs, so that nothing they do can reach a token that writes.
+    needs: contract
+    if: always() && github.event_name == 'schedule' && needs.contract.result != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        # No artifact: the run failed before it knew the versions.
+        continue-on-error: true
+        with: { name: cli-contract }
+      - name: Open the issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: CLI contract check failed
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "The newest Claude Code or Codex no longer fits Tower, or the check could not run: $RUN"
+            echo "What to do: \"Check the newest Claude Code and Codex\" in docs/development.md."
+            echo
+            # Indented, so that whatever a CLI printed stays plain text.
+            if [ -s cli-contract.txt ]; then sed 's/^/    /' cli-contract.txt | head -c 60000; else echo 'It ended before it could report.'; fi
+          } > body.md
+          open=$(gh issue list --state open --search "$TITLE in:title" --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -n "$open" ]; then gh issue comment "$open" --body-file body.md; else gh issue create --title "$TITLE" --body-file body.md; fi
