@@ -4,7 +4,7 @@ import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { matchChatRuns } from '../../../client/src/chat/chat-runs.js';
 import { ChatTranscript } from '../../../client/src/chat/ChatTranscript.js';
-import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from '../../../client/src/chat/RunControl.js';
+import { controlledRuns, DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from '../../../client/src/chat/RunControl.js';
 import { clockTime } from '../../../client/src/common/lib.js';
 import type { Attachment, ChatMessage, Run } from '../../../shared/types.js';
 
@@ -286,4 +286,15 @@ test('Tower\'s own line in a failure is in the reader\'s language, the provider\
   const html = renderToStaticMarkup(createElement(RunControl, { onCancel: () => {}, onRetry: () => {}, cancelling: false,
     run: run('gave-up', { status: 'error', error: 'provider words\nThe usage limit ended this work 5 times in a row without any progress, so Tower does not continue it by itself any more. Send an instruction to continue.' }) }));
   assert.match(html, /provider words\n진행 없이 5번 연속으로 사용 한도에 걸려/);
+});
+
+test('above the composer what asks the owner comes first, then the turn at work, then what waits behind it', () => {
+  const steering = { targetRunId: 'works', state: 'delivered' as const, requestedAt: at(0) };
+  const runs = [run('waits-2', { status: 'queued' }), run('waits-1', { status: 'queued' }), run('inserted', { status: 'running', steering }), run('done'), run('works', { status: 'running' }), run('failed', { status: 'error', error: 'x' })];
+  assert.deepEqual(controlledRuns(runs).map(item => item.id), ['works', 'waits-2', 'waits-1', 'inserted', 'failed']);
+  const approvals = [{ id: 'a' }] as unknown as Run['approvals'];
+  assert.deepEqual(controlledRuns([...runs, run('asks', { status: 'running', approvals })]).map(item => item.id).slice(0, 2), ['asks', 'works']);
+  // A finished run is there while its process works on: a joined computer says so only by the tasks.
+  const backgroundTasks: Run['backgroundTasks'] = [{ id: 'server', kind: 'command', label: 'npm run dev', startedAt: at(11_000) }];
+  assert.deepEqual(controlledRuns([run('done'), run('waited', { backgroundWait: { since: at(20_000), tasks: 1 } }), run('kept', { backgroundTasks })]).map(item => item.id), ['waited', 'kept']);
 });

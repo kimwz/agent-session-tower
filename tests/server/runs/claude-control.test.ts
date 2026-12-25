@@ -157,6 +157,39 @@ test('an unresponsive initialization times out before the first user message', a
   assert.equal(f.errors.length, 1); assert.equal(f.written.length, 1);
 });
 
+test('what Tower asks Claude is answered by its ID, whatever the order, and only once', async t => {
+  const f = fixture(); t.after(() => f.control.close());
+  assert.deepEqual(await f.control.request({ subtype: 'stop_task' }, 5000), { kind: 'closed' }, 'nothing is asked before the connection stands');
+  f.initialize();
+  const heard: string[] = [], answers = ['one', 'two', 'three'].map(id => f.control.request({ subtype: 'get_task_output', task_id: id }, 5000, ({ kind }) => heard.push(`${id} ${kind}`)));
+  const asked = f.written.slice(2);
+  assert.deepEqual(asked.map(message => [message.type, message.request]), ['one', 'two', 'three'].map(id => ['control_request', { subtype: 'get_task_output', task_id: id }]));
+  assert.equal(new Set(asked.map(message => message.request_id)).size, 3);
+  const answer = (index: number, response: object) => f.control.handle({ type: 'control_response', response: { request_id: asked[index].request_id, ...response } });
+  answer(2, { subtype: 'error', error: 'Unsupported control request subtype: get_task_output' });
+  answer(0, { subtype: 'success', response: { output: 'first' } });
+  answer(0, { subtype: 'error', error: 'again' });
+  answer(1, { subtype: 'success' });
+  assert.equal(f.control.handle({ type: 'control_response', response: { subtype: 'success', request_id: 'nobody asked' } }), true);
+  assert.deepEqual(heard, ['three refused', 'one answered', 'two answered'], 'each heard as its line was read');
+  assert.deepEqual(await Promise.all(answers), [{ kind: 'answered', response: { output: 'first' } }, { kind: 'answered', response: {} }, { kind: 'refused' }]);
+  assert.deepEqual(f.errors, []);
+});
+
+test('a request Claude never answers, cannot be sent, or outlives its process ends by itself and breaks nothing', async () => {
+  const f = fixture(); f.initialize();
+  let silent: object | undefined;
+  void f.control.request({ subtype: 'stop_task' }, 10).then(answer => { silent = answer; });
+  assert.deepEqual(await until(() => silent), { kind: 'silent' });
+  const waiting = f.control.request({ subtype: 'stop_task' }, 5000);
+  f.failWrites();
+  assert.deepEqual(await f.control.request({ subtype: 'stop_task' }, 5000), { kind: 'closed' });
+  assert.equal(f.control.canSteer(), true, 'the turn goes on');
+  f.control.close();
+  assert.deepEqual(await waiting, { kind: 'closed' });
+  assert.deepEqual(f.errors, []);
+});
+
 test('steering sends once at next priority and waits for the matching conversation replay', async t => {
   const f = fixture(); t.after(() => f.control.close());
   const input = { ...f.input, uuid: 'steer-1', priority: 'now' };
@@ -249,6 +282,22 @@ test('foreground work started before Claude takes the instruction is moved aside
   f.control.foregroundStarted();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.written.length, 5, 'Claude took it: later work stays in the foreground');
+});
+
+test('an answer is on its way until it is written, though its request is gone at once; one Claude takes back is settled at once', async t => {
+  const written: Record<string, any>[] = [], happened: string[] = [];
+  let arrives: (() => void) | undefined;
+  const control = new ClaudeControl({ write: message => { written.push(message); return message.type === 'control_response' ? new Promise(resolve => { arrives = resolve; }) : Promise.resolve(); },
+    onApproval: () => {}, onCancelled: id => happened.push(`${id} gone, sending: ${control.sending()}`), onSettled: () => happened.push(`settled, sending: ${control.sending()}`), onError: error => assert.fail(error) });
+  t.after(() => control.close());
+  control.start({ type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: 'hi' } }); control.allowPrompt();
+  control.handle({ type: 'control_response', response: { subtype: 'success', request_id: written[0].request_id } });
+  for (const id of ['one', 'two']) control.handle({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} } });
+  const answered = control.respond('one', 'allow');
+  assert.deepEqual(happened, ['one gone, sending: true'], 'nothing may end the process before the answer is out');
+  arrives!(); await answered;
+  control.handle({ type: 'control_cancel_request', request_id: 'two' });
+  assert.deepEqual(happened.slice(1), ['settled, sending: false', 'two gone, sending: false', 'settled, sending: false']);
 });
 
 test('steering rejects a different session without writing', async t => {

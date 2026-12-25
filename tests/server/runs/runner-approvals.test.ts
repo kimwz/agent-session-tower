@@ -111,10 +111,15 @@ test('cancel and restart cannot revive or answer a pending permission request', 
   await assert.rejects(readFile(f.replies), { code: 'ENOENT' });
 });
 
-test('a terminal native result clears an unanswered approval before process shutdown', async t => {
+// Until 2026-12-25 the result dropped the request, whoever asked it. How long the run waits is in claude-turn-replay.test.ts.
+test('a native result does not end the run over an unanswered approval; the owner\'s answer still arrives, and then it ends', async t => {
   const f = await fixture(t, 'finish-pending');
+  const pending = await until(() => f.manager.list().find(run => run.id === f.accepted.id && run.output.includes('Finished without executing')));
+  assert.equal(pending.status, 'running'); assert.equal(pending.approvals?.length, 1); assert.equal(pending.backgroundWait, undefined);
+  await f.manager.respondToApproval(f.accepted.id, 'permission-1', 'allow');
   const finished = await until(() => f.manager.list().find(run => run.id === f.accepted.id && run.status === 'completed'));
   assert.equal(finished.approvals, undefined);
+  assert.equal(JSON.parse(await readFile(f.replies, 'utf8')).response.response.behavior, 'allow');
   await assert.rejects(f.manager.respondToApproval(f.accepted.id, 'permission-1', 'allow'), { kind: 'conflict' });
 });
 

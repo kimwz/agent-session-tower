@@ -69,7 +69,8 @@ export class Reading<T> {
   renew(): Promise<void> { this.drop(); return this.refresh(); }
   /**
    * Runs a change. What it answers is shown (`answer`), or else what is read after it, which a change that failed may
-   * have changed too. Ends when that is shown, so what the owner sees next already has it.
+   * have changed too. Ends when that is shown, so what the owner sees next already has it; a look asked for meanwhile
+   * follows an answer without being waited for.
    */
   async during<R>(change: () => Promise<R>, answer?: (result: R) => T | undefined): Promise<R> {
     // The answer of one change may not have the other: with two at a time it is read again after both.
@@ -84,8 +85,9 @@ export class Reading<T> {
   private changed(value?: T): Promise<void> | undefined {
     if (value === undefined) this.asked = true; else this.end({ value });
     if (--this.changes) return;
-    if (this.asked) return this.start();
-    this.look();
+    if (!this.asked) { this.look(); return; }
+    const read = this.start();
+    return value === undefined ? read : undefined;
   }
   private readers(): Reader<T>[] { return [...this.viewers.values()].map(reader => reader()).filter(reader => reader.on !== false); }
   private start(quiet = false): Promise<void> {

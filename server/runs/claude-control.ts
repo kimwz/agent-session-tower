@@ -36,8 +36,14 @@ function questionInteraction(input: Message): RunApproval['interaction'] {
 
 interface ClaudeControlOptions {
   write(message: Message): Promise<void>;
+  /** Whether Claude's input is there to write to; without it no message is taken, so it stays queued. */
+  open?(): boolean;
   onApproval(approval: RunApproval): void;
   onCancelled(id: string): void;
+  /** A request was settled: its answer is written, or Claude took it back. */
+  onSettled?(): void;
+  /** Claude takes a message sent into the conversation, which starts a turn if none is under way; `notice`: a private one. */
+  onTaken?(notice: boolean): void;
   onError(error: Error): void;
   /** Claude has the prompt: from now on the turn can take inserted instructions. */
   onReady?(): void;
@@ -46,23 +52,28 @@ interface ClaudeControlOptions {
   steerTimeoutMs?: number;
 }
 
+/** What came of a request to Claude: `refused` by it, `silent` within its time, or `closed` before an answer could come. */
+export type ControlAnswer = { kind: 'answered'; response: Message } | { kind: 'refused' | 'silent' | 'closed' };
+
 /** Native stream-json control protocol, with one explicit decision per request. */
 export class ClaudeControl {
-  private readonly initializeId = `tower-init-${randomUUID()}`;
   private readonly pending = new Map<string, Pending>();
   private readonly settled = new Set<string>();
+  /** What Tower asked Claude and has no answer to yet, by request ID. */
+  private readonly asked = new Map<string, (answer: ControlAnswer) => void>();
   /** Tool calls refused through here; a `reason` only on Tower's own refusals, which nobody was asked about. */
   private readonly refusals = new Map<string, { reason?: string }>();
   private input?: Message;
   private promptAllowed = false;
   private closed = false;
   private initialized = false;
-  private timer?: ReturnType<typeof setTimeout>;
   private sessionId?: string;
-  private readonly steers = new Map<string, { sessionId: string; resolve(): void; reject(error: SteeringError): void; timer?: ReturnType<typeof setTimeout>; background?: true }>();
+  private readonly steers = new Map<string, { sessionId: string; resolve(): void; reject(error: SteeringError): void; timer?: ReturnType<typeof setTimeout>; background?: true; notice?: true }>();
   /** Claude takes a queued instruction at its next step, so it can only be overdue while no turn is running. */
   private turnIdle = false;
   private readonly submittedSteers = new Set<string>();
+  /** Answers being written: their requests are no longer shown. */
+  private answering = 0;
 
   constructor(private readonly options: ClaudeControlOptions) {}
 
@@ -70,9 +81,30 @@ export class ClaudeControl {
   start(input: Message): void {
     this.input = input;
     this.sessionId = typeof input.session_id === 'string' ? input.session_id : undefined;
-    this.timer = setTimeout(() => this.fail(new Error('Claude Code did not initialize its permission connection. No instruction was submitted.')), this.options.initializeTimeoutMs ?? 15_000);
-    this.timer.unref();
-    void this.send({ type: 'control_request', request_id: this.initializeId, request: { subtype: 'initialize' } });
+    this.ask({ subtype: 'initialize' }, this.options.initializeTimeoutMs ?? 15_000, ({ kind }) => {
+      if (kind === 'answered') { this.initialized = true; this.submit(); return; }
+      this.fail(new Error(kind === 'silent' ? 'Claude Code did not initialize its permission connection. No instruction was submitted.'
+        : kind === 'refused' ? 'Claude Code could not initialize its permission connection. No instruction was submitted.' : 'Claude Code disconnected from its permission input channel.'));
+    });
+  }
+
+  /**
+   * Asks Claude something once the connection stands. It never fails the turn: an older Claude Code refuses what it does
+   * not know, or says nothing. `heard` is told in the very step that brings the answer (see `ask`), a promise only later.
+   */
+  request(request: Message, limitMs: number, heard?: (answer: ControlAnswer) => void): Promise<ControlAnswer> {
+    if (!this.canSteer()) return Promise.resolve({ kind: 'closed' });
+    return new Promise(resolve => this.ask(request, limitMs, answer => { heard?.(answer); resolve(answer); }));
+  }
+
+  /** `settle` is called once, in the step that brings the answer: what follows the answer in Claude's output comes after it. */
+  private ask(request: Message, limitMs: number, settle: (answer: ControlAnswer) => void): void {
+    const id = `tower-${randomUUID()}`;
+    const end = (answer: ControlAnswer): void => { if (this.asked.delete(id)) { clearTimeout(timer); settle(answer); } };
+    const timer = setTimeout(() => end({ kind: 'silent' }), limitMs);
+    timer.unref();
+    this.asked.set(id, end);
+    this.options.write({ type: 'control_request', request_id: id, request }).catch(() => end({ kind: 'closed' }));
   }
 
   handle(event: Message): boolean {
@@ -80,25 +112,22 @@ export class ClaudeControl {
       const pending = this.steers.get(event.uuid);
       if (pending && event.session_id === pending.sessionId && event.parent_tool_use_id == null) {
         if (pending.timer) clearTimeout(pending.timer);
-        this.steers.delete(event.uuid); pending.resolve(); return true;
+        this.steers.delete(event.uuid); pending.resolve(); this.options.onTaken?.(Boolean(pending.notice)); return true;
       }
     }
     if (event.type !== 'control_response' && event.type !== 'control_request' && event.type !== 'control_cancel_request') return false;
     if (this.closed) return true;
     if (event.type === 'control_response') {
       const response = event.response;
-      if (!record(response) || response.request_id !== this.initializeId) return true;
-      if (this.initialized) return true;
-      if (response.subtype !== 'success') { this.fail(new Error('Claude Code could not initialize its permission connection. No instruction was submitted.')); return true; }
-      this.initialized = true;
-      if (this.timer) clearTimeout(this.timer);
-      this.submit();
+      if (record(response) && typeof response.request_id === 'string') {
+        this.asked.get(response.request_id)?.(response.subtype === 'success' ? { kind: 'answered', response: record(response.response) ? response.response : {} } : { kind: 'refused' });
+      }
       return true;
     }
     if (event.type === 'control_cancel_request') {
       if (typeof event.request_id === 'string') {
         const pending = this.pending.get(event.request_id);
-        if (pending) this.remove(pending);
+        if (pending) { this.remove(pending); this.options.onSettled?.(); }
       }
       return true;
     }
@@ -193,6 +222,7 @@ export class ClaudeControl {
       updatedInput.answers = Object.fromEntries(pending.approval.interaction.questions.map(question => [question.question, validated.answers[question.id].answers.join(', ')]));
     }
     // Claim synchronously before writing so repeated clicks cannot answer twice.
+    this.answering++;
     this.remove(pending);
     if (validated === 'deny') this.refusedCall(pending.toolUseId, {});
     const response = validated !== 'deny'
@@ -203,12 +233,16 @@ export class ClaudeControl {
     } catch {
       const error = failed('Claude Code disconnected while the permission response was being sent. It was not sent again.');
       this.fail(error); throw error;
-    }
+    } finally { this.answering--; }
+    this.options.onSettled?.();
   }
 
-  canSteer(): boolean { return this.initialized && !this.input && !this.closed; }
+  canSteer(): boolean { return this.initialized && !this.input && !this.closed && this.options.open?.() !== false; }
 
   hasPendingSteers(): boolean { return this.steers.size > 0; }
+
+  /** Something sent to Claude is still on its way: an instruction it has neither taken nor lost, or an answer being written. */
+  sending(): boolean { return this.steers.size > 0 || this.answering > 0; }
 
   /**
    * Claude replays an instruction only when it takes it: at the next tool result of the running turn, which a long
@@ -241,8 +275,9 @@ export class ClaudeControl {
    * the terminal: the blocking tool call returns at once, so Claude takes the instruction at that step instead of after
    * a command that can run for minutes. The work keeps running and its result reaches Claude as a task notification.
    * Until Claude takes the instruction, foreground work it starts meanwhile is moved aside too (`foregroundStarted`).
+   * `notice`: Tower's own private words, not a message anyone waits to have answered.
    */
-  steer(input: Message, options: { background?: boolean } = {}): Promise<void> {
+  steer(input: Message, options: { background?: boolean; notice?: boolean } = {}): Promise<void> {
     const id = input.uuid;
     if (!this.canSteer() || !validId(id) || !validId(this.sessionId) || input.session_id !== this.sessionId
       || input.type !== 'user' || input.parent_tool_use_id != null || !record(input.message) || input.message.role !== 'user') {
@@ -253,7 +288,7 @@ export class ClaudeControl {
     // Register before write: a replay can arrive before the write callback.
     return new Promise<void>((resolve, reject) => {
       const fail = (message: string) => this.failSteer(id, message);
-      this.steers.set(id, { sessionId: this.sessionId!, resolve, reject, ...(this.turnIdle ? { timer: this.steerTimer(id) } : {}), ...(options.background ? { background: true as const } : {}) });
+      this.steers.set(id, { sessionId: this.sessionId!, resolve, reject, ...(this.turnIdle ? { timer: this.steerTimer(id) } : {}), ...(options.background ? { background: true as const } : {}), ...(options.notice ? { notice: true as const } : {}) });
       // "next" folds into the turn's next processing checkpoint (a tool result); "now" only ends the turn there.
       try {
         void this.options.write({ ...input, priority: 'next' }).then(() => { if (options.background && !this.turnIdle) this.backgroundForegroundWork(); },
@@ -288,7 +323,7 @@ export class ClaudeControl {
       pending.reject(new SteeringError('Claude Code closed before acknowledging the instruction. Delivery is uncertain.', 'uncertain'));
     }
     this.steers.clear();
-    if (this.timer) clearTimeout(this.timer);
+    for (const end of [...this.asked.values()]) end({ kind: 'closed' });
     for (const pending of this.pending.values()) if (pending.shown) this.options.onCancelled(pending.approval.id);
     this.pending.clear(); this.settled.clear();
   }

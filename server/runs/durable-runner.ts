@@ -7,7 +7,7 @@ import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, 
 import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
 import type { SessionSearchPage, SessionSearchRequest } from '../../shared/session-search.js';
-import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Provider, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
+import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Provider, Run, RunApprovalResponse, Session, SessionCompaction, TaskOutput } from '../../shared/types.js';
 import type { RunAdmission } from './manager.js';
 import { retryClosed } from './denials.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
@@ -280,6 +280,13 @@ export class DurableRunManager extends EventEmitter {
   async approveDenied(id: string, denialId: string): Promise<Run> {
     if (!this.supports('deniedRetry')) throw retryClosed();
     return this.call('approveDenied', [id, denialId]) as Promise<Run>;
+  }
+  /** One background task of a Claude turn (RunManager.stopTask). An older worker lists none. */
+  async stopTask(id: string, taskId: string): Promise<void> { await this.taskCall('stopTask', id, taskId); }
+  async taskOutput(id: string, taskId: string): Promise<TaskOutput> { return this.taskCall('taskOutput', id, taskId) as Promise<TaskOutput>; }
+  private taskCall(method: 'stopTask' | 'taskOutput', id: string, taskId: string): Promise<unknown> {
+    if (!this.supports('backgroundTasks')) throw new TowerError('unavailable', '이 실행기는 백그라운드 작업을 하나씩 다룰 수 없습니다.', { disposition: 'not-admitted' });
+    return this.call(method, [id, taskId]);
   }
   autoPromptList(): AutoPromptJob[] { return structuredClone(this.snapshot?.autoPrompts ?? []); }
   triggerOverview(): TriggerOverview | undefined { return this.snapshot?.triggers && structuredClone(this.snapshot.triggers); }

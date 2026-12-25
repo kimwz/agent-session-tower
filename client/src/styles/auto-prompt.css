@@ -107,7 +107,6 @@
   .auto-prompt-selectors select { font-size:16px; }
   .auto-prompt-composer textarea { min-height:200px; max-height:36dvh; font-size:16px; }
   .auto-prompt-composer .composer-bottom { gap:6px; padding:7px 9px 10px; }
-  .auto-prompt-composer .composer-hint>span { display:none; }
   .auto-prompt-result { padding:15px; }
 }
 .auto-prompt-suggestion { display:flex; align-items:center; gap:9px; min-height:34px; padding:7px 11px; margin-top:12px; border:1px solid #3a557a; border-radius:7px; color:#cfe0f5; background:#152338; font-size:12px; line-height:1.5; cursor:pointer; }

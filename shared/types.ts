@@ -367,6 +367,13 @@ export interface Run {
    */
   backgroundWait?: { since: string; tasks: number; work?: number };
   /**
+   * What runs in the background of the Claude process that serves this run, or served it last and is kept, oldest first
+   * (`runs.stopTask`, `runs.taskOutput`). Live, like `canSteer`: read from the process, never saved.
+   */
+  backgroundTasks?: BackgroundTask[];
+  /** How many more there are than `backgroundTasks` lists. */
+  moreBackgroundTasks?: number;
+  /**
    * The master's turns only: what it writes, text block by text block as it streams, so its words can be read aloud
    * while they are written. Unlike `output`, it holds no tool notes and is never cut at its start.
    */
@@ -376,6 +383,13 @@ export interface Run {
   /** The latest questions the turn asked while it went on, by the ID of the message the history records them in. */
   asked?: AskedQuestions[];
 }
+/**
+ * What Claude runs in the background: `other` is what Claude Code has besides commands, monitors and agents. Only a
+ * command and a monitor have a log, and an agent's `id` is also its own conversation's `nativeId`.
+ */
+export interface BackgroundTask { id: string; label: string; kind: 'command' | 'monitor' | 'agent' | 'other'; startedAt: string }
+/** The end of what a command or monitor wrote so far; `truncated` when it wrote more. */
+export interface TaskOutput { output: string; truncated: boolean }
 export interface AskedQuestions { id: string; askedAt: string; questions: AgentQuestion[] }
 /**
  * One text block the agent wrote, in order. `id` is the message's id and the block's place in it (`message:block`), so
