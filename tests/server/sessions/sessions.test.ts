@@ -1,4 +1,5 @@
 import test from 'node:test';
+import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
@@ -858,9 +859,9 @@ test('managed cold paths have zero stat/read calls and reenter after same-ID res
   await mkdir(join(codexHome, 'archived_sessions'));
   await writeFile(codex, lines([row('session_meta', { id: rootId, cwd: '/fixture' }), codexMessage('user', 'kept transcript'), row('event_msg', { type: 'task_complete' })]));
   await service.refresh(); assert.equal(service.list().length, 1);
-  const originalStat = fsPromises.stat, originalOpen = fsPromises.open;
+  const originalStat = fs.statSync, originalOpen = fsPromises.open;
   let stats = 0, reads = 0;
-  fsPromises.stat = (async (...args: Parameters<typeof fsPromises.stat>) => { if (String(args[0]) === codex) stats++; return originalStat(...args); }) as typeof fsPromises.stat;
+  const stat = t.mock.method(fs, 'statSync', ((...args: Parameters<typeof fs.statSync>) => { if (String(args[0]) === codex) stats++; return originalStat(...args); }) as typeof fs.statSync);
   fsPromises.open = (async (...args: Parameters<typeof fsPromises.open>) => { if (String(args[0]) === codex) reads++; return originalOpen(...args); }) as typeof fsPromises.open;
   syncBuiltinESMExports();
   try {
@@ -869,7 +870,53 @@ test('managed cold paths have zero stat/read calls and reenter after same-ID res
     assert.equal(await service.detail(`codex:${rootId}`), undefined); assert.equal(stats, 0); assert.equal(reads, 0);
     service.setColdRegistry([], []); await service.refresh(true);
     assert.equal(service.get(`codex:${rootId}`)?.title, 'kept transcript'); assert.ok(stats > 0); assert.ok(reads > 0);
-  } finally { fsPromises.stat = originalStat; fsPromises.open = originalOpen; syncBuiltinESMExports(); }
+  } finally { stat.mock.restore(); fsPromises.open = originalOpen; syncBuiltinESMExports(); }
+});
+
+test('a scan writes out only sessions whose file changed, and still tells of a status that changed by itself', async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.codexHome, 'archived_sessions'));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-05-01T09:00:00Z') });
+  const at = () => new Date().toISOString();
+  const other = join(f.codexHome, 'sessions', `rollout-${childId}.jsonl`);
+  await writeFile(f.codex, lines([row('session_meta', { id: rootId, cwd: '/work' }, at()), row('event_msg', { type: 'task_started' }, at()), codexMessage('user', 'Fix the login', at())]));
+  await writeFile(other, lines([row('session_meta', { id: childId, cwd: '/work' }, at()), codexMessage('user', 'Something else', at()), row('event_msg', { type: 'task_complete' }, at())]));
+  let open: string[] = [], waits: number | undefined;
+  const terminal = () => new Map(waits ? [[rootId, { status: 'waiting', waitingFor: 'permission prompt', updatedAt: waits, statusUpdatedAt: waits }]] : []);
+  const service = new SessionService({ codexHome: f.codexHome, claudeHome: f.claudeHome, inspectProcesses: async () => ({ claude: terminal(), codex: new Set(open), providerRunning: { claude: false, codex: open.length > 0 } }) });
+  t.after(() => service.stop());
+  let changes = 0; service.on('change', () => { changes++; });
+  const stringify = JSON.stringify;
+  const written: string[] = [];
+  t.mock.method(JSON, 'stringify', ((value: unknown, ...rest: []) => { const path = (value as { filePath?: string } | null)?.filePath; if (path) written.push(path); return stringify(value, ...rest); }) as typeof JSON.stringify);
+  const scan = async () => { written.length = 0; const before = changes; await service.refresh(); return { told: changes - before, written: [...new Set(written)] }; };
+
+  assert.equal((await scan()).told, 1, 'the first look tells what is there');
+  assert.equal(service.get(`codex:${rootId}`)?.status, 'working');
+  assert.deepEqual(await scan(), { told: 0, written: [] }, 'nothing changed: nobody is told, and no session is written out to find that');
+
+  await appendFile(f.codex, lines([codexMessage('assistant', 'Looking at the form.', at(), 'commentary')]));
+  assert.deepEqual(await scan(), { told: 1, written: [f.codex] }, 'one file grew: only its session is compared');
+  assert.equal(service.get(`codex:${rootId}`)?.lastMessage, 'Looking at the form.');
+
+  // No file changes from here on: the clock and the processes alone decide.
+  t.mock.timers.setTime(Date.now() + 60 * 60_000);
+  assert.deepEqual(await scan(), { told: 1, written: [] }, 'an unfinished turn nobody works on stops counting as working');
+  assert.equal(service.get(`codex:${rootId}`)?.status, 'error');
+  open = [rootId]; t.mock.timers.setTime(Date.now() + 9_000);
+  assert.deepEqual(await scan(), { told: 1, written: [] }, 'its process appeared');
+  assert.equal(service.get(`codex:${rootId}`)?.status, 'working');
+
+  await writeFile(f.claude, lines([{ type: 'user', sessionId: rootId, cwd: '/work', timestamp: at(), message: { role: 'user', content: 'Deploy it' } }]));
+  await scan();
+  waits = Date.now(); t.mock.timers.setTime(Date.now() + 9_000); await scan();
+  const first = service.get(`claude:${rootId}`)?.waiting?.since;
+  assert.ok(first);
+  t.mock.timers.setTime(Date.now() + 9_000);
+  assert.deepEqual(await scan(), { told: 0, written: [] }, 'the same prompt waits on');
+  waits = Date.now(); t.mock.timers.setTime(Date.now() + 9_000);
+  assert.deepEqual(await scan(), { told: 1, written: [] }, 'the next prompt of its terminal, though nothing was recorded between them');
+  assert.notEqual(service.get(`claude:${rootId}`)?.waiting?.since, first);
 });
 
 test('cold inspection failure blocks maintenance while ordinary hot session refresh still succeeds', async t => {

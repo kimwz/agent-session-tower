@@ -13,6 +13,7 @@ import type { Capability, CapabilityRegistry } from './mcp.js';
 import type { SecretRuntime } from '../secrets/runtime.js';
 import { SESSION_TOOLS_SERVER } from './session-tools.js';
 import { TODO_TOOLS_SERVER } from '../todo/agent-tools.js';
+import { HOST_TODO_SERVER } from '../todo/host-tools.js';
 
 /** The browsers a turn in this conversation gets; a conversation that holds outside content gets fewer (see browser/tools.ts). */
 export function sessionBrowsers(stateDir: string, runs: Pick<RunManager, 'sessionOrigin'>, session: Session, environment?: BrowserEnvironment): BrowserTools {
@@ -28,7 +29,8 @@ export function sessionBrowsers(stateDir: string, runs: Pick<RunManager, 'sessio
  * two scoped master tools, without the generic lookups, browsers or owner capability below. Other turns started here get the read-only session
  * lookups, which Claude Code and Codex elsewhere on this computer get from their user configuration. The owner's turns in
  * the master's folder, and in an issue master's folder, also get the master's page tools. Those other turns, whoever started them, get the browsers
- * (see browser/tools.ts) and the Todo tools (todo/agent-tools.ts), a controlling computer's turns too.
+ * (see browser/tools.ts) and the Todo tools (todo/agent-tools.ts), a controlling computer's turns too. Work that computer
+ * sent for one of its own todos also gets that todo's tools (todo/host-tools.ts).
  *
  * All but the browsers are served by this worker (`endpoint`; see turn-tools.ts for what answers them), each opened by a
  * credential of this run alone: a later turn, even in the same conversation, gets its own.
@@ -64,7 +66,10 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
       return { servers: { ...served(MASTER_TOOLS_SERVER, { kind: 'caller-run', runId: run.id, sessionId: run.sessionId }), ...secrets }, required: true };
     }
     const tools = resolve(run, session, secrets);
-    if (run.origin?.controllerId) return withBrowsers(run, session, tools);
+    if (run.origin?.controllerId) {
+      const remote = withBrowsers(run, session, tools);
+      return run.hostTodo ? { ...remote, servers: { ...remote.servers, ...served(HOST_TODO_SERVER, { kind: 'host-todo', runId: run.id, sessionId: session.id }) } } : remote;
+    }
     const caller: Capability = { kind: 'caller-run', runId: run.id, sessionId: run.sessionId };
     // The owner's own registration of these tools knows no calling turn; this one takes its place, only where owner tools
     // already belong. A master has its own, which report the work it hands out, and nothing in its folder gets these.

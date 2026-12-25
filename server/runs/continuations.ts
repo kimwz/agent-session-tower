@@ -69,23 +69,26 @@ export function continuedRunById(runs: readonly Run[], id: string | undefined): 
 /**
  * A run as one that follows it by ID sees it: its own identity, with the outcome and output of whatever carries it on.
  * So a workflow that started a run waits while a continuation is queued (`scheduled` says for what), and reads what that
- * ended with.
+ * ended with. `copy` is made only of the runs the answer is taken from.
  */
-export function followedRun(runs: readonly Run[], id: string): Run | undefined {
+export function followedRun(runs: readonly Run[], id: string, copy = (run: Run) => run): Run | undefined {
   const own = runs.find(item => item.id === id), last = continuedRunById(runs, id);
-  if (!last || last.id === id) return own;
-  return { ...last, id, ...(own ? { prompt: own.prompt, createdAt: own.createdAt } : {}), ...(own?.autoPromptId ? { autoPromptId: own.autoPromptId } : {}) };
+  if (!last || last.id === id) return own && copy(own);
+  return { ...copy(last), id, ...(own ? { prompt: own.prompt, createdAt: own.createdAt } : {}), ...(own?.autoPromptId ? { autoPromptId: own.autoPromptId } : {}) };
 }
 
+/** A controlling Tower's todo as a run that carries `after`'s work on has it: still by the run it was given to. */
+const carriedHostTodo = (after: Run): Pick<Run, 'hostTodo'> => after.hostTodo ? { hostTodo: { ...after.hostTodo, runId: after.hostTodo.runId ?? after.id } } : {};
+
 /**
- * What a run Tower queues to carry `after`'s work on keeps of it: the same authority (origin, delegation), the
+ * What a run Tower queues to carry `after`'s work on keeps of it: the same authority (origin, delegation, host's todo), the
  * instructions it could not go without (a first turn's notes do not go on), unattended, model and effort. A permission
  * continuation also keeps the Codex reviewer its thread chose (`reviewer`).
  */
-export function inheritedRunFields(after: Run, options: { reviewer?: boolean } = {}): Pick<Run, 'origin' | 'delegation' | 'heartbeat' | 'heartbeatRootRunId' | 'instructions' | 'codexApprovalsReviewer' | 'unattended' | 'model' | 'effort'> {
+export function inheritedRunFields(after: Run, options: { reviewer?: boolean } = {}): Pick<Run, 'origin' | 'delegation' | 'hostTodo' | 'heartbeat' | 'heartbeatRootRunId' | 'instructions' | 'codexApprovalsReviewer' | 'unattended' | 'model' | 'effort'> {
   return { origin: after.origin ?? { kind: 'unknown' },
     ...(after.heartbeat ? { heartbeat: structuredClone(after.heartbeat), heartbeatRootRunId: after.heartbeatRootRunId ?? after.id } : {}),
-    ...(after.delegation ? { delegation: { ...after.delegation } } : {}),
+    ...(after.delegation ? { delegation: { ...after.delegation } } : {}), ...carriedHostTodo(after),
     ...(after.instructions?.required ? { instructions: { ...after.instructions } } : {}),
     ...(options.reviewer && after.codexApprovalsReviewer ? { codexApprovalsReviewer: after.codexApprovalsReviewer } : {}),
     ...(after.unattended ? { unattended: true } : {}), ...(after.model ? { model: after.model } : {}), ...(after.effort ? { effort: after.effort } : {}) };
@@ -96,9 +99,9 @@ export function inheritedRunFields(after: Run, options: { reviewer?: boolean } =
  * as: that work's origin and calling turn, so it runs with the same authority and secret review, never as the owner's own
  * turn. A run no longer known, or one from before origins, leaves the owner's admission notices always had.
  */
-export function noticeAdmission(about: Run | undefined): Pick<Run, 'origin' | 'delegation' | 'unattended'> {
+export function noticeAdmission(about: Run | undefined): Pick<Run, 'origin' | 'delegation' | 'hostTodo' | 'unattended'> {
   if (!about?.origin) return { origin: { kind: 'owner' } };
-  return { origin: about.origin, ...(about.delegation ? { delegation: { ...about.delegation } } : {}), ...(about.unattended ? { unattended: true } : {}) };
+  return { origin: about.origin, ...(about.delegation ? { delegation: { ...about.delegation } } : {}), ...carriedHostTodo(about), ...(about.unattended ? { unattended: true } : {}) };
 }
 
 /**

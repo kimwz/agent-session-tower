@@ -109,7 +109,8 @@ export class TodoFiles {
 
   // ---- Uploads -------------------------------------------------------------------------------------
 
-  async startUpload(input: TodoUploadStart): Promise<{ id: string; offset: number }> {
+  /** `fileId`: the row's id, when the same contents may be sent twice (see `attachPieces`). */
+  async startUpload(input: TodoUploadStart, fileId: string = randomUUID()): Promise<{ id: string; offset: number }> {
     this.usable();
     const commentId = input.commentId ?? null;
     if (typeof input.taskId !== 'string' || !ID.test(input.taskId) || (commentId !== null && (typeof commentId !== 'string' || !ID.test(commentId)))) throw invalid('첨부할 작업이 올바르지 않습니다.');
@@ -122,7 +123,7 @@ export class TodoFiles {
     const space = await statfs(this.uploads, { bigint: true });
     if (BigInt(input.size) > space.bavail * space.bsize) throw new TowerError('storage-full', '파일을 저장할 디스크 여유 공간이 부족합니다.');
     const id = randomUUID();
-    const manifest: Manifest = { id, fileId: randomUUID(), taskId: input.taskId, commentId, name, mimeType: mime, size: input.size, touched: this.now() };
+    const manifest: Manifest = { id, fileId, taskId: input.taskId, commentId, name, mimeType: mime, size: input.size, touched: this.now() };
     return this.lock(id, async () => {
       const directory = join(this.uploads, id);
       try {
@@ -218,18 +219,25 @@ export class TodoFiles {
   async attachLocal(input: { taskId: string; commentId: string | null; path: string }): Promise<TodoAttached> {
     this.usable();
     const { media, handle } = await openLocalMedia(input.path);
+    try { return await this.attachPieces({ taskId: input.taskId, commentId: input.commentId, ...media }, offset => filePiece(handle, media.size, offset)); }
+    finally { await handle.close(); }
+  }
+
+  /**
+   * Attaches contents read piece by piece (`UPLOAD_CHUNK_BYTES` at most), as an upload of them. With a `fileId` of the
+   * caller's, contents attached before under it are not attached again.
+   */
+  async attachPieces(input: TodoUploadStart, piece: (offset: number) => Promise<Buffer>, fileId?: string): Promise<TodoAttached> {
     let id: string | undefined;
     try {
-      ({ id } = await this.startUpload({ taskId: input.taskId, commentId: input.commentId, ...media }));
-      for (let offset = 0; offset < media.size;) {
-        const piece = Buffer.alloc(Math.min(UPLOAD_CHUNK_BYTES, media.size - offset));
-        const { bytesRead } = await handle.read(piece, 0, piece.length, offset);
-        if (!bytesRead) throw invalid(`${input.path} changed while it was read.`);
-        offset = (await this.appendUpload(id, offset, once(piece.subarray(0, bytesRead)))).offset;
+      ({ id } = await this.startUpload(input, fileId));
+      for (let offset = 0; offset < input.size;) {
+        const bytes = await piece(offset);
+        if (!bytes.length) throw invalid(`${input.name} changed while it was read.`);
+        offset = (await this.appendUpload(id, offset, once(bytes))).offset;
       }
       return await this.completeUpload(id);
     } finally {
-      await handle.close();
       // Nobody resumes or repeats this upload, so its record goes at once, done or not.
       // best-effort: a record left behind is removed by the cleanup a day later.
       if (id) await this.cancelUpload(id).catch(() => undefined);
@@ -414,7 +422,7 @@ export class TodoFiles {
         if (!info.isFile() || info.size > 64 * 1024) throw missing();
         value = JSON.parse((await file.readFile()).toString('utf8')) as Manifest;
       } finally { await file.close(); }
-      if (!value || value.id !== id || !UPLOAD_ID.test(value.fileId) || !ID.test(value.taskId) || (value.commentId !== null && !ID.test(value.commentId))
+      if (!value || value.id !== id || !ID.test(value.fileId) || !ID.test(value.taskId) || (value.commentId !== null && !ID.test(value.commentId))
         || fileName(value.name) !== value.name || mimeType(value.mimeType, value.name) !== value.mimeType || !Number.isSafeInteger(value.size) || value.size < 0
         || value.size > TODO_FILE_MAX_BYTES || !Number.isSafeInteger(value.touched) || (value.sha256 !== undefined && !SHA256.test(value.sha256))) throw missing();
       return value;
@@ -463,6 +471,21 @@ export class TodoFiles {
 
 async function* once(piece: Buffer) { yield piece; }
 
+/** The piece at `offset` of an open file taken as `size` bytes long: empty at its end. */
+export async function filePiece(handle: FileHandle, size: number, offset: number): Promise<Buffer> {
+  const piece = Buffer.alloc(Math.max(0, Math.min(UPLOAD_CHUNK_BYTES, size - offset)));
+  return piece.subarray(0, (await handle.read(piece, 0, piece.length, offset)).bytesRead);
+}
+
+/** The type of a file an agent can attach, by its name as the workspace plays it; undefined for any other. */
+export function attachableType(name: string): string | undefined {
+  const media = workspaceMedia(name);
+  // Images are the ones a comment previews; the workspace's other image types would only be downloads.
+  return media && (media.kind !== 'image' || isImageAttachment(media.type)) ? media.type : undefined;
+}
+/** Whether a file's first bytes can be the type its name says: only an image's must be. */
+export const plausibleMedia = (type: string, first: Buffer): boolean => !type.startsWith('image/') || rasterMime(first) === type;
+
 /** The names of the files an agent can attach, as its tools tell it. */
 export const LOCAL_MEDIA = 'png, jpg, jpeg, gif, webp, mp4, m4v, webm, mov, ogv, mp3, m4a, aac, wav, ogg, oga, opus, flac';
 
@@ -478,11 +501,10 @@ async function head(handle: FileHandle): Promise<Buffer> {
  * most 100MB that is a screenshot (PNG, JPEG, GIF or WebP, whose bytes must be one), a recording or audio, by its name
  * as the workspace plays them. Agents run as the owner here; keeping to media keeps this to the evidence of their work.
  */
-async function openLocalMedia(path: string): Promise<{ media: LocalMedia; handle: FileHandle }> {
+export async function openLocalMedia(path: string): Promise<{ media: LocalMedia; handle: FileHandle }> {
   if (typeof path !== 'string' || !isAbsolute(path)) throw invalid(`${path}: give an absolute path on this computer.`);
-  const media = workspaceMedia(path);
-  // Images are the ones a comment previews; the workspace's other image types would only be downloads.
-  if (!media || (media.kind === 'image' && !isImageAttachment(media.type))) throw invalid(`${path}: only screenshots, screen recordings and audio can be attached (${LOCAL_MEDIA}).`);
+  const type = attachableType(path);
+  if (!type) throw invalid(`${path}: only screenshots, screen recordings and audio can be attached (${LOCAL_MEDIA}).`);
   // Not blocking: a named pipe opens at once and is refused as not a plain file, instead of holding the web's file I/O.
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
     if (['ENOENT', 'ELOOP', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw invalid(`${path}: no readable file there (a symlink is not followed).`);
@@ -492,8 +514,8 @@ async function openLocalMedia(path: string): Promise<{ media: LocalMedia; handle
     const info = await handle.stat();
     if (!info.isFile()) throw invalid(`${path}: not a plain file.`);
     if (info.size > TODO_FILE_MAX_BYTES) throw new TowerError('too-large', `${path}: a file is at most 100MB.`);
-    if (media.kind === 'image' && rasterMime(await head(handle)) !== media.type) throw invalid(`${path}: its contents are not the image its name says.`);
-    return { media: { name: fileName(basename(path)), mimeType: media.type, size: info.size }, handle };
+    if (!plausibleMedia(type, await head(handle))) throw invalid(`${path}: its contents are not the image its name says.`);
+    return { media: { name: fileName(basename(path)), mimeType: type, size: info.size }, handle };
   } catch (error) { await handle.close(); throw error; }
 }
 

@@ -88,6 +88,23 @@ test('a conversation opened at a message stays there until it is left for the la
   await screen.render(null);
 });
 
+test('a conversation whose room all went to an approval is not read until it is seen', async t => {
+  const sized = new Set<() => void>();
+  Object.assign(globalThis, { ResizeObserver: class { constructor(private readonly callback: () => void) {} observe() { sized.add(this.callback); } disconnect() { sized.delete(this.callback); } } });
+  t.after(() => { delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver; });
+  const frames: FrameRequestCallback[] = [];
+  t.mock.method(globalThis, 'requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  const f = mounted(t);
+  const tall = (clientHeight: number) => act(async () => { Object.assign(screen.element('.chat-scroll'), { clientHeight }); for (const measure of [...sized]) measure(); });
+  const draw = () => { for (const callback of frames.splice(0)) callback(0); };
+  await f.show(); await tall(0); frames.length = 0;
+  await f.show({ readRevision: 'newer' }); draw();
+  assert.deepEqual(f.read, []);
+  await tall(300); draw();
+  assert.deepEqual(f.read, ['claude:s']);
+  await screen.render(null);
+});
+
 test('each result chosen brings its message into view, in a conversation that is open already too', async t => {
   const f = mounted(t);
   await f.show();

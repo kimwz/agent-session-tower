@@ -142,6 +142,33 @@ test('what never reached Codex is sent anew, and what may have is not', async t 
   assert.equal(f.prompts.filter(prompt => prompt === 'deploy').length, 1);
 });
 
+test('a message taken back is the answer to its request, sent again late, and the next worker does not start it', async t => {
+  const f = await worker(t), [chat, silent] = f.ids, asked = own();
+  const holding = await f.client.enqueue(chat, 'first', {}, own());
+  await until(() => f.run(holding.id).startedAt);
+  const waiting = await f.client.enqueue(chat, 'next', {}, asked);
+  await until(() => f.client.list().find(run => run.id === waiting.id)?.editable);
+  assert.equal((await f.client.takeBack(waiting.id)).status, 'cancelled');
+  assert.equal((await f.client.takeBack(waiting.id)).status, 'cancelled', 'the same answer for one that was lost');
+  assert.deepEqual([(await f.client.enqueue(chat, 'next', {}, asked)).id, f.run(waiting.id).status], [waiting.id, 'cancelled'], 'its words are in a composer: they do not wait a second time');
+  await f.restart();
+  assert.equal(f.run(waiting.id).status, 'cancelled');
+  assert.equal((await f.client.takeBack(waiting.id)).status, 'cancelled', 'the next worker answers the same');
+  assert.equal((await f.client.enqueue(chat, 'next', {}, asked)).id, waiting.id);
+  assert.deepEqual(f.prompts, ['first']);
+  const corrected = await f.client.enqueue(chat, 'next', {}, own());
+  await until(() => f.run(corrected.id).startedAt);
+  assert.deepEqual([corrected.id === waiting.id, f.prompts], [false, ['first', 'next']]);
+
+  // Codex took this one without a word and it was stopped then: it may have run, so it was not taken back.
+  f.with('silent');
+  const lost = await f.client.enqueue(silent, 'deploy', {}, own());
+  await until(() => f.prompts.includes('deploy'));
+  await f.client.cancel(lost.id);
+  await until(() => f.run(lost.id).status === 'cancelled');
+  await assert.rejects(f.client.takeBack(lost.id), error => statusOf(error) === 409);
+});
+
 test('a restarted worker still knows them, and does nothing again that the restart cut off', async t => {
   const f = await worker(t), [running, silent, waiting] = f.ids, asked = { running: own(), silent: own(), waiting: own(), created: own() };
   const input = { provider: 'codex' as const, cwd: f.directory, prompt: 'begin' };

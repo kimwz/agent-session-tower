@@ -1,3 +1,4 @@
+import { followedRun } from '../../../server/runs/continuations.js';
 import { externalStorageFixture, readWorkflowFixture } from '../remote/external-storage-fixture.js';
 import { until } from '../../helpers/until.js';
 import test from 'node:test';
@@ -10,14 +11,14 @@ import { SlackApiError } from '../../../server/slack/client.js';
 import type { SlackSocketOptions } from '../../../server/slack/socket.js';
 import type { DecisionEngine } from '../../../server/decisions/engine.js';
 import { summarizeSlackStatus } from '../../../shared/slack.js';
-import type { Run } from '../../../shared/types.js';
+import type { AutoPromptJob, Run } from '../../../shared/types.js';
 
 test('Slack connection stays private, admits only personal mentions, and pauses without losing accepted work', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-service-'));
   const storage = await externalStorageFixture(t, stateDir);
   let socket: SlackSocketOptions | undefined;
   let starts = 0, stops = 0;
-  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
+  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw new Error('Must not send'); }, isPerson: async () => false }),
     socket: options => { socket = options; return { start: () => { starts++; }, stop: () => { stops++; } }; },
     model: async () => { throw new Error('Must not start a provider'); },
@@ -63,7 +64,7 @@ test('self-mention testing is opt-in, persists, and keeps bot, edit, and escaped
   const storage = await externalStorageFixture(t, stateDir);
   let socket: SlackSocketOptions | undefined;
   let socketStarts = 0;
-  const create = () => new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
+  const create = () => new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw new Error('Must not send'); } }),
     socket: options => { socket = options; return { start() { socketStarts++; }, stop() {} }; },
     model: async () => { throw new Error('Must not start a provider'); },
@@ -113,7 +114,7 @@ test('dedicated coordinator exposes scoped MCP during creation and follows later
   const storage = await externalStorageFixture(t, stateDir);
   const runs: import('../../../shared/types.js').Run[] = [];
   const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: {
-    list: () => runs,
+    list: () => runs, followed: id => followedRun(runs, id),
     create: async (input, internal) => {
       assert.equal(input.cwd, join(stateDir, 'slack-sessions', service.overview().events[0].id));
       assert.equal(input.codexApprovalsReviewer, 'auto_review');
@@ -156,7 +157,7 @@ test('coordinator result notifications retain the snapshotted model after rule e
   const storage = await externalStorageFixture(t, stateDir);
   const runs: import('../../../shared/types.js').Run[] = [{ id: 'delegated', sessionId: 'work', prompt: '', status: 'completed', createdAt: '', output: 'Done' }];
   const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: {
-    list: () => runs,
+    list: () => runs, followed: id => followedRun(runs, id),
     create: async input => {
       const run: import('../../../shared/types.js').Run = { id: 'coordinator', sessionId: 'chat', prompt: '', status: 'completed', createdAt: '', output: '' };
       runs.push(run);
@@ -180,7 +181,7 @@ test('coordinator result notifications retain the snapshotted model after rule e
 test('Slack language persists independently of connection and validates authenticated settings input', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-language-'));
   const storage = await externalStorageFixture(t, stateDir);
-  const options = { repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} };
+  const options = { repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} };
   const dependencies = { client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw new Error('Must not send'); } }) };
   const service = new SlackService(options, dependencies);
   const restarted = new SlackService(options, dependencies);
@@ -204,7 +205,7 @@ test('owner reply intent uses the configured ephemeral classifier with only owne
   const run: import('../../../shared/types.js').Run = { id: 'coordinator', sessionId: 'chat', prompt: '', status: 'completed', createdAt: '', output: '' };
   let calls = 0;
   const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: {
-    list: () => [run],
+    list: () => [run], followed: id => id === run.id ? run : undefined,
     create: async input => ({ run, session: { id: 'chat', nativeId: 'chat', provider: input.provider, cwd: input.cwd, project: 'Slack', title: 'Slack', status: 'completed', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 0, isSubagent: false, resumable: true } }),
   }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('unexpected delegation'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', text: 'untrusted channel data', ts: '1' }], reply: async () => { throw Error('unexpected send'); } }),
@@ -233,7 +234,7 @@ test('Slack conversations, their delegated work and result resumes all run as Sl
   const runs: Run[] = [{ id: 'delegated', sessionId: 'work', prompt: '', status: 'completed', createdAt: '', output: 'Done' }];
   const admissions: Array<[string, Admission | undefined]> = [];
   const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: {
-    list: () => runs,
+    list: () => runs, followed: id => followedRun(runs, id),
     create: async (input, internal) => {
       admissions.push(['create', internal]);
       const run: Run = { id: 'coordinator', sessionId: 'chat', prompt: '', status: 'completed', createdAt: '', output: '', autoPromptId: internal?.autoPromptId };
@@ -269,6 +270,48 @@ test('Slack conversations, their delegated work and result resumes all run as Sl
   assert.ok(linked.requestIds.has(workflowId) && linked.requestIds.has(delegatedRequest));
 });
 
+test('following a long history of delegated work reads each of its runs alone, and copies no conversation to say which sessions are Slack\'s', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-reads-'));
+  const storage = await externalStorageFixture(t, stateDir);
+  const runs: Run[] = [], jobs = new Map<string, AutoPromptJob>();
+  const asked = { whole: 0, one: 0 };
+  const add = (id: string, sessionId: string, autoPromptId?: string): Run => { const run: Run = { id, sessionId, prompt: '', status: 'completed', createdAt: '', output: 'Done', autoPromptId }; runs.push(run); return run; };
+  const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: {
+    list: sessionId => { if (sessionId === undefined) asked.whole++; return runs.filter(run => sessionId === undefined || run.sessionId === sessionId); },
+    followed: id => { asked.one++; return followedRun(runs, id); },
+    create: async (input, internal) => { const run = add('coordinator', 'chat', internal?.autoPromptId);
+      return { run, session: { id: 'chat', nativeId: 'chat', provider: input.provider, cwd: input.cwd, project: 'Slack', title: 'Slack', status: 'completed', statusReason: '', createdAt: '', updatedAt: '', lastMessage: '', messageCount: 0, isSubagent: false, resumable: true } }; },
+    enqueue: async (sessionId, _prompt, _options, internal) => add(`resumed-${runs.length}`, sessionId, internal?.autoPromptId),
+  }, autoPrompts: { get: id => jobs.get(id), submit: async input => { assert.ok(input.provider);
+    const run = add(`run-${input.requestId}`, `work-${input.requestId}`, input.requestId);
+    const job: AutoPromptJob = { id: input.requestId, provider: input.provider, prompt: input.prompt, routerModel: 'gpt', status: 'completed', createdAt: '', updatedAt: '', runId: run.id, sessionId: run.sessionId, decision: { action: 'create', cwd: '/work', reason: '' } as AutoPromptJob['decision'] };
+    jobs.set(job.id, job); return job; } }, refresh: async () => {} }, {
+    client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', text: 'Review', ts: '1' }], reply: async () => { throw new Error('Must not send'); } }),
+  });
+  t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
+  await service.start(); await service.startRuntimeEffects(); await service.mutate('connect', { appToken: 'xapp-test-1234567890', userToken: 'xoxp-test-1234567890' });
+  service.pause();
+  await service.mutate('rules', { rules: [{ id: 'r', name: 'Review', enabled: true, condition: 'PR', instructions: 'Review', replyInstructions: 'Propose', provider: 'codex' }] });
+  await service.automation.ingest({ id: 'event', teamId: 'T1', channel: 'G1', user: 'U2', ts: '1', threadTs: '1', text: 'Review' });
+  await service.automation.tick();
+  const workflowId = service.overview().events[0].id;
+  for (const requestKey of ['one', 'two', 'three']) { await service.tool(workflowId, 'tower_auto_prompt', { requestKey, ruleId: 'r', prompt: 'Review' }); await service.automation.tick(); }
+  await service.automation.tick();
+  assert.ok(service.automation.workflow(workflowId)!.delegatedTasks!.every(task => task.notifiedRunId && task.delegatedFinished), 'all of it is finished and was told');
+
+  Object.assign(asked, { whole: 0, one: 0 });
+  await service.automation.tick();
+  assert.deepEqual(asked, { whole: 0, one: 3 }, 'the list of every run is not copied once per task');
+
+  const clone = t.mock.method(globalThis, 'structuredClone');
+  assert.deepEqual(service.coordinatorSessionIds(), ['chat']);
+  assert.equal(service.sessionWorkflow('chat'), workflowId);
+  assert.equal(asked.whole, 0, 'each conversation names its session itself');
+  assert.equal(service.linkedSessions().sessionIds.size, 4);
+  assert.equal(service.automation.inFlight(), false);
+  assert.equal(clone.mock.callCount(), 0);
+});
+
 test('a later message in a handled thread reaches its conversation when the judgment finds it is for the owner', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-follow-'));
   const storage = await externalStorageFixture(t, stateDir);
@@ -283,7 +326,7 @@ test('a later message in a handled thread reaches its conversation when the judg
   } };
   const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {},
     followUpEngine: async () => engine,
-    runs: { list: () => runs,
+    runs: { list: () => runs, followed: id => followedRun(runs, id),
       create: (async (request: { prompt: string }) => { const run = { id: 'coordinator-run', sessionId: 'coordinator', prompt: request.prompt, status: 'completed', createdAt: '', output: '' } as Run; runs.push(run); turns.push(request.prompt); return { session: { id: run.sessionId }, run }; }) as never,
       enqueue: (async (sessionId: string, prompt: string, _options: unknown, internal: { autoPromptId: string }) => { const run = { id: `turn-${runs.length}`, sessionId, prompt, status: 'queued', createdAt: '', output: '', autoPromptId: internal.autoPromptId } as Run; runs.push(run); turns.push(prompt); return run; }) as never },
   }, {
@@ -323,7 +366,7 @@ test('the working reaction is a saved setting that marks new mentions at once on
   let socket: SlackSocketOptions | undefined;
   const reactions: string[] = [];
   // Conversations never start here: the reaction goes on before any of that.
-  const create = () => new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], create: () => new Promise(() => {}) }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
+  const create = () => new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], followed: () => undefined, create: () => new Promise(() => {}) }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => new Promise(() => {}), reply: async () => { throw new Error('Must not send'); },
       react: async (channel: string, ts: string, name: string, action: 'add' | 'remove') => { reactions.push(`${action}:${name}:${channel}:${ts}`); } }),
     socket: options => { socket = options; return { start() {}, stop() {} }; },
@@ -357,7 +400,7 @@ test('account authentication preparation serializes a later owner turn admission
   const hold = new Promise<void>(resolve => { release = resolve; });
   let admitted = false;
   const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir,
-    runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('must not submit'); } }, refresh: async () => {} }, {
+    runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('must not submit'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => { prepared(); await hold; return { teamId: 'T1', userId: 'U9' }; }, thread: async () => [], reply: async () => { throw new Error('must not send'); } }),
     model: async () => { throw new Error('must not start'); },
   });
@@ -377,7 +420,7 @@ test('runtime polling shows its own errors without secrets beside the socket\'s,
   let socket!: SlackSocketOptions;
   const service = new SlackService({ stateDir, repository: storage.workflows,
     effectGate: async () => { if (gateFailure) throw gateFailure; await storage.effectGate(); },
-    runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
+    runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
   }, { client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', ts: '2', text: 'fixture failure' }], reply: async () => { throw Error('Must not send'); } }),
     socket: options => { socket = options; return { start() {}, stop() {} }; },
     model: async () => { throw Error('fixture classifier failed'); } });
@@ -455,7 +498,7 @@ test('a closed runtime discards late results', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-slow-poll-'));
   const storage = await externalStorageFixture(t, stateDir);
   const service = new SlackService({ stateDir, repository: storage.workflows, effectGate: storage.effectGate,
-    runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
+    runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
   }, { client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw Error('Must not send'); } }) });
   t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
   t.mock.timers.enable({ apis: ['setInterval'] });
@@ -490,7 +533,7 @@ test('slow polls keep subsequent ticks and cannot overwrite newer diagnostics', 
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-poll-order-'));
   const storage = await externalStorageFixture(t, stateDir);
   const service = new SlackService({ stateDir, repository: storage.workflows, effectGate: storage.effectGate,
-    runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
+    runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
   }, { client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw Error('Must not send'); } }) });
   t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
   t.mock.timers.enable({ apis: ['setInterval'] });
@@ -515,7 +558,7 @@ test('overlapping slow failures remain visible even while later polls are pendin
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-poll-slow-failure-'));
   const storage = await externalStorageFixture(t, stateDir);
   const service = new SlackService({ stateDir, repository: storage.workflows, effectGate: storage.effectGate,
-    runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
+    runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw Error('Must not execute'); } }, refresh: async () => {},
   }, { client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw Error('Must not send'); } }) });
   t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
   t.mock.timers.enable({ apis: ['setInterval'] });
@@ -542,7 +585,7 @@ test('every reply Tower posts in Slack says "Sent by <name>\'s agent", whoever a
   const storage = await externalStorageFixture(t, stateDir);
   let userName: string | undefined = 'karl';
   const notes: (string | undefined)[] = [];
-  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
+  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], followed: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not execute'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1', userName }), thread: async () => [], reply: async (_channel, _thread, _text, _mentionable, note) => { notes.push(note); return { ts: '2.0' }; } }),
     socket: () => ({ start: () => {}, stop: () => {} }),
     model: async () => { throw new Error('Must not start a provider'); },
@@ -570,7 +613,7 @@ async function agentMentionFixture(t: import('node:test').TestContext, isPerson:
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-agent-'));
   const storage = await externalStorageFixture(t, stateDir);
   let socket: SlackSocketOptions | undefined;
-  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], ...runs }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {} }, {
+  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => [], followed: () => undefined, ...runs }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', ts: '100.001', text: '<@U1> review please' }], reply: async () => { throw new Error('Must not send'); }, isPerson }),
     socket: options => { socket = options; return { start() {}, stop() {} }; },
     model: async () => { throw new Error('Must not start a provider'); },
@@ -611,7 +654,7 @@ test('real bots, the owner\'s own apps and agent messages without a mention stay
 
 test('an agent\'s mention in a handled thread continues that conversation; without a mention it does not', async t => {
   const runs: Run[] = [];
-  const { service, send } = await agentMentionFixture(t, async () => true, { list: () => runs,
+  const { service, send } = await agentMentionFixture(t, async () => true, { list: () => runs, followed: id => followedRun(runs, id),
     create: (async (request: { prompt: string }) => { const run = { id: 'coordinator-run', sessionId: 'coordinator', prompt: request.prompt, status: 'completed', createdAt: '', output: '' } as Run; runs.push(run); return { session: { id: run.sessionId }, run }; }) as never,
     enqueue: (async () => { throw new Error('Must not deliver here'); }) as never });
   await service.mutate('rules', { rules: [{ id: 'review', name: 'Review', enabled: true, condition: 'review', instructions: 'Review it', replyInstructions: 'Say done', provider: 'claude' }] });
@@ -692,7 +735,7 @@ async function followed(t: import('node:test').TestContext) {
   const runs: Run[] = [];
   const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {},
     followUpEngine: async () => ({ provider: 'jev', label: 'Jev', decide: async () => ({ audience: { choice: 'others', probabilities: { owner: 0.05, others: 0.95 }, confidence: 0.9 } }) as never }),
-    runs: { list: () => runs, enqueue: (async () => { throw new Error('Must not resume'); }) as never,
+    runs: { list: () => runs, followed: id => followedRun(runs, id), enqueue: (async () => { throw new Error('Must not resume'); }) as never,
       create: (async (request: { prompt: string }) => { const run = { id: 'coordinator-run', sessionId: 'coordinator', prompt: request.prompt, status: 'completed', createdAt: '2026-10-01T00:00:00.000Z', output: '' } as Run; runs.push(run); return { session: { id: run.sessionId }, run }; }) as never },
   }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', ts: '100.001', text: '<@U1> review please' }], reply: async () => { throw new Error('Must not send'); } }),
@@ -730,7 +773,7 @@ test('a delegated run is read as its continuation left it', async t => {
   const storage = await externalStorageFixture(t, stateDir);
   const base = { sessionId: 'work', prompt: 'Review', createdAt: '' };
   const runs: Run[] = [{ ...base, id: 'delegated', status: 'error', error: 'limit', output: '' }, { ...base, id: 'next', status: 'completed', output: 'Reviewed', scheduled: { at: '', afterRunId: 'delegated', resume: 'limit' } }];
-  const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => runs } as never, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('unused'); } }, refresh: async () => {} });
+  const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => runs, followed: id => followedRun(runs, id) }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('unused'); } }, refresh: async () => {} });
   t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
   const { getRun } = (service.automation as unknown as { options: { getRun(id: string): Run | undefined } }).options;
   assert.deepEqual([getRun('delegated')?.id, getRun('delegated')?.status, getRun('delegated')?.output, getRun('delegated')?.error], ['delegated', 'completed', 'Reviewed', undefined]);

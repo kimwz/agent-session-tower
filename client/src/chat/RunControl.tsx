@@ -1,12 +1,12 @@
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { memo, useState } from 'react';
-import { Check, ChevronDown, Clock, LoaderCircle, Play, RefreshCw, Send, ShieldQuestion, Square, Trash2, TriangleAlert } from 'lucide-react';
+import { Check, ChevronDown, Clock, LoaderCircle, Pencil, Play, RefreshCw, Send, ShieldQuestion, Square, Trash2, TriangleAlert } from 'lucide-react';
 import type { Run } from '../../../shared/types';
 import { isTaskNotification } from '../../../shared/task-notification';
 import { cleanPreview, scheduledLabel } from '../common/lib';
 import { RunApprovalCard } from './RunApprovalCard';
 
-export const RunControl = memo(function RunControl({ run, onCancel, onRetry, cancelling, onDismiss, dismissing = false, onSteer, steering = false, onResume, resuming = false, disabled = false, workDisabled = false, retryDisabled = false, showPrompt = true, token = '', onSnapshotRefresh }: { run: Run; onCancel: (id: string) => void; onRetry: (run: Run) => void; cancelling: boolean; onDismiss?: (id: string) => void; dismissing?: boolean; onSteer?: (id: string) => void; steering?: boolean; onResume?: (id: string) => void; resuming?: boolean; disabled?: boolean;
+export const RunControl = memo(function RunControl({ run, onCancel, onRetry, cancelling, onDismiss, dismissing = false, onSteer, steering = false, onTakeBack, onResume, resuming = false, disabled = false, workDisabled = false, retryDisabled = false, showPrompt = true, token = '', onSnapshotRefresh }: { run: Run; onCancel: (id: string) => void; onRetry: (run: Run) => void; cancelling: boolean; onDismiss?: (id: string) => void; dismissing?: boolean; onSteer?: (id: string) => void; steering?: boolean; onTakeBack?: (run: Run) => void; onResume?: (id: string) => void; resuming?: boolean; disabled?: boolean;
   /** The computer takes no new work now: only stopping and answering stay. */
   workDisabled?: boolean; retryDisabled?: boolean; showPrompt?: boolean; token?: string; onSnapshotRefresh?: () => void }) {
   useI18n();
@@ -25,6 +25,7 @@ export const RunControl = memo(function RunControl({ run, onCancel, onRetry, can
       {showPrompt && !(limited && isTaskNotification(preview)) && <span className="run-control-preview" title={preview}>{cleanPreview(preview, 140)}</span>}
       <div className="run-control-actions">
         {run.status === 'queued' && run.canSteer && !run.steering && onSteer && <button type="button" disabled={disabled || workDisabled || steering} onClick={() => onSteer(run.id)}>{steering ? <LoaderCircle className="spin" size={11} aria-hidden="true" /> : <Send size={11} aria-hidden="true" />}{t("지금 끼워넣기")}</button>}
+        {run.status === 'queued' && run.editable && onTakeBack && <button type="button" disabled={disabled || workDisabled || retryDisabled} onClick={() => onTakeBack(run)}><Pencil size={11} aria-hidden="true" />{t("수정")}</button>}
         {waits && onResume && <button type="button" disabled={disabled || workDisabled || resuming || cancelling} onClick={() => onResume(run.id)}>{resuming ? <LoaderCircle className="spin" size={11} aria-hidden="true" /> : <Play size={11} aria-hidden="true" />}{t("지금 이어가기")}</button>}
         {kept && <button type="button" disabled={disabled || cancelling} onClick={() => onCancel(run.id)}><Square size={10} aria-hidden="true" />{cancelling ? t("취소 중…") : t('백그라운드 작업 중지')}</button>}
         {active && !run.steering && <button type="button" disabled={disabled || cancelling} onClick={() => onCancel(run.id)}><Square size={10} aria-hidden="true" />{cancelling ? t("취소 중…") : run.scheduled && run.status === 'queued' ? t('예약 취소') : run.status === 'queued' ? t("대기 취소") : t("중지")}</button>}

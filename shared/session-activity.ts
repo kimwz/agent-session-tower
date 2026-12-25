@@ -8,10 +8,16 @@ export function sessionActivityAt(session: Session) {
   return session.createdAt;
 }
 
+const activityTime = (session: Session) => Date.parse(sessionActivityAt(session)) || 0;
+
 export function sortSessions(a: Session, b: Session) {
-  const aTime = Date.parse(sessionActivityAt(a)) || 0;
-  const bTime = Date.parse(sessionActivityAt(b)) || 0;
-  return bTime - aTime || a.id.localeCompare(b.id);
+  return activityTime(b) - activityTime(a) || a.id.localeCompare(b.id);
+}
+
+/** The order `sortSessions` gives, for a long list: reading the times out of the text once per session, not per comparison. */
+export function byActivity(sessions: readonly Session[]): Session[] {
+  return sessions.map(session => ({ session, time: activityTime(session) }))
+    .sort((a, b) => b.time - a.time || a.session.id.localeCompare(b.session.id)).map(item => item.session);
 }
 
 /**
