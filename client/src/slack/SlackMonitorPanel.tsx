@@ -39,7 +39,7 @@ export function SlackMentionDetail({ workflow, job, token, connected, onRead, on
   return <>
     {record ? <SlackWorkflowRecord key={record.id} token={token} workflow={record} job={job} /> : <SlackWorkflowPreview workflow={workflow} />}
     {(!record || error) && <SlackRecordPending error={error} onRetry={() => void refresh()} />}
-    {sessionId ? <SessionTail sessionId={sessionId} selection={workflow.id} onNavigate={onNavigate} /> : <p>{t('아직 실행 세션이 생성되지 않았습니다.')}</p>}
+    {sessionId ? <SessionTail sessionId={sessionId} onNavigate={onNavigate} /> : <p>{t('아직 실행 세션이 생성되지 않았습니다.')}</p>}
   </>;
 }
 

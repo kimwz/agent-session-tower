@@ -1,14 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { LoaderCircle, LockKeyhole } from 'lucide-react';
 import type { AuthStatus } from '../../../shared/auth';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { linkToOpen } from '../../../shared/reopenable-links';
+import { sendChange } from '../common/change';
 import { api, AUTH_REQUIRED_EVENT } from '../common/lib';
 import { translateMessage, useI18n } from '../i18n/i18n';
 
-export function authPost<T>(path: string, token: string, body: unknown) {
-  return api<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: JSON.stringify(body) });
-}
 const AuthContext = createContext<{ status: AuthStatus; refresh: () => Promise<void> } | null>(null);
 export function useAuth() { return useContext(AuthContext); }
 
@@ -67,7 +64,7 @@ export function LoginForm({ status, onLogin }: { status: AuthStatus; onLogin: (s
     event.preventDefault();
     if (inFlight.current) return;
     inFlight.current = true; setBusy(true); setError('');
-    try { onLogin(await authPost<AuthStatus>('/api/auth/login', status.token, { username, password })); }
+    try { onLogin(await sendChange<AuthStatus>('/api/auth/login', status.token, { username, password })); }
     catch (error) { setError(error instanceof Error ? error.message : String(error)); setPassword(''); }
     finally { inFlight.current = false; setBusy(false); }
   }
