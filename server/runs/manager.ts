@@ -15,7 +15,7 @@ import { attachmentPrompt, AttachmentStore, claudeImageBlocks, imagePaths } from
 import { normalizeSessionTitle } from '../../shared/session-title.js';
 import type { CodexBridgeRun, CodexBridgeOptions } from './codex-bridge.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
-import { movesForegroundAside, SteeringError } from './steering.js';
+import { insertedAs, SteeringError } from './steering.js';
 import { ClaudeControl } from './claude-control.js';
 import type { CodexStdioOptions, CodexStdioRun } from './codex-stdio.js';
 import { retryClosed } from './denials.js';
@@ -893,7 +893,7 @@ export class RunManager extends EventEmitter {
       this.admissions.delete(run.id);
       const current = this.steeringTarget(run);
       this.admissions.add(run.id);
-      if (!current || current.target !== selected.target || current.adapter !== selected.adapter || (options.whileWaiting && !current.target.backgroundWait)) throw new SteeringError('The active turn changed before delivery.', 'rejected');
+      if (!current || current.target !== selected.target || current.adapter !== selected.adapter || (options.whileWaiting && !onlyWaits(current.target))) throw new SteeringError('The active turn changed before delivery.', 'rejected');
       if (selected.adapter instanceof ClaudeControl && this.adoptable(selected.target)) {
         submitted = await this.adopt(run, selected.target, attachments);
         return this.get(runId)!;
@@ -905,13 +905,16 @@ export class RunManager extends EventEmitter {
       if (this.storageHeld || this.pendingAdmission()) throw new SteeringError('Storage held before delivery.', 'rejected');
       if (this.stopping || selected.target.status !== 'running' || !selected.adapter.canSteer?.()) throw new SteeringError('The active turn finished before delivery.', 'rejected');
       // Saving yielded; an automatic insert goes only while the turn is still just waiting.
-      if (options.whileWaiting && !selected.target.backgroundWait) throw new SteeringError('The waiting turn resumed before delivery.', 'rejected');
+      if (options.whileWaiting && !onlyWaits(selected.target)) throw new SteeringError('The waiting turn resumed before delivery.', 'rejected');
+      // After its turn Claude may take nothing before the owner's answer, and a message not taken within 15 s is given up.
+      // So what Tower decided to insert into that turn stays queued; the owner's own click names no turn and goes in.
+      if (options.targetRunId !== undefined && this.owned.get(selected.target.id)?.awaitsAnswer?.()) throw new SteeringError('The turn has answered and waits for the owner to answer a request; the message waits as well.', 'rejected');
       const prompt = attachmentPrompt(run.prompt, attachments);
       submitted = true;
       this.drain.noteHandedOver(run);
       if (selected.adapter instanceof ClaudeControl) {
         const delivery = selected.adapter.steer({ type: 'user', uuid: run.id, session_id: this.getSession(run.sessionId)!.nativeId, parent_tool_use_id: null,
-          message: { role: 'user', content: [{ type: 'text', text: prompt }, ...claudeImageBlocks(attachments)] } }, { background: movesForegroundAside(run) });
+          message: { role: 'user', content: [{ type: 'text', text: prompt }, ...claudeImageBlocks(attachments)] } }, insertedAs(run));
         // Claude confirms only when it takes the instruction at its next step, which can be minutes away, so the
         // answer is that it was handed over and the run records how it ends.
         this.admissions.delete(run.id);
@@ -1297,7 +1300,7 @@ export class RunManager extends EventEmitter {
       seen.add(run.sessionId);
       const target = run.permissionNotice || this.continuedOutside(run) ? undefined : this.steeringTarget(run)?.target;
       // Into a turn that still waits only the owner's own message goes; a kept process takes its origin's next run.
-      if (!target?.backgroundWait || (run.origin?.kind !== 'owner' && !FINISHED.has(target.status))) continue;
+      if (!target || !onlyWaits(target) || (run.origin?.kind !== 'owner' && !FINISHED.has(target.status))) continue;
       // steer reserves the run synchronously, so a later pass cannot insert it twice.
       void this.steer(run.id, { whileWaiting: true }).catch(() => {});
     }
@@ -1425,7 +1428,8 @@ export class RunManager extends EventEmitter {
           && !summary.pendingApproval && !summary.pendingSteer && !this.stopping && run.origin?.kind === 'owner';
         if (outstanding || noticePending) this.append(run, `\n[Tower] Provider exit: code=${code ?? 'none'}, signal=${signal ?? 'none'}, result=${sawCompletion}, inputClosedByTower=${summary.inputClosedByTower}, runningTasks=${summary.runningTasks}, unreadTasks=${summary.unreadTasks}.\n`);
         if (!streamError && code === 0 && (!sawCompletion || !sawSessionId)) streamError = 'The provider exited without confirming completion in the requested conversation.';
-        if (!streamError && waitTimedOut) streamError = 'The turn answered, but its background work did not finish within the time Tower waits; the work was ended with the turn.';
+        if (!streamError && waitTimedOut) streamError = waitTimedOut === 'work' ? 'The turn answered, but its background work did not finish within the time Tower waits; the work was ended with the turn.'
+          : 'The turn answered, but Claude did not take the results of its finished background work within the time Tower waits.';
         else if (!streamError && (outstanding || noticePending)) streamError = 'Claude Code exited before it took the results of background work it started in this turn.';
         if (streamError || code !== 0) {
           const detail = `The provider exited ${signal ? `with signal ${signal}` : `with code ${code ?? 'unknown'}`}.`;
@@ -1732,4 +1736,6 @@ export class RunManager extends EventEmitter {
   private flush(): Promise<void> { return this.history.flush(); }
 }
 
+/** Whether a run only waits for its background work, so the next message may go in by itself: not while its agents ask the owner. */
+function onlyWaits(run: Run): boolean { return Boolean(run.backgroundWait) && !run.approvals?.length; }
 function automated(run: Run): boolean { return automatedOrigin(run.origin); }
