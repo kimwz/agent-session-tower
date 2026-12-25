@@ -27,6 +27,8 @@ const completedTime = (text: string) => TODO_COMPLETED_TIME.test(text) && !Numbe
 export const INBOX_ID = 'inbox';
 /** Deleted things can be restored this long, then they are removed for good. */
 export const TODO_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** Work handed to a joined computer is known this long after its todo closed: its agent is told so, and a reopened todo works again. */
+export const HANDOVER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const REQUEST_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 type Handler = (ctx: TodoContext, op: TodoOp) => void;
@@ -509,6 +511,7 @@ export class TodoStore {
         // An issue master goes with its task, once its sessions are handed over (closed); otherwise later.
         this.run("DELETE FROM todo_agents WHERE state = 'closed' AND NOT EXISTS (SELECT 1 FROM todo_tasks t WHERE t.id = todo_agents.task_id)");
         this.run('DELETE FROM todo_agent_sessions WHERE NOT EXISTS (SELECT 1 FROM todo_agents a WHERE a.task_id = todo_agent_sessions.task_id)');
+        this.run('DELETE FROM todo_handovers WHERE NOT EXISTS (SELECT 1 FROM todo_tasks t WHERE t.id = todo_handovers.task_id AND COALESCE(t.deleted_at, t.completed_at, ?1) >= ?1)', new Date(now.getTime() - HANDOVER_RETENTION_MS).toISOString());
         // What GitHub sync kept about things removed for good goes with them; the issues and comments stay on GitHub.
         this.run('DELETE FROM todo_github_issues WHERE NOT EXISTS (SELECT 1 FROM todo_tasks t WHERE t.id = todo_github_issues.task_id)');
         this.run('DELETE FROM todo_github_comments WHERE NOT EXISTS (SELECT 1 FROM todo_comments c WHERE c.id = todo_github_comments.comment_id)');
@@ -650,6 +653,34 @@ export class TodoStore {
       this.run('DELETE FROM todo_agent_sessions WHERE task_id = ?', taskId);
       return true;
     });
+  }
+
+  /** Saves that request `id` gives a joined computer work for a todo; false when the todo is not open or the id is taken. */
+  handOver(id: string, taskId: string, nodeId: string): boolean {
+    if (this.taskState(taskId) !== 'open') return false;
+    this.agentWrite(() => { this.run('INSERT OR IGNORE INTO todo_handovers (id, task_id, node_id, created_at) VALUES (?, ?, ?, ?)', id, taskId, nodeId, this.now()); return true; }, true);
+    return Boolean(this.get('SELECT 1 FROM todo_handovers WHERE id = ? AND task_id = ? AND node_id = ?', id, taskId, nodeId));
+  }
+  /** The joined computers that have work for a todo, open or closed not long ago (`purge`). */
+  handedNodes(): string[] {
+    if (!this.db || this.state.state === 'unavailable') return [];
+    return this.all<{ node_id: string }>('SELECT DISTINCT node_id FROM todo_handovers').map(row => row.node_id);
+  }
+  /**
+   * The todo of the work that request `id` gave `runId` on a joined computer. Which run that is, is known once it asks
+   * (the answer of its start may have been lost, or an Auto Prompt started it later): from then on it is only that one.
+   */
+  handedTask(id: string, nodeId: string, runId: string): string {
+    this.readable();
+    const row = this.get<{ task_id: string; run_id: string | null }>('SELECT task_id, run_id FROM todo_handovers WHERE id = ? AND node_id = ?', id, nodeId);
+    if (!row || (row.run_id ?? runId) !== runId) throw new TowerError('forbidden', 'This Tower gave that work no todo.');
+    if (this.taskState(row.task_id) !== 'open') throw new TowerError('conflict', 'The todo of this work was completed or deleted.');
+    if (!row.run_id) this.agentWrite(() => { this.run('UPDATE todo_handovers SET run_id = ? WHERE id = ?', runId, id); return true; }, true);
+    return row.task_id;
+  }
+  /** Forgets the work of a computer that is no longer joined. */
+  forgetHandedNode(nodeId: string): void {
+    this.agentWrite(() => { this.run('DELETE FROM todo_handovers WHERE node_id = ?', nodeId); return true; }, true);
   }
 
   /** The sessions of open issue masters' families (the master's own included), with their todo, for badges. */

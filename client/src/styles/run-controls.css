@@ -405,6 +405,13 @@
     -webkit-line-clamp:3;
     -webkit-box-orient:vertical
   }
+  /* Buttons whose words do not fit one line, as in English, take a second. */
+  .run-control-actions {
+    flex-flow:row wrap;
+    flex-shrink:1;
+    justify-content:flex-end;
+    row-gap:0
+  }
   /* The card below says what is asked. */
   .run-control.awaiting-approval .run-control-preview {
     display:none

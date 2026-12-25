@@ -15,6 +15,7 @@ import type { HeartbeatAdmission } from '../../shared/master.js';
 import { newWorkerSession } from '../models/worker.js';
 import { latestNativeUserMessage } from './native-user-message.js';
 import { heartbeatRunProtected, noticeAdmission, noticeTiming } from './continuations.js';
+import { isSavedHostTodo } from './saved-state.js';
 import { installLaunchShims, launchMarksDir } from '../sessions/launch-marks.js';
 import { finishedAutomationSessionIds } from '../../shared/automation-sessions.js';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -58,6 +59,7 @@ import { DecisionService } from '../decisions/service.js';
 import { relatedSessionNotes } from '../sessions/related.js';
 import { runToolResolver, sessionBrowsers } from '../api/run-tools.js';
 import { heldByTurn, turnTools } from '../api/turn-tools.js';
+import { HostTodoRequests } from '../todo/host-tools.js';
 import { openToolEndpoint, type ToolEndpoint } from '../mcp/endpoint.js';
 import { browserNote } from '../browser/tools.js';
 import { RemoteExclusionStore } from '../remote/exclusions.js';
@@ -100,7 +102,7 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'hostTodoCall', 'compactionGet']);
 /** Whether a request is a Tower operation that only reads. */
 const typedRead = (method: string, args: readonly unknown[]): boolean =>
   method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
@@ -257,7 +259,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       ...(options.storage ? { storage: options.storage() } : {}),
       ...(options.restoring ? { restoring: true as const } : {}),
       ...(options.closedSessions ? { closedIds: [...options.closedSessions.closedIds()] } : {}),
-      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds() } : {}),
+      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds(), restoreProblems: options.retention.service.restoreProblems() } : {}),
       ...(options.handoffNonce ? { handoff: options.handoffNonce } : {}),
       ...(options.triggers ? { triggers: options.triggers.overview() } : {}),
       coordinators: [...new Set([...(options.slack?.coordinatorSessionIds() ?? []), ...(options.github?.coordinatorSessionIds() ?? [])])],
@@ -282,6 +284,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   // Kept on each delegated turn when it is admitted, so its later turns keep their secret tools after its callers leave history.
   // Read at each use: a worker that started on its diagnostic host gets its secrets only when it is activated.
   const publicChain = (delegation: RunDelegation) => options.secrets?.publicChain(delegation);
+  /** What turns here ask of a controlling Tower's todo; a file is sent only from a folder that is shared as it is asked. */
+  const hostTodo = new HostTodoRequests({ run: callerRun, excluded: async path => { await options.exclusions?.reload(); return !options.exclusions || options.exclusions.excludesNow(path); } });
   let temporaryFailure: string | undefined;
   const temporaryOverview = () => {
     const overview = options.retention?.temporary?.overview();
@@ -380,7 +384,11 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       case 'setClosed': {
         if (!options.closedSessions) throw new TowerError('unavailable', 'Session closure is unavailable.');
         if (typeof args[0] !== 'string' || typeof args[1] !== 'boolean') throw new TowerError('invalid', 'Invalid session closure request.');
-        if (!args[1] && options.retention) await options.retention.service.restoreSession(args[0]);
+        // One still listed needs nothing brought back, whatever retention holds of it.
+        if (!args[1] && options.retention && !(options.runs.getSession(args[0]) && options.sessions.get(options.runs.nativeSessionId(args[0])))) {
+          try { await options.retention.service.restoreSession(args[0]); }
+          finally { changed(); }
+        }
         const session = options.runs.getSession(args[0]);
         if (!session) return undefined;
         if (!args[1]) {
@@ -455,6 +463,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
+      case 'takeBack': return options.runs.takeBack(args[0] as string);
       case 'resumeLimited': {
         const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
         if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);
@@ -489,10 +498,11 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         const admitted = admit(args[1]);
         const autoPrompts = options.autoPrompts;
         const request = args[0] as AutoPromptInput;
-        return remote(admitted, 'autoPrompt', request, undefined, async () => { context ??= await runnerContext(options); await context.refresh(); return autoPrompts.submit(request, { origin: admitted.origin, ...(admitted.delegation ? { delegation: admitted.delegation } : {}), ...(admitted.sender ? { sender: admitted.sender } : {}), ...(admitted.senderMaster ? { senderMaster: admitted.senderMaster } : {}), ...(admitted.validate ? { validate: admitted.validate } : {}) }); },
+        return remote(admitted, 'autoPrompt', request, undefined, async () => { context ??= await runnerContext(options); await context.refresh(); return autoPrompts.submit(request, { origin: admitted.origin, ...(admitted.delegation ? { delegation: admitted.delegation } : {}), ...(admitted.sender ? { sender: admitted.sender } : {}), ...(admitted.senderMaster ? { senderMaster: admitted.senderMaster } : {}), ...(admitted.hostTodo ? { hostTodo: admitted.hostTodo } : {}), ...(admitted.validate ? { validate: admitted.validate } : {}) }); },
           value => ({ kind: 'autoPrompt', jobId: value.id }), result => result.kind === 'autoPrompt' ? autoPrompts.get(result.jobId) : undefined);
       } break;
       case 'cancelAutoPrompt': if (options.autoPrompts) return options.autoPrompts.cancel(args[0] as string); break;
+      case 'hostTodoCall': return hostTodo.relay(args[0], args[1], args[2], args[3], args[4]);
       case 'secretCall': {
         const secrets = options.secrets; if (!secrets) break;
         const operation = args[0];
@@ -611,7 +621,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       return await handleMcpRequest(mcp, credential, body) ?? null;
     } finally { toolCalls--; }
   };
-  const tools = turnTools({ stateDir: options.stateDir, context: mcp, ask: answerTool });
+  const tools = turnTools({ stateDir: options.stateDir, context: mcp, hostTodo, ask: answerTool });
   let toolEndpoint: ToolEndpoint | undefined;
   const giveTools = (endpoint: ToolEndpoint) => options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, endpoint, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
   const host = localHost<RunnerReply>({
@@ -782,7 +792,7 @@ async function sessionHistory(sessions: SessionService, [nativeId, before, limit
  * turn's agent asked for. Trigger and Slack origins are assigned inside the worker, never over RPC.
  */
 function admission(value: unknown): RunAdmission {
-  const input = value && typeof value === 'object' ? value as { autoPromptId?: string; origin?: unknown; requestId?: unknown; heartbeat?: unknown; sender?: unknown; senderMaster?: unknown } : {};
+  const input = value && typeof value === 'object' ? value as { autoPromptId?: string; origin?: unknown; requestId?: unknown; heartbeat?: unknown; sender?: unknown; senderMaster?: unknown; hostTodo?: unknown } : {};
   const origin = input.origin === undefined ? { kind: 'owner' as const } : parseRunOrigin(input.origin);
   if (!origin || (origin.kind !== 'owner' && origin.kind !== 'agent')) throw new TowerError('invalid', 'The web connection can only admit owner or agent work.');
   if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !/^[a-f\d-]{36}$/i.test(input.requestId))) throw new TowerError('invalid', 'Invalid request ID.');
@@ -791,6 +801,8 @@ function admission(value: unknown): RunAdmission {
   // Which master's own tool call it was; only with the master's mark.
   const senderMaster = parseRunSenderMaster(input.senderMaster);
   if (input.senderMaster !== undefined && (!senderMaster || input.sender !== 'master')) throw new TowerError('invalid', 'Invalid sender master.');
+  const hostTodo = input.hostTodo;
+  if (hostTodo !== undefined && (!origin.controllerId || !isSavedHostTodo(hostTodo))) throw new TowerError('invalid', 'Only a controlling computer names its todo.');
   let heartbeat: HeartbeatAdmission | undefined;
   if (input.heartbeat !== undefined) {
     const value = record(input.heartbeat);
@@ -811,7 +823,8 @@ function admission(value: unknown): RunAdmission {
     heartbeat = value as unknown as HeartbeatAdmission;
   }
   return { ...(heartbeat ? { heartbeat } : {}), ...(input.autoPromptId !== undefined ? { autoPromptId: input.autoPromptId } : {}), origin,
-    ...(typeof input.requestId === 'string' ? { requestId: input.requestId.toLowerCase() } : {}), ...(input.sender === 'master' ? { sender: 'master' as const } : {}), ...(senderMaster ? { senderMaster } : {}) };
+    ...(typeof input.requestId === 'string' ? { requestId: input.requestId.toLowerCase() } : {}), ...(input.sender === 'master' ? { sender: 'master' as const } : {}), ...(senderMaster ? { senderMaster } : {}),
+    ...(hostTodo ? { hostTodo: { assignment: hostTodo.assignment, todo: hostTodo.todo } } : {}) };
 }
 
 
@@ -1119,7 +1132,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     runs.setRetentionLineage(allMembers,sessions.retentionRecords().launchers);
     const members = allMembers.filter(member => member.state === 'cold');
     sessions.setColdRegistry(members.flatMap(member => [member.originalPath, ...(member.coldPath ? [member.coldPath] : [])]), allMembers.filter(member => member.state !== 'restored').map(member => `${member.provider}:${member.nativeId}`), async () => { if (storageStatus.state !== 'ready') return { complete: false, issues: ['storage-held'] }; await initializedRetention?.reconcileCold(); const issues = initializedRetention?.coldInspectionIssues() || (retentionBootstrapError ? ['cold-registry-bootstrap-failed'] : retentionBootstrapIssues); return { complete: !issues.length, issues }; });
-    runs.setColdSessions(members.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
+    // One in conflict whose record is not read here either is as far away: a message brings it back, or says why it cannot.
+    const away = allMembers.filter(member => member.state === 'cold' || member.state === 'conflict' && !sessions.get(`${member.provider}:${member.nativeId}`));
+    runs.setColdSessions(away.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
   };
   republishCold = publishCold;
   let temporaryReferences = (): string[] => [];

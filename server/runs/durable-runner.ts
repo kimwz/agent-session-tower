@@ -38,7 +38,7 @@ const WORKER_SETTLED_MS = 10 * 60_000;
 const MAX_RESTART_DELAY_MS = 60_000;
 
 /** What of an admission the worker is told; the rest (`validate`) is this process's own. */
-const forwarded = ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, callerCapability }: RunAdmission) => ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, callerCapability });
+const forwarded = ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, hostTodo, callerCapability }: RunAdmission) => ({ heartbeat, autoPromptId, origin, requestId, sender, senderMaster, hostTodo, callerCapability });
 
 /** A disposable UI connection. Only the independent worker owns provider lifetimes. */
 export class DurableRunManager extends EventEmitter {
@@ -233,6 +233,8 @@ export class DurableRunManager extends EventEmitter {
     const { closed: _, archiveRequested: __, ...native } = session;
     return { ...native, ...(this.closedIds.has(session.id) ? { closed: true } : {}), ...(this.archiveRequestedIds.has(session.id) ? { archiveRequested: true as const } : {}) };
   }
+  /** Why an archived conversation asked back is still away. */
+  restoreProblem(id: string): string | undefined { return this.snapshot?.restoreProblems?.[id]; }
   async setClosed(id: string, closed: boolean): Promise<Session | undefined> {
     return this.call('setClosed', [id, closed]) as Promise<Session | undefined>;
   }
@@ -251,6 +253,11 @@ export class DurableRunManager extends EventEmitter {
   }
   async steer(id: string, options: { targetRunId?: string } = {}): Promise<Run> { return this.call('steer', [id, options]) as Promise<Run>; }
   async cancel(id: string): Promise<void> { await this.call('cancel', [id]); }
+  /** The owner takes a message that still waits back (RunManager.takeBack). An older worker offers none. */
+  async takeBack(id: string): Promise<Run> {
+    if (!this.supports('takeBack')) throw new TowerError('unavailable', '이 실행기는 대기 메시지 수정을 지원하지 않습니다.', { disposition: 'not-admitted' });
+    return this.call('takeBack', [id]) as Promise<Run>;
+  }
   /** Starts a continuation that waits for a usage limit now. A worker from before them holds none. */
   async resumeLimited(id: string): Promise<Run> {
     if (!this.supports('limitResume')) throw new TowerError('unavailable', '이 실행기는 한도 대기 작업을 지원하지 않습니다.');
@@ -307,6 +314,8 @@ export class DurableRunManager extends EventEmitter {
     return tagged(found((await this.slackOverview()).events.find(event => event.id === id)), held);
   }
   async secretCall(operation: string, args: unknown[] = []): Promise<unknown> { return this.call('secretCall', [operation, ...args]); }
+  /** What turns here ask of a controlling Tower's todo (HostTodoRequests), for that Tower's relay. */
+  async hostTodoCall(operation: string, args: unknown[]): Promise<unknown> { return this.call('hostTodoCall', [operation, ...args]); }
   async slackMutate(action: string, body: Record<string, unknown>): Promise<SlackPublicStatus> { return this.call('slackMutate', [action, body]) as Promise<SlackPublicStatus>; }
   /** The same change without the overview it otherwise answers with. A worker without `slackSummary` ignores the option; its answer goes no further. */
   async slackChange(action: string, body: Record<string, unknown>): Promise<void> { await this.call('slackMutate', [action, body, { answer: false }]); }

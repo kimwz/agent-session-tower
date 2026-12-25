@@ -356,6 +356,21 @@ test('reopening does not claim success or change visibility when archive cancell
   assert.equal(unavailableClient.applyClosed(unavailable.session).closed, true);
 });
 
+test('reopening brings back a conversation retention holds only when it is not read here, and says why one stays away', async t => {
+  const f = await fixture(true, true); t.after(f.cleanup);
+  const client = await f.connect(), asked: string[] = [];
+  const problems: Record<string, string> = {};
+  t.mock.method(f.retention!.service, 'restoreProblems', () => problems);
+  t.mock.method(f.retention!.service, 'restoreSession', async (id: string) => { asked.push(id); problems[id] = 'Its place is taken.'; throw new TowerError('conflict', problems[id]!); });
+  assert.equal((await client.setClosed(f.session.id, false))?.id, f.session.id);
+  assert.deepEqual(asked, [], 'one still listed is opened as it is, whatever retention holds of it');
+  t.mock.method(f.sessions, 'get', () => undefined); t.mock.method(f.sessions, 'list', () => []);
+  assert.equal(client.restoreProblem(f.session.id), undefined);
+  await assert.rejects(client.setClosed(f.session.id, false), { kind: 'conflict', message: 'Its place is taken.' });
+  assert.deepEqual(asked, [f.session.id]);
+  await until(() => client.restoreProblem(f.session.id) === 'Its place is taken.');
+});
+
 test('reopening retries a real archive cancellation write failure and remains cancelled after state reload', async t => {
   const f = await fixture(true, true); t.after(f.cleanup);
   t.mock.method(console, 'error', () => {});
@@ -2236,6 +2251,16 @@ test('a waiting limit continuation starts now through the worker, by run or by p
   assert.equal((await client.resumeLimited('waiting')).id, 'waiting');
   assert.equal(await client.resumeProviderLimits('claude'), 2);
   assert.deepEqual(calls, ['run waiting', 'provider claude']);
+});
+
+test('behind a worker that cannot give a waiting message back, it is never asked to', async t => {
+  const directory = await temporaryFixture('tower-legacy-take-back-');
+  const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir: join(directory, 'state'), pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  await assert.rejects(client.takeBack('run'), { kind: 'unavailable' });
+  assert.equal(legacy.methods.includes('takeBack'), false);
 });
 
 test('behind a worker from before limit continuations there is nothing to bring forward, and it is never asked', async t => {

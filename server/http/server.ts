@@ -12,7 +12,7 @@ import { isReopenableLink } from '../../shared/reopenable-links.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWebAsset } from './web-assets.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
-import { CLAUDE_ACCOUNTS_CHECKED, OWNER_PAGE_CHECKED } from '../../shared/link.js';
+import { CLAUDE_ACCOUNTS_CHECKED, HOST_TODO_HEADER, OWNER_PAGE_CHECKED } from '../../shared/link.js';
 import { ACTIONS, actionAt } from '../../shared/api/actions.js';
 import { runAction, type ActionHandlers } from './actions.js';
 import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
@@ -963,6 +963,10 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         // Only this server says a request passed the owner check; whatever the browser sent under that name is dropped first.
         delete req.headers[CLAUDE_ACCOUNTS_CHECKED];
         delete req.headers[OWNER_PAGE_CHECKED];
+        delete req.headers[HOST_TODO_HEADER];
+        if (req.method === 'POST' && /^(?:sessions|sessions\/[^/]+\/messages|auto-prompts)$/.test(nodeRoute[2])) {
+          issueOf(taskId => { const handed = backend.todos?.handOver?.(nodeRoute[1], req.headers['x-tower-request-id'], taskId); if (handed) req.headers[HOST_TODO_HEADER] = handed; });
+        }
         if (who === 'owner-page') req.headers[OWNER_PAGE_CHECKED] = '1';
         if (claudeAccountRequest(req.method, `/api/${nodeRoute[2]}`) !== undefined) {
           if (!accountsAllowed) return json(res, 403, { error: 'Claude 계정 관리는 소유자의 화면에서만 할 수 있습니다.' });

@@ -5,12 +5,14 @@ import { OWNER_TOOLS_SERVER, ownerBridge, OwnerTools } from '../owner-mcp/tools.
 import type { RunManager } from '../runs/manager.js';
 import { todoBridge } from '../todo/agent-mcp.js';
 import { TODO_TOOLS_SERVER } from '../todo/agent-tools.js';
+import { HOST_TODO_SERVER, type HostTodoRequests } from '../todo/host-tools.js';
 import type { Capability, McpContext } from './mcp.js';
 import { SESSION_TOOLS_SERVER } from './session-tools.js';
 
 export interface TurnToolsOptions {
   stateDir: string;
   context: Pick<McpContext, 'capabilities' | 'run'>;
+  hostTodo: Pick<HostTodoRequests, 'bridge'>;
   /** One request the worker answers itself, by what the credential opens (see handleMcpRequest). */
   ask(credential: string, body: { method: string; name?: string; arguments?: Record<string, unknown> }): Promise<unknown>;
 }
@@ -41,9 +43,9 @@ const WORKER_SERVERS: Readonly<Record<string, { kind: Capability['kind']; name: 
 /**
  * The tools behind Tower's own servers of a turn (run-tools.ts decides who gets which). `open` gives those a credential
  * opens on one server, while the turn it was issued for has a process. The worker answers most of them; the owner's tools
- * and the todos are asked of the web, the master's page tools of the master host.
+ * and the todos are asked of the web, the master's page tools of the master host, a controlling Tower's todo of that Tower.
  */
-export function turnTools({ stateDir, context, ask }: TurnToolsOptions): { open(server: string, credential: string): ToolBridge | undefined; close(): void } {
+export function turnTools({ stateDir, context, hostTodo, ask }: TurnToolsOptions): { open(server: string, credential: string): ToolBridge | undefined; close(): void } {
   // One for every turn, made when a turn first calls: each call names its own turn.
   let owner: OwnerTools | undefined;
   const master = new MasterClient({ stateDir, credentials: () => undefined, attachOnly: true });
@@ -57,6 +59,7 @@ export function turnTools({ stateDir, context, ask }: TurnToolsOptions): { open(
         callTool: (name, args) => ask(credential, { method: 'tools/call', name, arguments: args }) };
       const live = () => context.capabilities.usable(credential) !== undefined;
       if (server === TODO_TOOLS_SERVER) return capability.kind === 'todo-tools' ? todoBridge(stateDir, capability.slackThread, undefined, live) : undefined;
+      if (server === HOST_TODO_SERVER) return capability.kind === 'host-todo' ? hostTodo.bridge(capability.runId, live) : undefined;
       if (server === MASTER_TOOLS_SERVER && capability.kind === 'master-tools') return masterBridge(master, { instance: capability.instance });
       // Every turn here holds a reporting credential for its own commands; it opens these only for a turn that has them.
       const run = capability.kind === 'caller-run' ? context.run(capability.runId) : undefined;

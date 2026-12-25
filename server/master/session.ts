@@ -25,6 +25,8 @@ const FOLLOW_MS = 5_000;
 const UNKNOWN_MS = 30 * 60_000;
 /** A Tower that does not know its sessions yet (`scanning`) shows empty lists: nothing is judged from them. */
 const known = (state: Snapshot | undefined): Snapshot | undefined => state && !state.scanning ? state : undefined;
+/** What the owner said to the master; a message that ended while it waited never reached it. */
+const ownerWord = (run: Run) => ownerMessage(run) && !(run.status === 'cancelled' && !run.startedAt);
 const MASTER_RUNS = 500;
 const FOLLOWED = 300;
 /** Longest report message: well under what a session takes (32,000 characters), so a report is never refused for size. */
@@ -506,7 +508,7 @@ export class MasterSession {
       const at = run.finishedAt ?? new Date(this.now()).toISOString();
       if (!this.file.stoppedAt || Date.parse(at) > Date.parse(this.file.stoppedAt)) this.file.stoppedAt = at;
     }
-    if (this.file.stoppedAt && masterTurns.some(run => Date.parse(run.createdAt) > Date.parse(this.file.stoppedAt!) && ownerMessage(run))) {
+    if (this.file.stoppedAt && masterTurns.some(run => Date.parse(run.createdAt) > Date.parse(this.file.stoppedAt!) && ownerWord(run))) {
       delete this.file.stoppedAt; changed = true;
     }
     if (this.takeIncoming(masterTurns)) changed = true;
@@ -908,7 +910,7 @@ export class MasterSession {
     if (masterMayAnswerAlone(pending.approval, input.body)) return undefined;
     const wait = (this.file.approvalWaits ?? []).find(item => item.key === waitKey(input.node, input.runId, input.approvalId));
     const since = ownerWordsSince(wait, this.now());
-    if ((snapshot.runs ?? []).some(run => run.sessionId === binding.sessionId && ownerMessage(run) && Date.parse(run.createdAt) > since)) return undefined;
+    if ((snapshot.runs ?? []).some(run => run.sessionId === binding.sessionId && ownerWord(run) && Date.parse(run.createdAt) > since)) return undefined;
     return '이 승인은 소유자가 판단합니다(비밀값, 삭제, 프로덕션, 외부 게시, 금액, 거절, 질문 답). 보내지 않았습니다. 무엇을 왜 묻는지 소유자에게 쓰고 턴을 끝내세요. 소유자가 이 대화에서 답하면 다시 시도할 수 있고, 답이 없으면 Tower가 소유자에게 알립니다.';
   }
 

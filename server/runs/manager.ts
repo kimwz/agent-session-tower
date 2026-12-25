@@ -34,7 +34,7 @@ import { checkedInstructions, TurnNotes } from './turn-notes.js';
 import { sessionEnv, type LaunchMarks } from './turn-env.js';
 import { ToolNotices } from './tool-notices.js';
 import { noteHanded, requestedRun } from './own-requests.js';
-import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, RunError, shown, admissionUncertain } from './run-records.js';
+import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, ownerMessage, RunError, shown, admissionUncertain } from './run-records.js';
 import { MAX_RUNS, RunHistory, SCHEDULED_OUTPUT } from './run-history.js';
 import { PermissionContinuations, retainedReceipts, type DecisionOptions } from './permission-continuation.js';
 import { followedRun, inheritedRunFields, heartbeatRunProtected } from './continuations.js';
@@ -112,6 +112,8 @@ export interface RunAdmission {
   origin?: RunOrigin;
   /** Validated reporting links; never supplied by a public request body. */
   delegation?: Run['delegation'];
+  /** Only a paired controller names one (HOST_TODO_HEADER). */
+  hostTodo?: Run['hostTodo'];
   /** Display only (see RunSender); saved on the run. */
   sender?: Run['sender'];
   /** Which master's own tool call sent it (verified by the web); marks a message into another master's conversation. */
@@ -529,7 +531,7 @@ export class RunManager extends EventEmitter {
   get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
   /** `followedRun` among all runs. The coordinators ask it every second for every task they ever gave away, so only the answer is copied. */
   followed(id: string): Run | undefined { return followedRun([...this.runs.values()], id, run => this.copy(run)); }
-  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) }; }
 
@@ -622,7 +624,7 @@ export class RunManager extends EventEmitter {
       } catch (error) { await this.attachments.rollback(prepared.createdIds); throw error; }
       const createdAt = new Date().toISOString();
       const origin = internal.origin ?? { kind: 'unknown' as const };
-      const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+      const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...(internal.hostTodo ? { hostTodo: { ...internal.hostTodo } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(approvalsReviewer ? { codexApprovalsReviewer: approvalsReviewer } : {}),
         ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}), ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}) };
@@ -743,7 +745,7 @@ export class RunManager extends EventEmitter {
         // Recorded before the run exists: once external content is queued, the session stays marked.
         this.registry.markUntrusted(sessionId);
       }
-      const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
+      const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...(internal.hostTodo ? { hostTodo: { ...internal.hostTodo } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(model ? { model } : {}), ...(effort ? { effort } : {}),
         ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}),
@@ -801,6 +803,9 @@ export class RunManager extends EventEmitter {
     // calling turn in the same session carries exactly the same authority.
     if (!sameOrigin(run.origin, target.origin)) return { blocked: 'origin' };
     if (!sameDelegation(run.delegation, target.delegation)) return { blocked: 'delegation' };
+    // Work for a controlling Tower's todo reports there with its turn's own tools, so it joins only a turn for that todo;
+    // in a kept process it is a turn of its own.
+    if (run.hostTodo && !FINISHED.has(target.status) && run.hostTodo.todo !== target.hostTodo?.todo) return { blocked: 'delegation' };
     const adapter = this.stdio.get(target.id) ?? this.bridged.get(target.id) ?? this.owned.get(target.id)?.claude;
     // A kept process takes a run only as a turn of its own, between the turns Claude starts there by itself.
     if (FINISHED.has(target.status) && !this.adoptable(target)) return { blocked: 'starting' };
@@ -1041,6 +1046,31 @@ export class RunManager extends EventEmitter {
     if (owned) this.stopOwned(runId, owned);
     this.changed(run);
     await this.flush();
+  }
+
+  /**
+   * A message the owner wrote that nothing has begun to act on. One the Codex app has, one being inserted, one Tower acted
+   * on when it came (`instructions.required`) and the first of a conversation, which nothing could be written in without
+   * it, stay.
+   */
+  private takeable(run: Run): boolean {
+    return run.status === 'queued' && ownerMessage(run) && !run.sender && !run.instructions?.required
+      && !run.handedToApp && !this.admissions.has(run.id) && this.registry.creationRun(run.sessionId) !== run.id;
+  }
+
+  /**
+   * The owner takes a waiting message back to change it. Unlike `cancel` this never stops a turn: whether it still waits
+   * is looked at in the step that ends it, and every start and insert looks at its status in the step that begins. Asked
+   * again after a lost answer it answers the same, saving what an earlier try could not.
+   */
+  async takeBack(runId: string): Promise<Run> {
+    const run = this.runs.get(runId);
+    if (!run) throw new RunError('Task not found.', 'not-found');
+    if (this.takeable(run)) { run.status = 'cancelled'; run.takenBack = true; run.finishedAt = new Date().toISOString(); }
+    else if (!run.takenBack) throw new RunError('이미 시작했거나 취소된 메시지라 고칠 수 없습니다.', 'conflict');
+    this.changed(run);
+    await this.flush();
+    return this.list(run.sessionId).find(item => item.id === runId)!;
   }
 
   async respondToApproval(runId: string, approvalId: string, decision: RunApprovalResponse): Promise<Run> {

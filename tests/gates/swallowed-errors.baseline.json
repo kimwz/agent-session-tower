@@ -46,7 +46,7 @@
   "server/http/remote-access.ts": 1,
   "server/http/server.ts": 1,
   "server/http/web-assets.ts": 1,
-  "server/index.ts": 8,
+  "server/index.ts": 7,
   "server/instance/process-start.ts": 3,
   "server/instance/state-lock.ts": 4,
   "server/link/cli.ts": 8,

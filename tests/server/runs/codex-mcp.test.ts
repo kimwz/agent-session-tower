@@ -1,4 +1,5 @@
 import { TODO_TOOLS_SERVER, todoToolList } from '../../../server/todo/agent-tools.js';
+import { HOST_TODO_SERVER, HostTodoRequests } from '../../../server/todo/host-tools.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { towerTools } from '../../../server/api/mcp.js';
@@ -53,12 +54,14 @@ test('every tool a master turn calls without review is one its server offers', (
   assert.ok(!HEARTBEAT_TOOLS.some(tool => MASTER_APPROVED_TOOLS.tower_master!.includes(tool.name)), 'the heartbeat keeps its own two tools');
 });
 
-test('every tool Codex calls without review is one its server offers, so a renamed tool cannot fall out silently', () => {
+test('every tool Codex calls without review is one its server offers, so a renamed tool cannot fall out silently', async () => {
+  const hostTodo = await new HostTodoRequests({ run: () => undefined, excluded: async () => true }).bridge('run', () => true).listTools() as { name: string }[];
   const offered: Record<string, string[]> = {
     tower: towerTools().map(tool => tool.name),
     [SESSION_TOOLS_SERVER]: towerTools(SESSION_TOOL_OPERATIONS).map(tool => tool.name),
     tower_secrets: SECRET_TOOLS.map(tool => tool.name),
     [TODO_TOOLS_SERVER]: todoToolList().map(tool => (tool as { name: string }).name),
+    [HOST_TODO_SERVER]: hostTodo.map(tool => tool.name),
   };
   assert.deepEqual(Object.keys(CODEX_APPROVED_TOWER_TOOLS).sort(), Object.keys(offered).sort());
   for (const [server, tools] of Object.entries(CODEX_APPROVED_TOWER_TOOLS)) for (const tool of tools) assert.ok(offered[server]!.includes(tool), `${server} offers ${tool}`);
