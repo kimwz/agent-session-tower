@@ -1,5 +1,4 @@
-import { isSea } from 'node:sea';
-import { fileURLToPath } from 'node:url';
+import { thisBuild } from '../ipc/launch.js';
 import { inMasterFolder, subscriptionOnly, todoMasterTaskId } from '../runs/subscription.js';
 import type { Run, Session } from '../../shared/types.js';
 import { browserTools, type BrowserEnvironment, type BrowserTools } from '../browser/tools.js';
@@ -14,12 +13,6 @@ import type { Capability, CapabilityRegistry } from './mcp.js';
 import type { SecretRuntime } from '../secrets/runtime.js';
 import { SESSION_TOOLS_SERVER } from './session-tools.js';
 import { TODO_TOOLS_SERVER } from '../todo/agent-tools.js';
-
-/** How to start this build's own entry. After an update replaced its files, a worker still in service starts the new ones. */
-export function thisBuild(): { command: string; args: string[] } {
-  const entry = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url));
-  return { command: process.execPath, args: isSea() ? [] : [...process.execArgv.filter(arg => !/^--inspect(?:-brk|-port|-publish-uid)?(?:=|$)/.test(arg)), entry] };
-}
 
 /** The browsers a turn in this conversation gets; a conversation that holds outside content gets fewer (see browser/tools.ts). */
 export function sessionBrowsers(stateDir: string, runs: Pick<RunManager, 'sessionOrigin'>, session: Session, environment?: BrowserEnvironment): BrowserTools {
