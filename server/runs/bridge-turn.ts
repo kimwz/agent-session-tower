@@ -12,7 +12,7 @@ import type { Insert, LiveTurn, Prepared, TurnExit, TurnHost } from './turn-host
 /**
  * For how long a request is looked for in the app before it is given up, whatever the app does meanwhile: it may be slow,
  * or just starting again. No longer, as the run shows as running and its conversation waits meanwhile, while an app that
- * is gone took its turn along, and one that was opened again without the conversation answers nothing about it.
+ * is gone took its turn along, and one without the conversation open only knows of a turn that is over.
  */
 const ATTACH_MS = 30_000;
 

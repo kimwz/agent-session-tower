@@ -12,7 +12,7 @@ import type { Run, RunDenial } from '../../shared/types.js';
 /** `limit`: the usage limit ended the turn. */
 type Result = { status: 'completed' | 'error' | 'cancelled'; error?: string; limit?: LimitStop };
 type Item = { id: string; type: string; status?: string; clientId?: string | null; text?: string; questions?: unknown; command?: string; aggregatedOutput?: string; changes?: { path: string }[] };
-type Turn = { id: string; status: 'completed' | 'interrupted' | 'failed' | 'inProgress'; items?: Item[]; error?: { message?: string } | null };
+type Turn = { id: string; status: 'completed' | 'interrupted' | 'failed' | 'inProgress'; completedAt?: number | null; items?: Item[]; error?: { message?: string } | null };
 type Params = { threadId?: string; turnId?: string; itemId?: string; delta?: string; item?: Item; turn?: Turn };
 type Page<T> = { data: T[]; nextCursor?: string | null };
 /** An item in the history; `startedAtMs` and `completedAtMs` only if whoever wrote it noted them. */
@@ -76,6 +76,11 @@ const NOT_REVIEWED = '[Tower] The Codex app did not accept Auto approval review.
  * times; should one be listed while it still changes, it is shown once the turn is over.
  */
 const complete = ({ item, startedAtMs, completedAtMs }: Entry) => item.status ? item.status !== 'inProgress' : !(startedAtMs && completedAtMs === null);
+/**
+ * Whether the history of a conversation that is not open has the end of the turn. Codex calls one that was cut off with its
+ * app `interrupted` too, without the time of an end: nobody stopped that.
+ */
+const ended = ({ status, completedAt }: Turn) => status !== 'inProgress' && completedAt !== null;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const explain = (fault: Fault) => fault.kind === 'timeout' ? `Codex ${fault.method} 응답을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다. 원래 앱에서 확인하세요.`
   : fault.kind === 'invalid' ? 'Codex 데스크톱이 올바르지 않은 응답을 보냈습니다.' : fault.message;
@@ -94,7 +99,10 @@ async function loaded(rpc: AppServerClient, threadId: string): Promise<boolean> 
   return false;
 }
 
-/** Attach only to a thread already loaded by the existing desktop daemon. Whatever fails here has changed nothing. */
+/**
+ * Attach only to a thread already loaded by the existing desktop daemon. Whatever fails here has changed nothing. Of a
+ * request looked for (`from`) in a thread that is not loaded, only the history is asked, which loads nothing.
+ */
 export async function openCodexBridgeRun(options: CodexBridgeOptions): Promise<CodexBridgeRun | undefined> {
   requestedModel(options.model);
   requestedEffort(options.effort);
@@ -119,10 +127,11 @@ export async function openCodexBridgeRun(options: CodexBridgeOptions): Promise<C
       socket.once('close', () => reject(new Error(CONNECTION_LOST)));
     });
     await rpc.initialize({ name: LEGACY_APP_NAME, title: APP_TITLE, version: APP_VERSION });
-    if (!await loaded(rpc, options.threadId)) { disconnect(); return undefined; }
-    bridge = new BridgeRun(rpc, disconnect, options);
+    const open = await loaded(rpc, options.threadId);
+    if (!open && !options.from) { disconnect(); return undefined; }
+    bridge = new BridgeRun(rpc, disconnect, options, open);
     // From here nothing of the turn is missed, wherever it is.
-    if (options.from) await bridge.subscribe();
+    if (options.from && open) await bridge.subscribe();
     return bridge;
   } catch (error) {
     disconnect();
@@ -173,7 +182,7 @@ class BridgeRun implements CodexBridgeRun {
   private seen = new Set<string>();
   private completedItems = new Set<string>();
 
-  constructor(private readonly rpc: AppServerClient, private readonly disconnect: () => void, private readonly options: CodexBridgeOptions) {
+  constructor(private readonly rpc: AppServerClient, private readonly disconnect: () => void, private readonly options: CodexBridgeOptions, private readonly open: boolean) {
     this.done = new Promise(resolve => { this.resolveDone = resolve; });
     this.turnKnown = new Promise(resolve => { this.resolveTurnKnown = resolve; });
     this.located = new Promise(resolve => { this.resolveLocated = resolve; });
@@ -349,6 +358,13 @@ class BridgeRun implements CodexBridgeRun {
     try {
       if (this.turnId) { await this.readTurn(); return; }
       if (from?.turnId && await this.catchUp(from.turnId)) return;
+      if (!this.open) {
+        // The app closes a conversation nobody is subscribed to a minute after its last turn. Whoever looks for one that is
+        // not over in its history asks again: the app may open it.
+        await this.recoverTurn();
+        if (!this.turnId) this.close();
+        return;
+      }
       let cursor: string | undefined;
       let queued: { id: string } | undefined;
       do {
@@ -399,10 +415,13 @@ class BridgeRun implements CodexBridgeRun {
     } while (cursor && !this.turnId && !this.settled);
   }
 
-  /** Goes on with a turn that began unseen: what it did so far, from its history, then what was told since. False when the app does not know it. */
+  /**
+   * Goes on with a turn that began unseen: what it did so far, from its history, then what was told since. False when the app
+   * does not know it, or not how it ended while its conversation is not open.
+   */
   private async catchUp(id: string): Promise<boolean> {
     const turn = await this.findTurn(id);
-    if (!turn) return this.settled;
+    if (!turn || !this.open && !ended(turn)) return this.settled;
     const entries = await this.readItems(id);
     if (this.settled) return true;
     const over = turn.status !== 'inProgress', items = entries.filter(entry => over || complete(entry)).map(entry => entry.item);

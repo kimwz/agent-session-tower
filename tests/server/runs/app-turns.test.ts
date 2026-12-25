@@ -435,7 +435,12 @@ const LOST = /^Codex 데스크톱 연결이 끊겼습니다\. 요청이 대기 �
 /** How an app does not say where a request is; `asked`: all it is asked meanwhile. */
 const UNFOUND: Record<string, { error: RegExp; asked?: string[]; does(f: Awaited<ReturnType<typeof open>>): unknown }> = {
   'it was quit': { error: LOST, asked: [], does: ({ app }) => app.quit() },
-  'the conversation is not open in it': { error: LOST, asked: ['initialize', 'initialized', 'thread/loaded/list'], does: ({ app }) => { app.loaded = []; } },
+  'the conversation is not open in it': { error: LOST, asked: ['initialize', 'initialized', 'thread/loaded/list', 'thread/items/list'], does: ({ app }) => { app.active = false; app.minutePasses(); } },
+  'the conversation is not open in it, and its turn is not over': { error: LOST, asked: ['initialize', 'initialized', 'thread/loaded/list', 'thread/items/list', 'thread/turns/list'],
+    does: ({ app }) => { app.createTurn(app.queue[0]!.id); app.loaded = []; } },
+  // What the history says of a turn that was cut off with the app: nobody saw it end.
+  'the conversation is not open in it since it was killed during the turn': { error: LOST, asked: ['initialize', 'initialized', 'thread/loaded/list', 'thread/items/list', 'thread/turns/list'],
+    does: ({ app }) => { Object.assign(app.createTurn(app.queue[0]!.id), { status: 'interrupted', completedAt: null }); app.loaded = []; } },
   'it answers late, and then not at all': { error: LOST, does: ({ app }) => {
     app.hook = (request, fake) => { if (!['initialize', 'thread/loaded/list'].includes(request.method)) return true; setTimeout(() => fake.handle(request), 14_000); return true; };
   } },
@@ -500,6 +505,43 @@ test('an app that comes back in time is found again', async t => {
   app.complete(turn, 'Done.');
   await app.listen();
   assert.deepEqual([(await f.over(run)).status, (await f.over(run)).output], ['completed', 'Done.\n\n']);
+});
+
+test('a turn that was over before the app closed its conversation is told from the history, and the conversation stays closed', async t => {
+  const ends = { completed: ['completed', undefined], failed: ['error', 'The model gave up.'], interrupted: ['cancelled', undefined] } as const;
+  for (const begun of [true, false]) for (const [status, [ended, error]] of Object.entries(ends)) await t.test(`${status}, ${begun ? 'begun before its worker went' : 'begun when nobody was there'}`, async t => {
+    const f = await open(t), { world, app } = f;
+    app.active = !begun;
+    await f.worker();
+    const run = await f.send();
+    if (begun) await world.reached(manager => manager.get(run.id)!.status === 'running'); else await f.queued(run);
+    await f.leave();
+    const turn = begun ? await f.turnOf(run) : app.createTurn(app.queue[0]!.id);
+    app.item(turn, { type: 'agentMessage', id: 'done', text: 'All of it.' });
+    app.end(turn, status, error ? { message: error } : undefined);
+    app.minutePasses();
+    const { length } = app.requests;
+    await f.worker();
+    const over = await f.over(run);
+    assert.deepEqual([over.status, over.error, over.output, world.ends.get(run.id)], [ended, error, 'All of it.\n\n', 1]);
+    assert.deepEqual([app.loaded, [...new Set(app.requests.slice(length).map(({ method }) => method))].sort()], [[], ['initialize', 'initialized', 'thread/items/list', 'thread/loaded/list', 'thread/turns/list']]);
+  });
+});
+
+test('a request whose conversation the app closed goes on once the owner opens it there again in time', async t => {
+  const f = await open(t), { app } = f;
+  app.active = true;
+  await f.worker();
+  const run = await f.send();
+  await f.queued(run);
+  await f.leave();
+  app.active = false; app.minutePasses();
+  await f.worker();
+  await f.heard('thread/items/list');
+  assert.equal(app.queue.length, 1);
+  app.loaded = [NATIVE];
+  app.complete(await f.turnOf(run), 'Done.');
+  assert.deepEqual([(await f.over(run)).status, (await f.over(run)).output, app.asked('thread/queue/add').length], ['completed', 'Done.\n\n', 1]);
 });
 
 test('a request in the app\'s queue waits there also while the next worker does not know its conversation yet', async t => {

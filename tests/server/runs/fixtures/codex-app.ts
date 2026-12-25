@@ -30,7 +30,9 @@ export class FakeApp {
   /** The connection made last. */
   socket!: WebSocket;
   requests: Request[] = [];
+  /** The conversations open in it. */
   loaded: string[];
+  private readonly subscribed = new Set<WebSocket>();
   /** Whether a turn runs in the conversation. */
   active = false;
   queue: QueueItem[] = [];
@@ -58,6 +60,8 @@ export class FakeApp {
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(join(this.codexHome, 'app-server-control/app-server-control.sock'), resolve); });
     this.serving = { server, sockets };
   }
+  /** It closes a conversation in which nothing runs once nobody was subscribed to it for a minute. Its history can still be read. */
+  minutePasses(): void { if (!this.active && ![...this.subscribed].some(socket => socket.readyState === socket.OPEN)) this.loaded = []; }
   /** Every connection ends, as those of a worker do that is gone. */
   drop(): void { for (const socket of this.serving?.sockets.clients ?? []) socket.terminate(); }
   /** The owner quits the app: its server is gone, and its socket with it. */
@@ -126,9 +130,11 @@ export class FakeApp {
   }
   handle(request: Request) {
     const p = request.params;
-    if (request.method === 'initialize') this.reply(request, {});
+    if (!this.loaded.length && !['initialize', 'thread/loaded/list', 'thread/resume', 'thread/turns/list', 'thread/items/list'].includes(request.method)) this.error(request, `thread not loaded: ${this.threadId}`);
+    else if (request.method === 'initialize') this.reply(request, {});
     else if (request.method === 'thread/loaded/list') this.reply(request, { data: this.loaded, nextCursor: null });
     else if (request.method === 'thread/resume') {
+      this.loaded = [this.threadId]; this.subscribed.add(this.socket);
       this.reply(request, { thread: { id: p.threadId } });
       // As the real one does: whoever comes in the middle of a message is told it as begun, with what there is of it.
       for (const [id, { turn, text }] of this.writing) this.notice('item/started', { threadId: this.threadId, turnId: turn.id, item: { type: 'agentMessage', id, text } });
