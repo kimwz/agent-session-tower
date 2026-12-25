@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { SlackWorkflow } from '../../../shared/slack.js';
-import { readSlackState, slackCardState, slackCompletionRevision } from '../../../client/src/slack/slack-read-state.js';
+import { slackCompletionRevision, summarizeSlackWorkflow, type SlackWorkflow } from '../../../shared/slack.js';
+import { readSlackState, slackCardState as cardState } from '../../../client/src/slack/slack-read-state.js';
 const event: SlackWorkflow = { id: 'm1', status: 'completed', runId: 'r1', createdAt: 'first', updatedAt: 'now', rules: [], mention: { id: 'm1', teamId: 't', channel: 'c', user: 'u', ts: '1', threadTs: '1', text: 'hello' } };
+const slackCardState = (workflow: SlackWorkflow, unread: boolean) => cardState(summarizeSlackWorkflow(workflow), unread);
 test('completion revision ignores incidental saves but tracks new results', () => {
   const revision = slackCompletionRevision(event);
   assert.ok(revision);

@@ -119,6 +119,8 @@ export class SecretRuntime {
     isClosed?: (id: string) => Promise<boolean>;
     /** Explicit chat assignment only; owner input and secret material never reach the callback. */
     onConnect?: (sessionId: string) => void;
+    /** A notice was added to `shares`. */
+    onShareNotice?: () => void;
     /** Reviews each use of a session the owner did not open before its values are resolved. */
     reviewer?: Pick<SecretUseReviewer, 'review' | 'inFlight'>;
     /** The worker's effects gate; reviewed uses check it after their review and before their consumer starts. */
@@ -393,6 +395,7 @@ export class SecretRuntime {
     this.shareTold.set(told, now);
     this.shareNotices.push({ key: `secret-share:${told}:${now}`, at: now, kind: 'not-shared', nodeId: peer.routeId, hostId: context.hostId, secretId: secret.id, secretName: secret.name });
     this.shareNotices.splice(0, Math.max(0, this.shareNotices.length - 200));
+    this.options.onShareNotice?.();
   }
   /** Share requests of the last hour, for the web's owner notifications; each is announced once. */
   shares(): SecretShareNotice[] { const since = Date.now() - BLOCK_NOTICE_MS; return this.shareNotices.filter(notice => notice.at >= since).map(notice => ({ ...notice })); }

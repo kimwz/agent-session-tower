@@ -1,13 +1,13 @@
 import { loadModelSettings } from '../models/model-settings';
 import { useSlackReadState } from '../slack/use-slack-read-state';
+import { slackProposalsShown } from '../slack/slack-read-state';
 import { WorkspaceOverlayProvider } from '../workspace/WorkspaceOverlay';
 import { AuthGate } from '../auth/AuthGate';
 import { TriggerMonitorPanel } from '../triggers/TriggerMonitorPanel';
 import { GitHubReplyProposals } from '../triggers/GitHubReplyProposals';
 import { useMonitorTabs, useTriggerEvents, useTriggerReadState } from '../triggers/use-trigger-monitor';
 import { monitorVisible } from '../triggers/trigger-monitor';
-import { SlackReplyProposals } from '../slack/SlackReplyProposals';
-import { SlackConversationAlert } from '../slack/SlackConversationAlert';
+import { SlackConversationBanner } from '../slack/SlackReplyProposals';
 import { useSlackMonitor } from '../slack/use-slack-monitor';
 import { slackChatSelection, slackCoordinatorSessionIds } from '../slack/slack-chat-selection';
 import { finishedAutomationSessionIds } from '../../../shared/automation-sessions';
@@ -412,7 +412,10 @@ function TowerApp() {
   const { events: triggerEvents, hasMore: triggerHasMore, loadMore: loadMoreTriggers, update: updateTriggerEvent } = useTriggerEvents(snapshot?.triggers, token);
   const { unreadIds: triggerUnreadIds, acknowledge: acknowledgeTrigger } = useTriggerReadState(triggerEvents, !!snapshot?.triggers, panelVisible);
   const triggerMonitor = useMonitorTabs({ slack, overview: snapshot?.triggers, events: triggerEvents, slackUnreadIds, triggerUnreadIds, hasMore: triggerHasMore, loadMore: loadMoreTriggers });
-  const onConversationRead = useCallback((id: string, revision: string) => { onRead(id, revision); if (id === activeChatId) acknowledgeSlack(); }, [onRead, activeChatId, acknowledgeSlack]);
+  const selectedSlack = slack?.events.find(event => event.id === selectedSlackId);
+  const [slackShown, setSlackShown] = useState('');
+  const slackResultShown = slackProposalsShown(selectedSlack, slackShown);
+  const onConversationRead = useCallback((id: string, revision: string) => { onRead(id, revision); if (id === activeChatId && slackResultShown) acknowledgeSlack(); }, [onRead, activeChatId, slackResultShown, acknowledgeSlack]);
   const selectedMainId = useMemo(() => getMainSessionId(sessions, activeChatId), [sessions, activeChatId]);
   const selectedSession = sessions.find(session => session.id === activeChatId);
   const selectedMainSession = sessions.find(session => session.id === selectedMainId);
@@ -555,9 +558,9 @@ function TowerApp() {
           triggerOverview={snapshot.triggers} monitor={triggerMonitor} triggerUnreadIds={triggerUnreadIds} selectedTriggerEventId={triggerEventId} onSelectTriggerEvent={selectTriggerEvent} token={token} providers={snapshot.providers} hosts={canvasHosts} allHosts={hosts} hostsComplete={hostsComplete} sessions={canvasSessions} projectFolders={summary.openFolders} sessionsReady={!snapshot.scanning} unreadIds={unreadIds} selectedId={selectedMainId} hostname={snapshot.hostname} onSelect={onSelect} onCanvasClick={closeChat} filterKey={`${filterKey}:${showHidden}`} groups={groups} visiblePins={visiblePins} groupSaving={groupSaving} groupErrors={groupErrors} groupActionsDisabled={!token || connection !== 'connected'} onGroupUpdate={updateGroup} onGroupCreate={openNewSession} onAutoPrompt={openAutoPrompt} repositories={view?.repositories} onRepositoryAction={repositoryAction} onIssue={setIssueCwd} emptyState={canvasEmptyState} todoBadges={todoBadges}
           tools={<button className="new-session-button canvas-new-session" onClick={() => openNewSession()} disabled={!token || connection !== 'connected'} aria-label={t("새 세션")} title={`${t("새 세션")} (Shift+N)`} aria-keyshortcuts="Shift+N"><Plus size={15} /><span>{t("새 세션")}</span></button>} />}
       </main>
-      {monitorOpen && !activeChatId && <TriggerMonitorPanel token={token} monitor={triggerMonitor} slack={slack} slackError={slackError} mentionId={selectedSlackId} jobs={snapshot?.autoPrompts || []} slackUnreadIds={slackUnreadIds} onSlackRead={acknowledgeSlack}
+      {monitorOpen && !activeChatId && <TriggerMonitorPanel token={token} connected={connection === 'connected'} monitor={triggerMonitor} slack={slack} slackError={slackError} mentionId={selectedSlackId} jobs={snapshot?.autoPrompts || []} slackUnreadIds={slackUnreadIds} onSlackRead={acknowledgeSlack}
         events={triggerEvents} eventId={triggerEventId} triggerUnreadIds={triggerUnreadIds} onTriggerRead={acknowledgeTrigger} onEventUpdate={updateTriggerEvent} onClose={closeChat} onSelectMention={selectSlack} onSelectEvent={selectTriggerEvent} onNavigate={onSelect} />}
-      {activeChatId && <Suspense fallback={<aside className="chat-panel"><div className="chat-loading"><LoaderCircle className="spin" size={20} /><span>{t("대화를 여는 중")}</span></div></aside>}><ChatPanel contextBanner={<><SlackConversationAlert workflow={slack?.events.find(event => event.id === selectedSlackId)} /><SlackReplyProposals token={token} key={selectedSlackId} workflow={slack?.events.find(event => event.id === selectedSlackId)} />
+      {activeChatId && <Suspense fallback={<aside className="chat-panel"><div className="chat-loading"><LoaderCircle className="spin" size={20} /><span>{t("대화를 여는 중")}</span></div></aside>}><ChatPanel contextBanner={<><SlackConversationBanner token={token} connected={connection === 'connected'} workflow={selectedSlack} onShown={setSlackShown} />
         <GitHubReplyProposals token={token} sessionId={activeChatId} enabled={!selectedSession?.node && selectedSession?.launchedBy?.kind === 'trigger'} /></>} key={activeChatId} sessionId={activeChatId} session={selectedSession} allSessions={sessions} workspaceFolders={workspaceFolders} provider={(hostOf(hosts, nodeOf(activeChatId))?.providers ?? []).find(item => item.provider === (selectedSession?.provider || (localPart(activeChatId).startsWith('claude') ? 'claude' : 'codex')))} host={chatHost} compactionReady={!!snapshot?.compaction} runs={currentRuns} token={token} connected={connection === 'connected'} onClose={closeChat} onNavigate={onSelect} onSnapshotRefresh={refresh} onSessionUpdate={onSessionUpdate} onSessionClose={changeSessionClosed} onAcknowledgeOutcome={acknowledgeOutcome} sessionClosed={!!selectedMainSession && putAway(selectedMainSession)} changingClosed={changingClosed} readRevision={page === 'todo' || showNewSession || showAutoPrompt || issueCwd || (sidebarIsDrawer && sidebarOpen) ? '' : revisions.get(activeChatId)} onRead={onConversationRead} /></Suspense>}
     </div>
     <AutoPromptDialog visible={showAutoPrompt} initialCwd={autoPromptCwd} initialNode={autoPromptNode === '' ? undefined : autoPromptNode ?? (autoPromptCwd ? undefined : selectedSession?.node)} providers={snapshot?.providers || []} hosts={hosts} projects={projects} sessions={sessions} jobs={view?.autoPrompts || []} token={token} connected={connection === 'connected'} onClose={closeAutoPrompt} onNavigate={openAutoPromptSession} onRefresh={refresh} />

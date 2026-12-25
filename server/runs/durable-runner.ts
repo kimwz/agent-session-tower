@@ -9,7 +9,8 @@ import { open } from 'node:fs/promises';
 import { request, type ClientRequest } from 'node:http';
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
-import type { SlackPublicStatus } from '../../shared/slack.js';
+import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../shared/slack.js';
+import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
 import type { Attachment, AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
 import type { RunAdmission } from './manager.js';
@@ -381,11 +382,22 @@ export class DurableRunManager extends EventEmitter {
     return this.call('api', [operation, input, { origin: internal.origin, ...(internal.requestId ? { requestId: internal.requestId } : {}), ...(internal.callerCapability ? { callerCapability: internal.callerCapability } : {}) }]);
   }
   async slackOverview(): Promise<SlackPublicStatus> { return this.call('slackOverview', []) as Promise<SlackPublicStatus>; }
+  /** What a page follows: the list, and the one conversation it has open. An older worker only gives everything whole. */
+  async slackSummary(held?: string): Promise<Tagged<SlackStatusSummary>> {
+    if (this.supports('slackSummary')) return this.call('slackOverview', [{ summary: true, ...(held ? { etag: held } : {}) }]) as Promise<Tagged<SlackStatusSummary>>;
+    return tagged(summarizeSlackStatus(await this.slackOverview()), held);
+  }
+  async slackWorkflow(id: string, held?: string): Promise<Tagged<SlackWorkflow>> {
+    if (this.supports('slackSummary')) return this.call('slackWorkflow', held ? [id, held] : [id]) as Promise<Tagged<SlackWorkflow>>;
+    return tagged(found((await this.slackOverview()).events.find(event => event.id === id)), held);
+  }
   async secretCall(operation: string, args: unknown[] = []): Promise<unknown> {
     if (!this.supports('secrets')) throw new TowerError('unavailable', '실행 워커가 아직 새 버전으로 바뀌지 않았습니다. 진행 중인 작업이 끝나면 시크릿을 사용할 수 있습니다.');
     return this.call('secretCall', [operation, ...args]);
   }
   async slackMutate(action: string, body: Record<string, unknown>): Promise<SlackPublicStatus> { return this.call('slackMutate', [action, body]) as Promise<SlackPublicStatus>; }
+  /** The same change without the overview it otherwise answers with. An older worker ignores the option; its answer goes no further. */
+  async slackChange(action: string, body: Record<string, unknown>): Promise<void> { await this.call('slackMutate', [action, body, { answer: false }]); }
   /** Public agents run in the worker; an older worker has none yet. */
   private requirePublicAgents(): void {
     if (!this.supports('publicAgents')) throw new TowerError('unavailable', 'The execution worker has not updated yet. Public agents become available once it hands over to the new version.');

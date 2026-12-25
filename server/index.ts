@@ -573,6 +573,9 @@ async function main() {
     slackOverview: () => runs.slackOverview(),
     api: (operation, input, context) => runs.api(operation, input, context && admit(context)),
     slackMutate: (action, body) => runs.slackMutate(action, body),
+    slackSummary: held => runs.slackSummary(held),
+    slackWorkflow: (id, held) => runs.slackWorkflow(id, held),
+    slackChange: (action, body) => runs.slackChange(action, body),
     publicAgents: {
       overview: async () => ({ ...await runs.publicAgentsOverview(), listener: publicListener.status() }),
       conversation: (agentId, conversationId) => runs.publicAgentsConversation(agentId, conversationId),

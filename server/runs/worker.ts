@@ -95,7 +95,7 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -204,7 +204,7 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 
 /** Only these read state; every other request is refused while the worker hands off, never half-accepted. */
 const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'attachment', 'cancel', 'respondToApproval', 'terminalInput', 'terminalResize', 'terminalClose', 'compactionGet']);
-const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment', 'slackOverview', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
+const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
 
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
 export async function startRunnerHost(options: RunnerHostOptions) {
@@ -503,11 +503,16 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         if (operation === 'close-session') { await secrets.endSession(String(args[1])); return { closed: true }; }
         break;
       }
-      case 'slackOverview': if (options.slack) return options.slack.overview(); break;
+      case 'slackOverview': if (options.slack) {
+        const { summary, etag } = record(args[0]);
+        return summary === true ? options.slack.summary(typeof etag === 'string' ? etag : undefined) : options.slack.overview();
+      } break;
+      case 'slackWorkflow': if (options.slack) return options.slack.workflow(String(args[0]), typeof args[1] === 'string' ? args[1] : undefined); break;
       case 'slackMutate': if (options.slack) {
         // Read before the change so a disconnect is still recorded under the account it removed.
         const before = options.slack.projection();
-        const result = await options.slack.mutate(args[0] as string, args[1] as Record<string, unknown>);
+        const change = [args[0] as string, args[1] as Record<string, unknown>] as const;
+        const result = record(args[2]).answer === false ? await options.slack.change(...change) : await options.slack.mutate(...change);
         const projection = options.slack.projection() ?? before;
         if (projection && ['settings', 'rules', 'connect', 'disconnect'].includes(args[0] as string)) await options.triggers?.recordSlack({ kind: 'owner', via: 'ui' }, projection.id, `Slack ${args[0] as string} changed`);
         return result;
@@ -638,6 +643,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   options.triggers?.on('change', changed);
   options.publicAgents?.on('change', changed);
   options.sessionTasks?.on('change', changed);
+  options.slack?.on('change', changed);
   let stopChecks: (() => void) | undefined;
   let stopKeeping: (() => Promise<void>) | undefined;
   // Status alone is not enough: a cancelled turn may still be closing its provider process.
@@ -752,7 +758,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       options.runs.resumeAttachmentCleanup();
       options.autoPrompts?.resumeAttachmentCleanup();
     }
-    return { instance, socketPath: paths.socket, close, activate: (next: RunnerHostOptions) => {
+    return { instance, socketPath: paths.socket, close, changed, activate: (next: RunnerHostOptions) => {
       Object.assign(options, next);
       capabilities = options.capabilities ?? capabilities;
       Object.assign(mcp, { api: mcpApi(), capabilities, secretTools: options.secrets ? SECRET_TOOLS : undefined,
@@ -761,7 +767,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
         githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined });
       options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
-      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed);
+      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed); options.slack?.on('change', changed);
       changed();
     } };
   } catch (error) { await close(); throw error; }
@@ -1244,6 +1250,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       } });
     const secrets = new SecretRuntime({ stateDir, service: secretService, runs, reviewer: secretReviewer, effects: requireEffects, effectsReady, followed: () => followedHost.reload(),
       onConnect: sessionId => runs.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, sessionId),
+      onShareNotice: () => diagnosticHost?.changed(),
       isClosed: async id => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds().has(id); },
       migrate: () => secretStore.migrate(), pendingImports: () => listPendingSecretImports(stateDir),
       importPending: (id, password) => importPendingSecret(stateDir, id, password, secretService, { openLegacy: openLegacyImport, restoreTriggers: async backup => { if (!triggerEngine) throw new Error('Triggers are still starting.'); await triggerEngine.restoreBackup(backup); } }) });
@@ -1684,6 +1691,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     runner.releaseStorage();
     runs.markReady();
     startupComplete = true;
+    diagnosticHost?.changed();
     reviewer.release();
     void retention?.service.cycle('scheduled', 'startup').catch(error => console.error(`Session retention: ${error instanceof Error ? error.message : String(error)}`));
     // A restore's skills are written once the worker serves: linking into project folders (on a slow volume, say) never

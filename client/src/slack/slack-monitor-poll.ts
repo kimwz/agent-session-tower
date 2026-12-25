@@ -1,5 +1,3 @@
-import type { SlackPublicStatus } from '../../../shared/slack';
-
 export const SLACK_POLL_MS = 3000;
 export const SLACK_REQUEST_MS = 15_000;
 interface Timers {
@@ -11,10 +9,10 @@ const timers: Timers = {
   clearTimeout: handle => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-/** One overview read at a time, including a fresh read after a change received during an older request. */
-export function startSlackMonitorPoll(options: {
-  read(signal: AbortSignal): Promise<SlackPublicStatus>;
-  loaded(value: SlackPublicStatus): void;
+/** One read at a time, including a fresh read after a change received during an older request. */
+export function startSlackMonitorPoll<T>(options: {
+  read(signal: AbortSignal): Promise<T>;
+  loaded(value: T): void;
   failed(error: Error): void;
   timeoutMessage(): string;
 }, clock: Timers = timers) {
@@ -31,7 +29,7 @@ export function startSlackMonitorPoll(options: {
     controller = new AbortController();
     const signal = controller.signal;
     const deadline = new Promise<never>((_, reject) => {
-      cancel = () => reject(new Error('Disposed Slack overview request'));
+      cancel = () => reject(new Error('Disposed Slack request'));
       requestTimer = clock.setTimeout(() => {
         reject(new Error(options.timeoutMessage()));
         controller?.abort();

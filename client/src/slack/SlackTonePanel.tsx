@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import type { SlackPublicStatus } from '../../../shared/slack';
+import type { SlackStatusSummary } from '../../../shared/slack';
 import { useI18n } from '../i18n/i18n';
-import { authPost } from '../auth/AuthGate';
+import { slackPost } from './slack-reads';
 import { SLACK_CHANGED_EVENT } from './use-slack-monitor';
 
-export function SlackTonePanel({ slack, token }: { slack: SlackPublicStatus; token: string }) {
+export function SlackTonePanel({ slack, token }: { slack: SlackStatusSummary; token: string }) {
   const { language } = useI18n();
   const ko = language === 'ko';
   const tone = slack.tone;
@@ -16,7 +16,7 @@ export function SlackTonePanel({ slack, token }: { slack: SlackPublicStatus; tok
   useEffect(() => { if (!dirty) { setGuide(tone?.guide ?? ''); setEnabled(tone?.enabled ?? false); } }, [tone?.guide, tone?.enabled]);
   async function act(action: string, body: unknown) {
     setBusy(true); setError('');
-    try { await authPost(`/api/slack/tone/${action}`, token, body); setDirty(false); window.dispatchEvent(new Event(SLACK_CHANGED_EVENT)); }
+    try { await slackPost(`tone/${action}`, token, body); setDirty(false); window.dispatchEvent(new Event(SLACK_CHANGED_EVENT)); }
     catch { setError(ko ? '설정을 저장하지 못했습니다.' : 'Could not update tone settings.'); }
     finally { setBusy(false); }
   }

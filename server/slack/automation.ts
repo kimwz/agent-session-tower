@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import type { AutoPromptJob, AutoPromptRequest, Run } from '../../shared/types.js';
-import type { SlackFollowUp, SlackMention, SlackMessage, SlackRule, SlackWorkflow } from '../../shared/slack.js';
+import { summarizeSlackWorkflow, type SlackFollowUp, type SlackMention, type SlackMessage, type SlackRule, type SlackWorkflow, type SlackWorkflowSummary } from '../../shared/slack.js';
 import { WorkflowRepository } from './storage-repository.js';
 import { requireDomainAuthority } from '../storage/domain-authority.js';
 import { canonical } from '../remote/storage-rows.js';
@@ -218,18 +218,25 @@ export class SlackAutomationManager extends EventEmitter {
   }
   async restoreSettings(value: { rules: SlackRule[] }): Promise<void> { await this.setRules(value.rules); }
   rules(): SlackRule[] { return structuredClone(this.configured); }
-  list(): SlackWorkflow[] {
-    return structuredClone(this.items.map(item => {
-      if (['admission-uncertain','reply-uncertain'].includes(item.status) || item.mode !== 'conversation' || !item.sessionId) return item;
-      const runs = this.options.getSessionRuns?.(item.sessionId) ?? [];
-      const latest = runs.at(-1);
-      const failedTask = item.delegatedTasks?.find(task => task.notificationError || task.submissionError);
-      const notificationError = failedTask?.notificationError ?? failedTask?.submissionError;
-      if (notificationError && !runs.some(run => run.status === 'running' || run.status === 'queued')) return { ...item, status: 'error' as const, error: notificationError };
-      if (item.delegatedTasks?.some(task => !task.notifiedRunId && !task.notificationError && !task.submissionError)) return { ...item, status: 'running' as const };
-      return latest ? { ...item, runId: latest.id, status: latest.status === 'queued' || latest.status === 'running' ? 'running' as const : latest.status === 'completed' ? 'completed' as const : 'error' as const,
-        updatedAt: latest.finishedAt ?? latest.startedAt ?? latest.createdAt, error: latest.error ?? item.error } : item;
-    }));
+  list(): SlackWorkflow[] { return structuredClone(this.items.map(item => this.asItStands(item))); }
+  /** The same conversations for lists, made without copying their messages. */
+  summaries(): SlackWorkflowSummary[] { return this.items.map(item => summarizeSlackWorkflow(this.asItStands(item))); }
+  /** One conversation, as `list` has it. */
+  workflow(id: string): SlackWorkflow | undefined {
+    const item = this.items.find(item => item.id === id);
+    return item && structuredClone(this.asItStands(item));
+  }
+  /** The saved item with the state its session and delegated work are in now. Not a copy: callers never hand it out. */
+  private asItStands(item: SlackWorkflow): SlackWorkflow {
+    if (['admission-uncertain','reply-uncertain'].includes(item.status) || item.mode !== 'conversation' || !item.sessionId) return item;
+    const runs = this.options.getSessionRuns?.(item.sessionId) ?? [];
+    const latest = runs.at(-1);
+    const failedTask = item.delegatedTasks?.find(task => task.notificationError || task.submissionError);
+    const notificationError = failedTask?.notificationError ?? failedTask?.submissionError;
+    if (notificationError && !runs.some(run => run.status === 'running' || run.status === 'queued')) return { ...item, status: 'error', error: notificationError };
+    if (item.delegatedTasks?.some(task => !task.notifiedRunId && !task.notificationError && !task.submissionError)) return { ...item, status: 'running' };
+    return latest ? { ...item, runId: latest.id, status: latest.status === 'queued' || latest.status === 'running' ? 'running' : latest.status === 'completed' ? 'completed' : 'error',
+      updatedAt: latest.finishedAt ?? latest.startedAt ?? latest.createdAt, error: latest.error ?? item.error } : item;
   }
   private coordinatorRunning(): boolean { return this.items.some(item => item.mode === 'conversation' && !!item.sessionId && (this.options.getSessionRuns?.(item.sessionId) ?? []).some(run => run.status === 'running' || run.status === 'queued')); }
   hasPending(): boolean { return this.coordinatorRunning() || this.items.some(item => !terminal.has(item.status) || ['admission-uncertain','reply-uncertain'].includes(item.status) || item.replies?.some(reply => reply.status === 'sending' || reply.status === 'uncertain')); }

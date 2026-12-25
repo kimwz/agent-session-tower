@@ -1,4 +1,4 @@
-import type { SlackPublicStatus, SlackWorkflow } from '../../../shared/slack';
+import type { SlackStatusSummary, SlackWorkflowSummary } from '../../../shared/slack';
 import type { TriggerEvent, TriggerOverview, TriggerSummary } from '../../../shared/triggers';
 import { parseSlackPosition, SLACK_POSITION_KEY } from '../graph/slack-graph';
 import { compareSlackActivity, slackWorkflowWorking } from '../slack/slack-monitor';
@@ -11,7 +11,7 @@ export const TRIGGER_READ_KEY = 'tower.trigger-read.v1';
 export const TRIGGER_READ_SINCE_KEY = 'tower.trigger-read-since.v1';
 
 export type MonitorItem =
-  | { kind: 'slack'; id: string; event: SlackWorkflow }
+  | { kind: 'slack'; id: string; event: SlackWorkflowSummary }
   | { kind: 'trigger'; id: string; event: TriggerEvent };
 
 /** The monitor's tabs, by the kind of trigger; `other` holds runs whose trigger's kind is no longer known. */
@@ -50,7 +50,7 @@ export function triggerEventTab(event: Pick<TriggerEvent, 'kind' | 'triggerId'>,
  * stay reachable; the others appear once there is such a trigger or run.
  */
 export function monitorTabs({ mentions, runs, triggers, slackUnread, runUnread, more }: {
-  mentions: SlackWorkflow[]; runs: TriggerEvent[]; triggers: TriggerSummary[]; slackUnread?: ReadonlySet<string>; runUnread?: ReadonlySet<string>; more: boolean;
+  mentions: SlackWorkflowSummary[]; runs: TriggerEvent[]; triggers: TriggerSummary[]; slackUnread?: ReadonlySet<string>; runUnread?: ReadonlySet<string>; more: boolean;
 }): MonitorTab[] {
   const slack: MonitorTab = { id: 'slack', items: [...mentions].sort(compareSlackActivity).map(event => ({ kind: 'slack', id: event.id, event })),
     working: mentions.filter(slackWorkflowWorking).length, unread: mentions.filter(event => slackUnread?.has(event.id)).length, failed: 0, more: false };
@@ -71,7 +71,7 @@ export function monitorTabs({ mentions, runs, triggers, slackUnread, runUnread, 
 }
 
 /** Slack comes first, unless it is known to be unused here: not connected, nothing received and nothing wrong. */
-export function defaultMonitorTab(slack: Pick<SlackPublicStatus, 'connected' | 'events' | 'error'> | null): MonitorTabId {
+export function defaultMonitorTab(slack: Pick<SlackStatusSummary, 'connected' | 'events' | 'error'> | null): MonitorTabId {
   return !slack || slack.connected || slack.events.length || slack.error ? 'slack' : 'schedule';
 }
 

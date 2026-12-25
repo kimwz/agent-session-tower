@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SlackPublicStatus } from '../../../shared/slack';
+import type { SlackStatusSummary } from '../../../shared/slack';
 import type { TriggerEvent, TriggerOverview } from '../../../shared/triggers';
 import { towerOperation } from './trigger-helpers';
 import { defaultMonitorTab, keepTriggerEvents, laneWorthy, mergeTriggerEvents, monitorTabs, readOlderRuns, readTriggerState, RecheckQueue, reconcileSnapshot, TRIGGER_READ_KEY, TRIGGER_READ_SINCE_KEY, triggerEventRevision, triggerEventTab, triggerUnread, type MonitorTab, type MonitorTabId, type TriggerReadState } from './trigger-monitor';
@@ -87,7 +87,7 @@ export interface MonitorView { tabs: MonitorTab[]; tab: MonitorTab; pick: (id: M
 
 /** The monitor's tabs and the one shown, shared by the canvas lane and the side panel. Each visit starts on Slack. */
 export function useMonitorTabs({ slack, overview, events, slackUnreadIds, triggerUnreadIds, hasMore, loadMore }: {
-  slack: SlackPublicStatus | null; overview: TriggerOverview | undefined; events: TriggerEvent[]; slackUnreadIds: ReadonlySet<string>; triggerUnreadIds: ReadonlySet<string>;
+  slack: SlackStatusSummary | null; overview: TriggerOverview | undefined; events: TriggerEvent[]; slackUnreadIds: ReadonlySet<string>; triggerUnreadIds: ReadonlySet<string>;
   hasMore: boolean; loadMore: (tab: MonitorTabId) => Promise<void>;
 }): MonitorView {
   const [picked, setPicked] = useState<MonitorTabId | undefined>();

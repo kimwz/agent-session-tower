@@ -9,7 +9,7 @@ import { ProjectEdge } from './ProjectEdge';
 import { nodeTypes, type HostLink, type ProjectData } from './GraphNodes';
 import { claudeAccountsPath, workspaceNote, type Host } from '../remote/hosts';
 import { nodeOf } from '../remote/scope';
-import type { SlackPublicStatus } from '../../../shared/slack';
+import type { SlackStatusSummary } from '../../../shared/slack';
 import type { TriggerOverview } from '../../../shared/triggers';
 import { SlackMentionNode } from './SlackGraphNodes';
 import { TriggerEventNode, TriggerMonitorNode } from './TriggerGraphNodes';
@@ -26,7 +26,7 @@ import type { TodoSessionBadge } from '../todo/todo-agents';
 import { GRAPH_FIT, graphFitSignature } from './graph-fit';
 import { projectGroupMinimumWidth, projectGroupTitleMeasurer } from '../project-groups/project-group-title';
 
-type GraphProps = { slackUnreadIds?: ReadonlySet<string>; slack?: SlackPublicStatus | null; selectedSlackId?: string | null; onSelectSlack?: (id: string | null) => void;
+type GraphProps = { slackUnreadIds?: ReadonlySet<string>; slack?: SlackStatusSummary | null; selectedSlackId?: string | null; onSelectSlack?: (id: string | null) => void;
   triggerOverview?: TriggerOverview; monitor: MonitorView; triggerUnreadIds?: ReadonlySet<string>; selectedTriggerEventId?: string | null; onSelectTriggerEvent?: (id: string) => void;
   token?: string; providers: ProviderHealth[];
   /** Every computer on the canvas; without joined computers only this one. */

@@ -1,11 +1,14 @@
 import type { SlackWorkflow } from './slack.js';
 import type { Run, Session } from './types.js';
 
+/** What hiding needs to know of one coordinator conversation; the whole record and its summary both say it. */
+type AutomationWorkflow = Pick<SlackWorkflow, 'mode' | 'sessionId'> & { delegatedTasks?: Array<{ createdSessionId?: string; delegatedFinished?: boolean }> };
+
 /**
  * Sessions automation created that have finished: Slack's delegated work and sessions a trigger started,
  * with their finished subagents. They leave the canvas and routing, and the worktrees they made are removed; nothing is cancelled.
  */
-export function finishedAutomationSessionIds(workflows: SlackWorkflow[], sessions: Session[], runs: Run[]): Set<string> {
+export function finishedAutomationSessionIds(workflows: AutomationWorkflow[], sessions: Session[], runs: Run[]): Set<string> {
   const coordinators = new Set(workflows.filter(item => item.mode === 'conversation').map(item => item.sessionId));
   const active = new Set(runs.filter(run => run.status === 'running' || run.status === 'queued').map(run => run.sessionId));
   const roots = new Set([...workflows.flatMap(item => (item.delegatedTasks ?? []).flatMap(task =>
