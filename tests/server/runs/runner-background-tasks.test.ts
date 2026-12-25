@@ -496,6 +496,19 @@ test("a kept process's tool credentials serve the run it serves now, and open no
   for (const name of Object.keys(tools!.servers!)) assert.equal((await post(server(name), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403, name);
 });
 
+test("stopping a kept process ends its tool credentials at once, not when the process has gone", async t => {
+  const { manager, cleanup } = await fixture({ first: [...service('server-1'), says('The server is up.')] });
+  t.after(cleanup);
+  const run = await manager.enqueue(SESSION, 'Start the server', {}, { origin: { kind: 'owner' } });
+  await settled(manager, run.id);
+  const held = heldByTurn(manager), capability = { kind: 'owner-run' as const, runId: run.id, sessionId: SESSION };
+  assert.equal(held(capability), true);
+  const stopping = manager.cancel(run.id);
+  assert.ok(ownedTurn(manager, run.id), 'its process is still there');
+  assert.equal(held(capability), false);
+  await stopping;
+});
+
 test('work Claude starts in a turn of its own in a kept process shows its conversation as busy until it ends', async t => {
   const { manager, release, cleanup } = await fixture({ first: [...service('server-1'), says('The server is up.')],
     later: [{ when: 'build', frames: [says('Rebuilding.'), ...bash('build-1', 'npm run build')] },
