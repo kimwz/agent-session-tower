@@ -42,6 +42,8 @@ export interface RunnerSnapshot {
   closedIds?: string[];
   /** Sessions with a pending archive request (retention's archiveWhenIdle); absent from workers that predate it. */
   archiveRequestedIds?: string[];
+  /** Why an archived conversation asked back could not come, by session; absent from workers that predate it. */
+  restoreProblems?: Record<string, string>;
   settled: string[];
   autoPrompts: AutoPromptJob[];
   /** Absent from workers that predate version reporting. */

@@ -50,8 +50,8 @@ test('an archived Codex original that Codex compressed stays cold, in inspection
  const lease=await adapter.reserve(group,[parent],ctx);assert.ok(lease);await lease.release();
  // A compressed copy changed since (a later modification time) is not the original that was archived.
  const later=new Date(info.mtimeMs+60_000);await utimes(childPath+'.zst',later,later);assert.equal((await adapter.inspectCold([cold])).members[0].state,'conflict');assert.equal(await adapter.reserve(group,[parent],ctx),undefined);
- // Neither file: the original is missing, and the observation stays incomplete as before.
- await unlink(childPath+'.zst');const missing=await adapter.inspectCold([cold]);assert.equal(missing.complete,false);assert.match(missing.issues.join(';'),/ENOENT/);
+ // Neither file: the original is missing, which the others need not wait for.
+ await unlink(childPath+'.zst');const missing=await adapter.inspectCold([cold]);assert.equal(missing.complete,true);assert.equal(missing.members[0].state,'conflict');assert.match(missing.members[0].error!,/original is missing/);
  }finally{await f.close();}});
 
 test('a Codex original an older operation archived and Codex compressed is not taken again',async()=>{const f=await fixture();try{

@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { TODO_MASTERS_FOLDER } from '../../shared/master.js';
 import type { ResolvedModel } from '../../shared/models.js';
-import { TowerError } from '../../shared/errors.js';
+import { isKind, TowerError } from '../../shared/errors.js';
 import type { TodoAgent, TodoOverview, TodoTaskDetail } from '../../shared/todo/types.js';
 import type { AutoPromptJob, CreateSessionRequest, Run, Session } from '../../shared/types.js';
 import { MAX_PROMPT } from '../runs/run-records.js';
@@ -57,7 +57,7 @@ export interface TodoAgentsOptions {
   jobs?(): readonly Pick<AutoPromptJob, 'id' | 'sessionId' | 'decision' | 'delegation'>[] | undefined;
   /**
    * Shows a session as the owner's reopen does: brings it back from compressed storage and takes back its hand-over
-   * to retention. Undefined when there is no such session.
+   * to retention. Undefined when there is no such session; it fails as `gone` when it can never come back.
    */
   reopen(id: string): Promise<unknown>;
   /** Hands sessions to retention, which moves them (and their sub-agents) to compressed storage once idle. */
@@ -396,7 +396,8 @@ export class TodoAgents {
       if (!agent.sessionId || this.waitingAfterFailure(agent.taskId)) return;
       // Its folder may be gone (the master host removes a closed issue's files after a while), and a turn needs it.
       await this.options.writeGuide(todoMasterFolder(this.options.stateDir, agent.taskId), agent.taskId);
-      if (await this.options.reopen(agent.sessionId)) {
+      // One whose stored original is gone, or whose place another record took, is nowhere either: no waiting brings it back.
+      if (await this.options.reopen(agent.sessionId).catch(error => { if (isKind(error, 'gone')) return undefined; throw error; })) {
         this.handed.delete(agent.sessionId);
         this.confirmed.add(agent.taskId);
         await this.takeBack(this.family(agent, folder, byId).filter(id => byId.get(id)?.archiveRequested), byId);

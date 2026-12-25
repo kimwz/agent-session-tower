@@ -233,6 +233,8 @@ export class DurableRunManager extends EventEmitter {
     const { closed: _, archiveRequested: __, ...native } = session;
     return { ...native, ...(this.closedIds.has(session.id) ? { closed: true } : {}), ...(this.archiveRequestedIds.has(session.id) ? { archiveRequested: true as const } : {}) };
   }
+  /** Why an archived conversation asked back is still away. */
+  restoreProblem(id: string): string | undefined { return this.snapshot?.restoreProblems?.[id]; }
   async setClosed(id: string, closed: boolean): Promise<Session | undefined> {
     return this.call('setClosed', [id, closed]) as Promise<Session | undefined>;
   }

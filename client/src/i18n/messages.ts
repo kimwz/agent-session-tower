@@ -3238,4 +3238,10 @@ export const english: Record<string, string> = {
   "답을 보내는 중…": "Sending your answer…",
   "답을 보냈습니다.": "Your answer was sent.",
   "내 답: {0}": "Your answer: {0}",
+  "보관된 대화를 되돌리지 못했습니다. 원래 자리에 내용이 다른 기록이 있어 두 기록을 모두 그대로 두었습니다.": "The archived conversation could not be brought back. Another record with other content is in its place; both were kept.",
+  "보관된 대화를 되돌리지 못했습니다. 보관해 둔 원본이 없습니다.": "The archived conversation could not be brought back. Its stored original is missing.",
+  "보관된 대화를 되돌리지 못했습니다. 이 대화나 상위 대화가 아직 작업 중입니다. 끝난 뒤 다시 시도하세요.": "The archived conversation could not be brought back. It or a conversation above it is still at work; try again once that is done.",
+  "보관된 대화를 되돌리지 못했습니다. 어느 대화에 속하는지 기록이 서로 맞지 않습니다.": "The archived conversation could not be brought back. The records disagree on which conversation it belongs to.",
+  "보관된 대화를 되돌리지 못했습니다. 세션 기록을 아직 다 읽지 못했습니다. 잠시 뒤 다시 시도하세요.": "The archived conversation could not be brought back. The session records are not fully read yet; try again shortly.",
+  "보관된 대화를 되돌리지 못했습니다. {0}": "The archived conversation could not be brought back. {0}",
 };

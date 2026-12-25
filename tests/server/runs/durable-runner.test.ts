@@ -356,6 +356,21 @@ test('reopening does not claim success or change visibility when archive cancell
   assert.equal(unavailableClient.applyClosed(unavailable.session).closed, true);
 });
 
+test('reopening brings back a conversation retention holds only when it is not read here, and says why one stays away', async t => {
+  const f = await fixture(true, true); t.after(f.cleanup);
+  const client = await f.connect(), asked: string[] = [];
+  const problems: Record<string, string> = {};
+  t.mock.method(f.retention!.service, 'restoreProblems', () => problems);
+  t.mock.method(f.retention!.service, 'restoreSession', async (id: string) => { asked.push(id); problems[id] = 'Its place is taken.'; throw new TowerError('conflict', problems[id]!); });
+  assert.equal((await client.setClosed(f.session.id, false))?.id, f.session.id);
+  assert.deepEqual(asked, [], 'one still listed is opened as it is, whatever retention holds of it');
+  t.mock.method(f.sessions, 'get', () => undefined); t.mock.method(f.sessions, 'list', () => []);
+  assert.equal(client.restoreProblem(f.session.id), undefined);
+  await assert.rejects(client.setClosed(f.session.id, false), { kind: 'conflict', message: 'Its place is taken.' });
+  assert.deepEqual(asked, [f.session.id]);
+  await until(() => client.restoreProblem(f.session.id) === 'Its place is taken.');
+});
+
 test('reopening retries a real archive cancellation write failure and remains cancelled after state reload', async t => {
   const f = await fixture(true, true); t.after(f.cleanup);
   t.mock.method(console, 'error', () => {});

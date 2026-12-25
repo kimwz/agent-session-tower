@@ -16,7 +16,6 @@ import { withoutMasterFolder } from './runs/subscription.js';
 import { asListed } from './sessions/page-search.js';
 import { SessionTitleStore } from './stores/session-titles.js';
 import { DismissedRunStore } from './stores/dismissed-runs.js';
-import { worktreeCleanupFor, worktreeCleanupVisible } from './worktrees/janitor.js';
 import { ProjectGroupStore } from './stores/project-groups.js';
 import { TodoStore } from './todo/store.js';
 import { TodoFiles } from './todo/files.js';
@@ -28,6 +27,7 @@ import { removeTodoMasterGuide, writeTodoMasterGuide } from './master/guide.js';
 import { DurableRunManager } from './runs/durable-runner.js';
 import { limitedBefore } from './runs/limit-resume.js';
 import { runRunnerWorker } from './runs/worker.js';
+import { sessionDetails } from './runs/session-detail.js';
 import { runTerminalHost } from './terminals/host.js';
 import { TerminalHostClient } from './terminals/client.js';
 import { runMasterHost } from './master/host.js';
@@ -478,16 +478,7 @@ async function main() {
       updatedAt: new Date().toISOString(),
     };
   };
-  const detail = async (id: string, before?: number, limit?: number, after?: number) => {
-    const session = runs.getSession(id);
-    if (!session) return undefined;
-    const page = await runs.sessionHistory(runs.nativeSessionId(id), before, limit, after);
-    // What became of the worktrees it made, once its work was over; the worker records it. Why one was kept only holds while
-    // the conversation stays closed (or its automated work finished).
-    const over = worktreeCleanupVisible(session, id => runs.getSession(id), root => Boolean(runs.applyClosed(root).closed));
-    const worktrees = before === undefined && after === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
-    return { ...(page || { messages: [], hasMore: false }), session: runs.applyClosed(titles.apply(session)), ...(worktrees.length ? { worktrees } : {}) };
-  };
+  const detail = sessionDetails(runs, titles, stateDir);
   // A retried request returns the message it already queued; that message is judged once only.
   const judgedMessages = { ids: new Set<string>(), claim(id: string) {
     if (this.ids.has(id)) return false;
