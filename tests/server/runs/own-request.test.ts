@@ -10,7 +10,7 @@ import type { CodexStdioOptions } from '../../../server/runs/codex-stdio.js';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { noteHanded, OwnRequests, requestedRun } from '../../../server/runs/own-requests.js';
 import { runnerPaths } from '../../../server/runs/runner-protocol.js';
-import { startRunnerHost } from '../../../server/runs/worker.js';
+import { startRunnerHost } from '../../../server/runs/worker-host.js';
 import { SessionService } from '../../../server/sessions/service.js';
 import type { SlackService } from '../../../server/slack/service.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
@@ -57,7 +57,7 @@ async function worker(t: TestContext) {
   };
   /** Messages whose Slack approval was read; each time could send something. */
   const approvals: string[] = [];
-  const slack = { on: () => undefined, sessionWorkflow: () => undefined, sessionThread: () => undefined, coordinatorSessionIds: () => [], withOwnerTurnAdmission: <T>(run: () => Promise<T>) => run(),
+  const slack = { on: () => undefined, off: () => undefined, sessionWorkflow: () => undefined, sessionThread: () => undefined, coordinatorSessionIds: () => [], withOwnerTurnAdmission: <T>(run: () => Promise<T>) => run(),
     ownerChat: async (_id: string, message: string) => { approvals.push(message); return { prompt: message }; } } as unknown as SlackService;
   const serve = async () => {
     const runs = new RunManager({ stateDir, storage: sql.storage, getSession: id => sessions.get(id), refreshSessions: async () => {}, pollMs: 10, findExecutable: async () => '/fixture/codex',

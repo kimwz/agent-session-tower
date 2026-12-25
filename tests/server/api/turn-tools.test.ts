@@ -21,7 +21,7 @@ import { startOwnerMcp } from '../../../server/owner-mcp/tools.js';
 import type { HttpMcpServer, RunTools } from '../../../server/runs/session-mcp.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
-import { startRunnerHost, type RunnerHostOptions } from '../../../server/runs/worker.js';
+import { startRunnerHost, type RunnerHostOptions } from '../../../server/runs/worker-host.js';
 import { SECRET_TOOLS } from '../../../server/secrets/runtime.js';
 import type { SessionService } from '../../../server/sessions/service.js';
 import { startSlackMcp, startTowerMcp } from '../../../server/slack/mcp-bridge.js';
@@ -58,7 +58,7 @@ async function worker(t: TestContext, exclusions?: (stateDir: string) => Promise
   const echo = (service: string) => async (...args: unknown[]) => { asked.push([service, ...args]); return { service }; };
   const options = { stateDir, runs, capabilities, sessions: Object.assign(new EventEmitter(), { list: () => [] }) as unknown as SessionService,
     api: { call: echo('api'), toolOperations: async () => undefined, heartbeatBlocked: () => false } as unknown as TowerApi,
-    slack: { on: () => undefined, sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: (id: string) => id === 'codex:slack' ? THREAD : undefined, tool: echo('slack'), coordinatorSessionIds: () => [] },
+    slack: { on: () => undefined, off: () => undefined, sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: (id: string) => id === 'codex:slack' ? THREAD : undefined, tool: echo('slack'), coordinatorSessionIds: () => [] },
     github: { sessionWorkflow: (id: string) => id === 'codex:github' ? 'github-1' : undefined, tool: echo('github'), coordinatorSessionIds: () => [] },
     ...(exclusions ? { exclusions: await exclusions(stateDir) } : {}),
     secrets: { initialized: () => true, subject: () => ({ mode: 'owner' }), authorizeCapability: async () => {}, publicChain: () => undefined, tool: echo('secrets') } } as unknown as RunnerHostOptions;

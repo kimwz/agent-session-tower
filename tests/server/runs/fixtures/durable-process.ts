@@ -12,7 +12,7 @@ import { todoToolsKey } from '../../../../server/todo/agent-mcp.js';
 import { TODO_TOOLS_PATH } from '../../../../server/todo/agent-tools.js';
 import { DurableRunManager } from '../../../../server/runs/durable-runner.js';
 import { RunManager } from '../sql-fixture.js';
-import { startRunnerHost } from '../../../../server/runs/worker.js';
+import { startRunnerHost } from '../../../../server/runs/worker-host.js';
 import { SessionService } from '../../../../server/sessions/service.js';
 import { SessionTasks } from '../../../../server/sessions/tasks.js';
 import { SkillService } from '../../../../server/skills/service.js';

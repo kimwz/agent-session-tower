@@ -13,7 +13,7 @@ const OVERRIDES: Record<string, string[]> = {
   // TriggerService limits → fire(), default MAX_FIRED_PER_TRIGGER (triggers/limits.test.ts)
   'firedPerTrigger': ['server/triggers/engine.ts', 'server/triggers/polls.ts', 'server/triggers/service.ts', 'server/triggers/store.ts'],
   // startRunnerHost option → the worker's handoff and idle checks, default everySecond / WORKER_CHECK_MS (runs/worker-checks.test.ts)
-  'scheduleChecks': ['server/runs/worker.ts'],
+  'scheduleChecks': ['server/runs/worker-host.ts'],
 };
 
 const naming = (files: Map<string, string>, name: string) => [...files].filter(([path, text]) => mentions(path, text, name) > 0).map(([path]) => path).sort();

@@ -8,7 +8,7 @@ import { RunManager } from './sql-fixture.js';
 import { MASTER_FOLDER, MASTER_HEARTBEAT_MARK } from '../../../shared/master.js';
 import type { Run, Session } from '../../../shared/types.js';
 import { SessionService } from '../../../server/sessions/service.js';
-import { startRunnerHost } from '../../../server/runs/worker.js';
+import { startRunnerHost } from '../../../server/runs/worker-host.js';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import type { TowerApi } from '../../../server/api/tower-api.js';

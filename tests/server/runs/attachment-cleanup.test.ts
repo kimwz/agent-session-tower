@@ -6,7 +6,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { request } from 'node:http';
-import { startRunnerHost } from '../../../server/runs/worker.js';
+import { startRunnerHost } from '../../../server/runs/worker-host.js';
+import { WorkerServices } from '../../../server/runs/worker-services.js';
 import { runnerPaths } from '../../../server/runs/runner-protocol.js';
 import type { SessionService } from '../../../server/sessions/service.js';
 import { until } from '../../helpers/until.ts';
@@ -137,26 +138,25 @@ test('GC registers deletion first: enqueue waits for the actual deletion and ref
   } finally { proceed.resolve(); fsPromises.rm = remove; syncBuiltinESMExports(); }
 });
 
-// Run the production lifecycle closures with fixture services, so a later ordering change is exercised
-// without starting the worker's native session scanner, provider transports or credentials.
-async function lifecycle(f: Awaited<ReturnType<typeof fixture>>, toolsStop: () => Promise<void> = async () => {}, temporaryStop: () => Promise<void> = async () => {}) {
-  const source = await readFile(new URL('../../../server/runs/worker.ts', import.meta.url), 'utf8');
-  const noop = new Proxy({}, { get: () => async () => {} });
-  const retentionCalls: string[] = [];
-  const temporaryCalls: string[] = [];
-  const reviewerCalls: string[] = [];
-  const receiptCalls: string[] = [];
-  const receiptCleanup = { hold: async () => { receiptCalls.push('hold'); }, release: () => { receiptCalls.push('release'); }, stop: () => { receiptCalls.push('stop'); } };
-  const temporary = { quiesce: async () => { temporaryCalls.push("quiesce"); await temporaryStop(); }, resume: () => { temporaryCalls.push("resume"); } };
-  const retention = { service: { quiesce: async () => { retentionCalls.push('quiesce'); }, resume: () => { retentionCalls.push('resume'); } } };
-  // These lifecycle hooks represent a ready host, after production startup has completed.
-  const context: Record<string, unknown> = { startupComplete: true, runs: f.runs, autoPrompts: f.auto, retention, temporary, receiptCleanup, clearInterval, secretExpiry: undefined, expiryTimer: undefined, releaseTimer: undefined, stopTelling: () => {}, paused: false, publishCold: () => {}, storageStatus: { admissionOpen: true },
-    tools: { ...noop, stop: toolsStop, pause: () => {}, resume: () => {} } };
-  for (const name of ['secrets', 'triggers', 'github', 'slack', 'publicAgents', 'skills', 'tasks', 'compactions', 'worktrees', 'reviewer', 'runner', 'permissions', 'sessions', 'ledger']) context[name] = noop;
-  context.reviewer = new Proxy({}, { get: (_, name) => name === 'release' ? () => { reviewerCalls.push('release'); } : async () => {} });
-  const lifecycleSource = source.slice(source.indexOf('      onIdle: async () =>'));
-  const callback = (name: string) => { const match = lifecycleSource.match(new RegExp(`^      ${name}: (.+),$`, 'm')); assert.ok(match, name); return runInNewContext(`(${match[1]})`, context) as () => Promise<void>; };
-  return { onIdle: callback('onIdle'), quiesce: callback('quiesce'), resume: callback('resume'), retentionCalls, temporaryCalls, reviewerCalls, receiptCalls };
+// The worker's own services (WorkerServices) with the real managers and stand-ins for the rest, so what a handoff, a
+// failed one and an idle close do with them is exercised without the native session scanner, transports or credentials.
+function lifecycle(f: Awaited<ReturnType<typeof fixture>>, toolsStop: () => Promise<void> = async () => {}, temporaryStop: () => Promise<void> = async () => {}) {
+  const calls = { retentionCalls: [] as string[], temporaryCalls: [] as string[], reviewerCalls: [] as string[], receiptCalls: [] as string[] };
+  /** Notes the methods named in `noted` into `calls`; every other one does nothing. */
+  const stand = (into: string[], noted: string[], doing: Record<string, () => Promise<void>> = {}) =>
+    new Proxy({}, { get: (_, name: string) => async () => { if (noted.includes(name)) into.push(name); await doing[name]?.(); } }) as never;
+  const services = new WorkerServices();
+  services.add('runs', f.runs); services.add('autoPrompts', f.auto);
+  services.add('retention', stand(calls.retentionCalls, ['quiesce', 'resume'])); services.add('temporary', stand(calls.temporaryCalls, ['quiesce', 'resume'], { quiesce: temporaryStop }));
+  services.add('reviewer', stand(calls.reviewerCalls, ['release'])); services.add('receipts', stand(calls.receiptCalls, ['hold', 'release', 'stop']));
+  services.add('tools', stand([], [], { stop: toolsStop }));
+  for (const name of ['secrets', 'triggers', 'github', 'slack', 'publicAgents', 'skills', 'tasks', 'compactions', 'worktrees', 'runner', 'permissions', 'ledger', 'notices'] as const) services.add(name, stand([], []));
+  services.release('startup');
+  calls.reviewerCalls.length = 0;
+  return { ...calls, services,
+    quiesce: async () => { await services.pause(); await services.flush(); },
+    resume: () => services.release('leaving'),
+    onIdle: async () => { await services.pause(); await services.close(); await f.auto.close(); await f.runs.close(); } };
 }
 async function host(f: Awaited<ReturnType<typeof fixture>>, extra: Partial<Parameters<typeof startRunnerHost>[0]>) {
   const sessions = Object.assign(new EventEmitter(), { list: () => [f.session] }) as unknown as SessionService;
@@ -182,7 +182,7 @@ test('handoff holds the state lock and successor until both production manager s
   f.drains.push(() => { runGC.resolve(); autoGC.resolve(); });
   internals(f.runs).attachments.sweepPending = () => runGC.promise; internals(f.auto).attachments.sweepPending = () => autoGC.promise;
   void internals(f.runs).cleanupAttachments(); void internals(f.auto).cleanupAttachments();
-  const hooks = await lifecycle(f); let released = false; let successor = false;
+  const hooks = lifecycle(f); let released = false; let successor = false;
   const worker = await host(f, { quiesce: async () => { paused.resolve(); await hooks.quiesce(); }, resume: hooks.resume, releaseStateLock: async () => { released = true; }, startSuccessor: () => { assert.equal(released, true); successor = true; } });
   t.after(async () => { for (const drain of f.drains) drain(); await worker.close(); }); await requestHandoff(f.directory); await paused.promise;
   assert.equal(released, false); assert.equal(successor, false); runGC.resolve(); await Promise.resolve(); assert.equal(released, false);
@@ -192,7 +192,7 @@ test('handoff holds the state lock and successor until both production manager s
 });
 
 test('failed production quiesce resumes both manager cleanup timers without releasing the lock', { timeout: 10_000 }, async t => {
-  const f = await fixture(t); const hooks = await lifecycle(f); const resumed = gate(); let released = false;
+  const f = await fixture(t); const hooks = lifecycle(f); const resumed = gate(); let released = false;
   const worker = await host(f, { quiesce: async () => { await hooks.quiesce(); throw new Error('fixture flush failure'); }, resume: () => { hooks.resume(); resumed.resolve(); }, releaseStateLock: async () => { released = true; } });
   t.after(async () => { for (const drain of f.drains) drain(); await worker.close(); }); const log = console.error; console.error = () => {};
   try { await requestHandoff(f.directory); await resumed.promise; } finally { console.error = log; }
@@ -206,7 +206,7 @@ test('production onIdle drains both GCs before a later flush failure can release
   f.drains.push(() => { runGC.resolve(); autoGC.resolve(); });
   internals(f.runs).attachments.sweepPending = () => runGC.promise; internals(f.auto).attachments.sweepPending = () => autoGC.promise;
   void internals(f.runs).cleanupAttachments(); void internals(f.auto).cleanupAttachments();
-  const hooks = await lifecycle(f, async () => { downstream.resolve(); throw new Error('fixture tool flush failure'); }); let released = 0; let diagnosed = 0; let closeAcks = 0;
+  const hooks = lifecycle(f, async () => { downstream.resolve(); throw new Error('fixture tool flush failure'); }); let released = 0; let diagnosed = 0; let closeAcks = 0;
   const bundle = f.captured.bundle();
   const preflight = await f.captured.storage.preflightStorage({ stateDir: f.directory, bundle });
   assert.equal(preflight.supported, true, 'actual supported runtime required');
@@ -232,18 +232,19 @@ for (const autoStarted of [false, true]) test(`production startup failure drains
   internals(f.runs).attachments.sweepPending = () => runGC.promise; void internals(f.runs).cleanupAttachments();
   if (autoStarted) { internals(f.auto).attachments.sweepPending = () => autoGC.promise; void internals(f.auto).cleanupAttachments(); }
   const source = await readFile(new URL('../../../server/runs/worker.ts', import.meta.url), 'utf8');
-  const line = source.split('\n').find(line => line.includes('initializedAutoPrompts?.pauseAttachmentCleanup()')); assert.ok(line);
-  const offset = source.indexOf(line);
-  const finallyLine = source.slice(offset).split('\n')[1];
-  assert.match(finallyLine, /finally \{ await closeStorage\(\); await release\(\); \}/);
-  const body = `${line.trim()} ${finallyLine.trim()} throw error;`; let released = false; let closeAcks = 0;
+  const lines = source.split('\n'); const at = lines.findIndex(line => line.includes('try { await services.pause();')); assert.notEqual(at, -1);
+  assert.match(lines[at + 1]!, /finally \{ await storage\.close\(\); await release\(\); \}/);
+  const body = `${lines[at]!.trim()} ${lines[at + 1]!.trim()} throw error;`; let released = false; let closeAcks = 0;
   const bundle = f.captured.bundle();
   const preflight = await f.captured.storage.preflightStorage({ stateDir: f.directory, bundle });
   assert.equal(preflight.supported, true, 'actual supported runtime required');
   const database = f.storage;
   let retentionPaused = false, temporaryPaused = false;
-  const cleanup = runInNewContext(`(async error => { ${body} })`, { runs: f.runs, initializedAutoPrompts: autoStarted ? f.auto : undefined,
-    initializedRetention: { quiesce: async () => { retentionPaused = true; } }, temporary: { quiesce: async () => { temporaryPaused = true; } }, carry: undefined, tools: undefined, sessions: { stop() {} }, closeStorage: async () => { await f.auto.close(); await f.runs.close(); assert.equal((await database.close()).ack, 'closed'); closeAcks++; }, release: async () => { assert.equal(closeAcks, 1); released = true; } }) as (error: Error) => Promise<void>;
+  const services = new WorkerServices();
+  services.add('runs', f.runs); if (autoStarted) services.add('autoPrompts', f.auto);
+  services.add('retention', { quiesce: async () => { retentionPaused = true; } } as never); services.add('temporary', { quiesce: async () => { temporaryPaused = true; } } as never);
+  const cleanup = runInNewContext(`(async error => { ${body} })`, { services, carry: undefined, tools: undefined, sessions: { stop() {} },
+    storage: { close: async () => { await f.auto.close(); await f.runs.close(); assert.equal((await database.close()).ack, 'closed'); closeAcks++; } }, release: async () => { assert.equal(closeAcks, 1); released = true; } }) as (error: Error) => Promise<void>;
   try {
     const failed = assert.rejects(cleanup(new Error('fixture startup failure')), /fixture startup failure/);
     await Promise.resolve(); assert.equal(released, false); runGC.resolve(); await Promise.resolve(); if (autoStarted) assert.equal(released, false);
@@ -275,7 +276,7 @@ test('a ready replacement host resumes both adopted engines once after host clos
 
 test('production handoff drains owned temporary collection before releasing the worker lock', { timeout: 10_000 }, async t => {
   const f = await fixture(t), temporaryDrain = gate(), began = gate(); f.drains.push(() => temporaryDrain.resolve());
-  const hooks = await lifecycle(f, async () => {}, async () => { began.resolve(); await temporaryDrain.promise; });
+  const hooks = lifecycle(f, async () => {}, async () => { began.resolve(); await temporaryDrain.promise; });
   let released = false, successor = false;
   const worker = await host(f, { quiesce: hooks.quiesce, resume: hooks.resume, releaseStateLock: async () => { released = true; }, startSuccessor: () => { assert.equal(released, true); successor = true; } });
   t.after(async () => { for (const drain of f.drains) drain(); await worker.close(); }); await requestHandoff(f.directory); await began.promise;
