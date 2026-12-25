@@ -41,3 +41,5 @@ import './settings.css';
 import './secrets.css';
 import './todo.css';
 import './image-viewer.css';
+import './area-failure.css';
+import '../master/master.css';

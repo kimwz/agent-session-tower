@@ -1,9 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArchiveRestore, Bell, KeyRound, BrainCircuit, ChevronRight, Cpu, ListChecks, LoaderCircle, Network, Plug, ShieldCheck, SlidersHorizontal, Sparkles, UserRoundCog, X, Zap, type LucideIcon } from 'lucide-react';
 import type { ProviderHealth } from '../../../shared/types';
 import type { TriggerOverview } from '../../../shared/triggers';
 import { useI18n } from '../i18n/i18n';
+import { AreaBoundary } from '../common/AreaBoundary';
+import { lazyPart } from '../common/lazy-part';
 import { useMediaQuery } from '../common/use-media-query';
 import { useCanvasControls } from '../graph/canvas-controls-store';
 import { TriggerPanel, type TriggerComputer, type TriggerTargets } from '../triggers/TriggerPanel';
@@ -44,7 +46,7 @@ export interface SettingsContext {
 export interface SettingsPlace { section: SettingsSection; cwd?: string; remoteTab?: RemoteTab; list?: boolean; secretId?: string }
 
 // Its drag-and-drop library stays with the Todo page's chunk, out of every page's first load.
-const TodoSettings = lazy(() => import('./TodoSettings').then(module => ({ default: module.TodoSettings })));
+const TodoSettings = lazyPart(() => import('./TodoSettings').then(module => ({ default: module.TodoSettings })));
 
 const ICONS: Record<SettingsSection, LucideIcon> = { general: SlidersHorizontal, todos: ListChecks, models: Cpu, triggers: Zap, skills: Sparkles, permissions: ShieldCheck, decisions: BrainCircuit, remote: Network, mcp: Plug, notifications: Bell, backup: ArchiveRestore, secrets: KeyRound, account: UserRoundCog };
 const GROUPS: { caption?: string; sections: SettingsSection[] }[] = [
@@ -167,7 +169,9 @@ export function SettingsDialog({ place, sections, attention, context, onPlace, o
       </nav>
       <div className="settings-main">
         {visited.filter(section => sections.includes(section)).map(section => <SettingsFrameContext.Provider key={section} value={frames.get(section)!}>
-          <div className="settings-section" hidden={section !== current || listing}>{body(section)}</div>
+          <div className="settings-section" hidden={section !== current || listing}>
+            <AreaBoundary area={sectionLabel(section, t)} showing={current} frame={failure => <SettingsPane title={sectionLabel(section, t)}>{failure}</SettingsPane>}>{body(section)}</AreaBoundary>
+          </div>
         </SettingsFrameContext.Provider>)}
       </div>
     </div>

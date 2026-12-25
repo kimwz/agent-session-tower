@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, LoaderCircle, Mic, Settings } from 'lucide-react';
 import { APP_VERSION } from '../../../shared/app-identity';
 import { DEFAULT_MASTER_VOICE, type MasterDirective } from '../../../shared/master';
@@ -7,14 +7,15 @@ import { post } from './api';
 import { dockLayout } from './dock-layout';
 import { OpenChatButton } from './OpenChatButton';
 import { followRoom, type RoomState } from './room-stream';
+import { AreaBoundary } from '../common/AreaBoundary';
 import { releaseWhileHidden } from '../common/hidden-release';
+import { lazyPart } from '../common/lazy-part';
 import { runScreenCommand, type MasterControls } from './screen';
 import { useWords } from './strings';
 import { VoiceSession, type VoiceView } from './voice-client';
 import { VoiceBar, type VoiceControls } from './VoiceBar';
-import './master.css';
 
-const MasterPanel = lazy(() => import('./MasterPanel').then(module => ({ default: module.MasterPanel })));
+const MasterPanel = lazyPart(() => import('./MasterPanel').then(module => ({ default: module.MasterPanel })));
 
 export type { MasterControls } from './screen';
 
@@ -190,9 +191,9 @@ export function MasterDock({ token, controls, sessionId, issueChat = false, onIs
         {settingsButton}
       </div>
     </div>}
-    {open && <Suspense fallback={<div className="master-panel"><LoaderCircle className="spin" size={18} /></div>}>
+    {open && <AreaBoundary area={words('마스터', 'Master')} onClose={close} frame={failure => <div className="master-panel" style={{ '--master-top': `${position.panelTop ?? 66}px` } as React.CSSProperties}>{failure}</div>}><Suspense fallback={<div className="master-panel"><LoaderCircle className="spin" size={18} /></div>}>
       <MasterPanel token={token} overview={overview} voice={voice} top={position.panelTop} onClose={close} onStarted={id => { setOpen(false); controlsRef.current.openMaster(id); }} />
-    </Suspense>}
+    </Suspense></AreaBoundary>}
   </>;
 }
 

@@ -1,15 +1,18 @@
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, Folder, LoaderCircle, X } from 'lucide-react';
+import { ArrowUpRight, Folder, History, LoaderCircle, X } from 'lucide-react';
 import type { Provider, ProviderHealth, Run, Session } from '../../../shared/types';
 import { ProviderIcon } from '../common/Icons';
 import { api, providerLabels } from '../common/lib';
+import { dropDraft } from '../common/draft-storage';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { EffortPicker, ModelPicker, supportedEffort } from '../chat/ModelPicker';
 import { hostProblem, type Host } from '../remote/hosts';
 import { cachedPick, cachedPreset, useModelPreset } from '../models/model-settings';
-import { localPart, nodeHeaders, nodeOf, nodePath, scopeRun, scopeSession, settleRequest } from '../remote/scope';
+import { localPart, nodeOf, nodePath, scopeRun, scopeSession, settleRequest } from '../remote/scope';
+import { leftUnconfirmed } from '../remote/unconfirmed';
+import { keepSession, keptSession, sameStart, sessionDraftKey, startOf, type SentSession, type SessionTarget } from './new-session-draft';
 
 /** A request prepared elsewhere for the user to review and send. */
 export interface SessionDraft {
@@ -22,6 +25,9 @@ interface NewSessionDialogProps {
   /** Every computer this page can start work on; without joined computers only this one. */
   hosts?: Host[];
   projects: Array<[string, string]>;
+  /** The folder whose own button opened it; absent for the general button. */
+  folder?: string;
+  /** The folder the general button starts with. */
   initialCwd?: string;
   draft?: SessionDraft;
   token: string;
@@ -30,48 +36,59 @@ interface NewSessionDialogProps {
   onCreated: (session: Session, run: Run) => void;
 }
 
-export function NewSessionDialog({ providers: localProviders, hosts = [], projects: allProjects, initialCwd, draft, token, connected, onClose, onCreated }: NewSessionDialogProps) {
+export function NewSessionDialog({ providers: localProviders, hosts = [], projects: allProjects, folder, initialCwd, draft, token, connected, onClose, onCreated }: NewSessionDialogProps) {
   useI18n();
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const inFlight = useRef(false);
+  // Text prepared elsewhere is that request's own; it neither shows nor replaces what the owner was writing here.
+  const [key] = useState(() => draft ? undefined : sessionDraftKey(folder));
+  const [kept] = useState(() => key ? keptSession(key) : undefined);
+  const [restored, setRestored] = useState(!!kept);
+  const [sent, setSent] = useState<SentSession | undefined>(kept?.sent);
+  const [title, setTitle] = useState(draft?.title ?? kept?.session.title ?? '');
+  const [prompt, setPrompt] = useState(draft?.prompt ?? kept?.session.prompt ?? '');
+  const providersOn = (node: string | undefined) => node ? hosts.find(item => item.node === node)?.providers ?? [] : localProviders;
+  /** What a computer's sessions start with: Settings › Models' "new chat" choice, once this page has read it, in `at` or its first project. */
+  const freshTarget = (node: string | undefined, at = allProjects.find(([path]) => nodeOf(path) === node)?.[0]): SessionTarget => {
+    const preset = cachedPreset(node, 'chat.new', providersOn(node));
+    return { machine: node, provider: preset?.provider || providersOn(node).find(item => item.available)?.provider || 'claude', cwd: at ? localPart(at) : '', model: preset?.model, effort: preset?.effort };
+  };
   // The computer comes from the folder the dialog was opened for; the folder is then that computer's own path.
-  const [machine, setMachine] = useState<string | undefined>(() => nodeOf(initialCwd));
+  const openingTarget = () => freshTarget(nodeOf(folder || initialCwd), folder || initialCwd);
+  const [target, setTarget] = useState<SessionTarget>(() => {
+    if (!kept) return openingTarget();
+    const { machine, provider, cwd, model, effort } = kept.session;
+    return { machine, provider, cwd, model, effort };
+  });
+  const aim = (change: Partial<SessionTarget>) => setTarget(current => ({ ...current, ...change }));
+  const { machine, provider, cwd, model, effort } = target;
+  const session = { ...target, title, prompt };
   const host = hosts.find(item => item.node === machine);
-  const providers = machine ? host?.providers ?? [] : localProviders;
-  const projects = allProjects.filter(([key]) => nodeOf(key) === machine).map(([key, label]): [string, string] => [localPart(key), label]);
-  // Settings › Models' "new chat" choice, once this page has read it; the owner's own choice here is never replaced.
-  const [preset] = useState(() => cachedPreset(machine, 'chat.new', providers));
-  const [provider, setProvider] = useState<Provider>(() => preset?.provider || providers.find(item => item.available)?.provider || 'claude');
-  const [cwd, setCwd] = useState(initialCwd ? localPart(initialCwd) : projects[0]?.[0] || '');
-  const [title, setTitle] = useState(draft?.title ?? '');
-  const [prompt, setPrompt] = useState(draft?.prompt ?? '');
-  const [model, setModel] = useState<string | undefined>(preset?.model);
-  const [effort, setEffort] = useState<string | undefined>(preset?.effort);
-  const touched = useRef(false);
+  const providers = providersOn(machine);
+  const projects = allProjects.filter(([path]) => nodeOf(path) === machine).map(([path, label]): [string, string] => [localPart(path), label]);
+  // The owner's own choice here is never replaced by the settings.
+  const touched = useRef(!!kept);
   const latePreset = useModelPreset(token, machine, 'chat.new', providers);
   useEffect(() => {
     if (!latePreset || touched.current) return;
-    setProvider(latePreset.provider); setModel(latePreset.model); setEffort(latePreset.effort);
+    aim({ provider: latePreset.provider, model: latePreset.model, effort: latePreset.effort });
   }, [latePreset?.provider, latePreset?.model, latePreset?.effort]);
+  const keep = (starting: SentSession | undefined) => { if (key) keepSession(key, session, starting); };
+  useEffect(() => {
+    keep(sent);
+    if (!title.trim() && !prompt.trim()) { setRestored(false); setSent(undefined); }
+  }, [title, prompt, target, sent]);
+  const startOver = () => { setTitle(''); setPrompt(''); touched.current = false; setTarget(openingTarget()); setFolderError(''); setError(''); promptInput.current?.focus(); };
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [folderError, setFolderError] = useState('');
   const providerAvailable = providers.some(item => item.provider === provider && item.available);
   const providerHealth = providers.find(item => item.provider === provider);
   const unavailable = !connected || !token || !providerAvailable || (machine !== undefined && !host?.canWork);
-  const chooseMachine = (next: string | undefined) => {
-    const nextProviders = next ? hosts.find(item => item.node === next)?.providers ?? [] : localProviders;
-    const nextPreset = cachedPreset(next, 'chat.new', nextProviders);
-    touched.current = false;
-    setMachine(next);
-    setProvider(nextPreset?.provider || nextProviders.find(item => item.available)?.provider || 'claude');
-    const folder = allProjects.find(([key]) => nodeOf(key) === next)?.[0];
-    setCwd(folder ? localPart(folder) : '');
-    setModel(nextPreset?.model); setEffort(nextPreset?.effort); setFolderError(''); setError('');
-  };
+  const chooseMachine = (next: string | undefined) => { touched.current = false; setTarget(freshTarget(next)); setFolderError(''); setError(''); };
   const uniqueProjects = [...new Map(projects).entries()];
 
   useEffect(() => {
@@ -101,13 +118,16 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
     setFolderError('');
     dialog.current?.focus();
     try {
-      const body = JSON.stringify({ provider, cwd: cwd.trim(), prompt: prompt.trim(), ...(title.trim() ? { title: title.trim() } : {}),
-        ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
-      // Sending the same session again after an unknown outcome reuses its request ID, so it starts at most once.
-      const result = await api<{ session: Session; run: Run }>(nodePath(machine, '/api/sessions'), {
-        method: 'POST', headers: nodeHeaders(machine, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, 'new-session', body), body,
-      }).catch(error => { settleRequest(machine, 'new-session', error); throw error; });
-      settleRequest(machine, 'new-session');
+      const requestKey = key ?? 'prepared-session', start = startOf(requestKey, session, sent, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
+      keep(start.sent);
+      const result = await api<{ session: Session; run: Run }>(nodePath(machine, '/api/sessions'), { method: 'POST', headers: start.headers, body: start.body }).catch(error => {
+        settleRequest(machine, requestKey, error);
+        const open = leftUnconfirmed(error, start.sent, sent);
+        setSent(open); keep(open);
+        throw error;
+      });
+      settleRequest(machine, requestKey);
+      if (key) dropDraft(key);
       onCreated(machine ? scopeSession(machine, result.session) : result.session, machine ? scopeRun(machine, result.run) : result.run);
       onClose();
     } catch (cause) {
@@ -160,6 +180,13 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
         <button type="button" className="icon-button" aria-label={t("새 세션 창 닫기")} disabled={submitting} onClick={onClose}><X size={19} /></button>
       </header>
 
+      {restored && <div className="restored-draft" role="status"><History size={15} aria-hidden="true" />
+        <div><p>{!sameStart(sent, session) ? t('쓰던 내용을 불러왔습니다.')
+          : sent!.request ? t('이 세션을 시작한 결과를 확인하지 못했습니다. 고치지 않고 다시 시작하면 한 번만 시작됩니다.')
+          : t('이 세션을 시작한 결과를 확인하지 못했습니다. 세션 목록에 없을 때만 다시 시작하세요.')}</p></div>
+        <button type="button" disabled={submitting} onClick={startOver}>{t('비우고 새로 쓰기')}</button>
+      </div>}
+
       {hosts.length > 1 && <div className="new-session-field new-session-machine-field">
         <label htmlFor={`${id}-machine`}>{t("컴퓨터")}</label>
         <select id={`${id}-machine`} className="new-session-machine" value={machine ?? ''} disabled={submitting} onChange={event => chooseMachine(event.target.value || undefined)}>
@@ -175,7 +202,7 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
             return <label key={value} className={`new-session-provider ${provider === value ? 'selected' : ''} ${!available ? 'unavailable' : ''}`}>
               <ProviderIcon provider={value} size={21} />
               <span><strong>{providerLabels[value]}</strong><small>{available ? t("사용 가능") : t("사용할 수 없음")}</small></span>
-              <input type="radio" name={`${id}-provider`} value={value} checked={provider === value} disabled={!available} onChange={() => { touched.current = true; const pick = cachedPick(machine, 'chat.new', value); setProvider(value); setModel(pick.model); setEffort(pick.effort); }} />
+              <input type="radio" name={`${id}-provider`} value={value} checked={provider === value} disabled={!available} onChange={() => { touched.current = true; const pick = cachedPick(machine, 'chat.new', value); aim({ provider: value, model: pick.model, effort: pick.effort }); }} />
             </label>;
           })}
         </div>
@@ -185,7 +212,7 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
         <label htmlFor={`${id}-folder`}>{t("작업 폴더")}</label>
         <div className="new-session-folder-input">
           <Folder size={16} aria-hidden="true" />
-          <input ref={folderInput} id={`${id}-folder`} list={`${id}-projects`} value={cwd} placeholder={t("/Users/…/프로젝트")} required disabled={submitting} autoComplete="off" spellCheck={false} aria-describedby={`${id}-folder-help${folderError ? ` ${id}-folder-error` : ''}`} aria-invalid={!!folderError} onChange={event => { setCwd(event.target.value); setFolderError(''); }} />
+          <input ref={folderInput} id={`${id}-folder`} list={`${id}-projects`} value={cwd} placeholder={t("/Users/…/프로젝트")} required disabled={submitting} autoComplete="off" spellCheck={false} aria-describedby={`${id}-folder-help${folderError ? ` ${id}-folder-error` : ''}`} aria-invalid={!!folderError} onChange={event => { aim({ cwd: event.target.value }); setFolderError(''); }} />
         </div>
         <datalist id={`${id}-projects`}>{uniqueProjects.map(([path, label]) => <option key={path} value={path}>{label}</option>)}</datalist>
         <p id={`${id}-folder-help`} className="new-session-help">{machine ? t("{0}의 폴더 경로. 없는 폴더는 새로 만듭니다.", { 0: host?.name ?? '' }) : t("이 Mac의 폴더 경로. 없는 폴더는 새로 만듭니다.")}</p>
@@ -195,8 +222,8 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
       <div className="new-session-field">
         <span className="new-session-label" id={`${id}-model`}>{t("모델 · 추론 수준")}</span>
         <div className="new-session-model-row" role="group" aria-labelledby={`${id}-model`}>
-          <ModelPicker provider={providerHealth} value={model} disabled={submitting} onChange={next => { touched.current = true; setModel(next); setEffort(value => supportedEffort(providerHealth, next || providerHealth?.defaultModel, value)); }} />
-          <EffortPicker provider={providerHealth} model={model || providerHealth?.defaultModel} value={effort} disabled={submitting} onChange={next => { touched.current = true; setEffort(next); }} />
+          <ModelPicker provider={providerHealth} value={model} disabled={submitting} onChange={next => { touched.current = true; aim({ model: next, effort: supportedEffort(providerHealth, next || providerHealth?.defaultModel, effort) }); }} />
+          <EffortPicker provider={providerHealth} model={model || providerHealth?.defaultModel} value={effort} disabled={submitting} onChange={next => { touched.current = true; aim({ effort: next }); }} />
         </div>
       </div>
 

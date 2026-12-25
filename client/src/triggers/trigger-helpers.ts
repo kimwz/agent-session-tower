@@ -7,7 +7,7 @@ import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { authPost } from '../auth/AuthGate';
 import { translateMessage } from '../i18n/i18n';
 import { api } from '../common/lib';
-import { forgetRequest, nodeHeaders, nodePath, settleRequest } from '../remote/scope';
+import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest } from '../remote/scope';
 
 export type Source = TriggerInput['source'];
 export type SourceKind = Source['kind'];
@@ -40,9 +40,7 @@ export async function towerOperation<T>(token: string, operation: string, input:
     if (write) settleRequest(node, key);
     return result;
   } catch (error) {
-    // That computer's own answer is a conflict; a lost connection on the way is not, and keeps the same request.
-    const { disposition, status } = error as { disposition?: string; status?: number };
-    if (write) { if (disposition === 'uncertain' && status === 409) forgetRequest(node, key); else settleRequest(node, key, error); }
+    if (write) { if (outcomeUnknownThere(error)) forgetRequest(node, key); else settleRequest(node, key, error); }
     throw error;
   }
 }
