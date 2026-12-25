@@ -93,6 +93,77 @@ test('storage that fails during the last steps of a start keeps admission closed
   assert.equal((await storage.retry()).admissionOpen, true);
 });
 
+const LOSSES: Record<string, (storage: WorkerStorage) => Promise<void>> = {
+  'the storage fails': async storage => { storage.fail({ code: 'thread-exited' }); throw new Error('The write did not go through.'); },
+  'the storage refuses a command': async storage => { await storage.database!.close(); await storage.database!.write('runs', 'apply', {}, 'fixture-write'); },
+  'effects are refused': async storage => { await storage.database!.close(); await storage.requireEffects(); },
+};
+for (const [how, lose] of Object.entries(LOSSES)) test(`a step of the start in which ${how} is done again with the owner’s retry, and the start goes on from it`, async t => {
+  const f = await fixture(t), { storage } = f;
+  await storage.startupGate();
+  storage.wired = true;
+  f.taken();
+  const steps: string[] = [];
+  const start = (async () => {
+    await storage.step(async () => { steps.push('first'); });
+    await storage.step(async () => {
+      steps.push('second');
+      if (steps.length === 2) await lose(storage);
+      await storage.requireEffects();
+      steps.push('second done');
+    });
+    storage.admit();
+  })();
+  await until(() => f.calls.includes('serve'));
+  assert.equal(storage.status.state, 'unavailable');
+  assert.notEqual(storage.status.reason, 'Storage is ready.');
+  assert.deepEqual(steps, ['first', 'second']);
+  f.taken();
+  const status = await storage.retry();
+  assert.equal(status.state, 'ready');
+  assert.deepEqual(steps, ['first', 'second', 'second', 'second done'], 'the retry answers once the step is done');
+  assert.deepEqual(f.taken(), ['hold storage', 'bind', 'release storage']);
+  await start;
+  assert.equal(storage.status.admissionOpen, true);
+});
+
+test('a step the storage still refuses is the retry’s answer; one that fails for another reason ends the start', async t => {
+  const f = await fixture(t), { storage } = f;
+  let journal = 'broken';
+  const start = storage.step(async () => { if (journal !== 'sound') throw new Error(`journal ${journal}`); return journal; }, error => ({ code: 'cold-journal-unavailable', reason: String(error) }));
+  await until(() => f.calls.includes('serve'));
+  assert.equal(storage.status.code, 'cold-journal-unavailable');
+  journal = 'still broken';
+  const held = await storage.retry();
+  assert.deepEqual([held.state, held.code, held.reason, held.admissionOpen], ['unavailable', 'cold-journal-unavailable', 'Error: journal still broken', false]);
+  journal = 'sound';
+  assert.equal((await storage.retry()).state, 'ready');
+  assert.equal(await start, 'sound');
+  await assert.rejects(storage.step(async () => { throw new Error('another account'); }), /another account/);
+  assert.equal(storage.status.state, 'ready', 'it says nothing about the storage');
+});
+
+test('a retry never overlaps the start: it opens nothing while the start is on its way, and the start waits for all of it', async t => {
+  const f = await fixture(t), { storage } = f;
+  await storage.startupGate();
+  storage.wired = true;
+  storage.fail();
+  f.taken();
+  let read!: () => void;
+  const permissionsRead = new Promise<void>(resolve => { read = resolve; });
+  storage.bindPermissions = async () => { f.calls.push('bind'); await permissionsRead; f.calls.push('bound'); };
+  const early = storage.retry();
+  await Promise.race([early, until(() => f.calls.includes('bind'))]);
+  const gate = storage.startupGate();
+  await Promise.race([gate, until(() => f.calls.includes('serve'))]);
+  const retry = storage.retry();
+  await until(() => f.calls.includes('bind'));
+  read();
+  await Promise.all([early, retry, gate]);
+  assert.deepEqual(f.taken().filter(call => ['bind', 'bound', 'release storage'].includes(call)), ['bind', 'bound', 'release storage']);
+  assert.equal(storage.status.admissionOpen, false, 'admission opens at the end of the start');
+});
+
 test('a retry does nothing while a start is not waiting for one, or has failed for good; a recovery command refuses it', async t => {
   const f = await fixture(t), { storage } = f;
   storage.fail();

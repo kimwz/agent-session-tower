@@ -7,6 +7,7 @@ import type { RemoteRequestLedger } from '../remote/request-ledger.js';
 import type { SecretRuntime } from '../secrets/runtime.js';
 import type { SessionCompactions } from '../sessions/compaction/service.js';
 import type { RetentionService } from '../sessions/retention/service.js';
+import type { SessionService } from '../sessions/service.js';
 import type { SessionTasks } from '../sessions/tasks.js';
 import type { SkillService } from '../skills/service.js';
 import type { SlackService } from '../slack/service.js';
@@ -17,6 +18,7 @@ import type { TriggerService } from '../triggers/service.js';
 import type { ToolUpdates } from '../updates/tools.js';
 import type { WorktreeJanitor } from '../worktrees/janitor.js';
 import type { RunManager } from './manager.js';
+import type { RunnerHostOptions } from './worker-host.js';
 
 /**
  * Why services start nothing new. `startup`: the worker is not serving yet. `storage`: storage is held until the
@@ -261,4 +263,28 @@ export class WorkerServices {
   private all(): [ServiceName, WorkerService][] {
     return SERVICE_NAMES.flatMap(name => { const service = this.parts.get(name); return service ? [[name, service] as [ServiceName, WorkerService]] : []; });
   }
+}
+
+/** What the worker's host asks of the services as it leaves, when it stays after all, and when it closes because nothing needs it. */
+export function leaving({ services, sessions, runs, autoPrompts, stopTimers, show }: {
+  services: WorkerServices; sessions: Pick<SessionService, 'quiesce' | 'stop'>; runs: Pick<RunManager, 'close'>; autoPrompts: Pick<AutoPromptManager, 'close'>;
+  stopTimers(): void;
+  /** Shows pages the sessions again, which `quiesce` stopped following. */
+  show(): void;
+}): Required<Pick<RunnerHostOptions, 'quiesce' | 'resume' | 'onIdle'>> {
+  return {
+    quiesce: async () => { await services.pause(); await Promise.all([services.flush(), sessions.quiesce()]); },
+    resume: () => { show(); services.release('leaving'); },
+    // Paused first, as for a handoff, so nothing is under way in a service as it closes and saves what it has left.
+    onIdle: async () => {
+      await services.pause();
+      stopTimers();
+      await services.close();
+      // best-effort: proofs of agent-launched runs that cannot be saved never keep an idle worker from ending.
+      await sessions.quiesce().catch(() => {});
+      sessions.stop();
+      await autoPrompts.close();
+      await runs.close();
+    },
+  };
 }

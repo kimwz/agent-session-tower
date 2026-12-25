@@ -27,8 +27,11 @@ test('the worker restores in order: files before services, the Vault before trig
   assert.ok(at('new SecretService(') < at('new TriggerService('));
   assert.ok(at('triggers.start(restoring') < at('runs.markReady()'));
   assert.ok(at('runs.markReady()') < at('restoring.finish('));
-  // Known to the handover before the host serves, so an update asked for at once waits for the skills (worker-services.test.ts).
-  assert.ok(at("services.add('restoredSkills', { inFlight: () => restoringSkills })") < at('host.activate(hostOptions)'));
+  // Known to the handover from the moment admission opens, with nothing between: an update asked for at once waits for
+  // the skills, and a start that fails before leaves them to the next worker (storage-diagnostic-worker.test.ts).
+  assert.doesNotMatch(source.slice(at('storage.admit();'), at('restoringSkills = true;')), /\bawait\b/);
+  // A CLI update under way holds a handoff back only once the start cannot fail any more.
+  assert.ok(at('github.startRuntimeEffects()') < at("services.add('tools', tools)"));
   assert.match(source, /importPending: \(id, password\) => importPendingSecret\([^\n]*restoreTriggers: async backup => \{[^\n]*triggerEngine\.restoreBackup\(backup\)/);
 });
 

@@ -75,7 +75,7 @@ import { modelRoleNotes } from '../models/notes.js';
 import { runnerContext } from './runner-context.js';
 import { runnerPaths } from './runner-protocol.js';
 import { startRunnerHost, type RunnerHostOptions, type WorkerManagedSection } from './worker-host.js';
-import { WorkerServices } from './worker-services.js';
+import { leaving, WorkerServices } from './worker-services.js';
 import { WorkerStorage } from './worker-storage.js';
 import { TowerError } from '../../shared/errors.js';
 import { RetentionService } from '../sessions/retention/service.js';
@@ -140,17 +140,11 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const externals = [externalRemote, externalPrompts, externalWorkflows];
   const permissionRepository = new PermissionsRepository(database, stateDir, error => storage.fail({ code: 'permissions-receipt-held', reason: String(error) }));
   storage.externalPending = () => externals.some(repository => Boolean(repository.pending()));
-  // openWorkerStorage made every domain authority present; a held load parks here and resumes on the owner's retry.
-  while (!storage.domainsReady) {
-    try {
-      await permissionRepository.load();
-      await storage.startupGate();
-      storage.domainsReady = true;
-    } catch (error) {
-      storage.fail({ code: 'all-domains-bootstrap-held', reason: String(error), sessionsAvailable: false });
-      await storage.startupGate();
-    }
-  }
+  // openWorkerStorage made every domain authority present.
+  await storage.step(() => permissionRepository.load(), error => ({ code: 'all-domains-bootstrap-held', reason: String(error), sessionsAvailable: false }));
+  storage.permissionsHeld = async () => permissionRepository.held();
+  await storage.startupGate();
+  storage.domainsReady = true;
   const settingsOwner = {
     restore: async (name: import('../backup/payload.js').WorkerSqlFile, incoming: unknown) => {
       await requireEffects();
@@ -204,15 +198,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || underway.has(session.id)).map(session => session.cwd)] }; } });
   try {
     await closedSessions.start();
-    for (let started = false; !started;) {
-      try { await retentionStore.start(); started = true; }
-      catch (error) {
-        console.error(`Cold journal unavailable: ${String(error)}`);
-        // Physical failures of the storage say so themselves; a journal that cannot be read holds a healthy one.
-        storage.fail(database.status().state === 'unavailable' ? {} : { code: 'cold-journal-unavailable', reason: String(error) });
-        await storage.startupGate();
-      }
-    }
+    // Physical failures of the storage say so themselves; a cold journal that cannot be read holds a healthy one.
+    await storage.step(() => retentionStore.start(), error => database.status().state === 'unavailable' ? {} : { code: 'cold-journal-unavailable', reason: String(error) });
     storage.publishCold = publishCold;
     try {
       const entries = retentionStore.list();
@@ -559,12 +546,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     } });
     services.add('triggers', triggers);
     triggerEngine = triggers;
-    await storage.startupGate();
-    let restoredTriggers: { errors: string[] };
-    while (true) {
-      try { restoredTriggers = await triggers.start(restoring?.restore.triggers ? { restore: restoring.restore.triggers } : {}); break; }
-      catch (error) { storage.fail({ code: 'triggers-bootstrap-held', reason: String(error) }); await storage.startupGate(); }
-    }
+    const restoredTriggers = await storage.step(() => triggers.start(restoring?.restore.triggers ? { restore: restoring.restore.triggers } : {}),
+      error => ({ code: 'triggers-bootstrap-held', reason: String(error) }));
     await restoring?.applied({ parts: restoring.restore.triggers ? ['triggers'] : [], errors: restoredTriggers.errors })
       .catch(error => console.error(`The restore's progress was not recorded: ${error instanceof Error ? error.message : String(error)}`));
     await storage.startupGate();
@@ -655,11 +638,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       retentionUnavailable = `세션 보관 정책 초기화가 보류되었습니다. 기존 세션은 유지됩니다: ${error instanceof Error ? error.message : String(error)}`;
       console.error(retentionUnavailable);
     }
-    // A restore's skills are still being written (below).
-    let restoringSkills = Boolean(restoring);
+    // A restore's skills are being written (below).
+    let restoringSkills = false;
     services.add('restoredSkills', { inFlight: () => restoringSkills });
-    // Only now, though it runs since the start: an update under way does not keep a start that fails from ending.
-    if (tools) services.add('tools', tools);
     const settingsBackup = async (): Promise<WorkerSqlSettings> => {
       await requireEffects();
       await permissionRepository.gate();
@@ -677,33 +658,25 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
       // Work a Slack or GitHub coordinator delegated: its coordinator hears how it ended and decides what follows.
       delegated: run => Boolean(run.origin?.workflowId) && !coordinators().has(run.sessionId),
-      quiesce: async () => { await services.pause(); await Promise.all([services.flush(), sessions.quiesce()]); },
-      resume: () => { publishCold(); sessions.resume(); services.release('leaving'); },
+      ...leaving({ services, sessions, runs, autoPrompts, stopTimers, show: () => storage.show() }),
       // Nothing is running, so nothing is cancelled; the successor owns the state from here.
       onHandedOff: () => {
         stopTimers();
         void services.close().catch(error => console.error('A service did not close after the handoff:', error));
         sessions.stop();
         setTimeout(() => process.exit(0), 2000);
-      },
-      // Paused first, as for a handoff: what is on its way out is saved before anything closes.
-      onIdle: async () => {
-        await services.pause();
-        stopTimers();
-        await services.close();
-        await sessions.quiesce().catch(() => {});
-        sessions.stop();
-        await autoPrompts.close();
-        await runs.close();
       } };
     storage.wired = true;
     if (host) host.activate(hostOptions); else host = await startRunnerHost(hostOptions);
     await storage.startupGate();
     await permissions.reconcileNotifications().catch(error => console.error(`Permission decisions did not recover: ${error instanceof Error ? error.message : String(error)}`));
     await storage.startupGate();
-    await autoPrompts.startRuntimeEffects();
-    await slack.startRuntimeEffects();
-    await github.startRuntimeEffects();
+    // Each may begin again after a storage failure halfway: what it had done is done, and it goes on from there.
+    await storage.step(() => autoPrompts.startRuntimeEffects());
+    await storage.step(() => slack.startRuntimeEffects());
+    await storage.step(() => github.startRuntimeEffects());
+    // Only now, though it runs since the start: an update under way does not keep a start that fails from ending.
+    if (tools) services.add('tools', tools);
     storage.admit();
     services.release('startup');
     runs.markReady();
@@ -712,16 +685,19 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     void retention?.service.cycle('scheduled', 'startup').catch(error => console.error(`Session retention: ${error instanceof Error ? error.message : String(error)}`));
     // A restore's skills are written once the worker serves: linking into project folders (on a slow volume, say) never
     // keeps it from starting. The restore is recorded as done after them; a worker that stops first leaves it to the next.
-    if (restoring) void (async () => {
-      const restoredSkills = restoring.restore.skills ? await skills.restore(restoring.restore.skills).catch(error => ({ restored: [], skipped: [{ name: '스킬', reason: error instanceof Error ? error.message : String(error) }] })) : undefined;
-      await restoring.finish({ parts: restoredSkills ? ['skills'] : [], errors: [], ...(restoredSkills ? { skills: restoredSkills } : {}) });
-    })().catch(error => console.error(`The restore's outcome was not recorded: ${error instanceof Error ? error.message : String(error)}`)).finally(() => { restoringSkills = false; });
+    if (restoring) {
+      // From here on a handoff waits for them; one that came before, and a start that failed, leave them to the next worker.
+      restoringSkills = true;
+      void (async () => {
+        const restoredSkills = restoring.restore.skills ? await skills.restore(restoring.restore.skills).catch(error => ({ restored: [], skipped: [{ name: '스킬', reason: error instanceof Error ? error.message : String(error) }] })) : undefined;
+        await restoring.finish({ parts: restoredSkills ? ['skills'] : [], errors: [], ...(restoredSkills ? { skills: restoredSkills } : {}) });
+      })().catch(error => console.error(`The restore's outcome was not recorded: ${error instanceof Error ? error.message : String(error)}`)).finally(() => { restoringSkills = false; });
+    }
     outliveWeb();
   } catch (error) {
     if (error instanceof StorageCommandError || database.status().state === 'unavailable' || runs.busy() || services.busy('storage')) {
       // A startup failure is not permission to terminate accepted work or hand its lock to a second writer. Nothing of
       // this start is left for a retry to go on with: the worker serves its diagnosis until a newer one takes over.
-      storage.wired = false;
       storage.fail({ reason: error instanceof Error ? error.message : String(error) });
       storage.show();
       await serveHeld();
