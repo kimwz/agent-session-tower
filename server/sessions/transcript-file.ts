@@ -21,7 +21,8 @@ export interface TranscriptFile {
 
 /** A decompressed transcript larger than this is used once and not kept. */
 const CACHE_BYTES = 256 * 1024 * 1024;
-const MAX_CONTENT = 1024 * 1024 * 1024;
+/** One with more content than this cannot be opened. */
+export const MAX_CONTENT = 1024 * 1024 * 1024;
 const decompress = promisify(zstdDecompress);
 
 /** Decompressed transcripts by file identity, least recently used first, within CACHE_BYTES in total. */
@@ -43,16 +44,15 @@ const CHUNK = 128 * 1024;
 /**
  * The content from `from` to `end` (or to the end), in chunks of at most 128 KiB, for one pass from start to end: a
  * compressed transcript is decompressed as it is read and never held whole, so a pass over hundreds of them, or one of
- * any size, stays small. An aborted `signal` ends it with the signal's reason, also on the way to `from`.
+ * any size, stays small. Its `from` is found by decompressing all that is before it.
  */
-export async function* transcriptChunks(path: string, from = 0, end?: number, signal?: AbortSignal): AsyncGenerator<Buffer> {
+export async function* transcriptChunks(path: string, from = 0, end?: number): AsyncGenerator<Buffer> {
   if (compressedTranscript(path)) {
     let position = 0;
     const input = createReadStream(path), output = input.pipe(createZstdDecompress({ chunkSize: CHUNK }));
     input.on('error', error => output.destroy(error));
     try {
       for await (const chunk of output as AsyncIterable<Buffer>) {
-        signal?.throwIfAborted();
         const data = chunk.subarray(Math.max(0, from - position), end === undefined ? chunk.length : Math.max(0, end - position));
         position += chunk.length;
         if (data.length) yield data;
@@ -65,7 +65,6 @@ export async function* transcriptChunks(path: string, from = 0, end?: number, si
   try {
     const last = end ?? (await file.stat()).size;
     for (let position = from; position < last;) {
-      signal?.throwIfAborted();
       const buffer = Buffer.allocUnsafe(Math.min(CHUNK, last - position));
       const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
       if (!bytesRead) return;

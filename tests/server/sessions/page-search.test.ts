@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import { SessionService } from '../../../server/sessions/service.js';
-import { PageSearch } from '../../../server/sessions/page-search.js';
-import type { SearchConversation } from '../../../server/sessions/search.js';
+import { asListed, PageSearch } from '../../../server/sessions/page-search.js';
 import type { SessionSearchPage } from '../../../shared/session-search.js';
 import type { Session } from '../../../shared/types.js';
 
 const id = (n: number) => `${String(n).repeat(8)}-${String(n).repeat(4)}-4${String(n).repeat(3)}-8${String(n).repeat(3)}-${String(n).repeat(12)}`;
+/** Never spent, however slow the computer is; tests of the budget give their own. */
+const UNLIMITED = { ms: 3_600_000, bytes: Number.MAX_SAFE_INTEGER };
 const day = (n: number, minute = 0) => `2026-09-0${n}T10:${String(minute).padStart(2, '0')}:00.000Z`;
 type Said = ['user' | 'assistant' | 'tool' | 'notice', string];
 
@@ -27,20 +28,24 @@ const codex = (n: number, texts: string[]) => [
   ...texts.map((text, index) => ({ type: 'response_item', timestamp: day(n, index), payload: { type: 'message', role: index % 2 ? 'assistant' : 'user', content: [{ type: index % 2 ? 'output_text' : 'input_text', text }], ...(index % 2 ? { phase: 'final' } : {}) } })),
 ].map(row => JSON.stringify(row)).join('\n') + '\n';
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: { compressedSearchBytes?: number } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-page-search-')));
   const claudeHome = join(root, 'claude'), codexHome = join(root, 'codex');
   await Promise.all([mkdir(join(claudeHome, 'projects', 'app'), { recursive: true }), mkdir(join(codexHome, 'sessions'), { recursive: true })]);
-  const sessions = new SessionService({ claudeHome, codexHome, inspectProcesses: async () => ({ claude: new Map(), codex: new Set(), providerRunning: { claude: false, codex: false } }) });
+  const sessions = new SessionService({ claudeHome, codexHome, ...options, inspectProcesses: async () => ({ claude: new Map(), codex: new Set(), providerRunning: { claude: false, codex: false } }) });
   t.after(async () => { sessions.stop(); await rm(root, { recursive: true, force: true }); });
   return { sessions,
-    claude: (n: number, said: Said[]) => writeFile(join(claudeHome, 'projects', 'app', `${id(n)}.jsonl`), claude(n, said)),
+    /** `later`: what is said in it on the last day. */
+    claude: (n: number, said: Said[], later: Said[] = []) => writeFile(join(claudeHome, 'projects', 'app', `${id(n)}.jsonl`), claude(n, said) + (later.length ? claude(n, later).replaceAll(day(n).slice(0, 10), day(9).slice(0, 10)).replaceAll('"uuid":"m', '"uuid":"later') : '')),
+    /** A Codex rollout, and the same one as Codex's compression worker leaves it. */
+    codex: (n: number, texts: string[]) => writeFile(join(codexHome, 'sessions', `rollout-2026-09-0${n}T10-00-00-${id(n)}.jsonl`), codex(n, texts)),
     archived: async (n: number, texts: string[]) => {
-      const path = join(codexHome, 'sessions', `rollout-2026-09-0${n}T10-00-00-${id(n)}.jsonl.zst`);
-      await writeFile(path, zstdCompressSync(Buffer.from(codex(n, texts))));
-      await utimes(path, new Date(day(n)), new Date(day(n)));
+      const path = join(codexHome, 'sessions', `rollout-2026-09-0${n}T10-00-00-${id(n)}.jsonl`);
+      await writeFile(`${path}.zst`, zstdCompressSync(Buffer.from(codex(n, texts))));
+      await utimes(`${path}.zst`, new Date(day(n)), new Date(day(n)));
+      await rm(path, { force: true });
     },
-    search: (budget?: { ms: number; bytes: number }) => new PageSearch({ sessions: () => sessions.list(), search: (session, query) => sessions.search(session, query), ...(budget ? { budget } : {}) }) };
+    search: (budget = UNLIMITED) => new PageSearch({ sessions: () => sessions.list(), search: (session, query) => sessions.search(session, query), budget }) };
 }
 
 test('a result names the message, when it was said and the words around the match, newest conversation first', async t => {
@@ -71,73 +76,98 @@ test('only what the person and the agent said is searched, and agents’ own sea
   assert.equal((await f.sessions.search(`claude:${id(1)}`, { terms: ['checkpoint'], keep: 3 }))!.count, 1);
 });
 
-test('a search that spends its budget goes on from the cursor, inside a long or archived conversation too, and finds everything once', async t => {
+/** Every page of a search, joined as the page shows them. */
+async function everything(search: PageSearch, query: string, between: (page: SessionSearchPage) => Promise<void> = async () => {}) {
+  const counts = new Map<string, number>(), pages: SessionSearchPage[] = [];
+  let cursor: string | undefined;
+  do {
+    const page: SessionSearchPage = await search.run({ query, ...(cursor ? { cursor } : {}) });
+    assert.notEqual(page.nextCursor, cursor ?? '', 'every page moves forward');
+    pages.push(page);
+    if (page.restarted) counts.clear();
+    if (page.reread) counts.delete(page.reread);
+    for (const hit of page.sessions) counts.set(hit.id, (counts.get(hit.id) ?? 0) + hit.matchCount);
+    cursor = page.nextCursor;
+    if (cursor) await between(page);
+  } while (cursor);
+  return { counts: [...counts], pages, searched: pages.reduce((sum, page) => page.restarted ? page.searched : sum + page.searched, 0) };
+}
+// Larger than one read, so a budget of one byte stops inside a conversation.
+const long = 'x'.repeat(40_000);
+const needles = (count: number) => Array.from({ length: count }, (_, n) => `needle ${n} ${long}`);
+const said = (texts: string[]) => texts.map((text): Said => ['assistant', text]);
+const SPENT = [{ ms: 3_600_000, bytes: 1 }, { ms: 0, bytes: Number.MAX_SAFE_INTEGER }];
+
+test('a search that spends its budget goes on from the cursor, inside a long conversation too, and finds everything once', async t => {
   const f = await fixture(t);
-  // Larger than one read, so a budget of one byte stops inside each conversation.
-  const long = 'x'.repeat(40_000);
-  await f.claude(1, Array.from({ length: 12 }, (_, n): Said => ['assistant', `needle ${n} ${long}`]));
-  await f.archived(2, Array.from({ length: 12 }, (_, n) => `needle ${n} ${long}`));
+  await f.claude(1, said(needles(12)));
+  await f.archived(2, needles(12));
   await f.claude(3, [['user', 'nothing here']]);
   await f.claude(4, [['user', 'needle once']]);
   await f.sessions.refresh();
-  const whole = await f.search().run({ query: 'needle' });
-  assert.deepEqual(whole.sessions.map(item => item.matchCount), [1, 12, 12]);
-  for (const budget of [{ ms: 60_000, bytes: 1 }, { ms: 0, bytes: Number.MAX_SAFE_INTEGER }]) {
-    const search = f.search(budget);
-    const counts = new Map<string, number>();
-    let cursor: string | undefined, pages = 0, searched = 0;
-    do {
-      const page: SessionSearchPage = await search.run({ query: 'needle', ...(cursor ? { cursor } : {}) });
-      for (const hit of page.sessions) counts.set(hit.id, (counts.get(hit.id) ?? 0) + hit.matchCount);
-      assert.notEqual(page.nextCursor, cursor ?? '', 'every page moves forward');
-      cursor = page.nextCursor;
-      searched += page.searched;
-      pages++;
-    } while (cursor);
-    assert.deepEqual([...counts], [[`claude:${id(4)}`, 1], [`codex:${id(2)}`, 12], [`claude:${id(1)}`, 12]]);
+  assert.deepEqual((await f.search().run({ query: 'needle' })).sessions.map(item => item.matchCount), [1, 12, 12]);
+  for (const budget of SPENT) {
+    const { counts, pages, searched } = await everything(f.search(budget), 'needle');
+    assert.deepEqual(counts, [[`claude:${id(4)}`, 1], [`codex:${id(2)}`, 12], [`claude:${id(1)}`, 12]]);
     assert.equal(searched, 4, 'a conversation read in parts counts once');
-    assert.ok(pages > 4, `one budget covers less than one of the long conversations: ${pages} pages`);
+    // Resuming inside an archived one would decompress what was read already, again for every page: it is read whole.
+    assert.deepEqual(pages.slice(0, 3).map(page => page.sessions.map(hit => hit.matchCount)), [[1], [], [12]]);
+    assert.ok(pages.length > 5, `one budget covers less than the long conversation: ${pages.length} pages`);
   }
 });
 
-test('a cancelled search ends while an archived record is being read', async t => {
-  const f = await fixture(t);
-  await f.archived(1, Array.from({ length: 40 }, (_, n) => `needle ${n} ${'x'.repeat(40_000)}`));
+test('an archived conversation beyond the limit is searched up to it, once, and the page says so', async t => {
+  const f = await fixture(t, { compressedSearchBytes: 200_000 });
+  await f.archived(2, needles(12));
+  await f.claude(1, [['user', 'needle after it']]);
   await f.sessions.refresh();
-  const controller = new AbortController();
-  const reason = new Error('replaced');
-  let read = 0;
-  // The first match is found well before the end; from there on nothing more may be read.
-  const reading = f.sessions.search(`codex:${id(1)}`, { terms: ['needle'], keep: 1, signal: controller.signal, get since() { if (read++ === 0) controller.abort(reason); return undefined; } });
-  await assert.rejects(reading, error => error === reason);
-  assert.ok(read < 80, `the rest was still read: ${read}`);
+  const { counts, pages } = await everything(f.search(SPENT[0]), 'needle');
+  assert.deepEqual(pages.map(page => page.partial), [1, undefined]);
+  assert.equal(counts.length, 2);
+  assert.ok(counts[0]![1] > 2 && counts[0]![1] < 12, `the part up to the limit: ${counts[0]![1]}`);
 });
 
-/** A search that waits inside its first conversation until it is cancelled or let go on. */
-function waiting() {
-  const started: Array<{ query: string; finish(): void }> = [];
-  const session = { id: 'claude:a', provider: 'claude', title: 'A', cwd: '/a', project: 'a', createdAt: day(1), updatedAt: day(1) } as Session;
-  const search: SearchConversation = (_id, query) => new Promise((resolve, reject) => {
-    started.push({ query: query.terms[0]!, finish: () => resolve({ count: 0, matches: [], bytes: 1 }) });
-    query.signal!.addEventListener('abort', () => reject(query.signal!.reason));
+test('a conversation that goes on while a search is paused is still found, in the place it had', async t => {
+  const f = await fixture(t);
+  for (const n of [1, 2, 3]) await f.claude(n, [['user', `needle ${n}`]]);
+  await f.sessions.refresh();
+  let paused = 0;
+  const { counts, searched } = await everything(f.search(SPENT[0]), 'needle', async () => {
+    if (paused++) return;
+    // Now the most recently active, ahead of everything read so far.
+    await f.claude(1, [['user', 'needle 1']], [['user', 'go on']]);
+    await f.claude(8, [['user', 'needle in a new conversation']]);
+    await f.sessions.refresh();
+    assert.deepEqual(f.sessions.list().map(session => session.id).slice(0, 2).sort(), [`claude:${id(1)}`, `claude:${id(8)}`]);
   });
-  return { started, search: new PageSearch({ sessions: () => [session], search }) };
-}
+  assert.deepEqual(counts, [[`claude:${id(3)}`, 1], [`claude:${id(2)}`, 1], [`claude:${id(1)}`, 1]]);
+  assert.equal(searched, 3);
+});
 
-test('a new search ends only the same screen’s earlier one', async () => {
-  const { started, search } = waiting();
-  const first = search.run({ query: 'first', screen: 'one' });
-  const other = search.run({ query: 'other', screen: 'two' });
-  const unnamed = search.run({ query: 'unnamed' });
-  const second = search.run({ query: 'second', screen: 'one' });
-  await assert.rejects(first, { kind: 'conflict' });
-  assert.deepEqual(started.map(item => item.query), ['first', 'other', 'unnamed', 'second']);
-  for (const item of started) item.finish();
-  assert.deepEqual((await Promise.all([other, unnamed, second])).map(page => page.searched), [1, 1, 1]);
-  // A finished search leaves nothing behind to cancel.
-  const third = search.run({ query: 'third', screen: 'one' });
-  started.at(-1)!.finish();
-  assert.equal((await third).searched, 1);
+test('a conversation whose record was replaced meanwhile is read again, and what it had shown is named to be dropped', async t => {
+  const f = await fixture(t);
+  await f.codex(2, needles(12));
+  await f.sessions.refresh();
+  let paused = 0;
+  const { counts, pages } = await everything(f.search(SPENT[0]), 'needle', async page => {
+    if (paused++) return;
+    assert.ok(page.sessions[0]!.matchCount < 12);
+    await f.archived(2, needles(12));
+    await f.sessions.refresh(true);
+  });
+  assert.deepEqual(pages.map(page => page.reread), [undefined, `codex:${id(2)}`]);
+  assert.deepEqual(counts, [[`codex:${id(2)}`, 12]]);
+});
+
+test('a search a new worker does not know starts over and says so', async t => {
+  const f = await fixture(t);
+  await f.claude(1, said(needles(12)));
+  await f.claude(2, [['user', 'needle once']]);
+  await f.sessions.refresh();
+  const first = await f.search(SPENT[0]).run({ query: 'needle' });
+  assert.equal(first.restarted, undefined);
+  const next = await f.search(SPENT[0]).run({ query: 'needle', cursor: first.nextCursor });
+  assert.deepEqual([next.restarted, next.searched, next.sessions.map(hit => hit.id)], [true, 1, [`claude:${id(2)}`]]);
 });
 
 test('the period, provider and folder narrow a search, and a conversation that cannot be read is counted', async t => {
@@ -151,7 +181,7 @@ test('the period, provider and folder narrow a search, and a conversation that c
   assert.deepEqual(await ids({ days: 3 }), [`claude:${id(8)}`, `codex:${id(7)}`]);
   assert.deepEqual(await ids({ provider: 'claude' }), [`claude:${id(8)}`, `claude:${id(1)}`]);
   assert.deepEqual(await ids({ cwd: '/work/other' }), [`codex:${id(7)}`]);
-  const broken = await new PageSearch({ sessions: () => f.sessions.list(), search: (session, query) => session === `claude:${id(8)}` ? Promise.reject(new Error('EACCES')) : f.sessions.search(session, query) }).run({ query: 'needle' });
+  const broken = await new PageSearch({ sessions: () => f.sessions.list(), budget: UNLIMITED, search: (session, query) => session === `claude:${id(8)}` ? Promise.reject(new Error('EACCES')) : f.sessions.search(session, query) }).run({ query: 'needle' });
   assert.deepEqual([broken.sessions.length, broken.searched, broken.unreadable], [2, 3, 1]);
 });
 
@@ -160,14 +190,23 @@ test('closed and master conversations are found and say so', async t => {
   await f.claude(1, [['user', 'needle closed']]);
   await f.claude(2, [['user', 'needle master']]);
   await f.sessions.refresh();
-  const search = new PageSearch({ search: (session, query) => f.sessions.search(session, query),
+  const search = new PageSearch({ budget: UNLIMITED, search: (session, query) => f.sessions.search(session, query),
     sessions: () => f.sessions.list().map(session => ({ ...session, customTitle: 'Named', ...(session.id === `claude:${id(1)}` ? { closed: true } : { master: true as const }) })) });
   assert.deepEqual((await search.run({ query: 'needle' })).sessions.map(item => [item.title, item.closed, item.master]), [['Named', undefined, true], ['Named', true, undefined]]);
 });
 
+test('a result is titled and closed as the sidebar has it now', () => {
+  const found = (session: string, more = {}) => ({ id: session, title: 'Before', provider: 'claude' as const, cwd: '/a', project: 'a', updatedAt: day(1), matchCount: 1, matches: [], ...more });
+  const page = { searched: 3, nextCursor: 'c', sessions: [found('claude:a'), found('claude:b', { closed: true }), found('claude:gone', { closed: true })] };
+  const now: Record<string, Partial<Session>> = { 'claude:a': { title: 'First words', customTitle: 'Payment errors', closed: true }, 'claude:b': { title: 'First words', closed: false } };
+  const shown = asListed(page, session => now[session] as Session | undefined);
+  assert.deepEqual(shown.sessions.map(item => [item.id, item.title, item.closed]), [['claude:a', 'Payment errors', true], ['claude:b', 'First words', undefined], ['claude:gone', 'Before', true]]);
+  assert.deepEqual([shown.searched, shown.nextCursor], [3, 'c']);
+});
+
 test('a request that makes no sense is refused', async () => {
   const search = new PageSearch({ sessions: () => [], search: async () => undefined });
-  for (const input of [undefined, {}, { query: ' ' }, { query: 'x'.repeat(201) }, { query: 'x', days: 0 }, { query: 'x', days: Number.NaN }, { query: 'x', provider: 'other' }, { query: 'x', cursor: 'nonsense' }, { query: 'x', screen: 'a b' }, { query: 'x', tools: true }]) {
+  for (const input of [undefined, {}, { query: ' ' }, { query: 'x'.repeat(201) }, { query: 'x', days: 0 }, { query: 'x', days: Number.NaN }, { query: 'x', provider: 'other' }, { query: 'x', cursor: 'nonsense' }, { query: 'x', tools: true }]) {
     await assert.rejects(search.run(input), { kind: 'invalid' }, JSON.stringify(input));
   }
 });

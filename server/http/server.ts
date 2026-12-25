@@ -1061,7 +1061,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!backend.sessionSearch) return json(res, 503, { error: '대화 본문을 검색할 수 없습니다.' });
         // The worker checks the values (page-search.ts).
         const given = (name: keyof SessionSearchRequest) => { const value = url.searchParams.get(name); return value === null ? {} : { [name]: name === 'days' ? Number(value) : value }; };
-        return json(res, 200, await backend.sessionSearch({ query: url.searchParams.get('q') ?? '', ...given('days'), ...given('provider'), ...given('cwd'), ...given('cursor'), ...given('screen') }));
+        return json(res, 200, await backend.sessionSearch({ query: url.searchParams.get('q') ?? '', ...given('days'), ...given('provider'), ...given('cwd'), ...given('cursor') }));
       }
       const detailMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === 'GET' && detailMatch) {

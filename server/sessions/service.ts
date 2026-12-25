@@ -9,17 +9,18 @@ import { LaunchProofFile } from './launch-proofs.js';
 import { matchLaunchMarks, readLaunchMarks, type LaunchMark } from './launch-marks.js';
 import { inspectProcesses, type ProcessSnapshot } from './processes.js';
 import { appendFile, applyStatus, initial, ownHistory, parseMessages, walk, CHUNK, MAX_LINE, type RecordState } from './parser.js';
-import { compressedTranscript, openTranscript, transcriptChunks, type TranscriptFile } from './transcript-file.js';
+import { compressedTranscript, MAX_CONTENT, openTranscript, transcriptChunks, type TranscriptFile } from './transcript-file.js';
 import { TranscriptLines } from './transcript-lines.js';
 import { isAnswer, isCommandOutput, isLocalCommand } from '../../shared/local-command.js';
 
 /**
  * Every term is lowercase; times are milliseconds, `until` excluded. Tool calls and results are searched only with `tools`;
  * `prose` leaves out notices too, so only what the person and the agent said is searched. `from` is where an earlier search
- * of the same `file` stopped; `maxBytes` and `deadline` bound one call, and an aborted `signal` ends it with its reason.
+ * of the same `file` stopped; `maxBytes` and `deadline` bound one call.
  */
-export interface SessionSearch { terms: string[]; since?: number; until?: number; tools?: boolean; prose?: boolean; keep: number; from?: number; file?: number; maxBytes?: number; deadline?: number; signal?: AbortSignal }
-export interface SessionSearchResult { count: number; matches: Array<{ message: ChatMessage; cursor: number }>; bytes: number; file?: number; next?: number }
+export interface SessionSearch { terms: string[]; since?: number; until?: number; tools?: boolean; prose?: boolean; keep: number; from?: number; file?: number; maxBytes?: number; deadline?: number }
+/** `reread`: `from` meant nothing any more, so this began at the start; `partial`: too large to be read to its end. */
+export interface SessionSearchResult { count: number; matches: Array<{ message: ChatMessage; cursor: number }>; bytes: number; file?: number; next?: number; reread?: true; partial?: true }
 
 /** A term as the JSONL writers store it inside a string: JSON-escaped, ASCII letters lowercased like the line it is looked for in. */
 function rawNeedle(term: string): Buffer {
@@ -36,6 +37,8 @@ interface SessionOptions {
   launchProofs?: string;
   /** Where helper runs started inside Tower's turns leave marks naming who started them (see launch-marks.ts). */
   launchMarks?: string;
+  /** How much of one compressed conversation a search reads. */
+  compressedSearchBytes?: number;
 }
 
 export class SessionService extends EventEmitter {
@@ -44,6 +47,7 @@ export class SessionService extends EventEmitter {
   scanning = false;
   diagnostics: { provider: Provider; message: string }[] = [];
   private readonly interval: number;
+  private readonly compressedSearchBytes: number;
   private readonly readProcesses: () => Promise<ProcessSnapshot>;
   private timer?: ReturnType<typeof setInterval>;
   private records = new Map<string, RecordState>();
@@ -80,6 +84,7 @@ export class SessionService extends EventEmitter {
     this.codexHome = options.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex');
     this.claudeHome = options.claudeHome || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.interval = Math.max(250, options.pollIntervalMs ?? 1500);
+    this.compressedSearchBytes = options.compressedSearchBytes ?? MAX_CONTENT;
     this.readProcesses = options.inspectProcesses ?? (() => inspectProcesses(this.claudeHome, this.codexHome));
     if (options.launchProofs) this.proofFile = new LaunchProofFile(options.launchProofs);
     this.launchMarks = options.launchMarks;
@@ -353,7 +358,6 @@ export class SessionService extends EventEmitter {
     const historyStart = state.historyStartOffset ?? 0, end = state.offset;
     const first = Math.min(end, Math.max(historyStart, Number.isFinite(from) ? Math.floor(from) : historyStart));
     const messages: ChatMessage[] = [];
-    let skipped = 0;
     let next: number | undefined;
     const lines = new TranscriptLines(first);
     for await (const data of transcriptChunks(state.session.filePath!, first, end)) {
@@ -363,21 +367,22 @@ export class SessionService extends EventEmitter {
         try {
           const row = JSON.parse(line.toString('utf8'));
           if (ownHistory(state, row, start)) messages.push(...parseMessages(state.session.provider, row, start, state.session.createdAt));
-        } catch { skipped += 1; /* Malformed lines are left out, and counted. */ }
+        } catch { /* best-effort: a malformed line is left out. */ }
       });
       // Bound work per request like a page read backwards, even through huge records that hold no chat.
       if (next === undefined && lines.position < end && (messages.length >= count || lines.position - first >= 32 * 1024 * 1024)) next = lines.resume;
       if (next !== undefined) break;
     }
     return { session: { ...state.session }, messages, hasMore: first > historyStart, ...(first > historyStart ? { nextBefore: first } : {}),
-      ...(next !== undefined ? { nextAfter: next } : {}), ...(skipped ? { skipped } : {}) };
+      ...(next !== undefined ? { nextAfter: next } : {}) };
   }
 
   /**
    * The messages of one conversation that contain every term (lowercase), read forward from its start or from `from`.
    * Only lines whose raw bytes could hold a term are parsed, so a search costs little more than reading the file. Keeps
    * the last `keep` matches, each with the cursor that pages `detail` back to just after it. Stops at a line boundary
-   * once `maxBytes` or the `deadline` is reached, and says where to go on (`next`).
+   * once `maxBytes` or the `deadline` is reached, and says where to go on (`next`). A compressed conversation is read
+   * in one call instead, up to a fixed size: going on inside one would decompress all that was read before, every time.
    */
   async search(id: string, query: SessionSearch): Promise<SessionSearchResult | undefined> {
     const state = this.index.get(id);
@@ -413,15 +418,19 @@ export class SessionService extends EventEmitter {
         if (result.matches.length > query.keep) result.matches.shift();
       }
     };
+    const whole = compressedTranscript(state.session.filePath!);
+    const end = whole ? Math.min(state.offset, this.compressedSearchBytes) : state.offset;
+    if (end < state.offset) result.partial = true;
     // A place in a file that was replaced since means nothing there: it is read again from its start.
-    const end = state.offset;
-    const first = Math.max(state.historyStartOffset ?? 0, query.from !== undefined && query.file === result.file && query.from <= end ? query.from : 0);
+    const kept = !whole && query.from !== undefined && query.file === result.file && query.from <= end;
+    if (query.from !== undefined && !kept) result.reread = true;
+    const first = Math.max(state.historyStartOffset ?? 0, kept ? query.from! : 0);
     const lines = new TranscriptLines(first);
-    for await (const data of transcriptChunks(state.session.filePath!, first, end, query.signal)) {
+    for await (const data of transcriptChunks(state.session.filePath!, first, end)) {
       lines.push(data, test);
-      result.bytes += data.length;
+      result.bytes = lines.position - (whole ? 0 : first);
       // Every call moves forward, whatever its budget: past at least one line, or on inside one too long to hold chat.
-      if (lines.position < end && lines.resume > first && ((query.maxBytes !== undefined && result.bytes >= query.maxBytes) || (query.deadline !== undefined && Date.now() >= query.deadline))) {
+      if (!whole && lines.position < end && lines.resume > first && ((query.maxBytes !== undefined && result.bytes >= query.maxBytes) || (query.deadline !== undefined && Date.now() >= query.deadline))) {
         result.next = lines.resume;
         break;
       }

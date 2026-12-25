@@ -10,8 +10,6 @@ export interface SessionSearchRequest {
   cwd?: string;
   /** Where the last answer stopped (`nextCursor`). */
   cursor?: string;
-  /** Names the screen asking: a new search of the same screen ends its earlier one, and never another's. */
-  screen?: string;
 }
 
 /** A message that has every word: where it is (`cursor` pages back to just after it) and the words around the first one. */
@@ -38,6 +36,12 @@ export interface SessionSearchPage {
   searched: number;
   /** Of those, how many could not be read. */
   unreadable?: number;
+  /** Of those, how many are too large to be read to their end. */
+  partial?: number;
+  /** The search began again from the newest conversation: this answer replaces every earlier one. */
+  restarted?: true;
+  /** This conversation was read again from its start: what earlier answers found in it is dropped first. */
+  reread?: string;
   /** There is more to read: the search stopped at its budget or its number of conversations. */
   nextCursor?: string;
 }

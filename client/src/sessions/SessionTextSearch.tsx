@@ -24,7 +24,7 @@ export function TextSearchResults({ state, onlyHere, onOpen, onMore, onPause, on
   /** Searches every period, leaving the list's own as it is. */
   onAllTime: () => void; onClose: () => void }) {
   useI18n();
-  const { phase, hits, searched, unreadable } = state;
+  const { phase, hits, searched, unreadable, partial } = state;
   const days = state.request?.days;
   const period = days === undefined ? t('전체 기록') : days === 1 ? t('최근 24시간') : days === 7 ? t('최근 7일') : t('최근 30일');
   const terms = useMemo(() => searchTerms(state.request?.query ?? ''), [state.request?.query]);
@@ -47,6 +47,7 @@ export function TextSearchResults({ state, onlyHere, onOpen, onMore, onPause, on
         {phase === 'failed' ? <p role="alert"><TriangleAlert size={12} aria-hidden="true" />{translateMessage(state.error)}</p>
           : <p role="status">{phase === 'searching' && <LoaderCircle className="spin" size={12} aria-hidden="true" />}{progress}</p>}
         {unreadable > 0 && <p>{t('{0}개는 기록을 읽지 못했습니다', { 0: unreadable.toLocaleString() })}</p>}
+        {partial > 0 && <p>{t('{0}개는 기록이 너무 커서 앞부분만 찾았습니다', { 0: partial.toLocaleString() })}</p>}
         {onlyHere && <p>{t('이 컴퓨터의 대화만 찾습니다')}</p>}
         {phase === 'searching' && <button type="button" onClick={onPause}>{t('멈추기')}</button>}
         {phase === 'paused' && <button type="button" onClick={onMore}>{t('더 찾기')}<ChevronDown size={12} aria-hidden="true" /></button>}

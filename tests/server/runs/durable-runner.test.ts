@@ -734,7 +734,7 @@ test('the worker searches what conversations say and reads on from a place in on
   t.after(() => host.close());
   const client = await f.connect();
   assert.equal(client.supports('sessionSearch'), true);
-  const page = await client.sessionSearch({ query: 'later', screen: 'one' });
+  const page = await client.sessionSearch({ query: 'later' });
   assert.deepEqual(page.sessions.map(item => [item.id, item.matches[0]!.messageId, item.matches[0]!.cursor]), [[f.session.id, 'm2', 42]]);
   assert.equal(queries[0]!.maxBytes, PAGE_SEARCH_BUDGET.bytes);
   assert.ok(queries[0]!.deadline! <= Date.now() + PAGE_SEARCH_BUDGET.ms);

@@ -3134,5 +3134,6 @@ export const english: Record<string, string> = {
   "검색한 메시지에 멈춰 있습니다. 새 대화는 최신으로 가면 보입니다.": "Held at the message you searched for. Go to the latest to see what is new.",
   "검색 결과가 오래되었습니다. 그 메시지를 이 대화에서 찾을 수 없어 최신 대화를 표시합니다.": "This search result is out of date: the message is not in this conversation any more, so its latest messages are shown.",
   "이후 대화 불러오기": "Load later messages",
+  "{0}개는 기록이 너무 커서 앞부분만 찾았습니다": "{0} were too large to search beyond their first part",
   "이후 대화를 불러오지 못했습니다.": "Could not load later messages.",
 };

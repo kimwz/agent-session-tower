@@ -18,6 +18,7 @@ const now = new Date().toISOString();
 
 async function fixture(t: TestContext, options: { coordinators?: string[] | null; beforeDetail?: () => Promise<void>; job?: (job: AutoPromptJob) => AutoPromptJob; beforeCancel?: () => Promise<void>; repositories?: boolean;
   whileCreating?: () => Promise<void>; pull?: boolean; protection?: unknown; beforeProtection?: () => Promise<void>; historySkipped?: number } = {}) {
+  const pages: unknown[][] = [];
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-remote-router-')));
   const open = join(root, 'open'), secret = join(root, 'secret');
   await mkdir(join(secret, 'deep'), { recursive: true });
@@ -46,7 +47,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
   const lookup = (id: string) => sessions.find(item => item.id === id || `${item.provider}:${item.nativeId}` === id);
   const backend: Backend = {
     snapshot, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    detail: async id => { await options.beforeDetail?.(); const found = lookup(id); return found ? { session: found, messages: [{ id: 'm', role: 'user', text: `hello from ${found.cwd}`, timestamp: now }], hasMore: false, ...(options.historySkipped !== undefined ? { skipped: options.historySkipped } : {}) } : undefined; },
+    detail: async (id, ...page) => { pages.push(page); await options.beforeDetail?.(); const found = lookup(id); return found ? { session: found, messages: [{ id: 'm', role: 'user', text: `hello from ${found.cwd}`, timestamp: now }], hasMore: false, ...(page[2] !== undefined ? { nextAfter: page[2] + 1 } : {}), ...(options.historySkipped !== undefined ? { skipped: options.historySkipped } : {}) } : undefined; },
     session: lookup,
     coordinators: () => coordinatorIds === null ? undefined : new Set(coordinatorIds ?? ['codex:coordinator']),
     enqueue: async (id, prompt, attachments, context) => { calls.push({ method: 'enqueue', args: [id, prompt, attachments, context] }); return { ...runs[0], id: 'run-new', sessionId: id, prompt }; },
@@ -106,7 +107,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     let json: any; try { json = JSON.parse(text); } catch { json = undefined; }
     return { status: response.status, json, text, headers: response.headers };
   };
-  return { root, open, secret, runs, exclusions, calls, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
+  return { root, open, secret, runs, exclusions, calls, pages, changes, listeners, base, call, secretSession: sessions[1], setCoordinators: (value: string[] | null) => { coordinatorIds = value; } };
 }
 
 test('a remote controller reads sessions, conversations and attachments only outside excluded folders', async t => {
@@ -444,6 +445,14 @@ test('remote heartbeat protection includes current native approval and latest ow
     const response = await f.call('/api/sessions/codex:open/heartbeat-protection'); assert.deepEqual(response.json, { protected: true });
     assert.doesNotMatch(response.text, /private|ownerStopped|approval|input/);
   }
+});
+test('a remote conversation is read before or after a place, never both', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.call('/api/sessions/codex:open?after=42&limit=30')).json.nextAfter, 43);
+  assert.equal('nextAfter' in (await f.call('/api/sessions/codex:open?before=42')).json, false);
+  assert.deepEqual(f.pages, [[undefined, 30, 42], [42, 100, undefined]]);
+  for (const query of ['after=-1', 'after=x', 'before=1&after=2']) assert.equal((await f.call(`/api/sessions/codex:open?${query}`)).status, 400, query);
+  assert.equal(f.pages.length, 2);
 });
 test('remote conversation pages preserve unread skipped count for bounded request matching', async t => {
   const f = await fixture(t, { historySkipped: 4 });

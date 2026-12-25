@@ -31,10 +31,10 @@ async function fixture(t: test.TestContext, backend: Partial<Backend>) {
 test('the owner’s page searches what conversations say; an agent and a visitor without a login do not', async t => {
   const calls: unknown[] = [];
   const f = await fixture(t, { sessionSearch: async input => { calls.push(input); return found; } });
-  const reply = await f.get('/api/session-search?q=%EC%9B%B9%ED%9B%85%20retry&days=7&cursor=c&screen=tab');
+  const reply = await f.get('/api/session-search?q=%EC%9B%B9%ED%9B%85%20retry&days=7&cursor=c');
   assert.equal(reply.status, 200);
   assert.deepEqual(await reply.json(), found);
-  assert.deepEqual(calls.splice(0), [{ query: '웹훅 retry', days: 7, cursor: 'c', screen: 'tab' }]);
+  assert.deepEqual(calls.splice(0), [{ query: '웹훅 retry', days: 7, cursor: 'c' }]);
   await f.get('/api/session-search?q=x&provider=codex&cwd=%2Fwork%2Fapp');
   assert.deepEqual(calls.splice(0), [{ query: 'x', provider: 'codex', cwd: '/work/app' }]);
 

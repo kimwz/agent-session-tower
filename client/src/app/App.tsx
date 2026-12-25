@@ -43,7 +43,7 @@ import { PAGE_KEYS_OFF, pageShortcut } from './page-shortcuts';
 import { SidebarFilters } from '../sessions/SidebarFilters';
 import { SessionRow } from '../sessions/SessionRow';
 import { TextSearchResults, TextSearchStart } from '../sessions/SessionTextSearch';
-import { answersTextSearch, useTextSearch, type TextSearchRequest } from '../sessions/text-search';
+import { useTextSearch, type TextSearchRequest } from '../sessions/text-search';
 import type { ChatPlace } from '../chat/chat-history';
 import { reconcileApprovalDecisions } from '../chat/chat-approvals';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
@@ -128,7 +128,6 @@ function TowerApp() {
   const [period, setPeriod] = useState('7');
   const [showHidden, setShowHidden] = useState(false);
   const [query, setQuery] = useState('');
-  const { search: textSearch, state: textFound } = useTextSearch();
   const [listLimit, setListLimit] = useState(80);
   const [showSidebar, setShowSidebar] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
@@ -477,8 +476,9 @@ function TowerApp() {
   const listedSessions = showClosed ? closedSessions.filter(session => onMachine(session) && (provider === 'all' || session.provider === provider) && (project === 'all' || session.cwd === project) && (!query.trim() || `${groupTitles.get(session.cwd) || ''} ${sessionTitle(session)} ${session.cwd} ${session.lastMessage}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))) : filtered;
   // The text search follows the list's filters except the status, which says how a conversation is now, not what was said in it.
   const textRequest: TextSearchRequest = { query: query.trim(), ...(period === 'all' ? {} : { days: Number(period) }), ...(provider === 'all' ? {} : { provider }), ...(project === 'all' ? {} : { cwd: project }) };
-  const textFoundShown = answersTextSearch(textFound.request, textRequest);
-  const textBlocked = !snapshot?.sessionSearch ? 'worker' as const : (machineFilter !== 'all' && machineFilter !== 'local') || (project !== 'all' && nodeOf(project)) ? 'computer' as const : undefined;
+  const textElsewhere = (machineFilter !== 'all' && machineFilter !== 'local') || (project !== 'all' && !!nodeOf(project));
+  const { search: textSearch, state: textFound, shown: textFoundShown } = useTextSearch(textRequest, { elsewhere: textElsewhere, list: `${showClosed} ${status}` });
+  const textBlocked = textElsewhere ? 'computer' as const : !snapshot?.sessionSearch ? 'worker' as const : undefined;
   const startTextSearch = () => { if (snapshot && textRequest.query && !textBlocked) void textSearch.start(textRequest); };
   const changeSessionClosed = useCallback(async () => {
     if (!selectedMainSession || changingClosed || !token || connection !== 'connected') return;

@@ -67,8 +67,7 @@ export function prependOlderPage(previous: ChatHistory | null, older: SessionDet
  */
 export function pageAround(place: ChatPlace, before: SessionDetail, after: SessionDetail): ChatHistory | undefined {
   if (!before.messages.some(message => message.id === place.messageId && message.timestamp === place.timestamp)) return undefined;
-  const { nextAfter: _, ...start } = before;
-  return appendNewerPage({ ...start, nextAfter: place.cursor }, after, place.cursor)!;
+  return appendNewerPage({ ...before, nextAfter: place.cursor }, after, place.cursor)!;
 }
 
 export function appendNewerPage(previous: ChatHistory | null, newer: SessionDetail, requestedAfter: number): ChatHistory | null {

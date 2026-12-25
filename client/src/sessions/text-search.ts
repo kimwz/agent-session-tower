@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { Provider } from '../../../shared/types';
 import type { SessionSearchHit, SessionSearchPage } from '../../../shared/session-search';
 import { translate as t } from '../i18n/i18n';
@@ -15,6 +15,8 @@ export interface TextSearchState {
   /** Conversations read so far, and how many of them could not be. */
   searched: number;
   unreadable: number;
+  /** Those too large to be read to their end. */
+  partial: number;
   error: string;
 }
 type ReadPage = (params: URLSearchParams, signal: AbortSignal) => Promise<SessionSearchPage>;
@@ -22,18 +24,17 @@ type ReadPage = (params: URLSearchParams, signal: AbortSignal) => Promise<Sessio
 /** A search goes on by itself, one short answer after another, until it shows this many more conversations. */
 const ENOUGH = 10;
 const SHOWN_MATCHES = 3;
-const nothing: TextSearchState = { phase: 'done', hits: [], searched: 0, unreadable: 0, error: '' };
+const nothing: TextSearchState = { phase: 'done', hits: [], searched: 0, unreadable: 0, partial: 0, error: '' };
 const readPage: ReadPage = (params, signal) => api<SessionSearchPage>(`/api/session-search?${params}`, { signal });
 
 /** What was found answers what the sidebar is set to now; a search of every period also answers any one of them. */
 export const answersTextSearch = (found: TextSearchRequest | undefined, wanted: TextSearchRequest): boolean =>
   !!found && found.query === wanted.query && (found.days === undefined || found.days === wanted.days) && found.provider === wanted.provider && found.cwd === wanted.cwd;
 
-/** The search of one page: a new one replaces the last here, and on the worker by the page's own `screen`. */
+/** The search of one page: a new one replaces the last. */
 export class TextSearch {
   private state = nothing;
   private readonly listeners = new Set<() => void>();
-  private readonly screen = crypto.randomUUID();
   private running?: AbortController;
   private cursor?: string;
   constructor(private readonly read: ReadPage = readPage) {}
@@ -59,20 +60,26 @@ export class TextSearch {
         const page = await this.read(this.params(request), running.signal);
         if (running.signal.aborted) return;
         this.cursor = page.nextCursor;
-        this.set({ ...this.state, hits: mergeHits(this.state.hits, page.sessions), searched: this.state.searched + page.searched, unreadable: this.state.unreadable + (page.unreadable ?? 0) });
+        this.set(addPage(this.state, page));
       } while (this.cursor && this.state.hits.length < enough);
       this.set({ ...this.state, phase: this.cursor ? 'paused' : 'done' });
     } catch (error) {
       if (!running.signal.aborted) this.set({ ...this.state, phase: 'failed', error: error instanceof Error ? error.message : t('대화 본문을 검색하지 못했습니다.') });
     }
   }
-  pause(): void { this.running?.abort(); this.set({ ...this.state, phase: 'paused' }); }
+  pause(): void { if (this.state.phase !== 'searching') return; this.running?.abort(); this.set({ ...this.state, phase: 'paused' }); }
   clear(): void { this.running?.abort(); this.set(nothing); }
 
   private params({ query, days, provider, cwd }: TextSearchRequest): URLSearchParams {
-    return new URLSearchParams({ q: query, screen: this.screen, ...(days ? { days: String(days) } : {}), ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}), ...(this.cursor ? { cursor: this.cursor } : {}) });
+    return new URLSearchParams({ q: query, ...(days ? { days: String(days) } : {}), ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}), ...(this.cursor ? { cursor: this.cursor } : {}) });
   }
   private set(state: TextSearchState): void { this.state = state; for (const listener of this.listeners) listener(); }
+}
+
+function addPage(shown: TextSearchState, page: SessionSearchPage): TextSearchState {
+  // Started over by a worker that replaced the one searching: every conversation is read again.
+  const { hits, searched, unreadable, partial } = page.restarted ? nothing : shown;
+  return { ...shown, hits: mergeHits(hits.filter(hit => hit.id !== page.reread), page.sessions), searched: searched + page.searched, unreadable: unreadable + (page.unreadable ?? 0), partial: partial + (page.partial ?? 0) };
 }
 
 /** A long conversation's matches can come in several answers, each later in it than the last: one hit, latest first. */
@@ -93,7 +100,16 @@ export function markWords(excerpt: string, terms: readonly string[]): Array<{ te
   return excerpt.split(words).map((text, index) => ({ text, found: index % 2 === 1 })).filter(part => part.text);
 }
 
-export function useTextSearch(): { search: TextSearch; state: TextSearchState } {
+/**
+ * The sidebar's search, and whether its results stand in for the session list: while they answer `wanted`, unless the
+ * list is another computer's (`elsewhere`). `list` names which list the owner chose besides; choosing another shows it.
+ */
+export function useTextSearch(wanted: TextSearchRequest, { elsewhere, list }: { elsewhere: boolean; list: string }): { search: TextSearch; state: TextSearchState; shown: boolean } {
   const [search] = useState(() => new TextSearch());
-  return { search, state: useSyncExternalStore(search.subscribe, search.current, search.current) };
+  const state = useSyncExternalStore(search.subscribe, search.current, search.current);
+  const shown = !elsewhere && answersTextSearch(state.request, wanted);
+  // Out of sight it would keep the worker reading with nothing to stop it by.
+  useEffect(() => { if (!shown) search.pause(); }, [shown, state.phase, search]);
+  useEffect(() => () => search.clear(), [list, search]);
+  return { search, state, shown };
 }

@@ -81,6 +81,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const mounted = useRef(true);
   const followRef = useRef(true);
   const sessionRef = useRef(sessionId);
+  /** The place now, for what began before it was opened. */
+  const placeRef = useRef(place);
+  placeRef.current = place;
   const latestRun = runs[0];
   // Held at a place, nothing said meanwhile is read.
   const refreshKey = place ? '' : `${session?.updatedAt}:${session?.messageCount}:${latestRun?.status}`;
@@ -131,10 +134,12 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const shownPlace = useRef<ChatPlace | undefined>(undefined);
   useLayoutEffect(() => {
     const element = scroller.current;
-    if (!place || !detail || !element || shownPlace.current === place) return;
-    shownPlace.current = place;
+    // Until the pages around this place are read, what is shown is the conversation as it was before.
+    if (!place || !detail || !element || loadedView.current !== place || shownPlace.current === place) return;
     const found = element.querySelector('.chat-message.found');
-    if (found) element.scrollTop += found.getBoundingClientRect().top - element.getBoundingClientRect().top - Math.min(90, element.clientHeight / 4);
+    if (!found) return;
+    shownPlace.current = place;
+    element.scrollTop += found.getBoundingClientRect().top - element.getBoundingClientRect().top - Math.min(90, element.clientHeight / 4);
   }, [detail, place]);
 
   useLayoutEffect(() => {
@@ -220,7 +225,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     setLoadingNewer(true);
     try {
       const newer = scopeDetail(nodeOf(id), await api<SessionDetail>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}?limit=100&after=${from}`)));
-      if (sessionRef.current === id) setDetail(previous => appendNewerPage(previous, newer, from));
+      if (sessionRef.current === id) { setDetail(previous => appendNewerPage(previous, newer, from)); setLoadError(''); }
     } catch (error) { setLoadError(error instanceof Error ? error.message : t("이후 대화를 불러오지 못했습니다.")); }
     finally { setLoadingNewer(false); }
   }
@@ -251,7 +256,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       const headers = sendingHeaders(id, submitted, body, currentRuns, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
       await api<{ run: Run }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/messages`), { method: 'POST', headers, body });
       finishComposerSend(id, submitted);
-      if (mounted.current && sessionRef.current === id) { if (place) onLeavePlace?.(); followRef.current = true; setFollowing(true); }
+      if (mounted.current && sessionRef.current === id) { if (placeRef.current) onLeavePlace?.(); followRef.current = true; setFollowing(true); }
       onSnapshotRefresh();
     } catch (error) { finishComposerSend(id, submitted, error instanceof Error ? error.message : t("요청을 보내지 못했습니다."), error); }
   }

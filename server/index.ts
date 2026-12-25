@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { isSea } from 'node:sea';
 import { withoutMasterFolder } from './runs/subscription.js';
 import { nativeHistory } from './sessions/native-history.js';
+import { asListed } from './sessions/page-search.js';
 import { SessionTitleStore } from './stores/session-titles.js';
 import { DismissedRunStore } from './stores/dismissed-runs.js';
 import { ClosedSessionStore } from './stores/closed-sessions.js';
@@ -515,11 +516,13 @@ async function main() {
   runs.on('change', () => notifications.changed());
   // Visitor pages of public agents, on their own port bound to this computer only; a tunnel publishes them.
   const publicListener = new PublicListener({ stateDir, backend: runs, reservedPorts: () => [port] });
+  /** A conversation as the lists show it: by the name the owner gave it, and whether it was closed. */
+  const listed = (id: string) => { const found = runs.getSession(id); return found && applyClosed(titles.apply(found)); };
   const backend: Backend = {
     storageStatus: () => runs.storageStatus(), storageRetry: () => runs.storageRetry(), storageRecovery: (action, input) => runs.storageRecovery(action, input),
-    snapshot, detail, sessionSearch: input => runs.sessionSearch(input),
+    snapshot, detail, sessionSearch: async input => asListed(await runs.sessionSearch(input), listed),
     retention: (action, value, extra) => runs.retention(action, value, extra),
-    session: id => { const found = runs.getSession(id); return found && applyClosed(titles.apply(found)); },
+    session: listed,
     coordinators: () => runs.coordinators(),
     setTitle: async (id, title) => {
       const session = runs.getSession(id);

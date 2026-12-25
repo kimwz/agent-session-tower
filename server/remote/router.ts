@@ -259,11 +259,11 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     const detail = path.match(/^\/api\/sessions\/([^/]+)$/);
     if (method === 'GET' && detail) {
       const found = await confirm(detail[1]);
-      const beforeValue = url.searchParams.get('before');
-      const before = beforeValue === null ? undefined : Number(beforeValue);
+      const position = (name: string) => { const value = url.searchParams.get(name); return value === null ? undefined : Number(value); };
+      const [before, after] = [position('before'), position('after')];
       const pageSize = Number(url.searchParams.get('limit') || 100);
-      if ((before !== undefined && (!Number.isSafeInteger(before) || before < 0)) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) throw httpError(400, '올바르지 않은 페이지 요청입니다.');
-      const page = await backend.detail(found.id, before, pageSize);
+      if ([before, after].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0)) || (before !== undefined && after !== undefined) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) throw httpError(400, '올바르지 않은 페이지 요청입니다.');
+      const page = await backend.detail(found.id, before, pageSize, after);
       if (!page) throw notFound();
       await stillVisible(found.id);
       return json(res, 200, remotePage(withChatImages({ ...page, session: found })));

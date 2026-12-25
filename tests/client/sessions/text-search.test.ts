@@ -26,19 +26,17 @@ test('a search goes on by itself through short answers until everything is read'
   const states: TextSearchState[] = [];
   search.subscribe(() => states.push(search.current()));
   const done = search.start({ query: 'webhook', days: 7, provider: 'claude', cwd: '/work/a' });
-  const { screen, ...first } = asked[0]!.params;
-  assert.ok(screen);
-  assert.deepEqual(first, { q: 'webhook', days: '7', provider: 'claude', cwd: '/work/a' });
+  assert.deepEqual(asked[0]!.params, { q: 'webhook', days: '7', provider: 'claude', cwd: '/work/a' });
   asked[0]!.answer(page([], 'inside-a'));
   await settled();
-  assert.deepEqual([asked[1]!.params.cursor, asked[1]!.params.screen], ['inside-a', screen]);
+  assert.equal(asked[1]!.params.cursor, 'inside-a');
   assert.deepEqual([search.current().phase, search.current().searched], ['searching', 100]);
-  asked[1]!.answer(page([hit('a', 2)], 'later-in-a', { unreadable: 1 }));
+  asked[1]!.answer(page([hit('a', 2)], 'later-in-a', { unreadable: 1, partial: 1 }));
   await settled();
   asked[2]!.answer(page([hit('a', 5, 4, 3), hit('b', 1)]));
   await done;
   const found = search.current();
-  assert.deepEqual([found.phase, found.searched, found.unreadable], ['done', 300, 1]);
+  assert.deepEqual([found.phase, found.searched, found.unreadable, found.partial], ['done', 300, 1, 1]);
   assert.deepEqual(found.hits.map(item => [item.id, item.matchCount, item.matches.map(match => match.cursor)]), [['a', 4, [5, 4, 3]], ['b', 1, [1]]]);
   assert.equal(asked.length, 3);
 });
@@ -78,6 +76,36 @@ test('a stopped search keeps what it found, a new one drops it, and a late answe
   assert.equal(search.current().request, undefined);
 });
 
+test('a conversation read again from its start replaces what was found in it, also when nothing is found again', async () => {
+  const { search, asked } = scripted();
+  const done = search.start({ query: 'x' });
+  asked[0]!.answer(page([hit('b', 1), hit('a', 3, 2)], 'inside-a'));
+  await settled();
+  asked[1]!.answer(page([hit('a', 2)], 'later-in-a', { reread: 'a', searched: 0 }));
+  await settled();
+  assert.deepEqual(search.current().hits.map(item => [item.id, item.matchCount]), [['b', 1], ['a', 1]]);
+  asked[2]!.answer(page([hit('a', 3)], 'inside-a-again', { searched: 0 }));
+  await settled();
+  assert.deepEqual(search.current().hits.map(item => [item.id, item.matchCount, item.matches.map(match => match.cursor)]), [['b', 1, [1]], ['a', 2, [3, 2]]]);
+  asked[3]!.answer(page([], undefined, { reread: 'a', searched: 0 }));
+  await done;
+  assert.deepEqual([search.current().hits.map(item => item.id), search.current().searched], [['b'], 100]);
+});
+
+test('a search started over by a new worker replaces everything shown', async () => {
+  const { search, asked } = scripted();
+  const done = search.start({ query: 'x' });
+  asked[0]!.answer(page([hit('b', 1), hit('a', 1)], 'c1', { unreadable: 2, partial: 1 }));
+  await settled();
+  asked[1]!.answer(page([hit('c', 1), hit('b', 1)], 'c2', { restarted: true }));
+  await settled();
+  assert.deepEqual([search.current().hits.map(item => [item.id, item.matchCount]), search.current().searched, search.current().unreadable, search.current().partial], [[['c', 1], ['b', 1]], 100, 0, 0]);
+  assert.deepEqual(search.current().request, { query: 'x' });
+  asked[2]!.answer(page([hit('a', 1)]));
+  await done;
+  assert.deepEqual([search.current().hits.length, search.current().searched], [3, 200]);
+});
+
 test('a failure says why, and the search goes on from where it was', async () => {
   const { search, asked } = scripted();
   void search.start({ query: 'x' });
@@ -108,7 +136,7 @@ test('one conversation found in several answers is one result', () => {
   assert.deepEqual(mergeHits([hit('a', 1), hit('b', 1)], [hit('a', 3, 2)]).map(item => [item.id, item.matchCount, item.matches.map(match => match.cursor)]), [['a', 3, [3, 2, 1]], ['b', 1, [1]]]);
 });
 
-const state = (patch: Partial<TextSearchState>): TextSearchState => ({ request: { query: 'webhook', days: 7 }, phase: 'done', hits: [], searched: 12, unreadable: 0, error: '', ...patch });
+const state = (patch: Partial<TextSearchState>): TextSearchState => ({ request: { query: 'webhook', days: 7 }, phase: 'done', hits: [], searched: 12, unreadable: 0, partial: 0, error: '', ...patch });
 const render = (value: TextSearchState, onlyHere = false) => renderToStaticMarkup(createElement(TextSearchResults, { state: value, onlyHere, onOpen() {}, onMore() {}, onPause() {}, onAllTime() {}, onClose() {} }));
 
 test('a result shows its conversation, when it was said and the marked words around the match', () => {
@@ -127,9 +155,10 @@ test('each state of a search says how far it is and offers what can be done next
   assert.match(searching, /멈추기/);
   assert.match(searching, /이 컴퓨터의 대화만 찾습니다/);
   assert.match(render(state({ phase: 'paused' })), /더 찾기/);
-  const none = render(state({ unreadable: 2 }));
+  const none = render(state({ unreadable: 2, partial: 3 }));
   assert.match(none, /대화 12개를 모두 읽었지만 찾지 못했습니다/);
   assert.match(none, /2개는 기록을 읽지 못했습니다/);
+  assert.match(none, /3개는 기록이 너무 커서 앞부분만 찾았습니다/);
   assert.match(none, /본문 검색 결과 · 최근 7일/);
   assert.match(none, /전체 기록에서 찾기/);
   assert.doesNotMatch(render(state({ request: { query: 'webhook' } })), /전체 기록에서 찾기/);
