@@ -6,7 +6,6 @@ import type { Run } from '../../../shared/types.js';
 import type * as ChatDrafts from '../../../client/src/chat/chat-drafts.js';
 import type { restoredNotice } from '../../../client/src/chat/chat-drafts.js';
 import { MAX_DRAFT_AGE_MS } from '../../../client/src/common/draft-storage.js';
-import { savedAttachmentDraft } from '../../../client/src/chat/chat-attachments.js';
 import { RestoredDraft } from '../../../client/src/chat/RestoredDraft.js';
 import { setLanguage } from '../../../client/src/i18n/i18n.js';
 import { fakeBrowser } from '../../helpers/browser-tabs.js';
@@ -18,7 +17,8 @@ const at = Date.UTC(2026, 11, 25);
 const clock = (t: TestContext) => { t.mock.timers.enable({ apis: ['Date'], now: at }); return (ms: number) => t.mock.timers.tick(ms); };
 const time = (seconds: number) => new Date(at + seconds * 1000).toISOString();
 const run = (sessionId: string, prompt: string, createdAt: string, extra: Partial<Run> = {}): Run => ({ id: `run-${createdAt}`, sessionId, prompt, status: 'running', createdAt, output: '', ...extra }) as Run;
-const file = savedAttachmentDraft({ id: 'f', name: 'plan.pdf', mimeType: 'application/pdf', size: 10 });
+/** One picked on this device: a reload cannot bring it back. */
+const file = { key: 'f', name: 'plan.pdf', mimeType: 'application/pdf', size: 10 };
 /** A page showing one conversation. */
 const show = (page: Page, id: string) => { page.subscribeComposer(id, () => {}); return page.getComposerState(id); };
 /** What the chat panel does up to the moment the request leaves; the page is then gone, or `answer` settles it. */
@@ -61,6 +61,17 @@ test('attached files are not kept, and the composer names them until the owner c
   after.setComposerDraft(HERE, { prompt: 'x', attachments: [] });
   after.setComposerDraft(HERE, { prompt: '', attachments: [] });
   assert.equal(after.restoredNotice(HERE, after.getComposerState(HERE)), undefined);
+});
+
+test('a file the computer already has comes back with the words, and a request that went with it is still known', () => {
+  const tab = open().tab(), page = tab.load(), saved = { key: 'saved:s', attachmentId: 's', name: 'shot.png', mimeType: 'image/png', size: 5 };
+  page.setComposerDraft(HERE, { prompt: 'read these', attachments: [saved, file] });
+  send(page, HERE);
+  const after = tab.load(), state = show(after, HERE);
+  assert.deepEqual(state.draft.attachments, [saved]);
+  assert.deepEqual(after.restoredNotice(HERE, state), { files: ['plan.pdf'], sent: 'unknown' });
+  after.setComposerDraft(HERE, { prompt: '', attachments: [saved] });
+  assert.deepEqual(show(tab.load(), HERE).draft.attachments, [saved], 'also without a word');
 });
 
 test('a request to a joined computer cut off by a reload is the same request when sent again unchanged', () => {

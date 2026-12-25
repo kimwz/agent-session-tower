@@ -2203,6 +2203,16 @@ test('a waiting limit continuation starts now through the worker, by run or by p
   assert.deepEqual(calls, ['run waiting', 'provider claude']);
 });
 
+test('behind a worker that cannot give a waiting message back, it is never asked to', async t => {
+  const directory = await temporaryFixture('tower-legacy-take-back-');
+  const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir: join(directory, 'state'), pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  await assert.rejects(client.takeBack('run'), { kind: 'unavailable' });
+  assert.equal(legacy.methods.includes('takeBack'), false);
+});
+
 test('behind a worker from before limit continuations there is nothing to bring forward, and it is never asked', async t => {
   const directory = await temporaryFixture('tower-legacy-limit-');
   const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);

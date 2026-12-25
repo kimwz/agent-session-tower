@@ -309,6 +309,8 @@ export interface Run {
   canSteer?: boolean;
   /** Why a queued instruction cannot go into the turn running in its session now. Live, like `canSteer`. */
   steerBlocked?: SteerBlock;
+  /** The owner's own waiting message, which they may take back into the composer now (`runs.takeBack`). Live, like `canSteer`. */
+  editable?: true;
   steering?: { targetRunId: string; state: 'sending' | 'delivered' | 'uncertain'; requestedAt: string; deliveredAt?: string };
   /**
    * A continuation the agent scheduled for itself (Claude's ScheduleWakeup) in the turn `afterRunId`. The native
