@@ -141,29 +141,49 @@ test('a call made through a turn host names its port, which may be another later
   assert.equal(rebound.status, 403);
 });
 
+/** Asks whether all is over, and sees that it is not said while other callers come and go; resolves to its answer. */
+async function notYet({ endpoint, server }: Pick<Awaited<ReturnType<typeof fixture>>, 'endpoint' | 'server'>) {
+  let over = false;
+  const settled = endpoint.settled(60_000).then(all => { over = true; return all; });
+  for (let others = 0; others < 5; others++) await post(server, { jsonrpc: '2.0', id: 1, method: 'ping' });
+  assert.equal(over, false);
+  return { settled };
+}
+
 test('a worker about to leave waits for every call to be carried out and answered, and for no longer than it says', async t => {
   const finish: Array<() => void> = [];
-  const { endpoint, server, calls } = await fixture(t, name => new Promise(resolve => { finish.push(() => resolve({ name })); }));
+  const f = await fixture(t, name => new Promise(resolve => { finish.push(() => resolve({ name })); })), { endpoint, server, calls } = f;
   assert.equal(await endpoint.settled(60_000), true, 'nothing was asked');
-  const answered = callTool(server, 'first'), left = open(server, CALL);
+  const answered = callTool(server, 'first');
+  await until(() => calls.length === 1);
+  const left = open(server, CALL);
   await until(() => calls.length === 2);
   assert.equal(await endpoint.settled(1), false);
   // A caller that has left loses only its answer: what it asked for still goes on here.
   left.req.destroy();
   finish[0]!();
   assert.deepEqual(await answered, { value: { name: 'first' } });
-  assert.equal(await endpoint.settled(1), false);
-  const settled = endpoint.settled(60_000);
+  const { settled } = await notYet(f);
   finish[1]!();
   assert.equal(await settled, true);
 });
 
 test('a call whose connection was only just made counts too, before anything of it was read', async t => {
-  const { endpoint } = await fixture(t);
-  const caller = connect(endpoint.port, '127.0.0.1');
-  const settled = await new Promise<boolean>(resolve => { caller.once('connect', () => { void endpoint.settled(1).then(resolve); }); });
-  assert.equal(settled, false);
-  const last = endpoint.settled(60_000);
+  const f = await fixture(t), caller = connect(f.endpoint.port, '127.0.0.1');
+  await new Promise(resolve => caller.once('connect', resolve));
+  const { settled } = await notYet(f);
   caller.destroy();
-  assert.equal(await last, true);
+  assert.equal(await settled, true);
+});
+
+test('the limit of a worker about to leave counts from when it asks, also while it cannot tell yet; a closed endpoint has nothing to wait for', async t => {
+  const { endpoint } = await fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settled = endpoint.settled(100);
+  // Nothing of it has reached the endpoint yet.
+  t.mock.timers.tick(100);
+  assert.equal(await settled, false);
+  t.mock.timers.reset();
+  await endpoint.close();
+  assert.equal(await endpoint.settled(60_000), false, 'one that cannot be asked is not known to be done');
 });

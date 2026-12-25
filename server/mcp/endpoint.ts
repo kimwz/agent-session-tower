@@ -22,8 +22,9 @@ export interface ToolEndpoint {
   /** Also takes calls made at this port of a turn host: of turns an earlier worker gave it to. */
   through(toolPort: number): void;
   /**
-   * Whether every call made until now is over, waiting for that up to `ms`: carried out, its whole answer sent and its
-   * connection closed, whoever answers it. For a worker about to leave, once new calls are held (`serve(null)`).
+   * Whether every call made until now is over, waiting for that up to `ms` in all: carried out, its whole answer sent and
+   * its connection closed, whoever answers it. What cannot be told is not over. For a worker about to leave, once new
+   * calls are held (`serve(null)`).
    */
   settled(ms: number): Promise<boolean>;
   close(): Promise<void>;
@@ -43,7 +44,7 @@ export async function openToolEndpoint(open: (server: string, credential: string
   /** What still needs this worker: each connection until it closes, and each call until it is carried out, also when its caller has left. */
   let underWay = 0;
   const waiting = new Set<() => void>();
-  const over = () => { if (--underWay === 0) for (const tell of waiting) tell(); };
+  const over = () => { underWay--; for (const look of waiting) look(); };
   const refuse = (res: ServerResponse, status: number, error: string, headers: Record<string, string> = {}) => {
     // The rest of a body that is not read must not be taken for the next request.
     res.writeHead(status, { 'content-type': 'application/json', connection: 'close', ...headers }).end(JSON.stringify({ error }));
@@ -109,15 +110,16 @@ export async function openToolEndpoint(open: (server: string, credential: string
     port,
     server: (name, credential, toolPort = port) => ({ url: `http://${address(toolPort)}/mcp/${name}`, headers: { Authorization: `Bearer ${credential}` } }),
     through: toolPort => { address(toolPort); },
-    settled: async ms => {
+    settled: ms => new Promise<boolean>(resolve => {
+      const end = (all: boolean) => { clearTimeout(limit); waiting.delete(look); probe.destroy(); resolve(all); };
+      const limit = setTimeout(() => end(false), ms);
       // A connection may be made and not taken yet. They are taken in order: once one of our own is, all before it were.
-      await new Promise<void>((resolve, reject) => { request({ host: '127.0.0.1', port, agent: false }, res => { res.resume().once('close', resolve); }).once('error', reject).end(); });
-      return underWay === 0 || new Promise<boolean>(resolve => {
-        const end = (all: boolean) => { clearTimeout(limit); waiting.delete(tell); resolve(all); };
-        const tell = () => end(true), limit = setTimeout(() => end(false), ms);
-        waiting.add(tell);
-      });
-    },
+      let taken = false;
+      const look = () => { if (taken && underWay === 0) end(true); };
+      const probe = request({ host: '127.0.0.1', port, agent: false }, res => { res.resume().once('close', () => { taken = true; look(); }); });
+      waiting.add(look);
+      probe.on('error', () => end(false)).end();
+    }),
     close: () => new Promise(resolve => { server.close(() => resolve()); server.closeAllConnections(); }),
   };
 }

@@ -497,7 +497,7 @@ test('while a handover waits for commands, new ones are refused before anything 
   const f = await fixture();
   try {
     await f.initialize();
-    const token = f.tokenFor(f.addRun('run-handover'));
+    const token = f.tokenFor(f.addRun('run-handover')), first = f.tokenFor(f.addRun('run-first'));
     const go = join(f.projectRoot, 'go'), node = (script: string) => ({ command: process.execPath, args: ['-e', script] });
     // It ends only when the test says so.
     const under = f.call(token, 'secrets_run', { operationId: 'under-way', ...node(`const wait = () => require('node:fs').existsSync(${JSON.stringify(go)}) ? process.stdout.write('done') : setTimeout(wait, 20); wait();`) }) as Promise<SecretRunResult>;
@@ -506,6 +506,13 @@ test('while a handover waits for commands, new ones are refused before anything 
     const refused = { kind: 'unavailable', message: 'Tower가 교체 중입니다. 1분 뒤 다시 하세요' }, again = { operationId: 'again', ...node("process.stdout.write('ran')") };
     await assert.rejects(f.call(token, 'secrets_run', again), refused);
     await assert.rejects(f.call(token, 'secrets_cli', { argv: ['run', '--', process.execPath, '-e', ''], operationId: 'by-cli' }), refused);
+    // A run's first request binds it to its task in the vault; a refused one does not get that far.
+    let bound = 0;
+    const bindRun = f.service.bindRun.bind(f.service);
+    f.service.bindRun = (...args) => { bound++; return bindRun(...args); };
+    await assert.rejects(f.call(first, 'secrets_run', { ...again, operationId: 'first' }), refused);
+    await assert.rejects(f.call(first, 'secrets_cli', { argv: ['pipe', '--secret', 'tower-secret://a/b@1', '--', 'cat'] }), refused);
+    assert.equal(bound, 0);
     assert.deepEqual((await f.list(token)).secrets, []);
     await writeFile(go, '');
     assert.equal((await under).stdout, 'done');
