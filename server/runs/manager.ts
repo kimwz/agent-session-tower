@@ -34,7 +34,7 @@ import { checkedInstructions, TurnNotes } from './turn-notes.js';
 import { sessionEnv, type LaunchMarks } from './turn-env.js';
 import { ToolNotices } from './tool-notices.js';
 import { noteHanded, requestedRun } from './own-requests.js';
-import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, RunError, shown, admissionUncertain } from './run-records.js';
+import { errorMessage, FINISHED, finishedTime, MAX_OUTPUT, MAX_PROMPT, notAdmitted, ownerMessage, RunError, shown, admissionUncertain } from './run-records.js';
 import { MAX_RUNS, RunHistory, SCHEDULED_OUTPUT } from './run-history.js';
 import { PermissionContinuations, retainedReceipts, type DecisionOptions } from './permission-continuation.js';
 import { followedRun, inheritedRunFields, heartbeatRunProtected } from './continuations.js';
@@ -531,7 +531,7 @@ export class RunManager extends EventEmitter {
   get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
   /** `followedRun` among all runs. The coordinators ask it every second for every task they ever gave away, so only the answer is copied. */
   followed(id: string): Run | undefined { return followedRun([...this.runs.values()], id, run => this.copy(run)); }
-  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) }; }
 
@@ -1046,6 +1046,31 @@ export class RunManager extends EventEmitter {
     if (owned) this.stopOwned(runId, owned);
     this.changed(run);
     await this.flush();
+  }
+
+  /**
+   * A message the owner wrote that nothing has begun to act on. One the Codex app has, one being inserted, one Tower acted
+   * on when it came (`instructions.required`) and the first of a conversation, which nothing could be written in without
+   * it, stay.
+   */
+  private takeable(run: Run): boolean {
+    return run.status === 'queued' && ownerMessage(run) && !run.sender && !run.instructions?.required
+      && !run.handedToApp && !this.admissions.has(run.id) && this.registry.creationRun(run.sessionId) !== run.id;
+  }
+
+  /**
+   * The owner takes a waiting message back to change it. Unlike `cancel` this never stops a turn: whether it still waits
+   * is looked at in the step that ends it, and every start and insert looks at its status in the step that begins. Asked
+   * again after a lost answer it answers the same, saving what an earlier try could not.
+   */
+  async takeBack(runId: string): Promise<Run> {
+    const run = this.runs.get(runId);
+    if (!run) throw new RunError('Task not found.', 'not-found');
+    if (this.takeable(run)) { run.status = 'cancelled'; run.takenBack = true; run.finishedAt = new Date().toISOString(); }
+    else if (!run.takenBack) throw new RunError('이미 시작했거나 취소된 메시지라 고칠 수 없습니다.', 'conflict');
+    this.changed(run);
+    await this.flush();
+    return this.list(run.sessionId).find(item => item.id === runId)!;
   }
 
   async respondToApproval(runId: string, approvalId: string, decision: RunApprovalResponse): Promise<Run> {

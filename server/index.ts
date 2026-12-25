@@ -576,6 +576,7 @@ async function main() {
       'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
       'runs.cancel': ([id]) => runs.cancel(id),
       'runs.steer': ([id], target) => runs.steer(id, target),
+      'runs.takeBack': ([id]) => runs.takeBack(id),
       'runs.resume': ([id]) => runs.resumeLimited(id),
       'runs.dismiss': async ([id]) => {
         const list = runs.list(), run = list.find(item => item.id === id);

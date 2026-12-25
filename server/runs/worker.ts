@@ -459,6 +459,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
+      case 'takeBack': return options.runs.takeBack(args[0] as string);
       case 'resumeLimited': {
         const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
         if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);

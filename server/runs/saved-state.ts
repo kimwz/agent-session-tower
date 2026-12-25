@@ -53,6 +53,7 @@ export function isSavedRun(value: unknown): value is Run {
     && (run.hostTodo === undefined || isSavedHostTodo(run.hostTodo))
     && (run.steering === undefined || isSavedSteering(run.steering, run))
     && (run.ownerStopped === undefined || run.ownerStopped === true)
+    && (run.takenBack === undefined || run.takenBack === true)
     && (run.denied === undefined || isSavedDenials(run.denied))
     && (run.permissionRequestedAt === undefined || (typeof run.permissionRequestedAt === 'string' && Number.isFinite(Date.parse(run.permissionRequestedAt))))
     && (run.permissionDecisionRevisions === undefined || (typeof run.permissionDecisionRevisions === 'object' && run.permissionDecisionRevisions !== null && Object.entries(run.permissionDecisionRevisions).every(([id, revision]) => UUID.test(id) && typeof revision === 'string')))

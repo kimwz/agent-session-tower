@@ -251,6 +251,11 @@ export class DurableRunManager extends EventEmitter {
   }
   async steer(id: string, options: { targetRunId?: string } = {}): Promise<Run> { return this.call('steer', [id, options]) as Promise<Run>; }
   async cancel(id: string): Promise<void> { await this.call('cancel', [id]); }
+  /** The owner takes a message that still waits back (RunManager.takeBack). An older worker offers none. */
+  async takeBack(id: string): Promise<Run> {
+    if (!this.supports('takeBack')) throw new TowerError('unavailable', '이 실행기는 대기 메시지 수정을 지원하지 않습니다.', { disposition: 'not-admitted' });
+    return this.call('takeBack', [id]) as Promise<Run>;
+  }
   /** Starts a continuation that waits for a usage limit now. A worker from before them holds none. */
   async resumeLimited(id: string): Promise<Run> {
     if (!this.supports('limitResume')) throw new TowerError('unavailable', '이 실행기는 한도 대기 작업을 지원하지 않습니다.');
