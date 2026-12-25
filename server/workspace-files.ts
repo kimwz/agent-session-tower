@@ -39,7 +39,7 @@ export async function assertWorkspace(cwd: unknown, snapshot: Snapshot): Promise
   } catch (error) { return fsFailure(error); }
 }
 
-function subpath(value: unknown, allowRoot = false): string {
+export function subpath(value: unknown, allowRoot = false): string {
   if (allowRoot && (value === undefined || value === '')) return '';
   if (typeof value !== 'string' || !value || value.length > 4096 || value.includes('\0') || isAbsolute(value)
     || value.includes('\\') || value.split('/').some(part => !part || part === '.' || part === '..')) {
@@ -47,7 +47,7 @@ function subpath(value: unknown, allowRoot = false): string {
   }
   return value;
 }
-function inside(root: string, path: string): boolean {
+export function inside(root: string, path: string): boolean {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
@@ -78,6 +78,27 @@ export async function retentionWorkspacePath(root: string, path: unknown, missin
   return checkedPath(root, subpath(path), missingLeaf);
 }
 
+/**
+ * The checks of a file being read, for the path of a changed one: no symbolic link on the way and nothing outside the
+ * workspace. The file, and even its folders, may be gone.
+ */
+export async function assertChangedPath(root: string, path: string): Promise<void> {
+  try {
+    let current = root;
+    for (const part of path.split('/')) {
+      const next = resolve(current, part);
+      const info = await lstat(next).catch(error => {
+        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
+        throw error;
+      });
+      if (!info) break;
+      if (info.isSymbolicLink()) throw failure('Symbolic links are not supported in the workspace editor.', 'forbidden');
+      current = next;
+    }
+    if (!inside(root, await realpath(current))) throw failure('Path leaves the workspace directory.', 'forbidden');
+  } catch (error) { fsFailure(error); }
+}
+
 async function checkHandle(handle: FileHandle, root: string, path: string): Promise<void> {
   const target = await checkedPath(root, path);
   const [opened, current] = await Promise.all([handle.stat(), lstat(target)]);
@@ -93,21 +114,39 @@ function decode(content: Buffer): string {
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content); }
   catch { throw failure('Only UTF-8 text files can be opened in the editor.', 'unsupported'); }
 }
-async function readText(handle: FileHandle): Promise<Buffer> {
-  const info = await handle.stat();
-  if (!info.isFile()) throw failure('Only regular text files can be opened.');
-  if (info.size > MAX_WORKSPACE_FILE_BYTES) throw failure('Text files must be 2 MiB or smaller.', 'too-large');
-  // Bound allocation and reads even if another process grows the file after stat.
-  const buffer = Buffer.alloc(MAX_WORKSPACE_FILE_BYTES + 1);
+/** Bounds allocation and reads even if another process grows the file meanwhile. */
+async function readStart(handle: FileHandle, most: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(most);
   let length = 0;
   while (length < buffer.length) {
     const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
     if (!bytesRead) break;
     length += bytesRead;
   }
-  const bytes = buffer.subarray(0, length);
+  return buffer.subarray(0, length);
+}
+async function readText(handle: FileHandle): Promise<Buffer> {
+  const info = await handle.stat();
+  if (!info.isFile()) throw failure('Only regular text files can be opened.');
+  if (info.size > MAX_WORKSPACE_FILE_BYTES) throw failure('Text files must be 2 MiB or smaller.', 'too-large');
+  const bytes = await readStart(handle, MAX_WORKSPACE_FILE_BYTES + 1);
   decode(bytes);
   return bytes;
+}
+
+/** Up to `most` bytes from the start of a file, whatever they are, and its size, under the same checks as an opened one. */
+export async function readWorkspaceBytes(root: string, path: unknown, most: number): Promise<{ bytes: Buffer; size: number }> {
+  let handle: FileHandle | undefined;
+  try {
+    const local = subpath(path);
+    handle = await open(await checkedPath(root, local), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    await checkHandle(handle, root, local);
+    const { size } = await handle.stat();
+    const bytes = await readStart(handle, Math.min(most, size));
+    await checkHandle(handle, root, local);
+    return { bytes, size };
+  } catch (error) { return fsFailure(error); }
+  finally { await handle?.close(); }
 }
 
 /** `include` leaves entries out before they are counted, so entries nobody may see never fill the listing. */

@@ -36,6 +36,8 @@ import { sessionActivityAt } from '../../shared/session-activity.js';
 import { SnapshotStream, type FrameFormat } from './snapshot-stream.js';
 import { APP_VERSION, HEALTH_APPLICATION_ID, REQUEST_TOKEN_HEADER } from '../../shared/app-identity.js';
 import { assertWorkspace, listWorkspaceTree, readWorkspaceFile, saveWorkspaceFile, createWorkspaceDirectory, retentionWorkspacePath, openWorkspaceMedia, MAX_WORKSPACE_FILE_BYTES } from '../workspace-files.js';
+import { editsInWorkspace, workspaceChanges, workspaceFileChange } from '../workspace-changes.js';
+import { conversationEdits, withSubagents } from '../sessions/edited-files.js';
 import { WorkspaceTerminals, type WorkspaceTerminalBackend } from '../workspace-terminals.js';
 import { localRelay, nodeRelay, serveTerminalSocket, MAX_SOCKET_MESSAGE, type TerminalRelay } from './terminal-socket.js';
 import { sessionKey, type AuthStore } from '../auth/store.js';
@@ -52,7 +54,7 @@ import type { BackupOverview, BackupPreview, RemoteBackup, RestoreReport } from 
 import { MAX_BACKUP_FILE_BYTES } from '../../shared/backup.js';
 import type { AutoPromptSuggestionRequest, AutoPromptSuggestionResponse, DecisionOverview } from '../../shared/decisions.js';
 import { TowerError, statusOf } from '../../shared/errors.js';
-import { sendStoredAttachment, sendWorkspaceMedia, sseSink } from './sinks.js';
+import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from './sinks.js';
 import { REMOTE_MCP_KEY_HEADER, type RemoteMcpKeyView, type RemoteMcpOverview } from '../../shared/remote-mcp.js';
 import type { RemoteMcpKeys } from '../remote-mcp/keys.js';
 
@@ -795,6 +797,20 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!identity.local) trackStream(sessionId, res, () => res.destroy());
         const media = await openWorkspaceMedia(url.searchParams.get('cwd'), url.searchParams.get('path'), backend.snapshot());
         return await sendWorkspaceMedia(res, media, req.headers.range, req.method === 'HEAD');
+      }
+      if (req.method === 'GET' && path === '/api/workspace/changes') {
+        return json(res, 200, await workspaceChanges(url.searchParams.get('cwd'), backend.snapshot(), { signal: untilClosed(res) }));
+      }
+      if (req.method === 'GET' && path === '/api/workspace/changes/file') {
+        return json(res, 200, await workspaceFileChange(url.searchParams.get('cwd'), url.searchParams.get('path'), url.searchParams.get('from'), backend.snapshot(), { signal: untilClosed(res) }));
+      }
+      if (req.method === 'GET' && path === '/api/workspace/changes/edited') {
+        const snapshot = backend.snapshot();
+        const conversation = withSubagents(snapshot.sessions, url.searchParams.get('session') ?? '');
+        if (!conversation.length) return json(res, 404, { error: '세션을 찾을 수 없습니다.' });
+        const cwd = url.searchParams.get('cwd');
+        await assertWorkspace(cwd, snapshot);
+        return json(res, 200, await editsInWorkspace(cwd, await conversationEdits(conversation, backend.detail), backend.snapshot()));
       }
       if (req.method === 'POST' && path === '/api/workspace/file') {
         return json(res, 200, await saveWorkspaceFile(await readJson(req, 6 * MAX_WORKSPACE_FILE_BYTES + 16 * 1024), backend.snapshot()));

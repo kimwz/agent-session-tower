@@ -1,12 +1,13 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import '../../helpers/skip-fsync.js';
+import { execFileSync } from 'node:child_process';
 import { createServer, get } from 'node:http';
 import { mkdir, mkdtemp, open as openFile, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import type { Session, Snapshot } from '../../../shared/types.js';
+import type { ChatMessage, Session, Snapshot } from '../../../shared/types.js';
 import type { Backend } from '../../../server/http/server.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { createRemoteRouter } from '../../../server/remote/router.js';
@@ -29,7 +30,7 @@ class Pty implements WorkspacePty {
 }
 
 /** A computer sharing one folder, `open`, whose subfolder `open/secret` is excluded, with real files and fake shells. */
-async function fixture(t: TestContext, options: { oldHost?: boolean; onSnapshot?: () => void; attachments?: (id: string) => Promise<VerifiedAttachment>; linked?: boolean } = {}) {
+async function fixture(t: TestContext, options: { oldHost?: boolean; onSnapshot?: () => void; attachments?: (id: string) => Promise<VerifiedAttachment>; linked?: boolean; messages?: ChatMessage[]; sessions?: Session[] } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-remote-workspace-')));
   const open = join(root, 'open'), secret = join(open, 'secret');
   await mkdir(secret, { recursive: true });
@@ -43,11 +44,11 @@ async function fixture(t: TestContext, options: { oldHost?: boolean; onSnapshot?
   if (options.linked) await symlink(open, join(root, 'link'));
   const session: Session = { id: 'codex:open', nativeId: 'open', provider: 'codex', title: 't', cwd: options.linked ? join(root, 'link') : open, project: 'open', status: 'idle', statusReason: '',
     createdAt: now, updatedAt: now, lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
-  const snapshot = (): Snapshot => { options.onSnapshot?.(); return { sessions: [session], runs: [], providers: [], groups: [], scanning: false, hostname: 'machine-b', version: 'test', updatedAt: now }; };
+  const snapshot = (): Snapshot => { options.onSnapshot?.(); return { sessions: [session, ...options.sessions ?? []], runs: [], providers: [], groups: [], scanning: false, hostname: 'machine-b', version: 'test', updatedAt: now }; };
   const ptys: Pty[] = [];
   const shells = new WorkspaceTerminals({ keepAliveOnDisconnect: true, spawnPty: () => { const pty = new Pty(); ptys.push(pty); return pty; } });
   const terminals = options.oldHost ? { ...shells, create: shells.create.bind(shells), attach: shells.attach.bind(shells), input: shells.input.bind(shells), resize: shells.resize.bind(shells), close: shells.close.bind(shells), dispose: shells.dispose.bind(shells), list: () => undefined } : shells;
-  const backend: Backend = { snapshot, subscribe: () => () => {}, detail: async () => undefined, session: id => id === session.id ? session : undefined, coordinators: () => new Set(), cancel: async () => {},
+  const backend: Backend = { snapshot, subscribe: () => () => {}, detail: async id => options.messages && { session, messages: options.messages.filter(message => message.id.startsWith(id)), hasMore: false }, session: id => [session, ...options.sessions ?? []].find(item => item.id === id), coordinators: () => new Set(), cancel: async () => {},
     enqueue: async () => { throw new Error('unused'); } };
   const store = options.attachments && { openVerified: options.attachments } as unknown as AttachmentStore;
   const router = createRemoteRouter({ backend, exclusions, terminals, ...(store ? { attachmentStores: { chat: store, auto: store } } : {}) });
@@ -88,6 +89,62 @@ test('a controller browses and edits files in a shared folder, never inside an e
   assert.equal((await f.call('/api/workspace/directory', { body: { cwd: f.open, path: 'docs' } })).status, 200);
   assert.equal((await f.call('/api/workspace/directory', { body: { cwd: f.open, path: 'docs' } })).status, 200, 'a folder made by a repeated request is already there');
   assert.equal((await f.call('/api/workspace/directory', { body: { cwd: f.open, path: 'secret/more' } })).status, 404);
+});
+
+test('a controller sees what changed in a shared folder, and nothing of an excluded one, not even across a rename', async t => {
+  const f = await fixture(t);
+  const git = (...args: string[]) => execFileSync('git', ['-C', f.open, '-c', 'user.name=Tower', '-c', 'user.email=tower@example.invalid', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const lines = (word: string) => Array.from({ length: 9 }, (_, index) => `${word} ${index}\n`).join('');
+  await writeFile(join(f.open, 'leaves.txt'), lines('leaves'));
+  await writeFile(join(f.secret, 'arrives.txt'), lines('arrives'));
+  git('init', '-q', '-b', 'main'); git('add', '-A'); git('commit', '-q', '-m', 'first');
+  git('mv', 'leaves.txt', 'secret/leaves.txt');
+  git('mv', 'secret/arrives.txt', 'arrives.txt');
+  await writeFile(join(f.open, 'readme.md'), 'hello\nagain\n');
+  await writeFile(join(f.secret, 'keys.txt'), 'new private');
+  await writeFile(join(f.secret, 'more.txt'), 'private');
+  const list = await f.call(f.query('/api/workspace/changes', { cwd: f.open }));
+  assert.equal(list.status, 200);
+  assert.deepEqual(list.json.files.map((file: object) => ({ ...file })), [{ path: 'arrives.txt', status: 'added' }, { path: 'leaves.txt', status: 'deleted' }, { path: 'readme.md', status: 'modified', added: 2, removed: 1 }]);
+  const change = (path: string, from?: string) => f.call(f.query('/api/workspace/changes/file', { cwd: f.open, path, ...(from ? { from } : {}) }));
+  assert.match((await change('readme.md')).json.diff, /\+again\n/);
+  assert.equal((await change('arrives.txt')).json.status, 'added');
+  for (const [path, from] of [['secret/keys.txt'], ['SECRET/keys.txt'], ['arrives.txt', 'secret/arrives.txt'], ['secret/leaves.txt', 'leaves.txt'], ['readme.md', 'secret/keys.txt']]) {
+    const answer = await change(path!, from);
+    assert.equal(answer.status, 404, `${from ?? ''} ${path}`);
+    assert.doesNotMatch(JSON.stringify(answer.json), /private|arrives 1/);
+  }
+  assert.equal((await change('../state/remote-exclusions.json')).status, 400);
+  for (const cwd of [f.secret, f.root]) for (const route of ['changes', 'changes/file', 'changes/edited']) {
+    assert.equal((await f.call(f.query(`/api/workspace/${route}`, { cwd, path: 'keys.txt', session: 'codex:open' }))).status, 404, `${route} of ${cwd}`);
+  }
+});
+
+test('a folder that stops being shared while its changes are read is not answered', async t => {
+  const f = await fixture(t, { messages: [] });
+  execFileSync('git', ['init', '-q', '-b', 'main', f.open]);
+  const look = f.exclusions.excludesNow.bind(f.exclusions);
+  for (const route of ['changes', 'changes/file', 'changes/edited']) {
+    const ask = () => f.call(f.query(`/api/workspace/${route}`, { cwd: f.open, path: 'readme.md', session: 'codex:open' }));
+    let looks = 0, excludedAt = Infinity;
+    f.exclusions.excludesNow = async path => ++looks >= excludedAt || look(path);
+    assert.equal((await ask()).status, 200, route);
+    excludedAt = looks; looks = 0;
+    assert.equal((await ask()).status, 404, `${route} is judged again right before it is answered`);
+  }
+});
+
+test('a controller learns which shared files a shared conversation edited, and not what its private subagents did', async t => {
+  const tool = (id: string, path: string): ChatMessage => ({ id, role: 'tool', toolName: 'Edit', text: JSON.stringify({ file_path: path }), timestamp: now });
+  const messages: ChatMessage[] = [], sessions: Session[] = [];
+  const f = await fixture(t, { messages, sessions });
+  const child = (id: string, cwd: string): Session => ({ id, nativeId: id, provider: 'codex', title: 't', cwd, project: 'p', parentId: 'codex:open', status: 'idle', statusReason: '', createdAt: now, updatedAt: now, lastMessage: '', messageCount: 1, isSubagent: true, resumable: false });
+  sessions.push(child('child:shared', f.open), child('child:private', f.secret));
+  messages.push(tool('codex:open/1', join(f.open, 'readme.md')), tool('codex:open/2', join(f.secret, 'keys.txt')), tool('child:shared/1', 'docs/a.md'), tool('child:private/1', join(f.open, 'told.md')));
+  const edited = (session: string) => f.call(f.query('/api/workspace/changes/edited', { cwd: f.open, session }));
+  assert.deepEqual((await edited('codex:open')).json, { paths: ['readme.md', 'docs/a.md'], outside: 0 });
+  assert.equal((await edited('child:private')).status, 404);
+  assert.equal((await edited('unknown')).status, 404);
 });
 
 test('no other way into an excluded folder: links, another spelling, parent steps or depth', async t => {

@@ -15,9 +15,11 @@ import { SseClient } from '../http/sse-client.js';
 import { isImageAttachment } from '../../shared/attachments.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile, wroteNothing, type WorkspaceMediaFile } from '../workspace-files.js';
+import { editsInWorkspace, visibleChanges, workspaceChanges, workspaceFileChange } from '../workspace-changes.js';
+import { conversationEdits, withSubagents } from '../sessions/edited-files.js';
 import type { WorkspaceTerminalBackend } from '../workspace-terminals.js';
 import { realpath, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { AutoPromptJob, RunOrigin, Session } from '../../shared/types.js';
 import type { RemoteExclusionStore } from './exclusions.js';
 import { remoteJob, remoteJobVisible, remotePage, remoteRepository, remoteRun, remoteSession, remoteSessionIds, remoteSnapshot, type RemoteScope } from './visibility.js';
@@ -26,7 +28,7 @@ import { FOLLOWED_OPERATIONS, isOperationName, OPERATIONS, REMOTE_PAGE_OPERATION
 import type { RemoteAction, RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
 import { followedHostOrigin } from '../runs/origin.js';
-import { sendStoredAttachment, sendWorkspaceMedia, sseSink } from '../http/sinks.js';
+import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from '../http/sinks.js';
 
 type Request = IncomingMessage | Http2ServerRequest;
 // The HTTP/2 compatibility response offers the same calls as an HTTP/1 response.
@@ -192,6 +194,15 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     if (typeof path === 'string' && path && await exclusions.excludesNow(join(cwd, path))) throw httpError(404, '파일을 찾을 수 없습니다.');
     return cwd;
   };
+  /** Whether paths inside a shared folder are shared too, as the list stands now; each folder on the way is resolved once. */
+  const sharedInside = (cwd: string) => {
+    const folders = new Map<string, Promise<(name: string) => boolean>>();
+    return async (path: string) => {
+      const at = join(cwd, path), folder = dirname(at);
+      if (!folders.has(folder)) folders.set(folder, exclusions.entriesOf(folder));
+      return !(await folders.get(folder)!)(basename(at));
+    };
+  };
   const limit = (principal: RemotePrincipal) => {
     const now = Date.now();
     const rate = rates.get(principal.controllerId);
@@ -321,6 +332,33 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       const file = await readWorkspaceFile(cwd, url.searchParams.get('path'), backend.snapshot());
       await sharedPath(cwd, url.searchParams.get('path'));
       return json(res, 200, file);
+    }
+    if (method === 'GET' && path === '/api/workspace/changes') {
+      const cwd = await sharedPath(url.searchParams.get('cwd'), '');
+      // A changed file in an excluded folder is left out before the list is cut, as in a folder's listing.
+      const changes = await workspaceChanges(cwd, backend.snapshot(), { include: sharedInside(cwd), signal: untilClosed(res) });
+      await sharedPath(cwd, '');
+      return json(res, 200, { ...changes, files: await visibleChanges(changes.files, sharedInside(cwd)) });
+    }
+    if (method === 'GET' && path === '/api/workspace/changes/file') {
+      const at = url.searchParams.get('path'), from = url.searchParams.get('from');
+      const cwd = await sharedPath(url.searchParams.get('cwd'), at);
+      await sharedPath(cwd, from);
+      const change = await workspaceFileChange(cwd, at, from, backend.snapshot(), { signal: untilClosed(res) });
+      await sharedPath(cwd, at);
+      await sharedPath(cwd, from);
+      return json(res, 200, change);
+    }
+    if (method === 'GET' && path === '/api/workspace/changes/edited') {
+      const cwd = await sharedPath(url.searchParams.get('cwd'), '');
+      const found = await confirm(url.searchParams.get('session') ?? '');
+      const visible = visibleSessions(scope());
+      const edits = await editsInWorkspace(cwd, await conversationEdits(withSubagents(backend.snapshot().sessions, found.id).filter(item => visible.has(item.id)), backend.detail), backend.snapshot());
+      const shared = sharedInside(cwd), paths: string[] = [];
+      for (const item of edits.paths) if (await shared(item)) paths.push(item);
+      await stillVisible(found.id);
+      await sharedPath(cwd, '');
+      return json(res, 200, { ...edits, paths });
     }
     if ((method === 'GET' || method === 'HEAD') && path === '/api/workspace/media') {
       // Held from the start, so a sharing-list change or disconnect while the file is checked or opened ends it too.
