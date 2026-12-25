@@ -55,23 +55,23 @@ function codexEdits(source: string, cwd: string): EditedFile[] {
 }
 
 const said = (words: string) => new RegExp(String.raw`(?:^|"(?:text|output)":\s*")(?:\w*\s?[Ee]rror:\s*)*(?:${words})`, 'm');
-/** What Codex's `apply_patch` says of a patch it did not apply, or not wholly, and of one it did. */
-const REFUSED = said("apply_patch verification failed|patch rejected|Invalid patch|Failed to (?:find expected lines in |find context '|read file to update |delete file |write file )");
-const APPLIED = said('Success\\. Updated the following files');
+/** What Codex's `apply_patch`, or a shell without it, says of a patch that was not applied, or not wholly. */
+const REFUSED = said("apply_patch verification failed|patch rejected|Invalid patch|Failed to (?:find expected lines in |find context '|read file to update |delete file |write file )|(?:\\S+: )*(?:line \\d+: )?(?:command not found: apply_?patch|apply_?patch: (?:command )?not found)");
 /** What Codex puts above the output of a script or command that failed, or says in place of it. */
 const FAILED = said('Script (?:failed|terminated)\\b|(?:Process exited with code|Exit code:) (?!0\\b)-?\\d|aborted by user|execution error|exec_command failed|command timed out');
 
 /**
- * Whether Codex's answer to a call that patched files says that it failed: Codex keeps no flag for it. An answer in parts
- * is their JSON here, so a new line in it can be written `\n`. A command that failed after its patch was applied edited
- * the files; what other commands of a script printed says nothing about its patch.
+ * The patched files Codex's answer to the call lets stand. Codex keeps no flag for a failure, so its words tell; of a call
+ * that failed, the files `apply_patch` listed as updated before that were changed all the same. An answer in parts is their
+ * JSON here, so a new line in it can be written `\n`. What other commands of a script printed says nothing about its patch.
  */
-function codexFailed(answer: string): boolean {
+function applied(files: EditedFile[], answer: string): EditedFile[] {
   const text = answer.replace(/\\+n/g, '\n').replace(/\\+"/g, '"');
-  if (REFUSED.test(text)) return true;
   const output = text.search(/^Output:/m);
   const above = output < 0 ? text.split('\n', 1)[0]! : text.slice(0, output);
-  return (FAILED.test(above) || /^\{"output":.*"metadata":\s*\{\s*"exit_code":\s*(?!0\b)-?\d/s.test(text)) && !APPLIED.test(text);
+  if (!REFUSED.test(text) && !FAILED.test(above) && !/^\{"output":.*"metadata":\s*\{\s*"exit_code":\s*(?!0\b)-?\d/s.test(text)) return files;
+  const updated = new Set([...text.matchAll(/Success\. Updated the following files:\n((?:[AMD] .+(?:\n|$))+)/g)].flatMap(list => list[1]!.split('\n').map(line => line.slice(2).trim())));
+  return files.filter(file => updated.has(file.path));
 }
 
 /** The files one tool call edited. A long input is cut in the middle of its JSON, so the name is looked for in the text. */
@@ -108,8 +108,8 @@ export async function conversationEdits(sessions: readonly Session[], read: (id:
         if (message.toolName === 'result') continue;
         const files = editedFiles(message, session.cwd), result = message.callId ? results.get(message.callId) : undefined;
         if (message.callId) results.delete(message.callId);
-        if (!files.length || (result && (result.isError ?? codexFailed(result.text)))) continue;
-        for (const file of files) found.set(`${file.cwd}\0${file.path}`, file);
+        if (!files.length || result?.isError) continue;
+        for (const file of result?.isError === undefined && result ? applied(files, result.text) : files) found.set(`${file.cwd}\0${file.path}`, file);
       }
       before = page?.hasMore ? page.nextBefore : undefined;
     } while (before !== undefined);

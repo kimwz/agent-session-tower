@@ -104,7 +104,9 @@ test('a patch that Codex says it did not apply is not the conversation’s edit'
     [tool, JSON.stringify({ output: 'cannot write', metadata: { exit_code: 1, duration_seconds: 0 } })],
     [tool, `Exit code: 1\nWall time: 0 seconds\nOutput:\nInvalid patch hunk on line 2: 'x'`],
     [command, `Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 1\nOriginal token count: 9\nOutput:\nno such command`],
-    [command, refused],
+    [command, refused], [command, 'Process exited with code 127\nOutput:\nzsh:1: command not found: apply_patch'],
+    // The script ends well; the command it sent the patch with did not.
+    [script, parts(`Script completed\n${wall}`, JSON.stringify({ exit_code: 127, output: 'bash: line 1: apply_patch: command not found\n' }))],
   ] as const) assert.equal(await kept(call, output), false, JSON.stringify(output));
   for (const [call, output] of [
     [script, parts(`Script completed\n${wall}`, '{}')],
@@ -118,6 +120,15 @@ test('a patch that Codex says it did not apply is not the conversation’s edit'
     [command, `Chunk ID: 1\nWall time: 9 seconds\nProcess exited with code 1\nOutput:\n${applied}\n1 test failed`],
     [command, `Chunk ID: 1\nWall time: 10 seconds\nProcess running with session ID 4\nOutput:\n`],
   ] as const) assert.equal(await kept(call, output), true, JSON.stringify(output));
+});
+
+test('of a call whose later patch failed, the files Codex lists as updated are still the conversation’s', async () => {
+  const patch = (path: string) => `apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: ${path}\n@@\n-1\n+2\n*** End Patch\nEOF`;
+  const messages = [{ type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: `${patch('a.ts')}\n${patch('b.ts')}` }) },
+    { type: 'function_call_output', output: 'Process exited with code 1\nOutput:\nSuccess. Updated the following files:\nM a.ts\nFailed to find expected lines in /work/b.ts:\n1' }]
+    .flatMap((payload, index) => parseMessages('codex', { type: 'response_item', timestamp: at, payload: { call_id: 'c', ...payload } }, index, at));
+  const { files } = await conversationEdits([session('main')], async id => ({ session: session(id), messages, hasMore: false }));
+  assert.deepEqual(files.map(file => file.path), ['a.ts']);
 });
 
 test('an edit that failed is not the conversation’s, wherever its result was read', async () => {
