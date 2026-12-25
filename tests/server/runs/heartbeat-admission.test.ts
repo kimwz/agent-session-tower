@@ -89,7 +89,8 @@ test('actual worker RPC rechecks a corrective target watermark after async prepa
     const continuation: Run = { ...original, id: 'target-continuation', createdAt: new Date(Date.now() - 1000).toISOString(), scheduled: { at: original.createdAt, afterRunId: original.id, resume: 'permission' } };
     const exposed = [parent, ...(change === 'ancestor stop' ? [original, continuation] : [])];
     if (change === 'ancestor stop') parent.heartbeat!.targets![0].latestRunId = continuation.id;
-    h.manager.list = () => [...actual(), ...exposed];
+    h.manager.list = sessionId => [...actual(), ...exposed].filter(run => sessionId === undefined || run.sessionId === sessionId);
+    h.manager.get = id => h.manager.list().find(run => run.id === id);
     const capabilities = new CapabilityRegistry();
     const host = await startRunnerHost({ stateDir: h.native.cwd, sessions, runs: h.manager, capabilities, api: { heartbeatBlocked: () => false } as unknown as TowerApi });
     const client = new DurableRunManager({ stateDir: h.native.cwd });

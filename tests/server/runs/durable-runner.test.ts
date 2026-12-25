@@ -836,7 +836,7 @@ test('Auto Prompt snapshots read coordinator IDs once and use a fresh set on eac
   let calls = 0;
   let coordinator = listed[0]!.id;
   const slack = {
-    automation: { list: () => [] }, sessionWorkflow: () => undefined, sessionThread: () => undefined,
+    automation: { workflows: () => [] }, sessionWorkflow: () => undefined, sessionThread: () => undefined,
     on: () => undefined,
     coordinatorSessionIds: () => { calls++; return [coordinator]; },
   } as unknown as SlackService;
@@ -1561,6 +1561,26 @@ test('trigger operations run in the worker as the owner and their state reaches 
   await assert.rejects(client.api('triggers.updateSettings', { settings: { maxTriggers: 0 } }), { kind: 'invalid' });
   await assert.rejects(client.api('sessions.destroyEverything', {}), { kind: 'not-found' });
   assert.equal(client.supports('triggers'), true);
+  // Pages ask to read every few seconds, and the engine's state holds every session: only a change sends it again.
+  const token = await readFile(f.paths.token, 'utf8');
+  const { instance } = JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [] })).body) as { instance: string };
+  const reply = async (operation: string, value: unknown) => JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'api', args: [operation, value], instance })).body) as { result: { triggers?: unknown[] }; snapshot?: { triggers: { triggers: { enabled: boolean }[] } } };
+  const read = await reply('triggers.list', {});
+  assert.equal(read.result.triggers?.length, 1); assert.equal(read.snapshot, undefined);
+  assert.equal((await reply('triggers.setEnabled', { id: trigger.id, expectedRevision: 1, enabled: false })).snapshot?.triggers.triggers[0].enabled, false);
+});
+
+test('the worker names the provider\'s ID only of a session listed under another one', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const created = { ...f.session, id: 'codex:created' };
+  f.sessions.list = () => [{ ...f.session }, created];
+  f.runs.nativeSessionId = id => id === created.id ? 'codex:native' : id;
+  const client = await f.connect();
+  assert.equal(client.nativeSessionId(created.id), 'codex:native');
+  assert.equal(client.getSession('codex:native')?.id, created.id);
+  assert.equal(client.nativeSessionId(f.session.id), f.session.id);
+  const { snapshot } = JSON.parse((await rpc(f.host.socketPath, await readFile(f.paths.token, 'utf8'), { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [] })).body) as { snapshot: { nativeIds: unknown } };
+  assert.deepEqual(snapshot.nativeIds, { [created.id]: 'codex:native' });
 });
 
 test('the current worker says it takes requests that name their place', async t => {

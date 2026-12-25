@@ -29,6 +29,8 @@ async function fixture(t: TestContext, options: { login?: string; postStatus?: n
   await mkdir(project);
   const clock = { now: Date.parse('2026-09-24T00:00:30.000Z') };
   const runs: Run[] = [];
+  /** How often the list of every run was asked for. */
+  const lists = { whole: 0 };
   const created: Array<{ input: CreateSessionRequest; internal: RunAdmission }> = [];
   const submitted: Array<{ request: AutoPromptRequest; internal: unknown }> = [];
   const posts: Array<{ path: string; body: unknown }> = [];
@@ -64,7 +66,7 @@ async function fixture(t: TestContext, options: { login?: string; postStatus?: n
   };
   const jobs = new Map<string, AutoPromptJob>();
   const runManager = {
-    list: () => structuredClone(runs),
+    list: (sessionId?: string) => { if (sessionId === undefined) lists.whole++; return structuredClone(runs); }, get: (id: string) => structuredClone(runs.find(run => run.id === id)),
     create: async (input: CreateSessionRequest, internal: RunAdmission) => {
       created.push({ input, internal });
       if (options.create) return options.create(input,internal);
@@ -92,7 +94,7 @@ async function fixture(t: TestContext, options: { login?: string; postStatus?: n
   await coordinator.start(); await coordinator.startRuntimeEffects();
   t.after(async () => { coordinator.close(); service!.close(); await service!.settle(); await sql.client.close(); await rm(directory, { recursive: true, force: true }); });
   const settle = async () => { for (let index = 0; index < 5; index++) { await service!.tick(); await coordinator.automation.tick(); } };
-  return { directory, project, clock, runs, created, submitted, posts, issues, requested, service, coordinator, settle };
+  return { directory, project, clock, runs, lists, created, submitted, posts, issues, requested, service, coordinator, settle };
 }
 
 const coordinatorTrigger = (values: Partial<TriggerInput> = {}): TriggerInput => ({
@@ -162,6 +164,10 @@ test('a comment is posted only after the owner approves it, once, and an uncerta
   await f.coordinator.tool(workflowId, 'tower_auto_prompt', { requestKey: 'fix', ruleId: 'triage', prompt: 'Fix the crash in octo/app issue 2.' });
   assert.equal((f.submitted[0].internal as RunAdmission).unattended, true);
   assert.equal((f.submitted[0].internal as RunAdmission).origin?.workflowId, workflowId);
+  // Following it looks its run up alone, once a second for as long as the conversation is kept.
+  f.lists.whole = 0;
+  await f.coordinator.automation.tick();
+  assert.equal(f.lists.whole, 0);
 });
 
 test('a comment whose post may have arrived is marked uncertain and not sent again', async t => {

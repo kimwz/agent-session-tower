@@ -515,15 +515,19 @@ export class RunManager extends EventEmitter {
   private retainedIds(): Set<string> { return this.history.retainedIds(this.runs, retainedReceipts(this.runs.values())); }
 
   /** Copies of the runs, or only one session's: the filter comes before the copying. */
-  list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map((run) => ({ ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  list(sessionId?: string): Run[] { return [...this.runs.values()].filter(run => sessionId === undefined || run.sessionId === sessionId).map(run => this.copy(run)); }
+  /** A copy of one run. Looking an ID up in `list()` copies every run there is, which adds up where it is asked often. */
+  get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
+  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
-    ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}) })); }
+    ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}) }; }
   settledRunIds(): ReadonlySet<string> { return new Set(this.settledRuns); }
 
-  private sessionWithContext(session: Session): Session {
+  /** The session with what `runs` say of it: how full its context is, and when a turn set for later starts. */
+  private sessionWithContext(session: Session, runs: Iterable<Run> = this.runs.values()): Session {
     let latest: Run['contextUsage'];
     let scheduledAt: string | undefined;
-    for (const run of this.runs.values()) {
+    for (const run of runs) {
       if (run.sessionId !== session.id) continue;
       if (run.contextUsage && (!latest || run.contextUsage.updatedAt > latest.updatedAt)) latest = run.contextUsage;
       if (run.status === 'queued' && run.scheduled) scheduledAt = run.scheduled.at;
@@ -535,19 +539,25 @@ export class RunManager extends EventEmitter {
   /** Stable monitor IDs keep layout, titles and closure attached after native discovery. */
   nativeSessionId(id: string): string { return this.registry.nativeId(id); }
 
-  getSession(id: string): Session | undefined {
+  getSession(id: string): Session | undefined { return this.viewSession(id, session => this.sessionWithContext(session)); }
+
+  private viewSession(id: string, withContext: (session: Session) => Session): Session | undefined {
     id = this.monitorSessionId(id);
     if (this.coldSessionIds.has(this.nativeSessionId(id))) return undefined;
-    if (this.registry.has(id)) return this.registry.view(id, runId => this.runs.get(runId), session => this.sessionWithContext(session));
+    if (this.registry.has(id)) return this.registry.view(id, runId => this.runs.get(runId), withContext);
     const native = this.options.getSession(id);
     if (!native) return undefined;
-    return this.sessionWithContext(native.parentId ? { ...native, parentId: this.monitorSessionId(native.parentId) } : native);
+    return withContext(native.parentId ? { ...native, parentId: this.monitorSessionId(native.parentId) } : native);
   }
 
   private monitorSessionId(id: string): string { return this.registry.monitorId(id); }
 
   sessionList(nativeSessions: readonly Session[]): Session[] {
-    const listed = markMaster(this.registry.list(nativeSessions, id => this.getSession(id)).filter(session => !this.coldSessionIds.has(this.nativeSessionId(session.id))).map(session => this.sessionWithContext(session)), this.options.stateDir ?? defaultStateDir());
+    // Sorted out once: every session looking through every run is what makes a long list expensive.
+    const runs = new Map<string, Run[]>();
+    for (const run of this.runs.values()) { const own = runs.get(run.sessionId); if (own) own.push(run); else runs.set(run.sessionId, [run]); }
+    const withContext = (session: Session) => this.sessionWithContext(session, runs.get(session.id) ?? []);
+    const listed = markMaster(this.registry.list(nativeSessions, id => this.viewSession(id, withContext)).filter(session => !this.coldSessionIds.has(this.nativeSessionId(session.id))).map(withContext), this.options.stateDir ?? defaultStateDir());
     const overlay = this.options.sessionOverlay;
     return overlay ? listed.map(overlay) : listed;
   }
@@ -665,11 +675,11 @@ export class RunManager extends EventEmitter {
 
   private validateHeartbeat(sessionId: string, prompt: string, guard: HeartbeatAdmission): void {
     const session = this.getSession(sessionId);
-    const turns = this.list().filter(run => run.sessionId === sessionId);
+    const turns = this.list(sessionId);
     const latest = [...turns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
     const protectedTarget = guard.sessionIds.some(id => {
       const target = this.getSession(id);
-      const targetTurns = this.list().filter(run => run.sessionId === this.monitorSessionId(id));
+      const targetTurns = this.list(this.monitorSessionId(id));
       const targetLatest = [...targetTurns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
       return !target || heartbeatRunProtected(targetTurns, targetLatest)
         || targetTurns.some(run => (run.status === 'running' || run.status === 'queued') && run.approvals?.length);
@@ -797,8 +807,7 @@ export class RunManager extends EventEmitter {
 
   /** The run the Claude process started for `runId` serves now: a turn's tool credentials follow its process. */
   servingRun(runId: string): Run | undefined {
-    const id = this.servedBy(runId);
-    return this.list().find(run => run.id === id);
+    return this.get(this.servedBy(runId));
   }
 
   /** Whether a Claude process is kept for background work after its run ended (see claudeProcess). */
@@ -841,7 +850,7 @@ export class RunManager extends EventEmitter {
       throw error;
     }
     if (this.storageHeld) throw notAdmitted(new RunError('Storage is unavailable; instruction insertion is held.', 'unavailable'));
-    if (run.steering) return this.list().find(item => item.id === runId)!;
+    if (run.steering) return this.get(runId)!;
     const selected = this.steeringTarget(run);
     if (!selected) throw new RunError('This queued instruction cannot be inserted into an active Tower turn.', 'conflict');
     if (options.targetRunId !== undefined && selected.target.id !== options.targetRunId) throw new SteeringError('The active turn changed before delivery.', 'rejected');
@@ -856,7 +865,7 @@ export class RunManager extends EventEmitter {
       if (!current || current.target !== selected.target || current.adapter !== selected.adapter || (options.whileWaiting && !current.target.backgroundWait)) throw new SteeringError('The active turn changed before delivery.', 'rejected');
       if (selected.adapter instanceof ClaudeControl && this.adoptable(selected.target)) {
         submitted = await this.adopt(run, selected.target, attachments);
-        return this.list().find(item => item.id === runId)!;
+        return this.get(runId)!;
       }
       run.status = 'running'; run.startedAt = new Date().toISOString(); run.output = '';
       run.steering = { targetRunId: selected.target.id, state: 'sending', requestedAt: run.startedAt };
@@ -876,14 +885,14 @@ export class RunManager extends EventEmitter {
         // answer is that it was handed over and the run records how it ends.
         this.admissions.delete(run.id);
         void delivery.then(() => this.settleSteer(run, selected.target.id), error => this.settleSteer(run, selected.target.id, error)).catch(() => {});
-        return this.list().find(item => item.id === runId)!;
+        return this.get(runId)!;
       }
       const sending = selected.adapter.steer!({ id: run.id, prompt, imagePaths: imagePaths(attachments) });
       // Codex takes one insert at a time: other queued instructions show they wait for this one. Its outcome is
       // recorded even if telling the page fails.
       try { this.changed(run); } finally { await sending; }
       await this.settleSteer(run, selected.target.id);
-      return this.list().find(item => item.id === runId)!;
+      return this.get(runId)!;
     } catch (error) {
       if (!submitted && admissionUncertain(error)) { this.unsentSteering.set(run.id, selected.target.id); this.uncertainAdmissions.add(run.id); throw error; }
       try { await this.settleSteer(run, selected.target.id, error, !submitted); }
@@ -1022,7 +1031,7 @@ export class RunManager extends EventEmitter {
     else {
       await owned!.claude!.respond(approvalId, decision);
     }
-    return this.list().find(item => item.id === runId)!;
+    return this.get(runId)!;
   }
 
 

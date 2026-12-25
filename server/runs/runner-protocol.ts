@@ -35,6 +35,7 @@ export interface RunnerSnapshot {
   revision: number;
   runs: Run[];
   sessions: Session[];
+  /** The provider's own IDs of the sessions listed under another one; older workers name every session's. */
   nativeIds: Record<string, string>;
   /** The execution worker owns closure writes when workerClosed is advertised. */
   closedIds?: string[];

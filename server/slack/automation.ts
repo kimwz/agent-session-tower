@@ -216,6 +216,8 @@ export class SlackAutomationManager extends EventEmitter {
   list(): SlackWorkflow[] { return structuredClone(this.items.map(item => this.asItStands(item))); }
   /** The same conversations for lists, made without copying their messages. */
   summaries(): SlackWorkflowSummary[] { return this.items.map(item => summarizeSlackWorkflow(this.asItStands(item))); }
+  /** The conversations as they are saved, uncopied: only for reading here and now what each belongs to, never to hand out. */
+  workflows(): readonly Readonly<SlackWorkflow>[] { return this.items; }
   /** One conversation, as `list` has it. */
   workflow(id: string): SlackWorkflow | undefined {
     const item = this.items.find(item => item.id === id);
@@ -238,7 +240,7 @@ export class SlackAutomationManager extends EventEmitter {
   /** Anything already underway: a tick advancing an item, an admission, a tool call, or an unfinished workflow. */
   inFlight(): boolean {
     return Boolean(this.processing) || Boolean(this.marking) || this.admissions.size > 0 || this.toolOperations.size > 0
-      || this.list().some(item => !terminal.has(item.status) && !this.waiting(item));
+      || this.items.some(item => { const now = this.asItStands(item); return !terminal.has(now.status) && !this.waiting(now); });
   }
   /**
    * Only work this worker is doing right now (a tick, a reaction, an admission, a tool call). A workflow waiting on a

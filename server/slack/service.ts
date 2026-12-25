@@ -78,7 +78,7 @@ export class SlackService extends EventEmitter {
   private changedAt = new Date().toISOString();
   readonly tone: SlackToneStore;
   readonly automation: SlackAutomationManager;
-  constructor(private readonly options: { stateDir: string; repository?: WorkflowRepository; effectGate?: () => Promise<void>; runs: Pick<RunManager, 'list'> & Partial<Pick<RunManager, 'create' | 'enqueue' | 'getSession' | 'sessionList'>>; autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>; refresh: () => Promise<void>;
+  constructor(private readonly options: { stateDir: string; repository?: WorkflowRepository; effectGate?: () => Promise<void>; runs: Pick<RunManager, 'list' | 'get'> & Partial<Pick<RunManager, 'create' | 'enqueue' | 'getSession' | 'sessionList'>>; autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>; refresh: () => Promise<void>;
     /** The fast-judgment engine for Slack follow-ups, read again each time; nothing when that feature is off. */
     followUpEngine?: () => Promise<DecisionEngine | undefined> }, private readonly dependencies: Dependencies = {}) {
     super();
@@ -124,7 +124,7 @@ export class SlackService extends EventEmitter {
       },
       submitAutoPrompt: async (request, workflowId) => { await options.refresh(); return options.autoPrompts.submit(request, { origin: slackOrigin(workflowId), untrustedInput: true }); },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => options.runs.list().find(run => run.id === id),
+      getRun: id => options.runs.get(id),
       composeReply: async input => {
         const model = await resolveModel(options.stateDir, 'slack.replyDraft', { provider: input.rule.provider });
         await this.effectsGate();
@@ -216,7 +216,7 @@ export class SlackService extends EventEmitter {
     const requestIds = new Set<string>();
     const sessionIds = new Set<string>();
     const job = (id: string) => this.options.autoPrompts.get(id)?.sessionId;
-    for (const item of this.automation.list()) {
+    for (const item of this.automation.workflows()) {
       requestIds.add(item.id);
       for (const id of [item.sessionId, item.autoPromptId && job(item.autoPromptId)]) if (id) sessionIds.add(id);
       if (item.autoPromptId) requestIds.add(item.autoPromptId);
@@ -236,14 +236,14 @@ export class SlackService extends EventEmitter {
       ...(this.error ? { error: this.error } : {}) };
   }
   coordinatorSessionIds(): string[] {
-    const workflows = this.automation.list().filter(item => item.mode === 'conversation');
+    const workflows = this.automation.workflows().filter(item => item.mode === 'conversation');
     const runs = this.options.runs.list();
     return [...new Set(workflows.flatMap(item => item.sessionId ? [item.sessionId] : runs.filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
   }
   /** The Slack conversation a session is: its own, or the one whose Auto Prompt run made it. */
   private conversationOf(sessionId: string) {
     const runs = this.options.runs.list(sessionId);
-    return this.automation.list().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)));
+    return this.automation.workflows().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)));
   }
   sessionWorkflow(sessionId: string): string | undefined { return this.conversationOf(sessionId)?.id; }
   /** The Slack thread a session's conversation is in, for the todos its turns add (todo/agent-mcp.ts). */

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import { SessionService } from '../../../server/sessions/service.js';
-import { walk } from '../../../server/sessions/parser.js';
+import { TranscriptFolders } from '../../../server/sessions/transcript-folders.js';
 import { openTranscript, transcriptChunks } from '../../../server/sessions/transcript-file.js';
 import { transcriptMentions } from '../../../server/worktrees/transcripts.js';
 import { RetentionArchive } from '../../../server/sessions/retention/archive.js';
@@ -90,7 +90,7 @@ test('a compressed rollout beside its JSONL is one session, the JSONL; an unchan
   assert.equal(service.list().length, 1);
   assert.equal(service.get(`codex:${id}`)?.filePath, rollout);
   assert.equal(service.get(`codex:${id}`)?.lastMessage, 'And the signup test');
-  assert.deepEqual(await walk(join(rollout, '..'), 6, undefined, { compressed: true }), [rollout]);
+  assert.deepEqual(await new TranscriptFolders(join(rollout, '..'), { compressed: true }).find(), [rollout]);
   await unlink(`${rollout}.zst`);
   await service.refresh();
   assert.equal(service.list().length, 1);

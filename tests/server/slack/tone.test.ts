@@ -36,7 +36,7 @@ test('collection is asynchronous, keeps worker alive, and never enables or sends
   const { SlackService } = await import('../../../server/slack/service.js');
   const dir = await mkdtemp(join(tmpdir(), 'tower-tone-service-')); let resolve!: (value: unknown) => void;
   const storage = await externalStorageFixture(t, dir);
-  const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir: dir, runs: { list: () => [] }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('no dispatch'); } }, refresh: async () => {} }, {
+  const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir: dir, runs: { list: () => [], get: () => undefined }, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('no dispatch'); } }, refresh: async () => {} }, {
     client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [], reply: async () => { throw new Error('no sending'); }, searchOwnMessages: async () => ['private fixture message'] }),
     model: async request => { assert.match(request.prompt, /private fixture/); return new Promise(done => { resolve = done; }); },
   });

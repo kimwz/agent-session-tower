@@ -83,7 +83,7 @@ export interface GitHubCoordinatorOptions {
   repository?: WorkflowRepository;
   effectGate?: () => Promise<void>;
   stateDir: string;
-  runs: Pick<RunManager, 'list' | 'create' | 'enqueue'>;
+  runs: Pick<RunManager, 'list' | 'get' | 'create' | 'enqueue'>;
   autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>;
   refresh: () => Promise<void>;
   currentSource?: (triggerId: string) => Trigger['source'] | undefined;
@@ -106,7 +106,7 @@ export class GitHubCoordinator extends EventEmitter {
   constructor(private readonly options: GitHubCoordinatorOptions) {
     super();
     const origin = (workflow: Pick<SlackWorkflow, 'id' | 'mention'>): RunOrigin => ({ kind: 'trigger', triggerId: triggerOf(workflow.mention), eventId: workflow.mention.id, workflowId: workflow.id });
-    const workflowOf = (id: string) => this.automation.list().find(item => item.id === id);
+    const workflowOf = (id: string) => this.automation.workflow(id);
     const issuePath = (mention: SlackMention) => `/repos/${mention.channel}/issues/${mention.threadTs}`;
     const pullPath = (mention: SlackMention) => `/repos/${mention.channel}/pulls/${mention.threadTs}`;
     const withReview = (workflow: SlackWorkflow, given?: string) => workflow.mention.review ? [given, reviewInstructions(workflow.mention.review.verdicts)].filter(Boolean).join('\n\n') : given;
@@ -186,7 +186,7 @@ export class GitHubCoordinator extends EventEmitter {
         return options.autoPrompts.submit(request, { origin: origin(workflow), untrustedInput: true, unattended: workflow.approvals === 'auto' });
       },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => options.runs.list().find(run => run.id === id),
+      getRun: id => options.runs.get(id),
       // Posting is the only write; a failure after it may have arrived is uncertain and never retried.
       sendReply: async (mention, text) => {
         const notSent = (error: unknown, known = true) => Object.assign(error instanceof Error ? error : new Error(String(error)), { notSent: known });
@@ -250,7 +250,7 @@ export class GitHubCoordinator extends EventEmitter {
     return { workflowId: workflow.id };
   }
   coordination(workflowId: string): { status: 'running' | 'completed' | 'error' | 'uncertain'; sessionId?: string; runId?: string; error?: string } | undefined {
-    const workflow = this.automation.list().find(item => item.id === workflowId);
+    const workflow = this.automation.workflow(workflowId);
     if (!workflow) return undefined;
     const status = workflow.status === 'admission-uncertain' ? 'uncertain' : workflow.status === 'completed' || workflow.status === 'ignored' ? 'completed' : workflow.status === 'error' || workflow.status === 'reply-uncertain' ? 'error' : 'running';
     return { status, ...(workflow.sessionId ? { sessionId: workflow.sessionId } : {}), ...(workflow.runId ? { runId: workflow.runId } : {}), ...(workflow.error ? { error: workflow.error } : {}) };
@@ -258,17 +258,17 @@ export class GitHubCoordinator extends EventEmitter {
   /** Every coordinator conversation, including those still waiting for their first session. */
   coordinatorSessionIds(): string[] {
     const runs = this.options.runs.list();
-    const workflows = this.automation.list().filter(item => item.mode === 'conversation');
+    const workflows = this.automation.workflows().filter(item => item.mode === 'conversation');
     return [...new Set(workflows.flatMap(item => item.sessionId ? [item.sessionId] : runs.filter(run => run.autoPromptId === item.id).map(run => run.sessionId)))];
   }
   /** The conversation a coordinator session belongs to. */
   sessionWorkflow(sessionId: string): string | undefined {
-    const runs = this.options.runs.list();
-    return this.automation.list().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)))?.id;
+    const runs = this.options.runs.list(sessionId);
+    return this.automation.workflows().find(item => item.mode === 'conversation' && (item.sessionId === sessionId || runs.some(run => run.sessionId === sessionId && run.autoPromptId === item.id)))?.id;
   }
   workflow(sessionId: string): SlackWorkflow | undefined {
     const id = this.sessionWorkflow(sessionId);
-    return id ? this.automation.list().find(item => item.id === id) : undefined;
+    return id ? this.automation.workflow(id) : undefined;
   }
   tool(workflowId: string, name: string, args: Record<string, unknown>) { return this.automation.tool(workflowId, name, args); }
   ownerChat(sessionId: string, message: string) { return this.automation.ownerChat(sessionId, message); }

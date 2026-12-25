@@ -145,7 +145,7 @@ test('Slack conversations get the files of their thread, and follow-ups those po
     F9: { name: 'later.pdf', mimetype: 'application/pdf', error: 'missing_scope' } });
   const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {},
     followUpEngine: async () => engine,
-    runs: { list: () => runs,
+    runs: { list: () => runs, get: id => runs.find(run => run.id === id),
       create: (async (request: { prompt: string; attachments?: AttachmentInput[] }) => { const run = { id: 'coordinator-run', sessionId: 'coordinator', prompt: request.prompt, status: 'completed', createdAt: '', output: '' } as Run; runs.push(run); turns.push(request); return { session: { id: run.sessionId }, run }; }) as never,
       enqueue: (async (sessionId: string, prompt: string, options: { attachments?: AttachmentInput[] }, internal: { autoPromptId: string }) => { const run = { id: `turn-${runs.length}`, sessionId, prompt, status: 'completed', createdAt: '', output: '', autoPromptId: internal.autoPromptId } as Run; runs.push(run); turns.push({ prompt, attachments: options.attachments }); return run; }) as never },
   }, {
