@@ -10,7 +10,7 @@
   "client/src/graph/Graph.tsx": 3,
   "client/src/graph/slack-graph.ts": 1,
   "client/src/i18n/i18n.ts": 2,
-  "client/src/master/MasterDock.tsx": 4,
+  "client/src/master/MasterDock.tsx": 3,
   "client/src/master/MasterSettings.tsx": 1,
   "client/src/master/room-stream.ts": 1,
   "client/src/master/voice-client.ts": 11,

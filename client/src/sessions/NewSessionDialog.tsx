@@ -1,15 +1,17 @@
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, Folder, LoaderCircle, X } from 'lucide-react';
+import { ArrowUpRight, Folder, History, LoaderCircle, X } from 'lucide-react';
 import type { Provider, ProviderHealth, Run, Session } from '../../../shared/types';
 import { ProviderIcon } from '../common/Icons';
 import { api, providerLabels } from '../common/lib';
+import { dropDraft } from '../common/draft-storage';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { EffortPicker, ModelPicker, supportedEffort } from '../chat/ModelPicker';
 import { hostProblem, type Host } from '../remote/hosts';
 import { cachedPick, cachedPreset, useModelPreset } from '../models/model-settings';
-import { localPart, nodeHeaders, nodeOf, nodePath, scopeRun, scopeSession, settleRequest } from '../remote/scope';
+import { localPart, nodeHeaders, nodeOf, nodePath, outcomeUnknownThere, pendingRequest, refusedBeforeRunning, scopeRun, scopeSession, settleRequest } from '../remote/scope';
+import { keepSession, keptSession, NEW_SESSION, type KeptSession } from './new-session-draft';
 
 /** A request prepared elsewhere for the user to review and send. */
 export interface SessionDraft {
@@ -37,25 +39,36 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
   const folderInput = useRef<HTMLInputElement>(null);
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const inFlight = useRef(false);
+  // Text prepared elsewhere is that request's own; it neither shows nor replaces what the owner was writing here.
+  const [restored, setRestored] = useState(() => draft ? undefined : keptSession());
+  const resumed = restored?.sent;
+  const [sent, setSent] = useState(resumed);
   // The computer comes from the folder the dialog was opened for; the folder is then that computer's own path.
-  const [machine, setMachine] = useState<string | undefined>(() => nodeOf(initialCwd));
+  const [machine, setMachine] = useState<string | undefined>(() => resumed ? resumed.machine : nodeOf(initialCwd));
   const host = hosts.find(item => item.node === machine);
   const providers = machine ? host?.providers ?? [] : localProviders;
   const projects = allProjects.filter(([key]) => nodeOf(key) === machine).map(([key, label]): [string, string] => [localPart(key), label]);
   // Settings › Models' "new chat" choice, once this page has read it; the owner's own choice here is never replaced.
   const [preset] = useState(() => cachedPreset(machine, 'chat.new', providers));
-  const [provider, setProvider] = useState<Provider>(() => preset?.provider || providers.find(item => item.available)?.provider || 'claude');
-  const [cwd, setCwd] = useState(initialCwd ? localPart(initialCwd) : projects[0]?.[0] || '');
-  const [title, setTitle] = useState(draft?.title ?? '');
-  const [prompt, setPrompt] = useState(draft?.prompt ?? '');
-  const [model, setModel] = useState<string | undefined>(preset?.model);
-  const [effort, setEffort] = useState<string | undefined>(preset?.effort);
-  const touched = useRef(false);
+  const [provider, setProvider] = useState<Provider>(() => resumed?.provider || preset?.provider || providers.find(item => item.available)?.provider || 'claude');
+  const [cwd, setCwd] = useState(resumed?.cwd ?? (initialCwd ? localPart(initialCwd) : projects[0]?.[0] || ''));
+  const [title, setTitle] = useState(draft?.title ?? restored?.title ?? '');
+  const [prompt, setPrompt] = useState(draft?.prompt ?? restored?.prompt ?? '');
+  const [model, setModel] = useState<string | undefined>(resumed ? resumed.model : preset?.model);
+  const [effort, setEffort] = useState<string | undefined>(resumed ? resumed.effort : preset?.effort);
+  const touched = useRef(!!resumed);
   const latePreset = useModelPreset(token, machine, 'chat.new', providers);
   useEffect(() => {
     if (!latePreset || touched.current) return;
     setProvider(latePreset.provider); setModel(latePreset.model); setEffort(latePreset.effort);
   }, [latePreset?.provider, latePreset?.model, latePreset?.effort]);
+  const keep = (starting: KeptSession['sent']) => { if (!draft) keepSession({ title, prompt, ...(starting ? { sent: starting } : {}) }); };
+  useEffect(() => {
+    keep(sent);
+    if (!title.trim() && !prompt.trim()) setRestored(undefined);
+  }, [title, prompt, sent]);
+  // Other words are another request, so they do not come back as the one that was being started.
+  const write = (field: (value: string) => void, value: string) => { field(value); setSent(undefined); };
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [folderError, setFolderError] = useState('');
@@ -104,10 +117,18 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
       const body = JSON.stringify({ provider, cwd: cwd.trim(), prompt: prompt.trim(), ...(title.trim() ? { title: title.trim() } : {}),
         ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
       // Sending the same session again after an unknown outcome reuses its request ID, so it starts at most once.
-      const result = await api<{ session: Session; run: Run }>(nodePath(machine, '/api/sessions'), {
-        method: 'POST', headers: nodeHeaders(machine, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, 'new-session', body), body,
-      }).catch(error => { settleRequest(machine, 'new-session', error); throw error; });
-      settleRequest(machine, 'new-session');
+      const headers = nodeHeaders(machine, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, NEW_SESSION, body);
+      const starting = { ...(machine ? { machine } : {}), provider, cwd: cwd.trim(), ...(model ? { model } : {}), ...(effort ? { effort } : {}), request: pendingRequest(machine, NEW_SESSION) };
+      keep(starting);
+      const result = await api<{ session: Session; run: Run }>(nodePath(machine, '/api/sessions'), { method: 'POST', headers, body }).catch(error => {
+        settleRequest(machine, NEW_SESSION, error);
+        // A refusal says nothing about an earlier try that may have started it.
+        const open = refusedBeforeRunning(error) ? sent : { ...starting, ...(outcomeUnknownThere(error) ? { request: undefined } : {}) };
+        setSent(open); keep(open);
+        throw error;
+      });
+      settleRequest(machine, NEW_SESSION);
+      if (!draft) dropDraft(NEW_SESSION);
       onCreated(machine ? scopeSession(machine, result.session) : result.session, machine ? scopeRun(machine, result.run) : result.run);
       onClose();
     } catch (cause) {
@@ -160,6 +181,13 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
         <button type="button" className="icon-button" aria-label={t("새 세션 창 닫기")} disabled={submitting} onClick={onClose}><X size={19} /></button>
       </header>
 
+      {restored && <div className="restored-draft" role="status"><History size={15} aria-hidden="true" />
+        <div><p>{!resumed ? t('쓰던 내용을 불러왔습니다.')
+          : resumed.request ? t('이 세션을 시작하던 중에 화면이 닫혔습니다. 고치지 않고 다시 시작하면 한 번만 시작됩니다.')
+          : t('이 세션을 시작하던 중에 화면이 닫혀 시작됐는지 확인하지 못했습니다. 세션 목록에 없을 때만 다시 시작하세요.')}</p></div>
+        <button type="button" disabled={submitting} onClick={() => { write(setTitle, ''); write(setPrompt, ''); promptInput.current?.focus(); }}>{t('비우고 새로 쓰기')}</button>
+      </div>}
+
       {hosts.length > 1 && <div className="new-session-field new-session-machine-field">
         <label htmlFor={`${id}-machine`}>{t("컴퓨터")}</label>
         <select id={`${id}-machine`} className="new-session-machine" value={machine ?? ''} disabled={submitting} onChange={event => chooseMachine(event.target.value || undefined)}>
@@ -202,12 +230,12 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
 
       <div className="new-session-field">
         <label htmlFor={`${id}-title`}>{t("세션 이름")}{' '}<span>{t("선택")}</span></label>
-        <input id={`${id}-title`} value={title} maxLength={120} placeholder={t("비워두면 첫 요청으로 정해집니다")} disabled={submitting} autoComplete="off" onChange={event => setTitle(event.target.value)} />
+        <input id={`${id}-title`} value={title} maxLength={120} placeholder={t("비워두면 첫 요청으로 정해집니다")} disabled={submitting} autoComplete="off" onChange={event => write(setTitle, event.target.value)} />
       </div>
 
       <div className="new-session-field new-session-prompt-field">
         <label htmlFor={`${id}-prompt`}>{t("첫 요청")}</label>
-        <textarea ref={promptInput} id={`${id}-prompt`} value={prompt} maxLength={32000} rows={5} placeholder={t("어떤 작업을 시작할까요?")} required disabled={submitting} onChange={event => setPrompt(event.target.value)} />
+        <textarea ref={promptInput} id={`${id}-prompt`} value={prompt} maxLength={32000} rows={5} placeholder={t("어떤 작업을 시작할까요?")} required disabled={submitting} onChange={event => write(setPrompt, event.target.value)} />
       </div>
 
       {error && <p className="new-session-error new-session-request-error" role="alert">{translateMessage(error)}</p>}

@@ -43,7 +43,22 @@ export function requestId(now = Date.now()): string {
   const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
-const attempts = new Map<string, { body: string; id: string; uncertain?: true }>();
+/** A request to another computer whose outcome is not known yet: its ID, and the fingerprint of the body it was sent with. */
+export interface PendingRequest { id: string; body: string }
+const attempts = new Map<string, PendingRequest & { uncertain?: true }>();
+const attemptKey = (node: string, key: string) => `${node}\u0000${key}`;
+/** Tells changed content from the same content; the other computer compares what it received in full. */
+export function requestFingerprint(content: string): string {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let index = 0; index < content.length; index++) {
+    const code = content.charCodeAt(index);
+    a = Math.imul(a ^ code, 2654435761);
+    b = Math.imul(b ^ code, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return `${content.length}.${(b >>> 0).toString(16)}.${(a >>> 0).toString(16)}`;
+}
 /**
  * Headers for a request to `node` that creates work. The same request (`key` and `body`) keeps its ID until it is
  * settled, so sending it again after an unknown outcome can never run it twice; changed content is a new request.
@@ -51,11 +66,21 @@ const attempts = new Map<string, { body: string; id: string; uncertain?: true }>
 export function nodeHeaders(node: string | undefined, headers: Record<string, string>, key?: string, body?: string): Record<string, string> {
   if (!node) return headers;
   if (!key) return { ...headers, 'X-Tower-Request-Id': requestId() };
-  const scoped = `${node}\u0000${key}`;
+  const scoped = attemptKey(node, key);
   const known = attempts.get(scoped);
-  const same = known && known.body === body;
-  attempts.set(scoped, { body: body ?? '', id: same ? known.id : requestId(), ...(same && known.uncertain ? { uncertain: true as const } : {}) });
-  return { ...headers, 'X-Tower-Request-Id': attempts.get(scoped)!.id };
+  const fingerprint = requestFingerprint(body ?? '');
+  const attempt = known?.body === fingerprint ? known : { id: requestId(), body: fingerprint };
+  attempts.set(scoped, attempt);
+  return { ...headers, 'X-Tower-Request-Id': attempt.id };
+}
+/** The request under `key` that is not settled, for keeping beside what was sent. */
+export function pendingRequest(node: string | undefined, key: string): PendingRequest | undefined {
+  const known = node ? attempts.get(attemptKey(node, key)) : undefined;
+  return known && { id: known.id, body: known.body };
+}
+/** Takes up a request an earlier load of this page sent without learning its outcome: sent again unchanged, it keeps its ID. */
+export function resumeRequest(node: string | undefined, key: string, request: PendingRequest): void {
+  if (node && !attempts.has(attemptKey(node, key))) attempts.set(attemptKey(node, key), { ...request, uncertain: true });
 }
 /**
  * Records how a request to `node` ended. Success, or a refusal before anything ran, settles it: the next send is new.
@@ -64,19 +89,27 @@ export function nodeHeaders(node: string | undefined, headers: Record<string, st
  */
 export function settleRequest(node: string | undefined, key: string, error?: unknown): void {
   if (!node) return;
-  const scoped = `${node}\u0000${key}`;
+  const scoped = attemptKey(node, key);
   const known = attempts.get(scoped);
   if (error === undefined) { attempts.delete(scoped); return; }
   if (!refusedBeforeRunning(error)) { if (known) known.uncertain = true; return; }
   if (!known?.uncertain) attempts.delete(scoped);
 }
 /** Forgets a request's ID: the next send is a new request. */
-export function forgetRequest(node: string, key: string): void { attempts.delete(`${node}\u0000${key}`); }
+export function forgetRequest(node: string, key: string): void { attempts.delete(attemptKey(node, key)); }
 /** Whether an error says the request was not accepted, so a new one may be sent. */
 export function refusedBeforeRunning(error: unknown): boolean {
   const { disposition, status = 0 } = (error ?? {}) as { disposition?: string; status?: number };
   if (disposition === 'uncertain') return false;
   return disposition === 'not-admitted' || (status >= 400 && status < 500);
+}
+/**
+ * Whether that computer itself answered that it cannot tell if an earlier send ran (a conflict; a connection lost on the
+ * way is not one). The same ID gets the same answer from then on, and the owner has been told to look first.
+ */
+export function outcomeUnknownThere(error: unknown): boolean {
+  const { disposition, status } = (error ?? {}) as { disposition?: string; status?: number };
+  return disposition === 'uncertain' && status === 409;
 }
 
 export function scopeSession(node: string, session: Session): Session {
