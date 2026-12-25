@@ -100,6 +100,8 @@ async function fixture(script: Record<string, unknown>, options: { followUpMs?: 
   await writeFile(log, '');
   const session: Session = { ...fixtureSession, cwd: directory, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
   const manager = new RunManager({ getSession: id => id === SESSION ? session : undefined, refreshSessions: async () => {}, stateDir: join(directory, 'state'), pollMs: 20,
+    // The storage thread answers in real time: a test that moves the fake clock by a turn's 15 s must not end its wait.
+    fixtureLimits: { commandDeadlineMs: 120_000 },
     findExecutable: async provider => `/fixture/${provider}`, env: { LOG: log, SCRIPT: JSON.stringify(script) }, resolveRunTools: options.resolveRunTools,
     backgroundRecoveryMs: options.recoveryMs ?? 100, ...('finishRecheckMs' in options ? { claudeFinishRecheckMs: options.finishRecheckMs } : {}),
     backgroundFollowUpMs: options.followUpMs ?? 5000, backgroundWaitMaxMs: options.waitMaxMs ?? 30_000,

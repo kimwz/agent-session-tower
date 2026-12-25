@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { RunManager as ProductionRunManager } from '../../../server/runs/manager.js';
-import type { StorageClient } from '../../../server/storage/client.js';
+import type { StorageClient, StorageClientOptions } from '../../../server/storage/client.js';
 import { StorageCommandError } from '../../../server/storage/contract.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { RetentionRepository } from '../../../server/sessions/retention/storage-repository.js';
@@ -23,16 +23,16 @@ export function fixtureCommandError(client: StorageClient) {
  * from `initial` (or empty) when it is missing. `threadFault` makes it with a fault build of its own that also carries
  * the fixture domain (putThenDie, …), whose client then throws that build's command errors.
  */
-export async function actualStorage(stateDir: string, initial?: RunDocuments, threadFault = false, onUnavailable?: import('../../../server/storage/client.js').StorageClientOptions['onUnavailable']) {
+export async function actualStorage(stateDir: string, initial?: RunDocuments, threadFault = false, onUnavailable?: StorageClientOptions['onUnavailable'], limits?: StorageClientOptions['limits']) {
   let client: StorageClient;
   if (threadFault) {
     const build = await faultBuild(undefined, { threadFaultDomain: true });
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
-    client = await build.storage.openStorage({ stateDir, bundle: build.bundle(), onUnavailable });
+    client = await build.storage.openStorage({ stateDir, bundle: build.bundle(), onUnavailable, limits });
     commandErrors.set(client, build.storage.StorageCommandError);
     try { await client.prepare({ allowMigration: true }); } catch (error) { await client.close(); throw error; }
   } else {
-    client = await currentStorage(stateDir, { initialize: false, onUnavailable });
+    client = await currentStorage(stateDir, { initialize: false, onUnavailable, limits });
     commandErrors.set(client, StorageCommandError);
   }
   try {
@@ -80,7 +80,7 @@ export class RunManager extends ProductionRunManager {
   private fixtureClient?: StorageClient;
   private bound: boolean;
   private fixtureClosed = false;
-  constructor(private readonly fixtureOptions: ConstructorParameters<typeof ProductionRunManager>[0] & { fixtureInitial?: RunDocuments; fixtureThreadFault?: boolean; fixtureOnUnavailable?: import('../../../server/storage/client.js').StorageClientOptions['onUnavailable'] }) {
+  constructor(private readonly fixtureOptions: ConstructorParameters<typeof ProductionRunManager>[0] & { fixtureInitial?: RunDocuments; fixtureThreadFault?: boolean; fixtureOnUnavailable?: StorageClientOptions['onUnavailable']; fixtureLimits?: StorageClientOptions['limits'] }) {
     // Fake Claude processes write their bookends with the result; they need no 250 ms grace for a later stdout chunk.
     // A fixture that names the option (even as undefined, for the production default) gets exactly what it names.
     super({ ...fixtureOptions, claudeFinishRecheckMs: 'claudeFinishRecheckMs' in fixtureOptions ? fixtureOptions.claudeFinishRecheckMs : 1 }); this.bound = Boolean(fixtureOptions.storage);
@@ -95,7 +95,7 @@ export class RunManager extends ProductionRunManager {
   override async start(): Promise<void> {
     if (!this.bound) {
       if (!this.fixtureOptions.stateDir) throw new Error('Run fixture requires its isolated stateDir.');
-      this.fixtureClient = await actualStorage(this.fixtureOptions.stateDir, this.fixtureOptions.fixtureInitial, this.fixtureOptions.fixtureThreadFault, this.fixtureOptions.fixtureOnUnavailable);
+      this.fixtureClient = await actualStorage(this.fixtureOptions.stateDir, this.fixtureOptions.fixtureInitial, this.fixtureOptions.fixtureThreadFault, this.fixtureOptions.fixtureOnUnavailable, this.fixtureOptions.fixtureLimits);
       this.useStorage(this.fixtureClient);
     }
     this.fixtureClosed = false;

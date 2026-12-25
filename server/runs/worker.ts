@@ -786,7 +786,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
         githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined });
       giveTools(endpoint);
-      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed); options.slack?.on('change', changed);
+      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed); options.slack?.on('change', changed); options.sessionTasks?.on('change', changed);
       changed();
     } };
   } catch (error) { await close(); throw error; }
@@ -904,6 +904,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   let bindPermissionsBeforeResume: (() => Promise<void>) | undefined;
   const startupResumes: Array<() => void> = [];
   const registerStorageHold = (hold: () => void | Promise<void>, resume: () => void, busy?: () => boolean) => { if (busy) startupBusy.push(busy); startupHolds.push(hold); startupResumes.push(resume); if (storageStatus.state !== 'ready') { const held = hold(); maintenanceHeld = Promise.all([maintenanceHeld, held]).then(() => undefined); } };
+  let diagnosticHost: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
   const unavailable = (reported?: ReturnType<StorageClient['status']>) => {
     storageHoldGeneration += 1;
     const status = reported ?? database?.status();
@@ -914,6 +915,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     const held = startupHolds.map(hold => hold());
     maintenanceHeld = Promise.all([maintenanceHeld, ...held, storageEffects?.()]).then(() => undefined);
     void maintenanceHeld.catch(error => console.error('Storage hold has unfinished maintenance:', error));
+    diagnosticHost?.changed();
   };
   /** A refusal of openWorkerStorage, as the worker reports it: admission stays closed and nothing was changed to get past it. */
   const refused = (refusal: StorageRefusal) => {
@@ -989,7 +991,6 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     } finally { recoveryBusy = false; }
   };
   let ready = await attempt();
-  let diagnosticHost: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
   let retryNormal: (() => Promise<WorkerStorageStatus>) | undefined;
   let retryRuntime: (() => Promise<WorkerStorageStatus>) | undefined;
   if (!ready) {
