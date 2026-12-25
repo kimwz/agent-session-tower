@@ -140,6 +140,24 @@ test('what a restore waits for is waited for too when an update is asked for bef
   assert.equal(f.successors(), 1);
 });
 
+test('a restore whose own request never arrived is waited for all the same; "update now" leaves at once', async t => {
+  let waits = true;
+  const f = await fixture(t, { restoreWaits: () => waits });
+  f.state.runs = [{ id: 'hosted', status: 'running' }];
+  f.ask();
+  await f.handover.attempt();
+  assert.equal(f.successors(), 0, 'a turn that would go on still goes by the settings from before');
+  waits = false;
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1, 'the restore was withdrawn');
+
+  const forced = await fixture(t, { restoreWaits: () => true });
+  forced.state.runs = [{ id: 'hosted', status: 'running' }];
+  forced.handover.force(forced.command, { deadlineMs: MINUTE });
+  await forced.handover.attempt();
+  assert.equal(forced.successors(), 1);
+});
+
 test('a worker with its storage held stops no starts: it starts nothing', async t => {
   const f = await fixture(t);
   f.state.storage = false;

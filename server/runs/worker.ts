@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import type { Session } from '../../shared/types.js';
 import { AutoPromptManager } from '../auto-prompt/manager.js';
 import { SlackService } from '../slack/service.js';
-import { takeWorkerRestore } from '../backup/restore-files.js';
+import { takeWorkerRestore, workerRestoreWaits } from '../backup/restore-files.js';
 import { lockedPorts } from '../instance/state-lock.js';
 import { hostLock, outliveWeb, thisBuild } from '../ipc/launch.js';
 import { trustWorkspace } from '../providers/workspace-trust.js';
@@ -114,7 +114,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   // Every host has it, the diagnostic one too: pages know what the owner closed only from the worker.
   const closedSessions = new ClosedSessionStore(stateDir);
   const everyHost: RunnerHostOptions = { ...testing, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
-    storage: () => storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(),
+    storage: () => storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(), restoreWaits: () => workerRestoreWaits(stateDir),
     busy: exit => exit === 'storage' && storage.busy() || services.busy(exit), hold: reason => { void services.hold(reason); }, release: reason => services.release(reason) };
   /** The diagnostic host: pages see why the start waits or failed, and the owner can retry, recover or hand over. */
   const serveHeld = async () => {
