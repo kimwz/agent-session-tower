@@ -344,6 +344,19 @@ test('only existing owner authority gets local tools; reporting env never grants
 });
 
 
+test('a turn stopped while its change was being noted changes nothing, and its key stays free', async t => {
+  const f = await fixture(t);
+  const create = (run: Run) => handleMcpRequest(f.context, f.token(run), { method: 'tools/call', name: 'triggers_create', arguments: { requestKey: 'digest', trigger: schedule(f.project) } });
+  const run = f.ownerTurn('codex:mine');
+  const asked = create(run); // The ledger is written before anything is done.
+  run.status = 'cancelled';
+  await assert.rejects(asked, { kind: 'forbidden', disposition: 'not-admitted' });
+  assert.deepEqual(f.triggers.list({}), []);
+  run.status = 'running';
+  await create(run);
+  assert.equal(f.triggers.list({}).length, 1);
+});
+
 test('MCP rechecks parent authority after async preparation and before new job admission', async t => {
   // One Tower for every change, each on a turn of its own.
   let preparing: ((internal: { validate?: () => void }) => Promise<void>) | undefined;

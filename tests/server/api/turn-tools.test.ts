@@ -236,6 +236,7 @@ test('work a stopped turn was still asking for is not taken, though its provider
   admit();
   assert.match(JSON.stringify(await asked), /lost its Tower authority/);
   assert.throws(() => callerDelegation(f.capabilities, f.servingRun, credentialOf(server('tower_local'))), { kind: 'forbidden', disposition: 'not-admitted' });
+  assert.equal((await post(server('tower_todos'), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403);
 });
 
 test('no turn in a master’s folder gets the owner’s own tools, the folders below it included', async t => {
