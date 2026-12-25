@@ -255,9 +255,12 @@ export class DurableRunManager extends EventEmitter {
     return this.call('storageRecovery', [action, input]);
   }
   list(): Run[] { return structuredClone(this.snapshot?.runs ?? []); }
+  /**
+   * Whether the worker answered, could read its storage and restored its runs and jobs. Until then its lists are empty,
+   * which says nothing about the work.
+   */
+  sessionsKnown(): boolean { return this.snapshot !== undefined && !this.snapshot.restoring && this.snapshot.storage?.sessionsAvailable !== false; }
   /** The attached worker keeps its own code until it is idle, so it can lag behind the web version. */
-  /** Whether the worker answered and could read its storage. Until then its lists are empty, which says nothing about the work. */
-  sessionsKnown(): boolean { return this.snapshot !== undefined && this.snapshot.storage?.sessionsAvailable !== false; }
   runnerVersion(): string | undefined { return this.snapshot ? this.snapshot.version ?? 'legacy' : undefined; }
   settledRunIds(): ReadonlySet<string> { return new Set(this.snapshot?.settled ?? []); }
   /** Answers for the attached worker; after a proven handoff that is its successor. */

@@ -2187,6 +2187,15 @@ test('storage patient handoff keeps legacy PTY RPC pending until owner closes it
 });
 
 
+test('a worker still restoring its runs and jobs is not known, though its storage reads', async t => {
+  const status: WorkerStorageStatus = { state: 'unavailable', code: 'held', reason: 'fixture', admissionOpen: false, sessionsAvailable: true, healthStatus: 503 };
+  const f = await fixture(false, false, undefined, undefined, async () => ({ restoring: true, storage: () => status })); t.after(f.cleanup);
+  const client = await f.connect();
+  assert.equal(client.sessionsKnown(), false);
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, storage: () => status });
+  await until(() => client.sessionsKnown());
+});
+
 test('held typed API permits verified reads and rejects invalid, write and unavailable session operations', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const status: WorkerStorageStatus = { state: 'unavailable', code: 'held', reason: 'fixture', admissionOpen: false, sessionsAvailable: true, healthStatus: 503 };
