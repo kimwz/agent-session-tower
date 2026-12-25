@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { SECRET_OPERATIONS, type SecretContext, type SecretMetadata, type SecretUsage } from '../../../shared/secrets.js';
 import { kindOf } from '../../../shared/errors.js';
 import type { SecretService } from '../../../server/secrets/service.js';
@@ -305,12 +305,6 @@ test('a lease renewed or ended keeps nothing of the old one, and only a lapse is
   await f.service.closeTask(closing.taskId);
   f.advance(1);
   await assert.rejects(f.service.ensureRemoteTask(closing), /Task identity denied/);
-  // An archived session's task whose lease had already run out is closed for good.
-  const archived = node();
-  await f.service.ensureRemoteTask(archived);
-  f.advance(lease + 1); await f.service.sweep(new Set());
-  await f.service.closeSessions([createHash('sha256').update(`tower-secret-session-close-v1:${archived.sessionId}`).digest('hex')]);
-  await assert.rejects(f.service.ensureRemoteTask(archived), /Task identity denied/);
   // An archive's close reaches a lapsed task no longer shared, so sharing it again later renews nothing.
   const unshared = await f.service.create({ name: 'unshared later', kind: 'scalar', value: 'u', sharing: { allMachines: false, folders: [{ hostId: NODE, root: '/later' }] } });
   const later = node('/later');
@@ -319,7 +313,8 @@ test('a lease renewed or ended keeps nothing of the old one, and only a lapse is
   await f.service.setSharing(unshared.id, 1, { allMachines: false, folders: [] });
   await assert.rejects(f.service.ensureRemoteTask(later), /Remote task denied/);
   await f.service.ensureRemoteTask(later, { closing: true });
-  assert.equal(storedTask(f.service, later.taskId)?.status, 'closed', 'closed for good then, never reopened even for the close');
+  await f.service.closeTask(later.taskId);
+  assert.equal(storedTask(f.service, later.taskId)?.status, 'closed', 'admitted only to be closed for good');
   assert.equal(storedTask(f.service, later.taskId)?.expiresAt, undefined);
   await f.service.setSharing(unshared.id, 2, { allMachines: false, folders: [{ hostId: NODE, root: '/later' }] });
   await assert.rejects(f.service.ensureRemoteTask(later), /Task identity denied/);

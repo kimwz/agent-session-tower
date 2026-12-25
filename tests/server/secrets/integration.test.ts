@@ -97,6 +97,15 @@ test('source lock, offline relay and an expired lease no longer shared fail clos
   await f.a.setSharing(shared.id, 1, { allMachines: false, folders: [] });
   f.advance(8 * 60 * 60_000 + 1); const expired = await f.relay(f.recipient.tool(f.capB, 'secrets_list', {})) as { secrets: SecretMetadata[]; unavailableSources: unknown[] }; assert.deepEqual(expired.secrets, []); assert.equal(storedTask(f.a, fixedTask)?.expiresAt, lease, 'no longer shared: no new lease'); assert.equal(f.runsB.list()[0].status, 'running'); assert.equal(stored(f.b).secrets.length, 0); assert.equal((await f.recipient.context(f.capB)).taskId, fixedTask);
 });
+for (const shared of [true, false]) test(`archiving a session whose lease ran out is answered and closes its task for good${shared ? '' : ', shared there no more'}`, async t => {
+  const f = await pair(t); const secret = await f.a.create({ name: 'remote scalar', kind: 'scalar', value: VISIBLE, sharing: f.toB });
+  await f.relay(f.recipient.tool(f.capB, 'secrets_list', {})); const { taskId } = await f.recipient.context(f.capB);
+  if (!shared) await f.a.setSharing(secret.id, 1, { allMachines: false, folders: [] });
+  f.advance(8 * 60 * 60_000 + 1);
+  await f.relay(f.recipient.endSession(f.capB.sessionId));
+  assert.equal(storedTask(f.a, taskId)?.status, 'closed'); assert.equal(storedTask(f.a, taskId)?.expiresAt, undefined, 'never renewed');
+  assert.equal(storedTask(f.b, taskId)?.status, 'closed');
+});
 test('recipient session disconnection filters the session view and lists and blocks use without changing the source sharing', async t => {
   const f = await pair(t);
   const secret = await f.a.create({ name: 'B can revoke this remote key', kind: 'scalar', value: VISIBLE, sharing: f.toB });
