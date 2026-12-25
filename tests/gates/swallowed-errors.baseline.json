@@ -99,7 +99,7 @@
   "server/runs/subscription.ts": 1,
   "server/runs/turn-notes.ts": 1,
   "server/runs/update-drain.ts": 3,
-  "server/runs/worker.ts": 6,
+  "server/runs/worker.ts": 5,
   "server/secrets/broker.ts": 1,
   "server/secrets/runtime.ts": 2,
   "server/secrets/service.ts": 1,

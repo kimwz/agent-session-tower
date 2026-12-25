@@ -396,7 +396,7 @@ export function workerRpc(options: RunnerHostOptions, host: RpcHost) {
     }
     throw unknownOperation();
   };
-  return { changed, dispatch, callerRun, publicChain, hostTodo,
+  return { changed, dispatch, publicChain, hostTodo,
     /** The reply to `request` brings the state along, unless the web has it already or asked for something that needs none. */
     snapshotWith: (request: HostRequest, failed: boolean): RunnerSnapshot | undefined =>
       failed || request.instance !== host.instance || (request.method === 'snapshot' ? request.revision !== revision : !withoutSnapshot(request.method, request.args as unknown[])) ? snapshot() : undefined };

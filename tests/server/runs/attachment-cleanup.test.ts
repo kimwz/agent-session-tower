@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { request } from 'node:http';
 import { startRunnerHost } from '../../../server/runs/worker-host.js';
-import { WorkerServices } from '../../../server/runs/worker-services.js';
+import { leaving, WorkerServices } from '../../../server/runs/worker-services.js';
 import { runnerPaths } from '../../../server/runs/runner-protocol.js';
 import type { SessionService } from '../../../server/sessions/service.js';
 import { until } from '../../helpers/until.ts';
@@ -153,10 +153,7 @@ function lifecycle(f: Awaited<ReturnType<typeof fixture>>, toolsStop: () => Prom
   for (const name of ['secrets', 'triggers', 'github', 'slack', 'publicAgents', 'skills', 'tasks', 'compactions', 'worktrees', 'runner', 'permissions', 'ledger', 'notices'] as const) services.add(name, stand([], []));
   services.release('startup');
   calls.reviewerCalls.length = 0;
-  return { ...calls, services,
-    quiesce: async () => { await services.pause(); await services.flush(); },
-    resume: () => services.release('leaving'),
-    onIdle: async () => { await services.pause(); await services.close(); await f.auto.close(); await f.runs.close(); } };
+  return { ...calls, services, ...leaving({ services, sessions: { quiesce: async () => {}, stop: () => {} }, runs: f.runs, autoPrompts: f.auto, stopTimers: () => {}, show: () => {} }) };
 }
 async function host(f: Awaited<ReturnType<typeof fixture>>, extra: Partial<Parameters<typeof startRunnerHost>[0]>) {
   const sessions = Object.assign(new EventEmitter(), { list: () => [f.session] }) as unknown as SessionService;

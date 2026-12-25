@@ -35,22 +35,28 @@ export class WorkerStorage {
   status: WorkerStorageStatus;
   /** Every SQL authority is loaded; no effect is allowed before. */
   domainsReady = false;
+  /** A permission write whose outcome is not known yet: the file one left behind says so, until its repository does. */
+  permissionsHeld = async (): Promise<boolean> => Boolean(await privateFile(join(this.options.stateDir, 'storage-permissions-pending.json')));
   /** A write to an outside service whose outcome is not known yet. */
   externalPending = (): boolean => false;
   /** Loads the permissions again after a retry, before they may change. */
   bindPermissions?: () => Promise<void>;
   /** Shows the moved-away sessions as they are now (session retention). */
   publishCold?: () => void;
-  /** The start is past its services: a retry opens admission by itself unless the start waits at a gate. */
+  /** Every service is there, and the runs are this worker's own: a retry settles what the storage left open of them. */
   wired = false;
 
-  /** Moves on with every hold, so an attempt or a check underway knows it is no longer current. */
+  /** The start is done: a retry opens admission by itself. Before, only the start does, from the gate it waits at. */
+  private serving = false;
+  /** Moves on with every failure and recovery command, so an attempt underway knows it is no longer current. */
   private generation = 0;
   private ended: Promise<void> = Promise.resolve();
   private recovering = false;
   private retrying?: Promise<WorkerStorageStatus>;
-  /** Lets the start go on that waits at `startupGate`. */
+  /** Lets the start go on that waits at a gate. */
   private wake?: () => void;
+  /** Tells the retry that let the start go on how that came out: past its gate or step, or held again. */
+  private outcome?: () => void;
 
   constructor(private readonly options: WorkerStorageOptions) {
     this.status = { state: 'starting', code: 'starting', reason: 'Storage is starting.', admissionOpen: false, sessionsAvailable: false, healthStatus: 200,
@@ -62,7 +68,7 @@ export class WorkerStorage {
   /** Settles when what a hold was ending has ended. */
   settled(): Promise<void> { return this.ended; }
 
-  /** Storage failed, or something that needs it: `why` says what, where the storage's own failure does not. */
+  /** Storage failed, or something that needs it. What `why` says goes before the storage's own failure. */
   readonly fail = (why: Partial<WorkerStorageStatus> = {}, reported = this.database?.status()): void => {
     this.generation += 1;
     const failure = reported?.failure;
@@ -75,6 +81,7 @@ export class WorkerStorage {
 
   private hold(): void {
     this.status.admissionOpen = false;
+    this.outcome?.();
     this.options.changed();
     const held = this.options.services.hold('storage');
     this.ended = Promise.all([this.ended, held]).then(() => { if (this.wired) this.show(); })
@@ -125,7 +132,7 @@ export class WorkerStorage {
     // on: it answers `aborted`, and its status is already set.
     if (opened.aborted || !current()) return false;
     if (opened.refusal) { this.refused(opened.refusal); return false; }
-    if (await this.permissionPending()) {
+    if (await this.permissionsHeld()) {
       this.status = { ...this.status, state: 'recovery-required', code: 'permissions-receipt-held', reason: 'Permission receipt/effect reconciliation requires its explicit owner.', admissionOpen: false };
       return false;
     }
@@ -137,33 +144,51 @@ export class WorkerStorage {
 
   readonly close = async (): Promise<void> => { try { await this.database?.close(); } catch (error) { this.fail(); throw error; } };
 
-  private async permissionPending(): Promise<boolean> { return Boolean(await privateFile(join(this.options.stateDir, 'storage-permissions-pending.json'))); }
-
   /** Asked right before every effect that must not happen unless its record is kept. */
   readonly requireEffects = async (): Promise<void> => {
     if (!this.domainsReady) throw new TowerError('unavailable', 'All seven SQL authorities must be ready before effects.');
     if (this.externalPending()) throw new TowerError('unavailable', 'External SQL receipt reconciliation remains held.', NOT_ADMITTED);
-    if (await this.permissionPending()) throw new TowerError('unavailable', 'Permission SQL receipt/effect reconciliation remains held.', NOT_ADMITTED);
+    if (await this.permissionsHeld()) throw new TowerError('unavailable', 'Permission SQL receipt/effect reconciliation remains held.', NOT_ADMITTED);
     // Asked again after the gate has answered: it may have failed meanwhile.
-    if (!this.ready() || !this.database || !(await this.database.gate('core')).open || !this.ready()) throw new TowerError('unavailable', this.status.reason, NOT_ADMITTED);
+    const gate = this.ready() ? await this.database?.gate('core') : undefined;
+    if (!gate?.open || !this.ready()) throw new TowerError('unavailable', this.ready() && gate ? gate.reasons.join(', ') : this.status.reason, NOT_ADMITTED);
   };
-  /** What `requireEffects` knows without waiting (no file or database probe): false while storage is held. */
+  /** What `requireEffects` knows without waiting (no database probe): false while storage is held. */
   readonly effectsReady = (): boolean => this.domainsReady && !this.externalPending() && this.ready() && Boolean(this.database);
 
+  /** Before each step of the start that has an effect: goes on only with an open storage, else waits for the owner's retry. */
+  startupGate(): Promise<void> { return this.step(async () => {}); }
+
   /**
-   * Before each step of the start that has an effect: goes on only with an open storage, else waits for the owner's
-   * retry. Starting over instead would replay restores and services already running.
+   * A step of the start that can be done again, behind its gate. One that fails for a reason `held` knows waits for the
+   * owner's retry too, and is done again then: starting over instead would replay restores and services already running.
    */
-  async startupGate(): Promise<void> {
-    while (!await this.passes()) {
-      this.hold();
-      const woken = new Promise<void>(resolve => { this.wake = resolve; });
-      await this.options.serve();
-      this.show();
-      await woken;
-      this.wake = undefined;
+  async step<T>(run: () => Promise<T>, held: (error: unknown) => Partial<WorkerStorageStatus> | undefined = error => this.lost(error)): Promise<T> {
+    for (;;) {
+      while (!await this.passes()) {
+        this.hold();
+        const woken = new Promise<void>(resolve => { this.wake = resolve; });
+        await this.options.serve();
+        this.show();
+        await woken;
+        this.wake = undefined;
+      }
+      this.options.services.release('storage');
+      try { return await run(); }
+      catch (error) {
+        const why = held(error);
+        if (!why) throw error;
+        console.error('A step of the start waits for the storage:', error);
+        this.fail(why);
+      } finally { this.outcome?.(); }
     }
-    this.options.services.release('storage');
+  }
+
+  /** Why a step could not go on, when that was for the storage: it is held by now, refused a command, or lets nothing have an effect. */
+  private lost(error: unknown): Partial<WorkerStorageStatus> | undefined {
+    if (!this.ready()) return this.status;
+    if (error instanceof StorageCommandError) return { reason: error.message, ...this.commandFailure(error) };
+    return error instanceof TowerError && error.disposition === 'not-admitted' ? { reason: error.message } : undefined;
   }
 
   private async passes(): Promise<boolean> {
@@ -171,7 +196,7 @@ export class WorkerStorage {
     try {
       const gate = await this.database.gate('core');
       const admission = this.options.runs.pendingAdmission();
-      const receipt = await this.permissionPending() || this.externalPending();
+      const receipt = await this.permissionsHeld() || this.externalPending();
       // It may have failed while the gate was asked.
       if (!this.ready()) return false;
       if (gate.open && !receipt && !admission) return true;
@@ -186,13 +211,14 @@ export class WorkerStorage {
   }
 
   /** The start is done: admission opens, unless storage failed meanwhile; then the owner's retry opens it. */
-  admit(): void { this.status.admissionOpen = this.ready(); }
+  admit(): void { this.serving = true; this.status.admissionOpen = this.ready(); }
 
   /** Only the owner's explicit retry starts the storage again: a refused or failed storage never retries itself. */
   readonly retry = (): Promise<WorkerStorageStatus> => {
     if (this.recovering) return Promise.reject(new TowerError('conflict', 'A recovery command is underway.'));
-    // A start that is under way, or failed for good, has nothing waiting for a retry.
-    if (!this.wake && !this.wired) return Promise.resolve(this.status);
+    // A start under way opens nothing beside a retry: what fails in it for the storage waits at its gate for the next
+    // one. A start that failed for good has nothing left to go on with.
+    if (!this.wake && !this.serving) return Promise.resolve(this.status);
     return this.retrying ??= this.again().finally(() => { this.retrying = undefined; });
   };
 
@@ -210,8 +236,12 @@ export class WorkerStorage {
     }
     await this.bindPermissions?.();
     if (generation !== this.generation) return this.status;
-    if (this.wake) this.wake();
-    else { this.admit(); services.release('storage'); }
+    if (this.wake) {
+      const outcome = new Promise<void>(resolve => { this.outcome = resolve; });
+      this.wake();
+      await outcome;
+      if (!this.ready()) return this.status;
+    } else { this.admit(); services.release('storage'); }
     // A runs stage this retry retired was this worker's own: its runs are live here, so once they are saved again
     // the marks known now must not cancel the queued runs of the next start. Marks a later retry makes are its own.
     if (this.wired) try {
