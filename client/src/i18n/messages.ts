@@ -892,6 +892,8 @@ export const english: Record<string, string> = {
   '터미널 연결에 실패했습니다.': 'Could not connect to the terminal.',
   '터미널 종료 (코드 {0})': 'Terminal exited (code {0})',
   '터미널 연결이 끊겼습니다. 다시 연결하는 중입니다.': 'Terminal disconnected. Reconnecting…',
+  '터미널 연결이 끊겨 다시 연결하는 중입니다. 방금 입력한 내용은 셸에 전달되지 않았을 수 있고, 다시 연결될 때까지 입력을 받지 않습니다.': 'Terminal disconnected. Reconnecting… What you just typed may not have reached the shell, and nothing you type is taken until it is connected again.',
+  '연결이 끊길 때 입력한 내용은 셸에 전달되지 않았을 수 있습니다. 다시 보내지 않았으니 화면을 확인하고 입력하세요.': 'What you typed as the connection was lost may not have reached the shell. It was not sent again, so check the screen before you type on.',
   '명령은 Tower 서버에서 실행됩니다': 'Commands run on the Tower server',
   '새 터미널': 'New terminal',
   '터미널 종료': 'Close terminal',

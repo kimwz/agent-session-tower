@@ -13,6 +13,10 @@ import { WorkspaceTerminals, type WorkspacePty } from '../../../server/workspace
 import { until } from '../../helpers/until.ts';
 import { statusOf } from '../../../shared/errors.js';
 import { sseSink } from '../../../server/http/sinks.js';
+import { localRelay, serveTerminalSocket } from '../../../server/http/terminal-socket.js';
+import { openTerminalSocket, type TerminalConnection } from '../../../client/src/workspace/terminal-connection.js';
+import { TypedInput } from '../../../client/src/workspace/terminal-input.js';
+import { WebSocket, WebSocketServer } from 'ws';
 import type { StreamSink } from '../../../server/streams/sink.js';
 import { Writable } from 'node:stream';
 
@@ -138,6 +142,42 @@ test('while a host whose files were deleted has not opened them again, its shell
   await f.host.close();
   await assert.rejects(f.client.input(id, 'x'), { kind: 'not-found' });
   assert.deepEqual(await f.client.list(), []);
+});
+
+test('a command whose end was typed while the host was out of reach does not run without it', async t => {
+  const pass = fakeIdleClock(t);
+  const f = await fixture(t);
+  const paths = await terminalHostPaths(f.stateDir);
+  const { id } = await f.client.create('/fixture', 80, 24);
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  t.after(() => new Promise<void>(resolve => { for (const client of wss.clients) client.terminate(); wss.close(() => resolve()); }));
+  await new Promise(resolve => wss.once('listening', resolve));
+  wss.on('connection', ws => serveTerminalSocket(ws, id, localRelay(f.client), () => true));
+  const typed = new TypedInput();
+  let ready = 0, gone = 0;
+  const lost: boolean[] = [];
+  const connect = () => {
+    const connection: TerminalConnection = openTerminalSocket(`ws://127.0.0.1:${(wss.address() as { port: number }).port}/`, 'fixture', undefined, { ready: () => { ready++; typed.listening(connection); }, output: () => {}, exit: () => {}, refused: () => {},
+      gone: () => { gone++; }, lost: (_opened, undelivered) => { lost.push(undelivered); typed.lost(undelivered); } }, { create: url => new WebSocket(url) as unknown as globalThis.WebSocket });
+  };
+  connect();
+  await until(() => ready === 1);
+  typed.type('git push ');
+  await until(() => f.ptys[0].written.length === 1);
+  await rm(dirname(paths.socket), { recursive: true });
+  // A request connection kept open from before would still reach it; the shell's output goes on.
+  for (const socket of Object.values(globalAgent.freeSockets).flat()) socket!.destroy();
+  typed.type('-n');
+  await until(() => lost.length === 1);
+  await pass(5000);
+  await until(() => existsSync(paths.socket) && existsSync(paths.token));
+  typed.type('\r');
+  connect();
+  await until(() => ready === 2);
+  typed.type('\x03');
+  await until(() => f.ptys[0].written.length > 1);
+  assert.deepEqual(f.ptys[0].written, ['git push ', '\x03']);
+  assert.deepEqual([lost, gone, f.ptys[0].killed], [[true], 0, 0]);
 });
 
 test('a web that lets go of the host does not call its shells gone', async t => {

@@ -1,3 +1,5 @@
+import { nodeOf } from '../remote/scope';
+
 const prefix = 'agent-monitor.workspace-terminal:';
 const ids = new Map<string, string>();
 const pending = new Map<string, Promise<string>>();
@@ -64,6 +66,15 @@ export function savedWorkspaceTerminal(slot: string): string | undefined {
   const known = ids.get(slot);
   if (known) return known;
   try { const saved = storage()?.getItem(prefix + slot) ?? null; return validId(saved) ? saved : undefined; } catch { return undefined; }
+}
+
+/**
+ * Whether a tab that did not reach a shell may still have one running, to be reached again. Another computer's plain 503
+ * says so only of a shell the tab already has: to a tab without one it is the refusal to open one.
+ */
+export function shellMayRun(slot: string, error: unknown): boolean {
+  const { status, disposition, code } = error as { status?: number; disposition?: string; code?: string };
+  return status === undefined || code === 'node-offline' || disposition === 'uncertain' || status === 504 || (status === 503 && (!nodeOf(slot) || savedWorkspaceTerminal(slot) !== undefined));
 }
 
 /** Points a new slot at an existing shell, so its tab joins that shell instead of starting one. */
