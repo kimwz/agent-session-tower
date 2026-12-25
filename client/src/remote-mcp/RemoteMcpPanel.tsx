@@ -1,13 +1,11 @@
-import { useCallback, useContext, useEffect, useState, type FormEvent } from 'react';
+import { useContext, useEffect, useState, type FormEvent } from 'react';
 import { Check, Copy, KeyRound, LoaderCircle, Trash2 } from 'lucide-react';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { REMOTE_MCP_KEY_HEADER, type RemoteMcpCreated, type RemoteMcpOverview, type RemoteMcpScope } from '../../../shared/remote-mcp';
-import { api, copyText } from '../common/lib';
+import { sendChange, useChange } from '../common/change';
+import { copyText } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { locale, translateMessage, useI18n } from '../i18n/i18n';
 import { SettingsFrameContext, SettingsPane } from '../settings/SettingsPane';
-
-const post = <T,>(path: string, token: string, body: unknown) =>
-  api<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: JSON.stringify(body) });
 
 /** How to add the endpoint to Claude Code and Codex, with the key shown once. */
 export function clientSetup(endpoint: string, key: string): { claude: string; codex: string; codexEnv: string } {
@@ -22,32 +20,23 @@ export function clientSetup(endpoint: string, key: string): { claude: string; co
 /** Keys for the owner's MCP clients outside this computer, which reach Tower at its public HTTPS address. */
 export function RemoteMcpPanel({ token }: { token: string }) {
   const { t } = useI18n();
-  const [overview, setOverview] = useState<RemoteMcpOverview | null>(null);
+  const { active } = useContext(SettingsFrameContext);
+  const { value: overview, error: unread, during } = useRead<RemoteMcpOverview>('/api/remote-mcp', { on: active });
+  const { busy: changing, error, run } = useChange(), busy = Boolean(changing);
   const [created, setCreated] = useState<RemoteMcpCreated | null>(null);
   const [name, setName] = useState('');
   const [scope, setScope] = useState<RemoteMcpScope>('read');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState('');
-  const { active } = useContext(SettingsFrameContext);
-  const load = useCallback(async () => setOverview(await api<RemoteMcpOverview>('/api/remote-mcp')), []);
-  useEffect(() => { if (active) void load().catch(error => setError(error instanceof Error ? error.message : String(error))); }, [load, active]);
   // The key is shown once: leaving the section forgets it.
   useEffect(() => { if (!active) { setCreated(null); setPassword(''); } }, [active]);
 
-  async function act<T extends RemoteMcpOverview>(action: () => Promise<T>): Promise<T | undefined> {
-    if (busy) return undefined;
-    setBusy(true); setError('');
-    try { const next = await action(); setOverview(next); return next; }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); return undefined; }
-    finally { setBusy(false); }
-  }
+  const act = <T extends RemoteMcpOverview>(action: string, body: unknown) => run(() => during(() => sendChange<T>(`/api/remote-mcp/${action}`, token, body), next => next));
   async function create(event: FormEvent) {
     event.preventDefault();
-    const made = await act(() => post<RemoteMcpCreated>('/api/remote-mcp/create', token, { name, scope, ...(overview?.passwordRequired ? { password } : {}) }));
+    const made = await act<RemoteMcpCreated>('create', { name, scope, ...(overview?.passwordRequired ? { password } : {}) });
     setPassword('');
-    if (made) { setCreated(made); setName(''); }
+    if (made) { setCreated(made.value); setName(''); }
   }
   async function copy(id: string, text: string) { if (await copyText(text)) { setCopied(id); setTimeout(() => setCopied(value => value === id ? '' : value), 1500); } }
   const date = (at?: string) => at ? new Date(at).toLocaleString(locale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : t('없음');
@@ -56,8 +45,8 @@ export function RemoteMcpPanel({ token }: { token: string }) {
 
   return <SettingsPane title={t('외부 MCP')} scope="auth-panel remote-mcp-scope" description={t('다른 컴퓨터의 Claude Code·Codex에서 Tower를 MCP로 쓰기')}>
     <p className="auth-hint">{t('Cloudflare Access 로그인을 통과한 MCP 클라이언트가 여기서 만든 키를 함께 보내야 연결됩니다. 키는 소유자의 원격 화면 권한으로 동작하며, 백업·복구·시크릿 보관함·계정·업데이트는 쓸 수 없습니다.')}</p>
-    {error && <p className="auth-error" role="alert">{translateMessage(error)}</p>}
-    {!overview ? !error && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
+    {(error || unread) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
+    {!overview ? !unread && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
       {overview.error && <p className="auth-error">{translateMessage(overview.error)}</p>}
       <section><h3>{t('주소')}</h3>
         {endpoint ? <div className="remote-mcp-copy"><code>{endpoint}</code>
@@ -85,7 +74,7 @@ export function RemoteMcpPanel({ token }: { token: string }) {
         {overview.keys.length ? <ul className="notification-devices">{overview.keys.map(key => <li key={key.id}>
           <div><strong><KeyRound size={13} /> {key.name}</strong><small>{key.scope === 'write' ? t('읽기·쓰기') : t('읽기 전용')} · …{key.hint} · {t('만듦 {0}', { 0: date(key.createdAt) })} · {t('마지막 사용 {0}', { 0: date(key.lastUsedAt) })}</small></div>
           <button className="icon-button" title={t('폐기')} aria-label={t('{0} 폐기', { 0: key.name })} disabled={busy}
-            onClick={() => void act(() => post<RemoteMcpOverview>('/api/remote-mcp/revoke', token, { id: key.id }))}><Trash2 size={15} /></button>
+            onClick={() => void act('revoke', { id: key.id })}><Trash2 size={15} /></button>
         </li>)}</ul> : <p className="auth-hint">{t('만든 키가 없습니다.')}</p>}
       </section>
       <section><h3>{t('새 키 만들기')}</h3>

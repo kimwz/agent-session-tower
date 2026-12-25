@@ -1,9 +1,11 @@
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { FolderChip } from '../settings/FolderChip';
 import { SettingsFrameContext, SettingsPane, useSettingsGuard } from '../settings/SettingsPane';
 import { Bot, Check, LoaderCircle, Pencil, Plus, Trash2, TriangleAlert } from 'lucide-react';
 import type { PermissionAutoReview, PermissionOverview, PermissionProvider, PermissionRequest, PermissionRule, PermissionRuleInput } from '../../../shared/permissions';
 import { waitingForOwner as waiting, claudeRule, codexRule, dangerousContinuations, ruleIsBroad, ruleProblem } from '../../../shared/permissions';
+import { useChange } from '../common/change';
+import { useRead } from '../common/use-read';
 import { locale, translateMessage, useI18n } from '../i18n/i18n';
 import { towerOperation } from '../triggers/trigger-helpers';
 import type { TriggerComputer, TriggerTargets } from '../triggers/TriggerPanel';
@@ -11,7 +13,7 @@ import { localPart, nodeOf, scopedId } from '../remote/scope';
 import { FollowedHostNote, useFollowedHostState } from '../remote/followed-host';
 
 /** A permission operation on this computer, or through its link on a joined computer that follows this Tower. */
-export const permissionOperation = <T,>(token: string, name: string, input: unknown = {}, node?: string) => towerOperation<T>(token, `permissions.${name}`, input, node);
+export const permissionOperation = <T,>(token: string, name: string, input: unknown = {}, node?: string, signal?: AbortSignal) => towerOperation<T>(token, `permissions.${name}`, input, node, signal);
 const folderName = (path: string) => path.split('/').filter(Boolean).at(-1) || path;
 const date = (value: string) => { const time = new Date(value); return Number.isNaN(time.getTime()) ? '' : time.toLocaleString(locale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }); };
 
@@ -47,64 +49,35 @@ export function PermissionsPanel({ token, cwd: place, projects: ownProjects, com
   const projects = target ? targets?.(target).projects.map(([key]) => key) ?? [] : ownProjects;
   const followed = useFollowedHostState();
   const host = followed.host;
-  const [overview, setOverview] = useState<PermissionOverview | null>(null);
   const [tab, setTab] = useState<Tab>('rules');
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
+  const { busy: changing, error, notice, run, say } = useChange(node), busy = Boolean(changing);
   const [resume, setResume] = useState(true);
-  const shown = useCallback((all: PermissionOverview): PermissionOverview => cwd ? { ...all, rules: all.rules.filter(rule => rule.scope === 'global' || rule.cwd === cwd), requests: all.requests.filter(request => request.cwd === cwd),
-    targets: all.targets.filter(target => target.scope === 'global' || target.cwd === cwd), pending: all.requests.filter(request => request.cwd === cwd && waiting(request)).length } : all, [cwd]);
-  // The requests tab is chosen once, on opening; later reloads leave the owner where they are.
-  const opened = useRef(false);
-  // An answer for a computer no longer shown is dropped.
-  const shownNode = useRef(node);
-  shownNode.current = node;
-  const load = useCallback((first = false) => {
-    const asked = node;
-    return permissionOperation<PermissionOverview>(token, 'overview', cwd ? { cwd } : {}, asked || undefined).then(value => {
-      if (shownNode.current !== asked) return;
-      if (first && !opened.current && value.pending) setTab('requests');
-      if (first) opened.current = true;
-      setOverview(value);
-    });
-  }, [token, cwd, node]);
-  useEffect(() => { setOverview(null); setDraft(null); setError(''); setNotice(''); opened.current = false; }, [node]);
-  // Asked again when shown again and when the page sees the number of waiting requests change.
-  useEffect(() => {
-    if (!active || !reachable) return;
-    void load(true).catch(error => setError(error instanceof Error ? error.message : String(error)));
-  }, [load, active, reachable, waitingCount, waitingOn[node]]);
-  // While the reviewer works on a request, the panel follows it: the waiting count does not change until it is done.
-  // So does a command Tower runs, until it is done.
-  const reviewing = Boolean(overview?.requests.some(request => (request.status === 'pending' && (request.review?.status === 'queued' || request.review?.status === 'running'))
-    || (request.run && (request.run.status === 'waiting' || request.run.status === 'running'))));
-  // Otherwise it looks now and then, for runs and automatic decisions that do not change the waiting count.
-  useEffect(() => {
-    if (!active || !reachable) return;
-    // best-effort: a look in between that fails changes nothing shown; the next one, or the owner's next step, says why.
-    const timer = setInterval(() => { void load().catch(() => {}); }, reviewing ? 4000 : 15000);
-    return () => clearInterval(timer);
-  }, [load, active, reachable, reviewing]);
+  const shown = (all: PermissionOverview): PermissionOverview => cwd ? { ...all, rules: all.rules.filter(rule => rule.scope === 'global' || rule.cwd === cwd), requests: all.requests.filter(request => request.cwd === cwd),
+    targets: all.targets.filter(target => target.scope === 'global' || target.cwd === cwd), pending: all.requests.filter(request => request.cwd === cwd && waiting(request)).length } : all;
+  // Asked again when shown again and when the page sees the number of waiting requests change; now and then for runs and
+  // automatic decisions that do not change it; and closely while the reviewer works on a request or Tower runs a command.
+  const { value: overview, error: unread, during } = useRead<PermissionOverview>(`permissions ${node} ${cwd ?? ''}`, {
+    read: signal => permissionOperation<PermissionOverview>(token, 'overview', cwd ? { cwd } : {}, target, signal), on: active && reachable, when: target ? waitingOn[target] : waitingCount,
+    every: value => value?.requests.some(request => (request.status === 'pending' && (request.review?.status === 'queued' || request.review?.status === 'running'))
+      || (request.run && (request.run.status === 'waiting' || request.run.status === 'running'))) ? 4000 : 15_000 });
+  useEffect(() => { setDraft(null); }, [node]);
+  // The requests tab is chosen once, on opening; later looks leave the owner where they are.
+  const [opened, setOpened] = useState<string>();
+  if (overview && opened !== node) { setOpened(node); if (overview.pending) setTab('requests'); }
   useSettingsGuard({
     escape: () => { if (!draft) return false; setDraft(null); return true; },
     leave: () => !draft || window.confirm(t('저장하지 않은 변경 사항을 버릴까요?')),
   });
   async function act(name: string, input: unknown, done = '') {
-    if (busy) return false;
-    setBusy(true); setError(''); setNotice('');
-    try {
-      const next = await permissionOperation<PermissionOverview>(token, name, input, target);
-      // A change another computer had already made answers only that it was done: it is read again.
-      if (Array.isArray(next?.rules)) setOverview(shown(next)); else await load();
-      onChanged();
-      if (next.resumed && 'error' in next.resumed) setError(t('결정은 저장했지만 대화에 알리지 못했습니다: {0}', { 0: translateMessage(next.resumed.error) }));
-      else if (done) setNotice(`${next.resumed ? `${done} ${t("요청한 대화에 알렸습니다.")}` : done}${next.replaced?.length ? ` ${t('겹치던 자동 허용 규칙 {0}을(를) 지웠습니다.', { 0: next.replaced.join(', ') })}` : ''}`);
-      return true;
-    }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); return false; }
-    finally { setBusy(false); }
+    // A change another computer had already made answers only that it was done: it is read again.
+    const made = await run(() => during(() => permissionOperation<PermissionOverview>(token, name, input, target), next => Array.isArray(next?.rules) ? shown(next) : undefined),
+      ({ resumed, replaced }) => done && `${resumed ? `${done} ${t("요청한 대화에 알렸습니다.")}` : done}${replaced?.length ? ` ${t('겹치던 자동 허용 규칙 {0}을(를) 지웠습니다.', { 0: replaced.join(', ') })}` : ''}`);
+    if (!made) return false;
+    onChanged();
+    const { resumed } = made.value;
+    if (resumed && 'error' in resumed) say({ error: t('결정은 저장했지만 대화에 알리지 못했습니다: {0}', { 0: translateMessage(resumed.error) }) });
+    return true;
   }
   const pending = overview?.requests.filter(request => request.status === 'pending') ?? [];
   const decided = overview?.requests.filter(request => request.status !== 'pending') ?? [];
@@ -133,12 +106,13 @@ export function PermissionsPanel({ token, cwd: place, projects: ownProjects, com
     {!target && <FollowedHostNote host={host} />}
     <p className="auth-hint">{cwd ? t('이 프로젝트에서 Claude Code와 Codex가 묻지 않고 할 수 있는 일입니다. 이 프로젝트의 규칙과 모든 프로젝트에 쓰이는 규칙이 함께 보입니다.')
       : t('Claude Code와 Codex가 묻거나 막지 않고 할 수 있는 일을 한곳에서 관리합니다. 에이전트가 막힌 작업에 필요한 권한을 요청하면 여기서 허용합니다.')}</p>
-    {error && <p className="auth-error" role="alert">{translateMessage(error)}</p>}
+    {/* A look in between that fails says nothing: the next one, or the owner's next step, does. */}
+    {(error || (!overview && unread)) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
     {notice && <p className="notification-notice" role="status">{notice}</p>}
     {overview?.lost && <div className="permission-warning" role="alert"><TriangleAlert size={15} /><div><p>{t('이전 권한 기록을 읽지 못해 {0}에 옮겨 두었습니다. Tower가 전에 쓴 Codex tower.rules 파일이 남아 있을 수 있으니 ~/.codex/rules와 프로젝트의 .codex/rules를 확인하세요.', { 0: overview.lost })}</p>
       <button type="button" className="secondary-button" disabled={busy} onClick={() => void act('acknowledge', {})}>{t('확인했습니다')}</button></div></div>}
     {draft ? <RuleEditor draft={draft} cwd={cwd} projects={projects} busy={busy} onCancel={() => setDraft(null)} onSave={next => void save(next)} />
-      : !overview ? !error && <LoaderCircle className="spin" aria-label={t('불러오는 중')} /> : <>
+      : !overview ? !unread && <LoaderCircle className="spin" aria-label={t('불러오는 중')} /> : <>
       {tab === 'requests' && <section className="permission-requests">
         {overview.autoReview && <AutoReviewSettings settings={overview.autoReview} busy={busy} onSave={settings => void act('saveAutoReview', { settings }, settings.enabled ? t('자동 검토 설정을 저장했습니다.') : t('자동 검토를 껐습니다.'))} />}
         {pending.length > 0 && <label className="skill-pinned permission-resume"><input type="checkbox" checked={resume} disabled={busy} onChange={event => setResume(event.target.checked)} />{t('결정을 요청한 대화에 보내 이어서 진행')}

@@ -1,0 +1,50 @@
+import { useCallback, useRef, useState } from 'react';
+import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
+import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest } from '../remote/scope';
+import { api } from './lib';
+
+/**
+ * Sends a change to this computer, or to joined computer `node`. `once` names a request that must not run twice there:
+ * sent again unchanged after a lost answer it keeps its request ID and runs once. Once that computer answers that it
+ * cannot tell whether an earlier send ran, the owner has been told to look first, and the next send is a new request.
+ */
+export async function sendChange<T>(path: string, token: string, body: unknown = {}, { node, once, signal }: { node?: string; once?: string; signal?: AbortSignal } = {}): Promise<T> {
+  const text = JSON.stringify(body), plain = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };
+  try {
+    const answer = await api<T>(nodePath(node, path), { method: 'POST', headers: once ? nodeHeaders(node, plain, once, text) : plain, body: text, ...(signal ? { signal } : {}) });
+    if (once) settleRequest(node, once);
+    return answer;
+  } catch (error) {
+    if (once && node) { if (outcomeUnknownThere(error)) forgetRequest(node, once); else settleRequest(node, once, error); }
+    throw error;
+  }
+}
+
+const quiet = { error: '', notice: '' };
+/**
+ * The changes one part of the page makes: one at a time, and what the last one said. `shown` is what that part is
+ * about (a computer, a folder); an outcome is never said of another one.
+ */
+export function useChange(shown?: unknown) {
+  const [busy, setBusy] = useState('');
+  const [said, setSaid] = useState({ ...quiet, of: shown });
+  if (said.of !== shown) setSaid({ ...quiet, of: shown });
+  const running = useRef(false), place = useRef(shown);
+  place.current = shown;
+  const say = useCallback((words: Partial<typeof quiet>) => setSaid({ ...quiet, ...words, of: place.current }), []);
+  /** Answers what the change did, or nothing when it failed or another one is under way. `name` is what `busy` says meanwhile. */
+  const run = useCallback(async <R,>(work: () => Promise<R>, done: string | ((value: R) => string) = '', name = 'change'): Promise<{ value: R } | undefined> => {
+    if (running.current) return undefined;
+    running.current = true;
+    const from = place.current;
+    const end = (words: Partial<typeof quiet>) => { if (from === place.current) say(words); };
+    setBusy(name); say({});
+    try {
+      const value = await work();
+      end({ notice: typeof done === 'function' ? done(value) : done });
+      return { value };
+    } catch (error) { end({ error: error instanceof Error ? error.message : String(error) }); return undefined; }
+    finally { running.current = false; setBusy(''); }
+  }, [say]);
+  return { busy, error: said.error, notice: said.notice, run, say };
+}

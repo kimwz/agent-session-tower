@@ -6,8 +6,10 @@ import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Slack, Plus, Trash2, X } from 'lucide-react';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import type { SlackRule, SlackStatusSummary, SlackWorkflow, SlackWorkflowSummary } from '../../../shared/slack';
-import { readSlackSummary, slackPost, slackWorkflowReader } from './slack-reads';
-import { SLACK_CHANGED_EVENT } from './use-slack-monitor';
+import { useChange } from '../common/change';
+import { api } from '../common/lib';
+import { useRead } from '../common/use-read';
+import { SLACK_SUMMARY, slackChanged, slackPost, slackWorkflowPath } from './slack-reads';
 
 type Tab = 'rules' | 'account' | 'activity';
 const ACTIVITY_PAGE = 20;
@@ -22,67 +24,39 @@ export function SlackButton({ token, providers = [] }: { token: string; provider
 export function SlackPanel({ token, onClose, providers = [], projects = [] }: { token: string; onClose: () => void; providers?: ProviderHealth[]; projects?: [string, string][] }) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [overview, setOverview] = useState<SlackStatusSummary | null>(null);
+  const { value: overview, error: unread, during } = useRead<SlackStatusSummary>(SLACK_SUMMARY, { every: 5000, deadline: 15_000 });
+  const { busy: changing, error, notice, run, say } = useChange(), busy = Boolean(changing);
   const [tab, setTab] = useState<Tab | null>(null);
-  const [rules, setRules] = useState<SlackRule[]>([]);
+  /** The rules as edited here, until they are saved or discarded. */
+  const [edited, setEdited] = useState<SlackRule[]>();
+  const rules = edited ?? overview?.rules ?? [];
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
-  const dirtyRef = useRef(false);
   const [appToken, setAppToken] = useState('');
   const [userToken, setUserToken] = useState('');
   const [workingReaction, setWorkingReaction] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const inFlight = useRef(false);
-  const revision = useRef(0);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const refreshRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
     const opener = document.activeElement as HTMLElement | null;
     dialog.current?.showModal();
-    async function refresh() {
-      const requestRevision = revision.current;
-      try {
-        const next = await readSlackSummary();
-        if (!disposed && requestRevision === revision.current) { setOverview(next); if (!dirtyRef.current) setRules(next.rules); }
-      } catch (cause) { if (!disposed && requestRevision === revision.current) setError(cause instanceof Error ? cause.message : String(cause)); }
-    }
-    refreshRef.current = refresh;
-    async function poll() { if (!inFlight.current) await refresh(); if (!disposed) timer = setTimeout(() => void poll(), 5000); }
-    void poll();
-    return () => { disposed = true; clearTimeout(timer); dialog.current?.close(); if (opener?.isConnected) opener.focus(); };
+    return () => { dialog.current?.close(); if (opener?.isConnected) opener.focus(); };
   }, []);
   const current: Tab = tab ?? (overview && !overview.connected ? 'account' : 'rules');
-  function close() { if (!dirtyRef.current || window.confirm(t('저장하지 않은 지침 변경 사항을 버릴까요?'))) onClose(); }
-  function edit(next: SlackRule[]) { dirtyRef.current = true; setDirty(true); setRules(next); setNotice(''); }
+  function close() { if (!edited || window.confirm(t('저장하지 않은 지침 변경 사항을 버릴까요?'))) onClose(); }
+  function edit(next: SlackRule[]) { setEdited(next); say({ error }); }
   function add(rule: Omit<SlackRule, 'id'>) { const id = crypto.randomUUID(); edit([...rules, { id, ...rule }]); setExpanded(id); }
-  function discard() { dirtyRef.current = false; setDirty(false); setError(''); if (overview) setRules(overview.rules); }
-  async function mutate(action: string, body: unknown, savedRules = false) {
-    if (inFlight.current) return false;
-    inFlight.current = true; ++revision.current; setBusy(true); setError(''); setNotice('');
-    try {
-      await slackPost(action, token, body);
-      window.dispatchEvent(new Event(SLACK_CHANGED_EVENT));
-      if (savedRules) { dirtyRef.current = false; setDirty(false); setNotice(t('지침을 저장했습니다.')); }
-      await refreshRef.current();
-      return true;
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return false; }
-    finally { inFlight.current = false; setBusy(false); }
-  }
+  function discard() { setEdited(undefined); say({}); }
+  const mutate = async (action: string, body: unknown, done = '') => Boolean(await run(() => during(async () => { await slackPost(action, token, body); slackChanged(); }), done));
   function save() {
     // Collapsed editors are not rendered, so browser validation cannot reach them; open the first incomplete one.
     const missing = rules.find(incomplete);
-    if (missing) { setExpanded(missing.id); setError(t('필수 항목을 입력하세요.')); return; }
-    void mutate('rules', { rules }, true);
+    if (missing) { setExpanded(missing.id); say({ error: t('필수 항목을 입력하세요.') }); return; }
+    void mutate('rules', { rules }, t('지침을 저장했습니다.')).then(ok => { if (ok) setEdited(undefined); });
   }
   const tabs: Array<[Tab, string, number?]> = [['rules', t('처리 지침'), rules.length], ['account', t('연결 및 감시')], ['activity', t('처리 기록'), overview?.events.length]];
   return createPortal(<dialog ref={dialog} className="slack-dialog" aria-labelledby="slack-title" onCancel={event => { event.preventDefault(); close(); }}><div className="slack-panel">
     <header className="slack-head"><div><h2 id="slack-title">{t('Slack 자동화')}</h2>{overview && <p><span className={`slack-dot ${overview.enabled ? 'on' : ''}`} />{overview.connected ? `${overview.account?.teamName || overview.account?.teamId} · ${overview.account?.userName || overview.account?.userId} · ${overview.enabled ? t('멘션 감시 중') : t('감시 꺼짐')}` : t('계정이 연결되지 않았습니다')}</p>}</div><button className="icon-button" aria-label={t('닫기')} onClick={close}><X size={20} /></button></header>
     {overview && <nav className="slack-tabs" role="tablist">{tabs.map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={current === id} className={current === id ? 'active' : ''} onClick={() => setTab(id)}>{label}{count !== undefined && <span>{count}</span>}</button>)}</nav>}
     <div className="slack-body">
-      {error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}{notice && <p role="status" className="slack-notice">{notice}</p>}
+      {(error || unread) && <p role="alert" className="slack-error">{translateMessage(error || unread!.message)}</p>}{notice && <p role="status" className="slack-notice">{notice}</p>}
       {!overview ? <p role="status">{t('연결 중')}</p> : current === 'account' ? <section>{overview.connected ? <>
         <div className="slack-settings">
           <label className="slack-check"><input type="checkbox" checked={overview.enabled} disabled={busy} onChange={event => void mutate('settings', { enabled: event.target.checked })} /><span><strong>{t('멘션 감시')}</strong><small>{t('새 멘션마다 전용 대화를 열고 지침에 따라 처리합니다.')}</small></span></label>
@@ -102,7 +76,7 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
         {rules.length ? <SlackRules providers={providers} projects={projects} rules={rules} onChange={edit} expanded={expanded} onExpand={setExpanded} /> : <p className="slack-empty">{t('아직 지침이 없습니다. 지침을 추가하세요.')}</p>}
       </fieldset></form>}
     </div>
-    {overview && current === 'rules' && dirty && <footer className="slack-savebar"><span role="status">{t('저장하지 않은 변경 사항')}</span><button type="button" className="secondary-button" disabled={busy} onClick={discard}>{t('되돌리기')}</button><button form="slack-rules-form" className="primary-button" disabled={busy}>{t('지침 저장')}</button></footer>}
+    {overview && current === 'rules' && edited && <footer className="slack-savebar"><span role="status">{t('저장하지 않은 변경 사항')}</span><button type="button" className="secondary-button" disabled={busy} onClick={discard}>{t('되돌리기')}</button><button form="slack-rules-form" className="primary-button" disabled={busy}>{t('지침 저장')}</button></footer>}
   </div></dialog>, document.body);
 }
 
@@ -180,7 +154,7 @@ function ActivityReply({ event }: { event: SlackWorkflowSummary }) {
   const [whole, setWhole] = useState<SlackWorkflow | null>(null);
   const [error, setError] = useState('');
   if (whole || !event.replyCut) return <p>{whole?.reply ?? event.reply}</p>;
-  const load = () => { setError(''); slackWorkflowReader(event.id)().then(setWhole, cause => setError(cause instanceof Error ? cause.message : String(cause))); };
+  const load = () => { setError(''); api<SlackWorkflow>(slackWorkflowPath(event.id)).then(setWhole, cause => setError(cause instanceof Error ? cause.message : String(cause))); };
   return <><p>{event.reply}… <button type="button" className="text-button" onClick={load}>{t('답글 전체 보기')}</button></p>{error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}</>;
 }
 

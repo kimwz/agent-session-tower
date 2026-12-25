@@ -1,12 +1,13 @@
 import { cachedPreset } from '../models/model-settings';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Copy, Globe2, KeyRound, MessagesSquare, Pencil, Plus, RefreshCw, Settings, Trash2, X } from 'lucide-react';
 import type { ProviderHealth } from '../../../shared/types';
 import type { PublicAgent, PublicAgentInput, PublicAgentOverview, PublicConversationView, PublicRequest, PublicRequestStatus } from '../../../shared/public-agents';
 import { EffortPicker, ModelPicker } from '../chat/ModelPicker';
 import { api, absoluteTime, relativeTime } from '../common/lib';
-import { authPost } from '../auth/AuthGate';
+import { sendChange, useChange } from '../common/change';
+import { useRead } from '../common/use-read';
 import { translateMessage, useI18n } from '../i18n/i18n';
 
 type Agent = PublicAgentOverview['agents'][number];
@@ -38,28 +39,16 @@ function agentLink(agent: PublicAgent, listener: PublicAgentOverview['listener']
 export function PublicAgentsPanel({ token, providers, projects, onClose }: { token: string; providers: ProviderHealth[]; projects: [string, string][]; onClose: () => void }) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [overview, setOverview] = useState<PublicAgentOverview>();
+  const { value: overview, error: unread, during } = useRead<PublicAgentOverview>('/api/public-agents', { every: 4000 });
+  const { busy: changing, error, run } = useChange(), busy = Boolean(changing);
   const [view, setView] = useState<View>({ page: 'list' });
   const [tab, setTab] = useState<Tab>('agents');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const refresh = useCallback(async () => {
-    try { setOverview(await api<PublicAgentOverview>('/api/public-agents')); setError(''); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-  }, []);
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     dialog.current?.showModal();
-    void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 4000);
-    return () => { window.clearInterval(timer); dialog.current?.close(); if (opener?.isConnected) opener.focus(); };
-  }, [refresh]);
-  const mutate = async (action: string, body: unknown) => {
-    setBusy(true); setError('');
-    try { setOverview(await authPost<PublicAgentOverview>(`/api/public-agents/${action}`, token, body)); return true; }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return false; }
-    finally { setBusy(false); }
-  };
+    return () => { dialog.current?.close(); if (opener?.isConnected) opener.focus(); };
+  }, []);
+  const mutate = async (action: string, body: unknown) => Boolean(await run(() => during(() => sendChange<PublicAgentOverview>(`/api/public-agents/${action}`, token, body), next => next)));
   const editing = view.page === 'edit';
   const leave = (next: () => void) => { if (!editing || window.confirm(t('저장하지 않은 변경 사항을 버릴까요?'))) next(); };
   const close = () => leave(onClose);
@@ -72,7 +61,7 @@ export function PublicAgentsPanel({ token, providers, projects, onClose }: { tok
     <nav className="slack-tabs" role="tablist">{([['agents', t('에이전트'), MessagesSquare], ['listener', t('공개 주소'), Settings]] as const).map(([id, label, Icon]) =>
       <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? 'active' : ''} onClick={() => leave(() => { setView({ page: 'list' }); setTab(id); })}><Icon size={14} />{label}</button>)}</nav>
     <div className="slack-body">
-      {error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}
+      {(error || unread) && <p role="alert" className="slack-error">{translateMessage(error || unread!.message)}</p>}
       {overview?.storageError && <p role="alert" className="slack-error">{translateMessage(overview.storageError)}</p>}
       {listener?.error && <p role="alert" className="slack-error">{translateMessage(listener.error)}</p>}
       {!overview ? <p className="slack-empty">{t('불러오는 중…')}</p>

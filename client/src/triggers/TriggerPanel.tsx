@@ -1,10 +1,12 @@
 import { useModelSettings } from '../models/model-settings';
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { SettingsFrameContext, SettingsPane, useSettingsGuard } from '../settings/SettingsPane';
 import { Archive, Gauge, History, Pencil, Play, Plug, Plus, RotateCcw, Trash2, Zap } from 'lucide-react';
 import type { ProviderHealth, Session } from '../../../shared/types';
 import type { Trigger, TriggerAuditEntry, TriggerEvent, TriggerOverview, TriggerSummary } from '../../../shared/triggers';
+import { useChange } from '../common/change';
 import { absoluteTime, relativeTime } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import { TriggerConnections, TriggerLimits } from './TriggerConnections';
 import { TriggerEditor } from './TriggerEditor';
@@ -31,59 +33,33 @@ export function TriggerPanel({ token, overview: ownOverview, providers: ownProvi
   onSeen?: () => void }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<Tab>('triggers');
-  const [triggers, setTriggers] = useState<Trigger[] | null>(null);
   const [view, setView] = useState<View>({ page: 'list' });
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
   // The computer whose triggers are shown. Once chosen it stays chosen: a computer that goes away is shown as away,
   // and nothing meant for it is ever done here instead. Its overview comes with its list, not with this page's.
   const [node, setNode] = useState('');
   const computer = node ? computers.find(item => item.node === node) : undefined;
   const away = Boolean(node) && !computer?.ready;
-  const [remoteOverview, setRemoteOverview] = useState<TriggerOverview>();
-  const overview = node ? remoteOverview : ownOverview;
   const providers = node ? computer?.providers ?? [] : ownProviders;
   const { projects, sessions } = node && targets ? targets(node) : { projects: ownProjects, sessions: undefined };
   const available = node ? !away : Boolean(ownOverview);
   const target = node || undefined;
   // New triggers and rules start from that computer's Settings › Models.
   useModelSettings(token, computer?.models || !target ? target : undefined);
-  // An answer for a computer no longer shown, or older than a later one, is dropped; so is a change's outcome.
-  const asked = useRef(0);
-  const shown = useRef(target);
-  const refresh = useCallback(async () => {
-    if (!available || target !== shown.current) return;
-    const mine = ++asked.current;
-    try {
-      const result = await towerOperation<{ triggers: Trigger[]; overview: TriggerOverview }>(token, 'triggers.list', tab === 'archived' ? { includeArchived: true } : {}, target);
-      if (mine !== asked.current || target !== shown.current) return;
-      setTriggers(tab === 'archived' ? result.triggers.filter(item => item.archivedAt) : result.triggers);
-      if (target) setRemoteOverview(result.overview);
-      setError('');
-    }
-    catch (cause) { if (mine === asked.current && target === shown.current) setError(cause instanceof Error ? cause.message : String(cause)); }
-  }, [available, token, target, tab]);
-  const revisions = ownOverview?.triggers.map(item => `${item.id}:${item.revision}`).join(',');
-  useEffect(() => { void refresh(); }, [refresh, target ? '' : revisions]);
-  // Another computer's triggers are not on this page's live stream; they are asked for again while shown.
   const { active } = useContext(SettingsFrameContext);
   useEffect(() => { if (active && !node) onSeen?.(); }, [active, node, onSeen]);
-  useEffect(() => {
-    if (!target || away || !active) return;
-    void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 5000);
-    return () => window.clearInterval(timer);
-  }, [target, away, active, refresh]);
-  const run = async (work: () => Promise<unknown>) => {
-    const from = target;
-    setBusy(true); setError('');
-    try { await work(); await refresh(); return true; }
-    catch (cause) { if (from === shown.current) setError(cause instanceof Error ? cause.message : String(cause)); return false; }
-    finally { setBusy(false); }
-  };
+  const archived = tab === 'archived';
+  // This computer's are read again when the page's live overview says one changed. Another computer's triggers are not
+  // on that live stream; they are asked for again while shown.
+  const { value: listed, error: unread, renew, during } = useRead<{ triggers: Trigger[]; overview: TriggerOverview }>(`triggers ${node} ${archived}`, {
+    read: signal => towerOperation(token, 'triggers.list', archived ? { includeArchived: true } : {}, target, signal), on: available && active,
+    when: target ? '' : ownOverview?.triggers.map(item => `${item.id}:${item.revision}`).join(','), every: target ? 5000 : undefined });
+  const triggers = archived ? listed?.triggers.filter(item => item.archivedAt) : listed?.triggers;
+  const overview = node ? listed?.overview : ownOverview;
+  const { busy: changing, error, run: change } = useChange(node), busy = Boolean(changing);
+  const run = async (work: () => Promise<unknown>) => Boolean(await change(() => during(work)));
   const editing = view.page === 'edit';
   const leave = (next: () => void) => { if (!editing || window.confirm(t('저장하지 않은 트리거 변경 사항을 버릴까요?'))) next(); };
-  const choose = (next: string) => leave(() => { asked.current++; shown.current = next || undefined; setNode(next); setTriggers(null); setRemoteOverview(undefined); setError(''); setView({ page: 'list' }); if (next && (tab === 'connections' || tab === 'limits')) setTab('triggers'); });
+  const choose = (next: string) => leave(() => { setNode(next); setView({ page: 'list' }); if (next && (tab === 'connections' || tab === 'limits')) setTab('triggers'); });
   const name = computer?.name ?? t('연결된 컴퓨터');
   const coordinators = new Set(target ? (triggers ?? []).filter(item => item.handler.kind === 'coordinator').map(item => item.id) : []);
   // An unsaved trigger is asked about before the owner moves to another section or closes the settings; Esc leaves the editor first.
@@ -100,9 +76,9 @@ export function TriggerPanel({ token, overview: ownOverview, providers: ownProvi
     actions={computers.length > 0 && <label className="trigger-computer">{t('컴퓨터')}<select value={node} onChange={event => choose(event.target.value)}>
       <option value="">{t('이 컴퓨터')}</option>{computers.map(item => <option key={item.node} value={item.node} disabled={!item.ready && item.node !== node}>
         {item.ready ? item.name : !item.connected ? t('{0} (오프라인)', { 0: item.name }) : t('{0} (Tower 업데이트 필요)', { 0: item.name })}</option>)}</select></label>}
-    tabs={tabs.map(([id, label, Icon]) => ({ id, label, icon: <Icon size={14} /> }))} tab={tab} onTab={id => leave(() => { setView({ page: 'list' }); if (id !== tab) setTriggers(null); setTab(id); })}>
+    tabs={tabs.map(([id, label, Icon]) => ({ id, label, icon: <Icon size={14} /> }))} tab={tab} onTab={id => leave(() => { setView({ page: 'list' }); setTab(id); })}>
     <div className="trigger-body">
-      {error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}
+      {(error || unread) && <p role="alert" className="slack-error">{translateMessage(error || unread!.message)}</p>}
       {overview?.storageError && <p role="alert" className="slack-error">{translateMessage(overview.storageError)}</p>}
       {away && editing && <p role="alert" className="slack-error">{t('{0}에 지금 연결되어 있지 않아 저장할 수 없습니다. 다시 연결되면 저장할 수 있습니다.', { 0: name })}</p>}
       {away && !editing ? <section className="trigger-list"><p className="slack-empty">{computer?.connected
@@ -142,7 +118,7 @@ export function TriggerPanel({ token, overview: ownOverview, providers: ownProvi
               {overview?.onceReservations && <p className="trigger-note">{t('일회성 예약 기록 {0}/{1} · 소비 기록은 삭제해도 유지됩니다.', { 0: overview.onceReservations.used, 1: overview.onceReservations.limit })}</p>}
               {!slack && !target && tab !== 'archived' && <p className="trigger-note">{t('Slack 멘션도 트리거로 쓸 수 있습니다. 연결 탭에서 연결하세요.')}</p>}
             </section>
-        : tab === 'history' ? overview ? <TriggerHistory key={node || 'here'} token={token} overview={overview} coordinators={coordinators} onChanged={refresh} /> : null
+        : tab === 'history' ? overview ? <TriggerHistory key={node || 'here'} token={token} overview={overview} coordinators={coordinators} onChanged={renew} /> : null
         : target ? <p className="trigger-note">{tab === 'connections' ? t('{0}의 연결과 비밀 값은 그 컴퓨터의 Tower에서 설정합니다.', { 0: name }) : t('{0}의 트리거 한도는 그 컴퓨터의 Tower에서 설정합니다.', { 0: name })}</p>
         : tab === 'connections' ? <TriggerConnections token={token} slack={slack} onOpenSlack={onOpenSlack} />
         : <TriggerLimits token={token} />}
@@ -218,29 +194,17 @@ const SELF_EVIDENT = new Set<TriggerAuditEntry['action']>(['create', 'delete', '
 function TriggerHistory({ token, overview, coordinators = new Set(), onChanged }: { token: string; overview: TriggerOverview; coordinators?: ReadonlySet<string>; onChanged: () => Promise<void> }) {
   const { t } = useI18n();
   const { node } = useContext(TriggerMachine);
-  const [audit, setAudit] = useState<TriggerAuditEntry[]>([]);
-  const [events, setEvents] = useState<TriggerEvent[]>(overview.recent);
-  const [deleted, setDeleted] = useState<Trigger[]>([]);
-  const [error, setError] = useState('');
-  // An answer older than a later one is dropped.
-  const asked = useRef(0);
-  const load = useCallback(async () => {
-    const mine = ++asked.current;
-    try {
-      const [log, runs, removed] = await Promise.all([towerOperation<{ audit: TriggerAuditEntry[] }>(token, 'triggers.audit', { limit: 100 }, node),
-        towerOperation<{ events: TriggerEvent[] }>(token, 'triggers.events', { limit: 100 }, node), towerOperation<{ triggers: Trigger[] }>(token, 'triggers.deleted', {}, node)]);
-      if (mine !== asked.current) return;
-      setAudit(log.audit); setEvents(runs.events); setDeleted(removed.triggers); setError('');
-    } catch (cause) { if (mine === asked.current) setError(cause instanceof Error ? cause.message : String(cause)); }
-  }, [token, node]);
-  useEffect(() => { void load(); }, [load, overview.recent[0]?.updatedAt]);
-  const act = async (operation: string, input: unknown) => {
-    try { await towerOperation(token, operation, input, node); await Promise.all([load(), onChanged()]); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-  };
+  const { value, error: unread, during } = useRead(`trigger history ${node ?? ''}`, { when: overview.recent[0]?.updatedAt, read: async signal => {
+    const [{ audit }, { events }, { triggers }] = await Promise.all([towerOperation<{ audit: TriggerAuditEntry[] }>(token, 'triggers.audit', { limit: 100 }, node, signal),
+      towerOperation<{ events: TriggerEvent[] }>(token, 'triggers.events', { limit: 100 }, node, signal), towerOperation<{ triggers: Trigger[] }>(token, 'triggers.deleted', {}, node, signal)]);
+    return { audit, events, deleted: triggers };
+  } });
+  const { audit, events, deleted } = value ?? { audit: [], events: overview.recent, deleted: [] };
+  const { error, run } = useChange();
+  const act = (operation: string, input: unknown) => run(() => during(async () => { await towerOperation(token, operation, input, node); await onChanged(); }));
   const currentRevision = new Map(overview.triggers.map(item => [item.id, item.revision]));
   return <section className="trigger-history">
-    {error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}
+    {(error || unread) && <p role="alert" className="slack-error">{translateMessage(error || unread!.message)}</p>}
     <h3>{t('최근 실행')}</h3>
     {events.length ? <ol className="trigger-log">{events.map(event => { const Icon = event.kind === 'manual' ? Play : KIND_ICONS[event.kind]; return <li key={event.id}>
       <Icon size={14} /><div><p><strong>{event.triggerName}</strong><span className={`trigger-status ${event.status}`}>{eventStatusLabel(event.status, t)}</span></p>

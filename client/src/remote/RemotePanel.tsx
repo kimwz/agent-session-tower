@@ -1,10 +1,12 @@
 import { newerVersion } from '../graph/TowerVersions';
-import { useCallback, useContext, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useContext, useEffect, useRef, useState, type FormEvent } from 'react';
 import { SettingsFrameContext, SettingsPane } from '../settings/SettingsPane';
 import { Check, Copy, FolderX, LoaderCircle, Monitor, Plus, Radio, RefreshCw, Trash2 } from 'lucide-react';
 import type { ControllerSummary, LinkInvite, LinkOverview, NodeSummary, RemoteAction, RemoteChange, UpdateFailure, UpdateStage } from '../../../shared/link';
 import type { TriggerAuditEntry } from '../../../shared/triggers';
-import { absoluteTime, api, copyText, relativeTime } from '../common/lib';
+import { sendChange, useChange } from '../common/change';
+import { absoluteTime, copyText, relativeTime } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import { auditActionLabel } from '../triggers/trigger-helpers';
 import { NodeTools } from '../app/AutoUpdate';
@@ -12,43 +14,25 @@ import { NodeReadiness } from './NodeReadiness';
 
 export type RemoteTab = 'nodes' | 'controllers' | 'exclusions';
 const TABS: RemoteTab[] = ['nodes', 'controllers', 'exclusions'];
-const post = <T,>(token: string, path: string, body: unknown) => api<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Monitor-Token': token }, body: JSON.stringify(body) });
 
 /** Remote computers: the ones this computer controls, the ones that control it, and what it never shares. */
 export function RemotePanel({ token, projects, initialTab = 'nodes', controlledBy = [] }: { token: string; projects: [string, string][]; initialTab?: RemoteTab; controlledBy?: string[] }) {
   const { t } = useI18n();
   const { active } = useContext(SettingsFrameContext);
   const [tab, setTab] = useState<RemoteTab>(initialTab);
-  const [overview, setOverview] = useState<LinkOverview | null>(null);
-  const [error, setError] = useState('');
-  const [pollError, setPollError] = useState('');
-  const [busy, setBusy] = useState(false);
+  // Connections change on their own; the section follows while it is shown.
+  const { value: overview, error: unread, during } = useRead<LinkOverview>('/api/link', { on: active, every: 2000 });
+  const { busy: changing, error, run: change } = useChange(), busy = Boolean(changing);
   // The command being shown survives switching tabs; it belongs to the dialog, not to one tab.
   const [invite, setInvite] = useState<LinkInvite | null>(null);
   const known = useRef(new Set<string>());
-  const refresh = useCallback(async () => {
-    try { setOverview(await api<LinkOverview>('/api/link')); setPollError(''); }
-    catch (cause) { setPollError(cause instanceof Error ? cause.message : String(cause)); }
-  }, []);
-  useEffect(() => {
-    if (!active) return;
-    void refresh();
-    // Connections change on their own; the section follows while it is shown.
-    const timer = window.setInterval(() => { void refresh(); }, 2000);
-    return () => window.clearInterval(timer);
-  }, [refresh, active]);
-  const run = async (work: () => Promise<unknown>) => {
-    setBusy(true); setError('');
-    try { await work(); await refresh(); return true; }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return false; }
-    finally { setBusy(false); }
-  };
+  const run: Run = async work => Boolean(await change(() => during(work)));
   const createInvite = () => void run(async () => {
     known.current = new Set(overview?.nodes.map(node => node.id) ?? []);
-    setInvite(await post<LinkInvite>(token, '/api/link/invite', {}));
+    setInvite(await sendChange<LinkInvite>('/api/link/invite', token, {}));
   });
   const tabs = { nodes: [t('연결한 컴퓨터'), Monitor], controllers: [t('이 컴퓨터를 제어하는 Tower'), Radio], exclusions: [t('공유 제외'), FolderX] } as const;
-  const shownError = error || pollError;
+  const shownError = error || unread?.message;
   return <SettingsPane title={t('원격 컴퓨터')} scope="slack-panel remote-scope" tab={tab} onTab={setTab}
     description={controlledBy.length ? t('{0}이(가) 이 컴퓨터를 제어하는 중', { 0: controlledBy.join(', ') }) : t('다른 컴퓨터의 Tower를 이 화면에서 쓰거나, 이 컴퓨터를 다른 Tower에 맡깁니다.')}
     tabs={TABS.map(id => { const [label, Icon] = tabs[id]; return { id, label, icon: <Icon size={14} /> }; })}>
@@ -77,11 +61,11 @@ function Nodes({ token, overview, busy, run, invite, known, onInvite }: { token:
   const expired = invite && invite.expiresAt <= now;
   const changePort = (event: FormEvent) => {
     event.preventDefault();
-    void run(() => post(token, '/api/link/hub', { port: Number(port) })).then(ok => { if (ok) setPort(''); });
+    void run(() => sendChange('/api/link/hub', token, { port: Number(port) })).then(ok => { if (ok) setPort(''); });
   };
   return <section className="remote-section">
     <div className="remote-hub">
-      <label className="remote-switch"><input type="checkbox" checked={hub.enabled} disabled={busy} onChange={event => void run(() => post(token, '/api/link/hub', { enabled: event.target.checked }))} /><span>{t('다른 컴퓨터의 연결 받기')}</span></label>
+      <label className="remote-switch"><input type="checkbox" checked={hub.enabled} disabled={busy} onChange={event => void run(() => sendChange('/api/link/hub', token, { enabled: event.target.checked }))} /><span>{t('다른 컴퓨터의 연결 받기')}</span></label>
       <p className="trigger-note">{hub.enabled
         ? hub.listening ? t('포트 {0}에서 연결을 기다립니다. 같은 네트워크나 Tailscale로 이 컴퓨터에 닿을 수 있어야 합니다.', { 0: hub.port }) : t('연결을 받을 수 없습니다: {0}', { 0: translateMessage(hub.error ?? '') })
         : t('켜면 이 컴퓨터가 연결용 포트({0})를 엽니다. 이 화면의 주소(localhost)는 계속 이 컴퓨터에서만 열립니다.', { 0: hub.port })}</p>
@@ -123,7 +107,7 @@ export function UpdateLine({ token, node, version, busy, run }: { token: string;
   const failures: Record<UpdateFailure, string> = { 'low-disk': t('그 컴퓨터의 디스크 여유 공간이 2GB보다 적어 설치하지 않았습니다.'), 'install-failed': t('설치하지 못했습니다. 그 컴퓨터의 네트워크와 디스크 공간을 확인하세요.'), 'check-failed': t('설치한 버전이 실행되지 않았습니다.'),
     'switch-failed': t('새 버전으로 다시 시작하지 못했습니다.'), 'start-failed': t('새 버전이 제때 응답하지 않았습니다.'), 'link-failed': t('새 버전이 이 컴퓨터에 다시 연결하지 못했습니다.'),
     interrupted: t('업데이트가 중간에 멈췄습니다. 그 컴퓨터가 다시 시작됐을 수 있습니다.'), 'rollback-failed': t('이전 버전으로도 돌아가지 못했습니다.') };
-  const ask = (label: string) => <button type="button" className="secondary-button" disabled={busy || node.status !== 'connected'} onClick={() => { void run(() => post(token, `/api/link/nodes/${node.id}/update`, {})); }}><RefreshCw size={13} />{label}</button>;
+  const ask = (label: string) => <button type="button" className="secondary-button" disabled={busy || node.status !== 'connected'} onClick={() => { void run(() => sendChange(`/api/link/nodes/${node.id}/update`, token, {})); }}><RefreshCw size={13} />{label}</button>;
   if (update && stages[update.stage]) return <p className="remote-update" role="status"><LoaderCircle size={13} className="spin" aria-hidden="true" />{t('v{0}(으)로 업데이트: {1}', { 0: update.version, 1: stages[update.stage]! })}</p>;
   if (update?.stage === 'failed' && newerVersion(update.version, node.version)) {
     // Running the previous version again, it came back whatever the helper saw.
@@ -147,7 +131,7 @@ function NodeRow({ token, node, version, busy, run }: { token: string; node: Nod
   const [label, setLabel] = useState(node.label ?? '');
   const name = node.label || node.name;
   const status = { connected: t('연결됨'), offline: t('오프라인'), 'update-required': t('업데이트 필요'), 'removed-by-node': t('상대 컴퓨터가 연결을 끊음') }[node.status];
-  const save = (event: FormEvent) => { event.preventDefault(); void run(() => post(token, `/api/link/nodes/${node.id}`, { label })).then(ok => { if (ok) setEditing(false); }); };
+  const save = (event: FormEvent) => { event.preventDefault(); void run(() => sendChange(`/api/link/nodes/${node.id}`, token, { label })).then(ok => { if (ok) setEditing(false); }); };
   const reported = node.report?.versions;
   // The worker takes the new version once no work is running; until then it differs, and that is expected.
   const worker = reported?.worker && newerVersion(reported.web, reported.worker) ? reported.worker : undefined;
@@ -169,7 +153,7 @@ function NodeRow({ token, node, version, busy, run }: { token: string; node: Nod
     </div>
     {!editing && <button type="button" className="secondary-button" disabled={busy} onClick={() => setEditing(true)}>{t('이름 변경')}</button>}
     <button type="button" className="icon-button" aria-label={t('{0} 연결 해제', { 0: name })} title={t('연결 해제')} disabled={busy}
-      onClick={() => { if (window.confirm(t('{0} 연결을 해제할까요? 그 컴퓨터에서 진행 중인 작업은 계속됩니다. 다시 연결하려면 새 명령이 필요합니다.', { 0: name }))) void run(() => post(token, `/api/link/nodes/${node.id}/remove`, {})); }}><Trash2 size={15} /></button>
+      onClick={() => { if (window.confirm(t('{0} 연결을 해제할까요? 그 컴퓨터에서 진행 중인 작업은 계속됩니다. 다시 연결하려면 새 명령이 필요합니다.', { 0: name }))) void run(() => sendChange(`/api/link/nodes/${node.id}/remove`, token, {})); }}><Trash2 size={15} /></button>
   </li>;
 }
 
@@ -179,7 +163,7 @@ function Controllers({ token, overview, busy, run }: { token: string; overview: 
   const status = (item: ControllerSummary) => ({ connected: t('연결됨'), connecting: t('연결 중'), offline: t('연결 대기'), expired: t('연결 코드 만료'), refused: t('다른 컴퓨터가 응답함'), removed: t('상대가 이 컴퓨터를 해제함') }[item.status]);
   return <section className="remote-section">
     <p className="trigger-note">{t('여기 있는 컴퓨터는 이 컴퓨터의 세션, 파일, 터미널을 이 컴퓨터 사용자 권한으로 다룰 수 있습니다. 공유 제외 탭의 폴더는 보이지 않습니다.')}</p>
-    <form className="remote-join" onSubmit={event => { event.preventDefault(); void run(() => post(token, '/api/link/join', { code })).then(ok => { if (ok) setCode(''); }); }}>
+    <form className="remote-join" onSubmit={event => { event.preventDefault(); void run(() => sendChange('/api/link/join', token, { code })).then(ok => { if (ok) setCode(''); }); }}>
       <label>{t('연결 코드 붙여넣기')}<input value={code} placeholder="tower-link:…" onChange={event => setCode(event.target.value)} spellCheck={false} autoComplete="off" /></label>
       <button className="primary-button" disabled={busy || !code.trim()}>{t('연결')}</button>
     </form>
@@ -187,7 +171,7 @@ function Controllers({ token, overview, busy, run }: { token: string; overview: 
       <span className={`remote-dot ${item.status}`} aria-hidden="true" />
       <div className="slack-rule-text"><strong>{item.name}</strong><small>{status(item)} · {t('지문')} {item.fingerprint}{item.error && item.status !== 'connected' && item.status !== 'removed' ? ` · ${translateMessage(item.error)}` : ''}{item.lastConnectedAt ? ` · ${t('마지막 연결')} ${relativeTime(item.lastConnectedAt)}` : ''}</small></div>
       <button type="button" className="icon-button" aria-label={item.status === 'removed' ? t('{0} 목록에서 지우기', { 0: item.name }) : t('{0} 연결 해제', { 0: item.name })} title={item.status === 'removed' ? t('목록에서 지우기') : t('연결 해제')} disabled={busy}
-        onClick={() => { if (item.status === 'removed' || window.confirm(t('{0}이(가) 더 이상 이 컴퓨터를 제어하지 못하게 할까요? 진행 중인 작업은 계속됩니다.', { 0: item.name }))) void run(() => post(token, `/api/link/controllers/${item.id}/remove`, {})); }}><Trash2 size={15} /></button>
+        onClick={() => { if (item.status === 'removed' || window.confirm(t('{0}이(가) 더 이상 이 컴퓨터를 제어하지 못하게 할까요? 진행 중인 작업은 계속됩니다.', { 0: item.name }))) void run(() => sendChange(`/api/link/controllers/${item.id}/remove`, token, {})); }}><Trash2 size={15} /></button>
     </li>)}</ol> : <p className="slack-empty">{t('이 컴퓨터를 제어하는 컴퓨터가 없습니다.')}</p>}
     <RemoteChanges />
   </section>;
@@ -199,20 +183,10 @@ const TRIGGER_CHANGES = new Set(['create', 'update', 'delete', 'enable', 'disabl
 
 export function RemoteChanges({ initial }: { initial?: RemoteChange[] }) {
   const { t } = useI18n();
-  const [changes, setChanges] = useState<RemoteChange[] | undefined>(initial);
-  const [error, setError] = useState('');
+  const { active } = useContext(SettingsFrameContext);
+  const { value, error } = useRead<{ changes: RemoteChange[] }>(initial ? undefined : '/api/link/changes', { on: active, every: 5000 });
+  const changes = initial ?? value?.changes;
   const [shown, setShown] = useState(20);
-  useEffect(() => {
-    if (initial) return;
-    let current = true;
-    const load = () => {
-      void api<{ changes: RemoteChange[] }>('/api/link/changes').then(value => { if (current) { setChanges(value.changes); setError(''); } },
-        cause => { if (current) setError(cause instanceof Error ? cause.message : String(cause)); });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => { current = false; window.clearInterval(timer); };
-  }, [initial]);
   const actions: Record<RemoteAction, string> = { joined: t('제어를 시작함'), update: t('업데이트 요청'), session: t('새 세션'), message: t('메시지 보냄'), title: t('제목 변경'), close: t('세션 닫음'),
     reopen: t('세션 다시 엶'), acknowledge: t('확인했음으로 표시'), approval: t('승인 요청에 답함'), steer: t('요청 끼워넣음'), cancel: t('작업 중지'), dismiss: t('실패 기록 지움'), 'auto-prompt': t('Auto Prompt'),
     'auto-prompt-cancel': t('Auto Prompt 취소'), compact: t('세션 압축'), 'compact-cancel': t('세션 압축 취소'), repository: t('저장소 동기화'), 'folder-name': t('폴더 이름 변경'), file: t('파일 저장'), directory: t('폴더 만듦'),
@@ -223,10 +197,10 @@ export function RemoteChanges({ initial }: { initial?: RemoteChange[] }) {
   const detail = ({ action, detail: value }: RemoteChange) => !value ? '' : action === 'trigger' ? TRIGGER_CHANGES.has(value) ? auditActionLabel(value as TriggerAuditEntry['action'], t) : value
     : action === 'repository' ? value === 'pull' ? t('받기') : value === 'push' ? t('푸시') : value : action === 'approval' ? answers[value] ?? value : action === 'claude-account' ? accountChanges[value] ?? value : value;
   const heading = <h3>{t('최근 원격 변경')}</h3>;
-  if (!changes) return error ? <div className="remote-changes">{heading}<p role="alert" className="slack-error">{t('원격 변경 기록을 불러오지 못했습니다.')} {translateMessage(error)}</p></div> : null;
+  if (!changes) return error ? <div className="remote-changes">{heading}<p role="alert" className="slack-error">{t('원격 변경 기록을 불러오지 못했습니다.')} {translateMessage(error.message)}</p></div> : null;
   return <div className="remote-changes">
     {heading}
-    {error && <p role="alert" className="slack-error">{t('원격 변경 기록을 불러오지 못했습니다.')} {translateMessage(error)}</p>}
+    {error && <p role="alert" className="slack-error">{t('원격 변경 기록을 불러오지 못했습니다.')} {translateMessage(error.message)}</p>}
     {changes.length ? <><ol>{changes.slice(0, shown).map((change, index) => { const done = detail(change); return <li key={`${change.at}:${index}`}>
       <span className="remote-change-what"><strong>{actions[change.action] ?? change.action}</strong>{done ? ` · ${done}` : ''}</span>
       {/* A path shows its end; a title or a trigger's name its start. */}
@@ -247,8 +221,8 @@ function Exclusions({ token, overview, projects, busy, run }: { token: string; o
   return <section className="remote-section">
     <p className="trigger-note">{t('여기 있는 폴더와 그 하위 폴더의 세션, 파일, 기록은 이 컴퓨터를 제어하는 다른 컴퓨터에 보이지 않고, 그 컴퓨터에서 이 폴더로 작업을 시작할 수도 없습니다. 원격 터미널로 파일에 접근하는 것까지 막지는 않습니다.')}</p>
     {overview.exclusions.error && <div className="remote-command" role="alert"><p>{translateMessage(overview.exclusions.error)}</p>
-      <button type="button" className="secondary-button" disabled={busy} onClick={() => { if (window.confirm(t('목록을 비우고 새로 시작할까요? 제외할 폴더를 다시 추가해야 합니다.'))) void run(() => post(token, '/api/remote/exclusions', { reset: true })); }}>{t('목록 초기화')}</button></div>}
-    <form className="remote-join" onSubmit={event => { event.preventDefault(); void run(() => post(token, '/api/remote/exclusions', { add: path.trim() })).then(ok => { if (ok) setPath(''); }); }}>
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => { if (window.confirm(t('목록을 비우고 새로 시작할까요? 제외할 폴더를 다시 추가해야 합니다.'))) void run(() => sendChange('/api/remote/exclusions', token, { reset: true })); }}>{t('목록 초기화')}</button></div>}
+    <form className="remote-join" onSubmit={event => { event.preventDefault(); void run(() => sendChange('/api/remote/exclusions', token, { add: path.trim() })).then(ok => { if (ok) setPath(''); }); }}>
       <label>{t('제외할 폴더')}<input list="remote-exclusion-projects" value={path} placeholder="/Users/…" onChange={event => setPath(event.target.value)} spellCheck={false} autoComplete="off" /></label>
       <datalist id="remote-exclusion-projects">{projects.filter(([cwd]) => !folders.includes(cwd)).map(([cwd, name]) => <option key={cwd} value={cwd}>{name}</option>)}</datalist>
       <button className="primary-button" disabled={busy || !path.trim().startsWith('/')}>{t('제외')}</button>
@@ -257,7 +231,7 @@ function Exclusions({ token, overview, projects, busy, run }: { token: string; o
       <FolderX size={15} aria-hidden="true" />
       <div className="slack-rule-text"><strong>{projects.find(([cwd]) => cwd === folder)?.[1] ?? folder.split('/').filter(Boolean).at(-1) ?? folder}</strong><small>{folder}</small></div>
       <button type="button" className="icon-button" aria-label={t('{0} 제외 해제', { 0: folder })} title={t('제외 해제')} disabled={busy}
-        onClick={() => void run(() => post(token, '/api/remote/exclusions', { remove: folder }))}><Trash2 size={15} /></button>
+        onClick={() => void run(() => sendChange('/api/remote/exclusions', token, { remove: folder }))}><Trash2 size={15} /></button>
     </li>)}</ol> : <p className="slack-empty">{t('공유에서 제외한 폴더가 없습니다.')}</p>}
   </section>;
 }

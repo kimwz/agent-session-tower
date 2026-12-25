@@ -55,7 +55,6 @@
   "tests/client/slack/slack-chat-selection.test.ts": [0.005, 0.002, 0.002],
   "tests/client/slack/slack-conversation-alert.test.ts": [0.016, 0.007, 0.011],
   "tests/client/slack/slack-monitor-panel.test.ts": [0.068, 0.022, 0.035],
-  "tests/client/slack/slack-monitor-poll.test.ts": [0.007, 0.003, 0.004],
   "tests/client/slack/slack-panel.test.ts": [0.056, 0.018, 0.038],
   "tests/client/slack/slack-read-state.test.ts": [0.004, 0.003, 0.003],
   "tests/client/slack/slack-reply-proposals.test.ts": [0.039, 0.008, 0.013],

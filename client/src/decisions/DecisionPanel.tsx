@@ -1,51 +1,39 @@
-import { useCallback, useContext, useEffect, useState } from 'react';
+import { useContext, useState } from 'react';
 import { SettingsFrameContext, SettingsPane } from '../settings/SettingsPane';
 import { KeyRound, LoaderCircle, RefreshCw, Trash2 } from 'lucide-react';
 import type { DecisionFeatures, DecisionOverview, DecisionRecord } from '../../../shared/decisions';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { api } from '../common/lib';
+import { sendChange, useChange } from '../common/change';
+import { useRead } from '../common/use-read';
 import { locale, translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { FollowedHostNote, useFollowedHost } from '../remote/followed-host';
-
-const post = (path: string, token: string, body: unknown) => api<DecisionOverview>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: JSON.stringify(body) });
 
 /** The fast-judgment service (Jev today), its API key, and which Tower features use it. */
 export function DecisionPanel({ token }: { token: string }) {
   const { t } = useI18n();
-  const [overview, setOverview] = useState<DecisionOverview | null>(null);
   const [key, setKey] = useState('');
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
-  const load = useCallback(async () => setOverview(await api<DecisionOverview>('/api/decisions')), []);
   const { active } = useContext(SettingsFrameContext);
   // Shown again after another section, it asks again: things change while the owner looks elsewhere.
-  useEffect(() => { if (active) void load().catch(error => setError(error instanceof Error ? error.message : String(error))); }, [load, active]);
-  async function act(action: () => Promise<DecisionOverview>, done = '') {
-    if (busy) return;
-    setBusy(true); setError(''); setNotice('');
-    try { setOverview(await action()); if (done) setNotice(done); }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
-  }
-  const setFeature = (name: keyof DecisionFeatures, value: boolean) => overview && void act(() => post('/api/decisions/settings', token, { features: { ...overview.features, [name]: value } }));
+  const { value: overview, error: unread, loading, refresh, during } = useRead<DecisionOverview>('/api/decisions', { on: active });
+  const { busy: changing, error, notice, run } = useChange(), busy = Boolean(changing);
+  const send = (action: string, body: unknown, done = '') => run(() => during(() => sendChange<DecisionOverview>(`/api/decisions/${action}`, token, body), next => next), done);
+  const setFeature = (name: keyof DecisionFeatures, value: boolean) => overview && void send('settings', { features: { ...overview.features, [name]: value } });
   const label = overview?.label ?? 'Jev';
   const followed = useFollowedHost();
   return <SettingsPane title={t('빠른 판단')} scope="auth-panel decision-scope" description={t('Auto Prompt 추천과 알림 선별 같은 빠른 판단 기능')}>
     <p className="auth-hint">{t('{0} 같은 빠른 객관식 판단 서비스로 Auto Prompt 추천과 알림 선별을 켭니다. API 키가 없으면 두 기능은 꺼져 있고 Tower는 평소대로 동작합니다.', { 0: label })}</p>
     <FollowedHostNote host={followed} />
-    {error && <p className="auth-error" role="alert">{translateMessage(error)}</p>}
+    {(error || unread) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
     {notice && <p className="notification-notice" role="status">{notice}</p>}
-    {!overview ? !error && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
+    {!overview ? !unread && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
       <section><h3>{t('판단 서비스')}</h3>
-        <label className="decision-provider">{t('서비스')}<select value={overview.provider} disabled={busy || overview.providers.length < 2} onChange={event => void act(() => post('/api/decisions/settings', token, { provider: event.target.value }))}>
+        <label className="decision-provider">{t('서비스')}<select value={overview.provider} disabled={busy || overview.providers.length < 2} onChange={event => void send('settings', { provider: event.target.value })}>
           {overview.providers.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
         {overview.configured ? <div className="decision-key"><span><KeyRound size={14} />{t('저장된 API 키 {0}', { 0: overview.keyHint ?? '' })}</span>
-          <button className="secondary-button" disabled={busy} onClick={() => void act(() => post('/api/decisions/test', token, {}), t('{0}가 키를 확인했습니다.', { 0: label }))}>{t('키 확인')}</button>
-          <button className="icon-button" title={t('API 키 삭제')} aria-label={t('API 키 삭제')} disabled={busy} onClick={() => void act(() => post('/api/decisions/settings', token, { apiKey: null }), t('API 키를 삭제했습니다. 빠른 판단 기능이 꺼졌습니다.'))}><Trash2 size={15} /></button>
+          <button className="secondary-button" disabled={busy} onClick={() => void send('test', {}, t('{0}가 키를 확인했습니다.', { 0: label }))}>{t('키 확인')}</button>
+          <button className="icon-button" title={t('API 키 삭제')} aria-label={t('API 키 삭제')} disabled={busy} onClick={() => void send('settings', { apiKey: null }, t('API 키를 삭제했습니다. 빠른 판단 기능이 꺼졌습니다.'))}><Trash2 size={15} /></button>
         </div> : <p className="auth-hint">{t('API 키를 저장하면 아래 기능이 켜집니다.')}</p>}
-        <form className="decision-key-form" onSubmit={event => { event.preventDefault(); const value = key.trim(); if (value) void act(async () => { const next = await post('/api/decisions/settings', token, { apiKey: value }); setKey(''); return next; }, t('API 키를 저장했습니다. “키 확인”으로 동작을 확인하세요.')); }}>
+        <form className="decision-key-form" onSubmit={event => { event.preventDefault(); const value = key.trim(); if (value) void send('settings', { apiKey: value }, t('API 키를 저장했습니다. “키 확인”으로 동작을 확인하세요.')).then(made => { if (made) setKey(''); }); }}>
           <input type="password" autoComplete="off" spellCheck={false} placeholder={overview.configured ? t('새 API 키로 바꾸기') : t('{0} API 키', { 0: label })} aria-label={t('{0} API 키', { 0: label })} value={key} disabled={busy} onChange={event => setKey(event.target.value)} />
           <button className="secondary-button" type="submit" disabled={busy || !key.trim()}>{busy ? <LoaderCircle className="spin" size={14} /> : null}{t('저장')}</button>
         </form>
@@ -62,7 +50,7 @@ export function DecisionPanel({ token }: { token: string }) {
         </fieldset>
         <p className="auth-hint">{t('켜진 기능은 위 내용을 {0}로 보냅니다. API 키는 이 컴퓨터의 상태 폴더에만 저장되고 화면에 다시 표시되지 않습니다.', { 0: label })}</p>
       </section>
-      <section><h3>{t('최근 판단')} <span className="auth-count">{overview.recent?.length ?? 0}</span><button className="icon-button decision-refresh" title={t('새로고침')} aria-label={t('새로고침')} disabled={busy} onClick={() => void act(async () => api<DecisionOverview>('/api/decisions'))}><RefreshCw size={14} /></button></h3>
+      <section><h3>{t('최근 판단')} <span className="auth-count">{overview.recent?.length ?? 0}</span><button className="icon-button decision-refresh" title={t('새로고침')} aria-label={t('새로고침')} disabled={busy || loading} onClick={() => void refresh()}><RefreshCw size={14} /></button></h3>
         {overview.recent?.length ? <ul className="decision-records">{overview.recent.map(record => <DecisionRecordRow key={`${record.at}-${record.subject}`} record={record} />)}</ul>
           : <p className="auth-empty">{t('아직 판단 기록이 없습니다. Tower를 다시 시작하면 기록이 비워집니다.')}</p>}
       </section>
