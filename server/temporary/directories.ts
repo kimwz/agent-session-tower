@@ -155,8 +155,8 @@ export class TemporaryCollector {
   }
 }
 
-/** lsof +D matches directory device/inodes instead of trusting inaccessible NAME paths. */
-export async function inspectTemporaryCandidate(directory: string): Promise<{ complete: boolean; open: boolean }> {
+/** lsof +D matches directory device/inodes instead of trusting inaccessible NAME paths. Past `limitMs` it says nothing. */
+export async function inspectTemporaryCandidate(directory: string, limitMs = 1000): Promise<{ complete: boolean; open: boolean }> {
   try {
     const pending = [directory]; let entries = 0;
     while (pending.length) {
@@ -168,7 +168,7 @@ export async function inspectTemporaryCandidate(directory: string): Promise<{ co
       }
     }
     try {
-      const { stdout, stderr } = await promisify(execFile)(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '-a', '-u', String(uid()), '+D', directory, '-F', 'f'], { timeout: 1000, maxBuffer: 1024 * 1024 });
+      const { stdout, stderr } = await promisify(execFile)(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '-a', '-u', String(uid()), '+D', directory, '-F', 'f'], { timeout: limitMs, maxBuffer: 1024 * 1024 });
       return { complete: !stderr.trim(), open: stdout.split('\n').some(line => line.startsWith('f')) };
     } catch (error) {
       const failure = error as { code?: number; stdout?: string; stderr?: string; killed?: boolean };

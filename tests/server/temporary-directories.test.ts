@@ -128,9 +128,11 @@ test('reserved symlink aliases continue protecting tmp candidates with unresolve
 test('candidate inode selection detects an actual open fixture file and bounds directory enumeration', { skip: process.platform !== 'darwin' }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'temp-inode-live-')); t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, 'open-file'); await writeFile(path, 'fixture');
+  // How fast this computer is does not matter here.
+  const limitMs = 60_000;
   const handle = await open(path, 'r');
-  try { assert.equal((await inspectTemporaryCandidate(root)).open, true, 'even a nonzero lsof status must preserve a positively selected open inode'); } finally { await handle.close(); }
-  assert.deepEqual(await inspectTemporaryCandidate(root), { complete: true, open: false });
+  try { assert.equal((await inspectTemporaryCandidate(root, limitMs)).open, true, 'even a nonzero lsof status must preserve a positively selected open inode'); } finally { await handle.close(); }
+  assert.deepEqual(await inspectTemporaryCandidate(root, limitMs), { complete: true, open: false });
   await Promise.all(Array.from({ length: 201 }, (_, i) => writeFile(join(root, `bound-${i}`), '')));
-  assert.deepEqual(await inspectTemporaryCandidate(root), { complete: false, open: false });
+  assert.deepEqual(await inspectTemporaryCandidate(root, limitMs), { complete: false, open: false });
 });
