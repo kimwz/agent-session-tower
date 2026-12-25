@@ -773,7 +773,7 @@ async function main() {
   await nodeViews.start().catch(error => console.error(`Remote folder views were not loaded: ${error instanceof Error ? error.message : String(error)}`));
   if (controllerLinks) {
     remoteNodes = new RemoteNodes(controllerLinks, nodeViews);
-    remoteNodes.on('summary', changed);
+    remoteNodes.on('summary', () => { changed(); notifications.changed(); });
     const nodes = remoteNodes, links = controllerLinks, self = identity?.id;
     followingComputers = () => self ? { self, computers: links.list().filter(node => node.following).flatMap(node => {
       const snapshot = nodes.snapshot(node.id);

@@ -16,8 +16,8 @@ export interface LoginNotice { key: string; mark: LoginMark; provider: Provider;
 const SIGNED_OUT_MS = 10 * 60_000;
 /** Without a reading for this long (a computer asleep or out of reach), how long it lasted is not known. Readings that keep failing are up to half of it apart. */
 const UNSEEN_MS = 2 * SLOWEST_READING_MS;
-/** The same sign-in's date may be written again a little off; one further away is a new sign-in. */
-const SAME_LOGIN_MS = 60 * 60_000;
+/** The same sign-in's date may be written again seconds off; one further away is another sign-in, also when two accounts were signed in one after the other. */
+const SAME_LOGIN_MS = 5 * 60_000;
 
 /** Decides when a computer's sign-ins are told of: each stage once, over restarts, and again only after a new sign-in. */
 export class LoginWatch {
@@ -42,8 +42,8 @@ export class LoginWatch {
     this.marks[login] = mark;
     const stage = loginStage(endsAt, now);
     if (!stage || (mark.told && LOGIN_STAGES.indexOf(stage) <= LOGIN_STAGES.indexOf(mark.told))) return undefined;
-    const hour = new Date(Math.round(Date.parse(mark.endsAt!) / SAME_LOGIN_MS) * SAME_LOGIN_MS).toISOString();
-    return { key: `login:${login}:${hour}:${stage}`, mark, provider: 'claude', computer, stage, endsAt };
+    const about = new Date(Math.round(Date.parse(mark.endsAt!) / SAME_LOGIN_MS) * SAME_LOGIN_MS).toISOString();
+    return { key: `login:${login}:${about}:${stage}`, mark, provider: 'claude', computer, stage, endsAt };
   }
 
   /** By the times of the readings alone: whatever else changes meanwhile, the same reading never counts as a later one. */

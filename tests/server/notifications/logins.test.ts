@@ -48,6 +48,13 @@ test('signing in again starts over, while the same date written a little off doe
   assert.deepEqual(told(start + 34 * DAY, computer({ endsAt: at(40) })), ['this-mac claude week']);
 });
 
+test('two accounts signed in one after the other are two sign-ins: the end of one says nothing of the other', () => {
+  const told = watch(), first = computer({ endsAt: at(5) }), second = computer({ endsAt: new Date(start + 5 * DAY + 30 * MINUTE).toISOString() });
+  assert.deepEqual(told(start + 5 * DAY, first), ['this-mac claude ended']);
+  assert.deepEqual(told(start + 5 * DAY + 5 * MINUTE, second), ['this-mac claude day']);
+  assert.deepEqual(told(start + 5 * DAY + 30 * MINUTE, second), ['this-mac claude ended']);
+});
+
 test('Codex is told of once it has stayed signed out for over ten minutes on a computer where it was signed in', () => {
   const told = watch();
   const look = (minute: number, codex: LoginState, installed = true) => told(start + minute * MINUTE, computer({ codex, readAt: start + minute * MINUTE, installed }));
