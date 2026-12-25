@@ -16,10 +16,12 @@ import { claudeStorage, oauthOf, readClaudeStore, systemKeychain } from './claud
 const execute = promisify(execFile);
 const MAX_JSON = 2 * 1024 * 1024;
 type Json = Record<string, unknown>;
-export type Capabilities = Pick<ProviderHealth, 'usage' | 'account' | 'models' | 'defaultModel' | 'efforts' | 'defaultEffort'>;
+export type Capabilities = Pick<ProviderHealth, 'usage' | 'account' | 'loginEndsAt' | 'models' | 'defaultModel' | 'efforts' | 'defaultEffort'>;
 type Reason = 'not_signed_in' | 'not_supported' | 'credentials_unavailable' | 'rate_limited' | 'unreachable' | 'no_data';
 const object = (value: unknown): Json | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : undefined;
 const timestamp = (value: unknown): string | undefined => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined;
+/** A stored time in milliseconds; one that is no time at all is none, never a guess. */
+const isoTime = (value: unknown): string | undefined => typeof value === 'number' && value > 0 && value <= 8.64e15 ? new Date(value).toISOString() : undefined;
 const percentage = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 const unavailable = (reason: Reason): ProviderUsage => ({ status: reason === 'unreachable' || reason === 'rate_limited' ? 'error' : 'unavailable', windows: [], reason });
 const copyModel = (model: ModelOption): ModelOption => ({ ...model, ...(model.efforts ? { efforts: model.efforts.map(effort => ({ ...effort })) } : {}) });
@@ -123,8 +125,9 @@ type CredentialReaderOptions = {
  * A signed-in Claude account: its token, and an opaque fingerprint that tells a different sign-in apart without keeping either secret.
  * `stored` marks a sign-in from Claude Code's own storage, whose profile its global configuration describes; `plan` is its subscription.
  * `renews` marks one whose access token has expired or soon will: the next Claude Code to start renews it.
+ * `loginEndsAt` is when the sign-in itself ends, after which nothing renews it.
  */
-export type ClaudeCredential = { token?: string; account?: string; reason?: Reason; stored?: boolean; plan?: string; renews?: true };
+export type ClaudeCredential = { token?: string; account?: string; reason?: Reason; stored?: boolean; plan?: string; renews?: true; loginEndsAt?: string };
 // Claude Code renews a token some minutes before it expires; this leaves room around that.
 const RENEWS_WITHIN = 15 * 60_000;
 // A token refresh also changes it; that only costs one early reading.
@@ -145,7 +148,8 @@ export function credentialOf(oauth: Record<string, unknown> | undefined, now = D
   // The refresh token outlives each access token, so the fingerprint changes less often.
   const account = accountOf(typeof oauth.refreshToken === 'string' && oauth.refreshToken ? oauth.refreshToken : oauth.accessToken);
   const plan = planId(oauth.subscriptionType);
-  const stored = { account, stored: true, ...(plan ? { plan } : {}), ...(typeof oauth.expiresAt === 'number' && oauth.expiresAt - now <= RENEWS_WITHIN ? { renews: true as const } : {}) };
+  const loginEndsAt = isoTime(oauth.refreshTokenExpiresAt);
+  const stored = { account, stored: true, ...(plan ? { plan } : {}), ...(loginEndsAt ? { loginEndsAt } : {}), ...(typeof oauth.expiresAt === 'number' && oauth.expiresAt - now <= RENEWS_WITHIN ? { renews: true as const } : {}) };
   if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= now) return { reason: 'not_signed_in', ...stored };
   if (!Array.isArray(oauth.scopes) || !oauth.scopes.includes('user:profile')) return { reason: 'not_supported', ...stored };
   return { token: oauth.accessToken, ...stored };
@@ -353,6 +357,7 @@ export class ProviderCapabilities {
   /** Fingerprint of the account the shown Claude quota belongs to; undefined when unknown. */
   private claudeAccount?: string;
   private readonly claudeModels: ClaudeModelCatalog;
+  private readonly readings = new Map<Provider, ProviderHealth>();
   private readonly loaded?: Promise<void>;
   private saving: Promise<void> = Promise.resolve();
   private saved = '';
@@ -401,7 +406,7 @@ export class ProviderCapabilities {
    * Claude usage reads paced on their own: at most one per interval, and longer after 429s.
    * The local sign-in is checked every time, so another account is read at once and never shown an earlier account's quota.
    */
-  private async readClaudeUsagePaced(executable: string, signal: AbortSignal): Promise<{ usage: ProviderUsage; sameAccount: boolean; account?: ProviderAccount }> {
+  private async readClaudeUsagePaced(executable: string, signal: AbortSignal): Promise<{ usage: ProviderUsage; sameAccount: boolean; account?: ProviderAccount; loginEndsAt?: string }> {
     const now = this.now();
     const credential = await (this.options.claudeCredential || (signal => readClaudeCredential({ env: this.options.env, signal })))(signal);
     if (signal.aborted) return { usage: unavailable('unreachable'), sameAccount: false };
@@ -412,7 +417,7 @@ export class ProviderCapabilities {
     const account = credential.stored ? accountOrNone(await (this.options.claudeEmail || readClaudeEmail)(this.options.env || process.env), credential.plan) : undefined;
     const paced = await this.readClaudeQuota(credential, now, signal);
     if (!signal.aborted) this.options.onClaudeReading?.(credential, paced.usage);
-    return { ...paced, ...(account ? { account } : {}) };
+    return { ...paced, ...(account ? { account } : {}), ...(credential.loginEndsAt ? { loginEndsAt: credential.loginEndsAt } : {}) };
   }
   private async readClaudeQuota(credential: ClaudeCredential, now: number, signal: AbortSignal): Promise<{ usage: ProviderUsage; sameAccount: boolean }> {
     const sameAccount = !!credential.account && credential.account === this.claudeAccount;
@@ -448,6 +453,11 @@ export class ProviderCapabilities {
         ...(usage ? { usage: { ...usage, windows: usage.windows.map(window => ({ ...window })), ...(expired ? { status: 'unavailable' as const, stale: true, reason: 'no_data' } : {}) } } : {}) };
     });
   }
+  /**
+   * What the last reading itself said of a CLI, before `list` keeps earlier quota beside it: a quota shown from before says
+   * nothing about the sign-in now. Undefined while there is none; without usage when the CLI could not be asked.
+   */
+  reading(provider: Provider): ProviderHealth | undefined { return this.readings.get(provider); }
   start(): void { void this.refresh(); }
   refresh(): Promise<void> {
     if (this.stopped) return Promise.resolve();
@@ -479,22 +489,25 @@ export class ProviderCapabilities {
         let capabilities: Capabilities;
         // Only a reading of the same account may keep showing earlier windows.
         let sameAccount = true;
+        let asked = true;
         try {
           if (!provider.available || !provider.executable) capabilities = { usage: unavailable('not_supported') };
           else if (this.options.read) capabilities = await this.options.read(provider, signal);
           else if (provider.provider === 'codex') {
             const read = () => readCodexCapabilities(provider.executable!, this.options.env || process.env, signal);
             const previous = this.providers.find(item => item.provider === 'codex');
-            capabilities = await (this.options.unlessUpdating ? this.options.unlessUpdating('codex', read) : read())
-              ?? { usage: previous?.usage ?? { status: 'loading', windows: [] }, ...(previous?.account ? { account: previous.account } : {}) };
+            const answer = await (this.options.unlessUpdating ? this.options.unlessUpdating('codex', read) : read());
+            asked = answer !== undefined;
+            capabilities = answer ?? { usage: previous?.usage ?? { status: 'loading', windows: [] }, ...(previous?.account ? { account: previous.account } : {}) };
           }
           else {
             const [claude, defaultEffort] = await Promise.all([this.readClaudeUsagePaced(provider.executable, signal), readClaudeDefaultEffort(this.options.env || process.env)]);
             const usage = claude.usage;
             sameAccount = claude.sameAccount;
-            capabilities = { usage, ...(claude.account ? { account: claude.account } : {}), models: this.claudeModels.models.map(copyModel), efforts: CLAUDE_EFFORTS.map(effort => ({ ...effort })), ...(defaultEffort ? { defaultEffort } : {}) };
+            capabilities = { usage, ...(claude.account ? { account: claude.account } : {}), ...(claude.loginEndsAt ? { loginEndsAt: claude.loginEndsAt } : {}), models: this.claudeModels.models.map(copyModel), efforts: CLAUDE_EFFORTS.map(effort => ({ ...effort })), ...(defaultEffort ? { defaultEffort } : {}) };
           }
         } catch { capabilities = { usage: unavailable('unreachable') }; sameAccount = provider.provider !== 'claude'; }
+        this.readings.set(provider.provider, asked ? { ...provider, ...capabilities } : provider);
         const previous = this.providers.find(item => item.provider === provider.provider);
         // Usage this sign-in cannot show (an API key, another provider) must not keep an earlier account's quota;
         // a CLI missing for a moment (while it updates) says nothing about the account.
@@ -514,6 +527,7 @@ export class ProviderCapabilities {
         this.options.onChange();
       }
     } catch {
+      this.readings.clear();
       if (!this.stopped) {
         this.failures++;
         this.providers = this.providers.map(provider => ({ ...provider, usage: {

@@ -10,6 +10,8 @@ import { generateVapidKeys, sendPush, type PushResult, type PushTarget, type Vap
 import type { TurnAttention, TurnAttentionInput } from './attention.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
+import type { LoginState } from '../../shared/link.js';
+import { loginMessage, LoginWatch, savedLoginMarks, type LoginMark } from './logins.js';
 
 export type NotificationKind = keyof NotificationEvents;
 export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval; asked?: AskedQuestions }
@@ -38,11 +40,23 @@ export interface NotificationContext {
   followedHost?(): string | undefined;
   /** Secret requests of computers that follow this Tower (not shared with them, or this vault locked); each is announced once. */
   secretShares?(): readonly SecretShareNotice[];
+  /**
+   * This computer and every joined one within reach, as they are now. What waits on the owner there outside the turns
+   * Tower runs (a sign-in that ends, a terminal session that asks) is told here for all of them; a computer that follows
+   * a host leaves its own to it.
+   */
+  computers?(): readonly WatchedComputer[];
 }
+/** `id` is a joined computer's; this one has none. Of its sessions those that wait are enough. */
+export interface WatchedComputer { id?: string; name: string; snapshot: Pick<Snapshot, 'providers' | 'sessions' | 'groups'>;
+  /** What the last reading of Codex itself said of its sign-in, not a quota shown from before. */
+  codexLogin: LoginState }
 /** A joined computer that follows this Tower, as its link mirrors it. */
 export interface FollowingComputer { id: string; name: string; snapshot: Snapshot }
 interface Device extends NotificationDevice { endpoint: string; keys: PushTarget['keys'] }
-interface Saved { vapid: VapidKeys; devices: Device[]; delivered?: { since: string; keys: string[] } }
+interface Saved { vapid: VapidKeys; devices: Device[]; delivered?: { since: string; keys: string[] };
+  /** What was told of each computer's sign-ins. Apart from `delivered`, whose keys go once enough newer ones came. */
+  logins?: Record<string, LoginMark> }
 
 const SUBJECT = 'https://github.com/kimwz/agent-session-tower';
 const MAX_DEVICES = 20;
@@ -54,6 +68,8 @@ const ARRIVAL_MS = 60_000;
 /** A judgment that takes longer than this is skipped and the turn announced as before. */
 const ATTENTION_MS = 6_000;
 const CLOSE_WAIT_MS = 2_000;
+/** A terminal session's owner is often at that terminal: they are told only once it has waited this long. */
+const TERMINAL_WAIT_MS = 60_000;
 const B64URL = /^[A-Za-z0-9_-]+$/;
 
 export const deviceId = (endpoint: string) => createHash('sha256').update(endpoint).digest('hex');
@@ -123,6 +139,9 @@ export function turnRequest(run: Run, runs: readonly Run[]): string {
 
 const SCOPED = /^@([a-f0-9]{32})\/([\s\S]+)$/;
 const scoped = (computer: string, id: string) => `@${computer}/${id}`;
+/** A joined computer's folder as its own lists name it, and where it is. */
+const projectThere = (computer: Pick<WatchedComputer, 'name' | 'snapshot'>, session: Session): string =>
+  `${computer.snapshot.groups?.find(group => group.cwd === session.cwd)?.title || session.project} (${computer.name})`;
 
 /**
  * This Tower's runs and those of the computers that follow it as one view. A computer's runs and sessions take the ids
@@ -152,9 +171,7 @@ export function withFollowing(context: NotificationContext): NotificationContext
     },
     project: session => {
       const found = find(session.id);
-      if (!found) return context.project(session);
-      const project = found.computer.snapshot.groups?.find(group => group.cwd === session.cwd)?.title || session.project;
-      return `${project} (${found.computer.name})`;
+      return found ? projectThere(found.computer, session) : context.project(session);
     },
   };
 }
@@ -220,6 +237,13 @@ export function approvalNoticeMessage(notice: ApprovalNotice, context: Notificat
   return { title: project ? `${project} · ${status}` : status,
     body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), withReason(notice.detail, notice.reason)].filter(Boolean).join('\n'),
     url: `/?session=${encodeURIComponent(session?.id ?? notice.sessionId)}`, tag: `approval-notice:${notice.key}` };
+}
+/** A session waiting in a terminal. What it wants to run is not said: only that terminal can answer, and shows it. */
+export function terminalWaitMessage(session: Session, project: string, tag: string, language: NotificationLanguage): NotificationPayload {
+  const ko = language === 'ko', approval = session.waiting?.for === 'approval';
+  const waits = ko ? `터미널에서 ${approval ? '승인을' : '답변을'} 기다리고 있습니다. 그 터미널에서 답하세요.` : `It waits for your ${approval ? 'approval' : 'answer'} in its terminal. Answer it there.`;
+  return { title: `${project} · ${TITLES[approval ? 'approval' : 'question'][ko ? 0 : 1]}`, body: [clip(session.customTitle || session.agentName || session.title, 80), waits].filter(Boolean).join('\n'),
+    url: `/?session=${encodeURIComponent(session.id)}`, tag };
 }
 /** A refused secret use: the conversation, why, and which secrets; it opens the conversation. */
 export function secretBlockMessage(block: SecretBlockNotice, context: NotificationContext, language: NotificationLanguage): NotificationPayload {
@@ -293,12 +317,15 @@ export class NotificationService {
   private cutoff = Date.now();
   private writes: Promise<void> = Promise.resolve();
   private timer?: ReturnType<typeof setTimeout>;
+  /** The next check, when nothing changes before then: a wait goes on in silence. */
+  private recheck?: ReturnType<typeof setTimeout>;
   private lastSave = 0;
   private closed = false;
   /** Past the shutdown grace: anything still going neither sends, records nor saves; the next start takes it up. */
   private stopped = false;
 
   private readonly context: NotificationContext;
+  private logins = new LoginWatch({});
 
   constructor(private readonly stateDir: string, context: NotificationContext, private readonly fetcher: typeof fetch = fetch, private readonly now = Date.now) {
     this.path = join(stateDir, 'notifications.json');
@@ -316,8 +343,9 @@ export class NotificationService {
     // New keys would leave every existing subscription unusable, so they come only with a fresh list.
     this.saved = validKeys
       // Devices saved before an event kind existed receive it, as a new device would.
-      ? { vapid: vapid!, devices: Array.isArray(saved!.devices) ? saved!.devices.filter(validDevice).map(device => ({ ...device, events: { ...DEFAULT_NOTIFICATION_EVENTS, ...device.events } })) : [], ...(saved!.delivered ? { delivered: saved!.delivered } : {}) }
+      ? { vapid: vapid!, devices: Array.isArray(saved!.devices) ? saved!.devices.filter(validDevice).map(device => ({ ...device, events: { ...DEFAULT_NOTIFICATION_EVENTS, ...device.events } })) : [], ...(saved!.delivered ? { delivered: saved!.delivered } : {}), logins: savedLoginMarks(saved!.logins) }
       : { vapid: generateVapidKeys(), devices: [] };
+    this.logins = new LoginWatch(this.saved.logins ??= {});
     const since = Date.parse(this.saved.delivered?.since ?? '');
     const now = this.now();
     this.cutoff = Number.isFinite(since) ? Math.max(since - ARRIVAL_MS, now - CATCH_UP_MS) : now;
@@ -345,15 +373,54 @@ export class NotificationService {
     for (const block of this.context.secretBlocks?.() ?? []) {
       if (block.at <= this.cutoff || handled.has(block.key)) continue;
       handled.add(block.key);
-      this.track(block.key, block.at, () => this.deliverBlock(block));
+      this.track(block.key, block.at, () => this.tellOwner(language => secretBlockMessage(block, this.context, language)));
     }
     for (const notice of this.context.secretShares?.() ?? []) {
       if (notice.at <= this.cutoff || handled.has(notice.key)) continue;
       handled.add(notice.key);
-      this.track(notice.key, notice.at, () => this.deliverShare(notice));
+      this.track(notice.key, notice.at, () => this.tellOwner(language => secretShareMessage(notice, language)));
     }
+    this.checkComputers();
     // The mark moves forward even when nothing happened, so a restart does not announce old work again.
     if (this.now() - this.lastSave > 60_000) void this.save().catch(error => console.error(`Notification state was not saved: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /** What stands on this and the joined computers, told once each. */
+  private checkComputers(): void {
+    const now = this.now(), computers = this.context.computers?.() ?? [];
+    // What the followed Tower tells of this computer is settled here without a push, so it is not told late should this one stop following.
+    const tell = async (computer: WatchedComputer, message: (language: NotificationLanguage) => NotificationPayload) => {
+      if (computer.id || !this.context.followedHost?.()) await this.tellOwner(message);
+    };
+    for (const notice of this.logins.due(computers, now)) {
+      if (this.judging.has(notice.key)) continue;
+      this.track(notice.key, now, async () => {
+        await tell(notice.computer, language => loginMessage(notice, language, now));
+        this.logins.told(notice);
+      });
+    }
+    // What is told is what waits at this very check, so one answered in time is never told of.
+    let next = Infinity;
+    for (const computer of computers) for (const there of computer.snapshot.sessions) {
+      const since = Date.parse(there.waiting?.since ?? '');
+      if (!Number.isFinite(since) || there.isSubagent || there.launchedByAgent || there.master || there.closed || there.archiveRequested) continue;
+      const session = computer.id ? { ...there, id: scoped(computer.id, there.id) } : there;
+      const key = `waiting:${session.id}:${there.waiting!.since}`;
+      // Only the newest keys are kept; one that still waits is among them, or it would be told again.
+      if (this.delivered.delete(key)) this.delivered.add(key);
+      else if (this.judging.has(key)) continue;
+      else if (now - since < TERMINAL_WAIT_MS) next = Math.min(next, since + TERMINAL_WAIT_MS - now);
+      else this.track(key, now, () => tell(computer, language => terminalWaitMessage(session, computer.id ? projectThere(computer, session) : this.context.project(session), key, language)));
+    }
+    clearTimeout(this.recheck);
+    // A joined computer's clock may run ahead, so no longer than a wait lasts.
+    this.recheck = Number.isFinite(next) ? setTimeout(() => this.check(), Math.min(next, TERMINAL_WAIT_MS)) : undefined;
+    this.recheck?.unref?.();
+  }
+
+  /** What waits on the owner goes to the devices that want to hear of that. */
+  private async tellOwner(message: (language: NotificationLanguage) => NotificationPayload): Promise<void> {
+    await Promise.all(this.saved!.devices.filter(device => device.events.runWaiting).map(device => this.send(device, message(device.language))));
   }
 
   /** One event being handled: once it ends, sent or not, it is handled for good. */
@@ -370,12 +437,6 @@ export class NotificationService {
     this.processing.add(work);
   }
 
-  /** A refused secret use waits on the owner like an approval: devices that want those hear of it. */
-  private async deliverBlock(block: SecretBlockNotice): Promise<void> {
-    const devices = this.saved!.devices.filter(device => device.events.runWaiting);
-    await Promise.all(devices.map(device => this.send(device, secretBlockMessage(block, this.context, device.language))));
-  }
-
   /**
    * A master's word that an approval still waits on the owner: each is announced once, however often it is said, so a
    * master unsure whether it got through can say it again.
@@ -387,16 +448,8 @@ export class NotificationService {
     const notice = body as unknown as ApprovalNotice;
     const key = `approval-notice:${notice.key}`;
     if (this.closed || this.delivered.has(key) || this.judging.has(key)) return { ok: true };
-    this.track(key, this.now(), async () => {
-      await Promise.all(this.saved!.devices.filter(device => device.events.runWaiting).map(device => this.send(device, approvalNoticeMessage(notice, this.context, device.language))));
-    });
+    this.track(key, this.now(), () => this.tellOwner(language => approvalNoticeMessage(notice, this.context, language)));
     return { ok: true };
-  }
-
-  /** A secret request waits on the owner like an approval: devices that want those hear of it. */
-  private async deliverShare(notice: SecretShareNotice): Promise<void> {
-    const devices = this.saved!.devices.filter(device => device.events.runWaiting);
-    await Promise.all(devices.map(device => this.send(device, secretShareMessage(notice, device.language))));
   }
 
   /** Decides whether an event still deserves a push, then sends it to the devices that chose its kind. */
@@ -507,6 +560,7 @@ export class NotificationService {
   async close(): Promise<void> {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
+    clearTimeout(this.recheck);
     // Shutting down waits a moment for pushes being decided or sent. Any still going stay unhandled in the saved
     // state, so the next start takes them up again rather than losing them.
     // The wait keeps the process alive: shutdown must not end before the state below is saved.

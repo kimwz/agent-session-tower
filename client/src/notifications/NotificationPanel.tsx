@@ -47,7 +47,7 @@ export function NotificationPanel({ token }: { token: string }) {
           <div className="notification-own"><span><BellRing size={15} />{t('알림 받는 중')} · {own.label}</span><button className="secondary-button" disabled={busy} onClick={() => void act(() => disablePush(token, overview.publicKey), t('이 기기의 알림을 껐습니다.'))}><BellOff size={14} />{t('끄기')}</button></div>
           <fieldset className="notification-events" disabled={busy}><legend>{t('받을 알림')}</legend>
             <label><input type="checkbox" checked={own.events.runCompleted} onChange={event => setEvent('runCompleted', event.target.checked)} />{t('채팅 작업 완료')}<small>{t('프로젝트 채팅에서 보낸 요청이 끝나거나 오류로 멈췄을 때. 다음 요청이 이어지는 중간 턴은 알리지 않습니다.')}</small></label>
-            <label><input type="checkbox" checked={own.events.runWaiting} onChange={event => setEvent('runWaiting', event.target.checked)} />{t('승인·답변 대기')}<small>{t('대화가 승인이나 질문에 대한 답을 기다릴 때')}</small></label>
+            <label><input type="checkbox" checked={own.events.runWaiting} onChange={event => setEvent('runWaiting', event.target.checked)} />{t('승인·답변 대기')}<small>{t('대화가 승인이나 질문에 대한 답을 기다릴 때(터미널에서 연 대화 포함), Claude나 Codex에 다시 로그인해야 할 때')}</small></label>
             <label><input type="checkbox" checked={own.events.triggerStarted} onChange={event => setEvent('triggerStarted', event.target.checked)} />{t('트리거 작업 시작')}<small>{t('트리거가 실행되어 작업을 시작했을 때')}</small></label>
           </fieldset>
           <button className="secondary-button" disabled={busy} onClick={() => void act(() => notificationPost('/api/notifications/test', token, { id: own.id }), t('테스트 알림을 보냈습니다.'))}>{t('테스트 알림 보내기')}</button>

@@ -11,7 +11,7 @@ import { followState, needsSignIn, syncView } from '../../../client/src/remote/n
 const at = new Date(Date.now() - 60_000).toISOString();
 const node = (extra: Partial<NodeSummary> = {}): NodeSummary => ({ id: 'b'.repeat(32), name: 'office-tower-1', fingerprint: 'AAAA-BBBB-CCCC', status: 'connected', version: '1.137.0',
   features: ['read', 'work', 'workspace', 'status', 'followHost', 'managedSettings'], pairedAt: at, followHost: true, following: true, ...extra });
-const card = (summary: NodeSummary) => renderToStaticMarkup(createElement(NodeReadiness, { token: 't', node: summary, busy: false, run: async () => true }));
+const card = (summary: NodeSummary, claudeLoginEndsAt?: string) => renderToStaticMarkup(createElement(NodeReadiness, { token: 't', node: summary, claudeLoginEndsAt, busy: false, run: async () => true }));
 
 test('a joined computer\'s card says whether it follows this Tower, and why not when it was asked to', () => {
   assert.equal(followState(node()), 'following');
@@ -52,6 +52,19 @@ test('sign-ins show for each CLI; a missing one offers a terminal there, and a f
   assert.match(markup, /저장소에서 새 폴더/);
   assert.equal(needsSignIn(node({ report: { versions: { web: '1.137.0' }, service: true, logins: { claude: 'ok', codex: 'ok', gh: 'ok' } } })), false);
   assert.doesNotMatch(card(node({ report: { versions: { web: '1.137.0' }, service: true, logins: { claude: 'ok', codex: 'ok', gh: 'ok' } } })), /터미널 열기/);
+});
+
+test('the Claude chip says until when that computer is signed in, and asks for a new sign-in once that day has passed', () => {
+  setLanguage('ko');
+  const report = (claude: 'ok' | 'missing' | 'unknown') => node({ report: { versions: { web: '1.192.0' }, service: true, logins: { claude, codex: 'ok', gh: 'ok' } } });
+  const day = 86_400_000, from = (days: number) => new Date(Date.now() + days * day).toISOString();
+  const text = (endsAt: string) => new Date(endsAt).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' });
+  assert.match(card(report('ok'), from(20)), new RegExp(`<li class="ok"><span>Claude Code</span><small>로그인됨 · ${text(from(20))}까지</small>`));
+  assert.match(card(report('ok'), from(3)), new RegExp(`<li class="ok ending"><span>Claude Code</span><small>로그인됨 · ${text(from(3))}까지</small>`));
+  assert.match(card(report('ok'), from(-1)), /<li class="missing"><span>Claude Code<\/span><small>로그인 필요<\/small>/, 'its report may still say it is signed in');
+  assert.match(card(report('ok'), from(-1)), /터미널 열기/);
+  assert.match(card(report('missing'), from(3)), /<li class="missing"><span>Claude Code<\/span><small>로그인 필요<\/small>/);
+  assert.match(card(report('ok')), /<li class="ok"><span>Claude Code<\/span><small>로그인됨<\/small>/, 'an older computer states no day');
 });
 
 test('on a computer that follows a host, its panels name that host', () => {

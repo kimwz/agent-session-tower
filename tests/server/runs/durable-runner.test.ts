@@ -698,6 +698,21 @@ test('behind a worker from before Slack summaries the web process makes the summ
   assert.deepEqual([...new Set(legacy.methods.filter(method => method !== 'snapshot'))], ['requestHandoff', 'slackOverview', 'slackMutate']);
 });
 
+test('of the sessions a worker reports, those that wait in a terminal can be asked for alone; an older worker reports none', async t => {
+  const directory = await temporaryFixture('tower-terminal-waits-');
+  const stateDir = join(directory, 'state');
+  const session = (id: string, more: Partial<Session> = {}): Session => ({ id: `claude:${id}`, nativeId: id, provider: 'claude', title: id, cwd: '/work', project: 'work', status: 'working', statusReason: '',
+    createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:00:00.000Z', lastMessage: '', messageCount: 1, isSubagent: false, resumable: true, ...more });
+  const wait = { for: 'approval', since: '2026-12-25T00:00:00.000Z' } as const;
+  const runner = await startLegacyRunner(stateDir, { runs: [], sessions: [session('older'), session('waits', { waiting: wait })], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await runner.close(); await removeTemporaryFixture(directory); await rm(runner.directory, { recursive: true, force: true }); });
+  assert.deepEqual(client.waitingSessions(), [], 'before the first answer');
+  await client.start();
+  assert.equal(client.sessionList().length, 2);
+  assert.deepEqual(client.waitingSessions().map(item => [item.id, item.waiting]), [['claude:waits', wait]]);
+});
+
 test('only the owner’s own message can approve a Slack send; agent work and correlation IDs never can', async t => {
   const f = await fixture(); t.after(f.cleanup);
   await f.host.close();

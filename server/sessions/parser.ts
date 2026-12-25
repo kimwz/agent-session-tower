@@ -495,6 +495,9 @@ export async function appendFile(state: RecordState, end?: number): Promise<numb
   return position;
 }
 
+/** What Claude Code's registry says a session waits for, when it is the owner's word; any other value (`dialog open`) is not told. */
+const WAITS = new Map<string | undefined, NonNullable<Session['waiting']>['for']>([['permission prompt', 'approval'], ['sandbox request', 'approval'], ['worker request', 'approval'], ['input needed', 'answer']]);
+
 export function applyStatus(state: RecordState, processes: ProcessSnapshot, now: number): void {
   const s = state.session;
   const registry = s.provider === 'claude' && !s.isSubagent ? processes.claude.get(s.nativeId) : undefined;
@@ -502,9 +505,21 @@ export function applyStatus(state: RecordState, processes: ProcessSnapshot, now:
   s.activeProcess = active;
   const fresh = state.activityAt > 0 && now - state.activityAt < FRESH_MS;
   if (registry?.name && !state.titleSet) s.title = compact(registry.name, 120);
+  const before = s.waiting;
+  delete s.waiting;
   if (state.archived) {
     s.status = state.activity === 'completed' ? 'completed' : 'error';
     s.statusReason = state.activity === 'completed' ? 'Archived after the last task finished' : 'Archived without a completed last task';
+    return;
+  }
+  // A prompt stays open whatever is recorded meanwhile (another tool's result, or the main answer's end while a subagent
+  // asks), so until the registry is read again its word stands even against newer records.
+  const wait = registry?.status === 'waiting' ? WAITS.get(registry.waitingFor) : undefined;
+  if (wait) {
+    s.status = 'working';
+    s.statusReason = wait === 'approval' ? 'Claude process is waiting for an approval in its terminal' : 'Claude process is waiting for an answer in its terminal';
+    // The registry's own time is the same after a new worker reads it; once seen, the start of a wait never moves.
+    s.waiting = { for: wait, since: before?.for === wait ? before.since : new Date(Math.min(registry!.statusUpdatedAt || now, now)).toISOString() };
     return;
   }
   // Process discovery is cached. An older idle registry cannot override a newly started

@@ -75,6 +75,21 @@ test('providers are summarized: counts follow what is visible, and local paths a
   assert.equal(remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').providers[0].usage?.reason, 'rate_limited');
 });
 
+test('that a terminal session there waits on the owner reaches the controller, which shows it and tells them', () => {
+  const snapshot = base();
+  snapshot.sessions[0].waiting = { for: 'approval', since: now };
+  const view = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').sessions;
+  assert.deepEqual(view.find(session => session.id === snapshot.sessions[0].id)?.waiting, { for: 'approval', since: now });
+});
+
+test('of a sign-in only the day it ends reaches the controller, which tells the owner in time', () => {
+  const snapshot = base();
+  Object.assign(snapshot.providers[0], { loginEndsAt: '2026-10-25T00:00:00.000Z', loginAccount: 'fingerprint', loginToken: 'token' });
+  const [provider] = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').providers;
+  assert.equal(provider.loginEndsAt, '2026-10-25T00:00:00.000Z');
+  assert.doesNotMatch(JSON.stringify(provider), /fingerprint|token|account/);
+});
+
 test('repository status for an excluded folder is dropped, and raw git errors never leave the machine', () => {
   const view = remoteSnapshot(base(), scope(), 'controller-a1b2c3d4e5f6');
   assert.deepEqual(view.repositories?.map(item => item.cwd), ['/work/open']);

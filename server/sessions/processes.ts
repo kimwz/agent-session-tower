@@ -7,6 +7,9 @@ const execute = promisify(execFile);
 
 export interface LiveSession {
   status?: string;
+  /** What a `waiting` session waits for, and when its status last changed. */
+  waitingFor?: string;
+  statusUpdatedAt?: number;
   name?: string;
   updatedAt?: number;
 }
@@ -115,6 +118,8 @@ export async function inspectProcesses(claudeHome: string, codexHome: string): P
         owners.set(pid, [`claude:${data.sessionId}`]);
         snapshot.claude.set(data.sessionId, {
           status: typeof data.status === 'string' ? data.status : undefined,
+          waitingFor: typeof data.waitingFor === 'string' ? data.waitingFor : undefined,
+          statusUpdatedAt: typeof data.statusUpdatedAt === 'number' ? data.statusUpdatedAt : undefined,
           name: typeof data.name === 'string' ? data.name : undefined,
           updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : undefined,
         });

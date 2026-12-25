@@ -1,4 +1,5 @@
 import type { LoginState, NodeSummary } from '../../../shared/link';
+import { loginStage } from '../../../shared/login-end';
 import type { ManagedSection } from '../../../shared/managed';
 
 /**
@@ -38,10 +39,14 @@ export function syncView(node: NodeSummary): SyncView | undefined {
 export const LOGINS = ['claude', 'codex', 'gh'] as const;
 export type LoginTool = typeof LOGINS[number];
 
-/** Each CLI's sign-in there, as it last reported; none from a computer whose Tower predates the report. */
-export function loginStates(node: NodeSummary): Array<[LoginTool, LoginState]> | undefined {
+/**
+ * Each CLI's sign-in there, as it last reported; none from a computer whose Tower predates the report. Once the day its
+ * Claude sign-in ends has passed it is over, whatever was reported before.
+ */
+export function loginStates(node: NodeSummary, claudeLoginEndsAt?: string): Array<[LoginTool, LoginState]> | undefined {
   const logins = node.report?.logins;
-  return logins && LOGINS.map(tool => [tool, logins[tool]]);
+  const over = loginStage(claudeLoginEndsAt, Date.now()) === 'ended';
+  return logins && LOGINS.map(tool => [tool, tool === 'claude' && over ? 'missing' : logins[tool]]);
 }
 
 /** How this Tower's secrets reach a computer that follows it, for its card; none while it does not follow or predates it. */
@@ -50,6 +55,6 @@ export function secretState(node: NodeSummary): NonNullable<NodeSummary['secrets
 }
 
 /** A terminal there can help: a sign-in is missing, and it follows this Tower (which may open its Workspace folder). */
-export function needsSignIn(node: NodeSummary): boolean {
-  return node.status === 'connected' && followState(node) === 'following' && Boolean(loginStates(node)?.some(([, state]) => state === 'missing'));
+export function needsSignIn(node: NodeSummary, claudeLoginEndsAt?: string): boolean {
+  return node.status === 'connected' && followState(node) === 'following' && Boolean(loginStates(node, claudeLoginEndsAt)?.some(([, state]) => state === 'missing'));
 }
