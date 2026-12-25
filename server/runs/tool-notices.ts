@@ -80,7 +80,7 @@ export class ToolNotices {
       const send = async () => {
         if (run.status !== 'running' || this.host.stopping() || this.host.updating() || !this.eligible(run) || !adapter.canSteer?.()) throw new SteeringError('Private notice target is no longer available.', 'rejected');
         if (adapter instanceof ClaudeControl) await adapter.steer({ type: 'user', uuid: messageId, session_id: this.host.getSession(run.sessionId)!.nativeId, parent_tool_use_id: null,
-          message: { role: 'user', content: [{ type: 'text', text: prompt }] } });
+          message: { role: 'user', content: [{ type: 'text', text: prompt }] } }, { notice: true });
         else {
           const steer = adapter.steer;
           if (!steer) throw new SteeringError('Private notice writer is no longer available.', 'rejected');

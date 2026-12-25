@@ -11,7 +11,7 @@ import { BackgroundTaskTracker, messageText, type FinishedTask } from './backgro
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
 import { ClaudeOutput } from './claude-output.js';
-import { dueTimes, reduceClaudeTurn, servedRun, startedTurn, takesNextRun, turnUnderWay, TURN_TIMERS, type Facts, type TurnEffect, type TurnError, type TurnEvent, type TurnTimer } from './claude-turn-state.js';
+import { dueTimes, reduceClaudeTurn, servedRun, setAside, startedTurn, takesNextRun, turnError, turnUnderWay, TURN_TIMERS, type Facts, type TurnEffect, type TurnError, type TurnEvent, type TurnTimer } from './claude-turn-state.js';
 import { ClaudeDenials } from './denials.js';
 import { ClaudeLimitWatch } from './limit-resume.js';
 import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
@@ -140,7 +140,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
   const timers = new Map<TurnTimer, { due: number; handle: ReturnType<typeof setTimeout> }>();
   const ms = { grace: host.options.claudeFinishRecheckMs ?? CLAUDE_FINISH_RECHECK_MS, followUp: host.options.backgroundFollowUpMs ?? BACKGROUND_FOLLOW_UP_MS,
     waitMax: host.options.backgroundWaitMaxMs ?? BACKGROUND_WAIT_MAX_MS };
-  const facts = (): Facts => ({ now: Date.now(), tasks, messagePending: Boolean(owned.claude?.hasPendingSteers()), gone: child.exitCode !== null, signalled: Boolean(child.signalCode), newId: randomUUID, ms });
+  const facts = (): Facts => ({ now: Date.now(), tasks, sending: Boolean(owned.claude?.sending()), gone: child.exitCode !== null, signalled: Boolean(child.signalCode), newId: randomUUID, ms });
 
   /** The state is changed before anything is done: an effect may bring the next event. */
   const dispatch = (event: TurnEvent): void => {
@@ -148,6 +148,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     state = next.state;
     setTimers();
     for (const effect of next.effects) perform(effect);
+    if (!owned.setAside && !owned.killTimer && setAside(state)) { owned.setAside = true; host.release(session.id); }
   };
   const broken = (text: string, stop = true): void => dispatch({ type: 'broken', text, stop });
   const setTimers = (): void => {
@@ -195,8 +196,9 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       case 'stop': host.stop(state.last.id, owned); break;
     }
   };
-  /** A request in a kept process that no run is there to ask the owner about. */
+  /** A request in a kept process that no run is there to ask the owner about. Nothing can be written to one that broke. */
   const denyUnasked = (id: string): void => {
+    if (state.fault !== undefined) return;
     void owned.claude?.respond(id, 'deny', 'No Tower task is open in this conversation to ask the owner; the owner can ask for this in their next message.')
       .catch(error => console.error('Claude permission request in a kept process could not be answered:', error));
   };
@@ -232,8 +234,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     let event: Record<string, any>;
     try { event = JSON.parse(line); } catch { output.show(line + '\n'); return; }
     if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error('Expected a provider event object.');
-    // Also Claude taking a message Tower sent, which it does by replaying it.
-    if (owned.claude?.handle(event)) { if (event.type === 'user' && event.isReplay) dispatch({ type: 'turn' }); return; }
+    if (owned.claude?.handle(event)) return;
     if (event.type === 'system' && event.subtype === 'init' && !opened(event)) return;
     const own = event.session_id === undefined || event.session_id === session.nativeId, main = own && event.parent_tool_use_id == null;
     const replayed = main && event.type === 'user' && event.isReplay ? messageText(event) : undefined;
@@ -261,7 +262,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
   const turnOver = (event: Record<string, any>, served: Run | undefined): void => {
     // The run's own turn, if this one only took an earlier process's notices, begins now.
     if (state.phase.at === 'working' && state.phase.prompt === 'after notices') { limits.begin(); dispatch({ type: 'result' }); return; }
-    const usage = sawSessionId && !state.error ? output.usage(event.modelUsage) : undefined;
+    const usage = sawSessionId && !turnError(state) ? output.usage(event.modelUsage) : undefined;
     if (served && usage) { served.contextUsage = usage; host.changed(served); }
     const error = event.is_error && served ? failure(event) : undefined;
     output.finish(event.result);
@@ -317,17 +318,20 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         if (!served.approvals.length) delete served.approvals;
         host.changed(served);
       },
+      // Only once an answer is written: neither closing the input nor letting the process go may overtake it.
+      onSettled: () => dispatch({ type: 'settled' }),
+      onTaken: notice => dispatch({ type: notice ? 'turn' : 'message taken' }),
       onError: error => broken(error.message),
       // Instructions queued behind this turn can be inserted now; the page is told without waiting for output.
       onReady: () => host.changed(state.last),
     });
-    owned.finishInput = () => dispatch({ type: 'message settled' });
+    owned.finishInput = () => dispatch({ type: 'settled' });
     /**
      * The conversation's next run goes into a kept process as a turn of its own, while no turn is under way here. A run
      * still waiting for its background work keeps it: what arrives meanwhile is inserted into that run, as before.
      * The caller sends the run's message; Claude acknowledges it by replaying it.
      */
-    owned.canAdopt = () => takesNextRun(state, facts()) && Boolean(owned.claude?.canSteer());
+    owned.canAdopt = () => takesNextRun(state, child.exitCode !== null) && Boolean(owned.claude?.canSteer());
     owned.adopt = (next, attachments) => {
       if (!owned.canAdopt?.() || !owned.claude) return undefined;
       dispatch({ type: 'adopted', run: next });
@@ -362,8 +366,8 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       // A newly bound UUID must be durable before this turn reports success.
       await identitySaved;
       try { await configBound; await privateConfig?.remove(); } catch (error) { console.error('Claude temporary config cleanup failed:', error); }
-      const { phase, last, error } = state;
-      host.exited({ kind: 'claude', run: last, session, owned, finish, summary: { code, signal, streamError: error?.text, stderr, sawSessionId, waitTimedOut: Boolean(state.limitPassed),
+      const { phase, last, limitPassed } = state, error = turnError(state);
+      host.exited({ kind: 'claude', run: last, session, owned, finish, summary: { code, signal, streamError: error?.text, stderr, sawSessionId, waitTimedOut: limitPassed,
         sawCompletion: phase.at !== 'handed' && !turnUnderWay(state), inputClosedByTower: phase.at === 'closed',
         outstanding: tasks.outstanding, noticePending: Boolean('served' in phase && phase.served?.notice), runningTasks: tasks.runningCount, unreadTasks: tasks.unreadCount,
         pendingApproval, pendingSteer, wakeup: wakeups.pending, limit: error?.limit } });

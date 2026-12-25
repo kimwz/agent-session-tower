@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BackgroundTaskTracker } from '../../../server/runs/background-tasks.js';
-import { dueTimes, reduceClaudeTurn, servedRun, startedTurn, takesNextRun, turnUnderWay, type Facts, type TurnEffect, type TurnEvent, type TurnTimer } from '../../../server/runs/claude-turn-state.js';
+import { dueTimes, reduceClaudeTurn, servedRun, setAside, startedTurn, takesNextRun, turnError, turnUnderWay, type Facts, type TurnEffect, type TurnEvent, type TurnTimer } from '../../../server/runs/claude-turn-state.js';
 import type { Run } from '../../../shared/types.js';
 
 const MS = { grace: 250, followUp: 60_000, waitMax: 7_200_000 };
@@ -36,24 +36,32 @@ function walk(seed: number): void {
   /** Claude has not taken the launch prompt; `notices`: it works on what an earlier process left. */
   let launch = 'waiting' as 'waiting' | 'notices' | 'taken';
   let working = true, input = 'open' as 'open' | 'closed', saving = false, gone = false, stopping = false;
-  /** The process reported an error of its own; `keptFaulty`: while it served no run, so none was told. */
-  let faulty = false, keptFaulty = false;
+  /** The owner answered a request, and the answer is not written yet. */
+  let answering = false;
+  /** The process reported an error of its own, which nothing undoes. */
+  let faulty = false;
+  /** Whose turn failed, and no message sent since was taken. */
   const failed = new Set<Run>(), ended = new Set<Run>(), limits = new Map<Run, number>();
-  const facts = (): Facts => ({ now, tasks, messagePending: Boolean(message), gone, signalled: false, newId: () => `notice-${++ids}`, ms: MS });
+  const facts = (): Facts => ({ now, tasks, sending: Boolean(message) || answering, gone, signalled: false, newId: () => `notice-${++ids}`, ms: MS });
 
+  /** Tower lets a run go, answered or failed. */
+  const ends = (run: Run): void => {
+    rule(run.status === 'running', 'A stopped run ends again');
+    rule(!working, 'A run ends while a turn is under way');
+    rule(!message, 'A run ends while a message sent to Claude is not taken');
+    rule(!answering, 'A run ends while the owner\'s answer is being written');
+    rule(!notice || state.limitPassed || faulty, 'A run ends while Claude has not taken Tower\'s notice');
+  };
   const endsWell = (run: Run, unread: number): void => {
-    rule(!failed.has(run), 'A run that failed ends as answered');
-    rule(!working, 'A run ends as answered while a turn is under way');
+    rule(!failed.has(run) && !faulty, 'A run that failed ends as answered');
     rule(!saving, 'A run ends as answered before its conversation\'s identity is saved');
-    rule(!message, 'A run ends as answered while a message sent to Claude is not taken');
+    rule(!run.approvals, 'A run ends as answered while the owner is asked');
     if (state.limitPassed) rule(owners(run), 'A run others read ends as answered though its work did not end in time');
-    else rule(!waitsFor(run) && !unread && !notice, 'A run ends as answered before its work has ended and Claude knows');
+    else rule(!waitsFor(run) && !unread, 'A run ends as answered before its work has ended and Claude knows');
   };
   /** `before`: the notices Claude had not taken when the event came, and what earlier runs had left. */
   const check = (effect: TurnEffect, event: TurnEvent, effects: TurnEffect[], before: { unread: number; left: number }): void => {
     const run = 'run' in effect ? effect.run : servedRun(state), stops = effects.some(({ do: does }) => does === 'stop');
-    // The grace after a failure does not look at that: known, see the replay marked suspicious.
-    const afterFailure = event.type === 'due' && event.timer === 'failure';
     switch (effect.do) {
       case 'wait':
         if (effect.wait && run!.status === 'running') rule(waitsFor(run!) || before.unread || notice, 'A run waits for nothing');
@@ -68,12 +76,12 @@ function walk(seed: number): void {
       case 'leave': delete run!.approvals; notice = undefined; break;
       case 'answered':
         rule(!ended.has(run!), 'A run ends twice');
-        rule(run!.status === 'running' || afterFailure, 'A stopped run ends again');
-        rule(!tasks.runningCount && (faulty || !state.error), 'What a run leaves behind is taken for the next one\'s');
+        ends(run!);
+        rule(!tasks.runningCount && !state.failure, 'What a run leaves behind is taken for the next one\'s');
         if (!owners(run!)) rule(before.left || !waitsFor(run!), 'Work of a run others read goes on after it');
         if (!effect.error) endsWell(run!, before.unread);
-        else if (!failed.has(run!)) rule(state.limitPassed, 'A run fails for no reason');
-        if (run!.status === 'running') run!.status = effect.error ? 'error' : 'completed';
+        else if (!failed.has(run!) && !faulty) rule(state.limitPassed, 'A run fails for no reason');
+        run!.status = effect.error ? 'error' : 'completed';
         if (effect.left) run!.backgroundWait = { since: '', ...effect.left }; else delete run!.backgroundWait;
         ended.add(run!);
         for (const task of running.values()) if (task.run === run) delete task.run;
@@ -82,7 +90,8 @@ function walk(seed: number): void {
         rule(input === 'open', 'The input is closed twice');
         rule(stops || !tasks.runningCount && !tasks.detachedCount, 'The input is closed over background work');
         input = 'closed';
-        if (run && !state.error && !stops) endsWell(run, before.unread);
+        if (run) ends(run);
+        if (run && !turnError(state) && !stops) endsWell(run, before.unread);
         break;
       case 'stop':
         rule(event.type === 'broken' || !owners(run!), 'The owner\'s background work is ended with their run');
@@ -98,25 +107,29 @@ function walk(seed: number): void {
       if (before.ended) rule(effect.do === 'stop' || effect.do === 'leave', `Something is done after the process ended: ${effect.do}`);
       check(effect, event, next.effects, waiting);
     }
-    const { phase, last, error } = state, run = servedRun(state), due = dueTimes(state), isDue = Object.values(due).some(at => at !== undefined);
+    const { phase, last } = state, run = servedRun(state), due = dueTimes(state), isDue = Object.values(due).some(at => at !== undefined);
     rule(turnUnderWay(state) === working, 'Whether a turn is under way is lost');
     if (run) rule(last === run, 'The process is held under another run than the one it serves');
     if (last !== before.last) rule(!before.last.backgroundWait, 'A run still shows the work of a process that serves another');
     if (state.limitPassed) rule(limits.has(last), 'A run is said to have waited too long that did not wait');
+    if (run) rule(!failed.has(run) || turnError(state), 'A run\'s failure is forgotten');
+    if (run && !faulty) rule(failed.has(run) || !turnError(state), 'A run keeps a failure though Claude took a message since');
+    if (!run) rule(!state.failure, 'A failure stays with the process once its run has ended');
+    rule(setAside(state) === (faulty && !run && input === 'open'), 'A process that serves on is set aside, or one that broke is not');
     if (working || input === 'closed' || state.ended) rule(!isDue, 'Something is due while a turn is under way or after the end');
     if (working && run) rule(!run.backgroundWait, 'A run shows as waiting while Claude works on it');
-    if (event.type !== 'due') rule(due.answer === undefined || due.answer === (dueTimes(before).answer ?? now + MS.grace), 'A grace starts anew');
+    if (event.type !== 'due') rule(due.grace === undefined || due.grace === (dueTimes(before).grace ?? now + MS.grace), 'A grace starts anew');
     if (run && due.limit !== undefined) {
       const first = limits.get(run) ?? due.limit;
       rule(due.limit <= first || now >= first, 'The limit of a run\'s wait moves');
       limits.set(run, first);
     }
     // Nothing looks again at a process that is gone while its output is open: known, see the replays marked suspicious.
-    if (gone || stopping || state.ended || message) return;
+    if (gone || stopping || state.ended || message || answering) return;
     if (phase.at === 'over' && run?.status === 'running') {
-      rule(isDue || saving, 'A run whose turn is over has nothing that will end it');
-      if (error && !faulty && !saving) rule(due.failure ?? due.answer, 'A failed run waits for its background work');
-      else if (!error && tasks.unreadCount && !notice) rule(due.notice, 'Nobody will tell Claude what it did not take');
+      rule(isDue || saving || run.approvals, 'A run whose turn is over has nothing that will end it');
+      if (failed.has(run) && !faulty) rule(due.grace || notice, 'A failed run waits for its background work');
+      else if (!faulty && tasks.unreadCount && !notice) rule(due.notice, 'Nobody will tell Claude what it did not take');
     }
     if (phase.at === 'kept') {
       rule(isDue || running.size, 'A kept process has nothing that will end it');
@@ -151,28 +164,33 @@ function walk(seed: number): void {
   };
   const promptTaken = (): void => { launch = 'taken'; send({ type: 'prompt taken' }, 'Claude takes the prompt'); };
   const noticeTaken = (): void => { const id = notice!; working = true; notice = undefined; send({ type: 'turn' }, 'Claude takes Tower\'s notice'); send({ type: 'notice taken', id }); };
-  const messageTaken = (): void => { working = true; message = undefined; send({ type: 'turn' }, 'Claude takes the message'); send({ type: 'message settled' }); };
+  const messageTaken = (): void => {
+    const run = servedRun(state);
+    working = true; message = undefined;
+    if (run) failed.delete(run);
+    send({ type: 'message taken' }, 'Claude takes the message'); send({ type: 'settled' });
+  };
+  const answerWritten = (): void => { answering = false; send({ type: 'settled' }, 'the answer is written'); };
   // What else happens to the process.
   const messageLost = (): void => {
     const lost = message!, run = servedRun(state);
     path.push('the message is lost');
     message = undefined;
-    if (lost === 'inserted') { send({ type: 'message settled' }); return; }
+    if (lost === 'inserted') { send({ type: 'settled' }); return; }
     run!.status = 'error'; ended.add(run!);
     for (const task of running.values()) if (task.run === run) delete task.run;
     send({ type: 'returned', previous: lost.previous });
     rule(!run!.approvals && state.last === lost.previous, 'A run whose message was lost keeps the process');
   };
   const saveEnds = (well: boolean): void => {
-    const run = servedRun(state);
     saving = false;
-    if (!well) { faulty = true; if (run) failed.add(run); send({ type: 'broken', text: 'Not saved.', stop: true }, 'the save is refused'); }
+    if (!well) { faulty = true; send({ type: 'broken', text: 'Not saved.', stop: true }, 'the save is refused'); }
     send({ type: 'saved' }, 'the save ends');
   };
-  const breaks = (): void => { const run = servedRun(state); faulty = true; if (run) failed.add(run); else keptFaulty = true; send({ type: 'broken', text: 'Broken.', stop: false }, 'the process reports an error'); };
+  const breaks = (): void => { faulty = true; send({ type: 'broken', text: 'Broken.', stop: false }, 'the process reports an error'); };
   const nextRun = (): void => {
     const previous = state.last, run = newRun(previous.origin);
-    rule(!keptFaulty && !message && !gone, 'The next run goes into a process that cannot take it');
+    rule(!faulty && !message && !gone, 'The next run goes into a process that cannot take it');
     send({ type: 'adopted', run }, 'the next run goes in');
     message = { previous };
   };
@@ -187,7 +205,7 @@ function walk(seed: number): void {
     gone = true;
     send({ type: 'ended' }, 'the process ends');
     const run = servedRun(state);
-    if (run?.status === 'running' && failed.has(run)) rule(state.error, 'The process ends without the run\'s failure');
+    if (run?.status === 'running' && (failed.has(run) || faulty)) rule(turnError(state), 'The process ends without the run\'s failure');
   };
 
   for (let step = 3 + random(14); step > 0 && !state.ended; step--) {
@@ -199,16 +217,19 @@ function walk(seed: number): void {
     if (notice) possible.push(noticeTaken, noticeTaken);
     if (message) { possible.push(messageTaken, messageTaken); if (!working) possible.push(messageLost); }
     else if (served) possible.push(() => { path.push('a message is inserted'); message = 'inserted'; });
-    if (takesNextRun(state, facts())) possible.push(nextRun, nextRun, nextRun);
+    if (takesNextRun(state, gone)) possible.push(nextRun, nextRun, nextRun);
     if (served) possible.push(() => {
-      if (served.approvals) { path.push('the owner answers'); delete served.approvals; } else { path.push('an agent asks'); served.approvals = [{ id: 'ask' } as never]; }
+      if (!served.approvals) { path.push('an agent asks'); served.approvals = [{ id: 'ask' } as never]; return; }
+      delete served.approvals;
+      if (random(3)) { path.push('the owner answers'); answering = true; } else send({ type: 'settled' }, 'Claude takes its request back');
     });
+    if (answering) possible.push(answerWritten, answerWritten);
     if (saving) possible.push(() => saveEnds(Boolean(random(3))), () => saveEnds(true));
     else if (step > 8 && served && !random(4)) possible.push(() => { saving = true; send({ type: 'saving' }, 'the identity is being saved'); });
     if (!random(12)) possible.push(breaks);
     if (!random(20)) possible.push(() => { path.push('the process is gone, its output open'); gone = true; });
     if (!random(20)) possible.push(processEnds);
-    if (served && !random(20)) possible.push(() => { path.push('the owner stops the run'); served.status = 'cancelled'; stopping = true; message = undefined; });
+    if (served && !random(20)) possible.push(() => { path.push('the owner stops the run'); served.status = 'cancelled'; stopping = true; message = undefined; answering = false; });
     possible[random(possible.length)]();
   }
 
@@ -218,9 +239,10 @@ function walk(seed: number): void {
   for (let left = 60; !state.ended; left--) {
     rule(left, 'The process never ends');
     const run = servedRun(state);
-    delete run?.approvals;
+    if (run?.approvals) { delete run.approvals; answering = true; }
     if (gone || stopping || input === 'closed') processEnds();
     else if (saving) saveEnds(true);
+    else if (answering) answerWritten();
     else if (message) { if (takes || working) messageTaken(); else messageLost(); }
     else if (working) result(false);
     else if (tasksEnd && running.size) taskEnds([...running.keys()][0]);

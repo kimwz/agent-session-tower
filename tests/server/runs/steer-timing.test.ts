@@ -60,6 +60,17 @@ test('a failed judgment or a refused insert leaves the message waiting, and says
   assert.deepEqual([refused.records[0].result, refused.records[0].detail], ['waiting', 'The active turn changed before delivery.']);
 });
 
+test('while the turn asks the owner for permission, nothing goes in by itself, also when it began to ask during the judgment', async () => {
+  const asking: Run = { ...running, approvals: [{ id: 'ask-1', toolName: 'Bash', input: { command: 'git push' } }] };
+  const open = harness({ now: 0.97, runs: [asking] });
+  assert.equal(await insertIfItBelongs(open.dependencies, queued()), 'skipped');
+  assert.deepEqual([open.states, open.steered], [[], []], 'not even judged');
+  const meanwhile: { states: unknown[]; dependencies: InsertDependencies; steered: string[]; records: Array<Omit<DecisionRecord, 'at'>> } = harness({ now: 0.97, runs: () => [meanwhile.states.length ? asking : running] });
+  assert.equal(await insertIfItBelongs(meanwhile.dependencies, queued()), 'waiting');
+  assert.deepEqual([meanwhile.states.length, meanwhile.steered], [1, []]);
+  assert.deepEqual([meanwhile.records[0].result, meanwhile.records[0].detail], ['waiting', 'The turn asks for a permission now.']);
+});
+
 test('a delivery that could not be confirmed is reported as such and never sent again', async () => {
   let calls = 0;
   const unsure = harness({ now: 0.95, steer: async () => { calls++; throw Object.assign(new Error('Runner response timed out.'), { disposition: 'uncertain' }); } });

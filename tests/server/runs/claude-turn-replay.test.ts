@@ -15,7 +15,8 @@ import { CASES, PHASES } from './fixtures/claude-turns.js';
  * made-up process, clock and storage; it is the only part that knows how the turn is built.
  *
  * The lists record what the code does today. A `note` that begins with "Suspicious" marks behaviour that looks wrong and
- * is kept until it is decided on: whoever changes it changes the expectation with it.
+ * is kept until it is decided on: whoever changes it changes the expectation with it. One that begins with "Was" says
+ * what happened before such a change (2026-12-25), so an old conversation's end can still be explained.
  */
 const play = (name: string, steps: Case['steps']): void => {
   test(name, async t => {

@@ -251,6 +251,22 @@ test('foreground work started before Claude takes the instruction is moved aside
   assert.equal(f.written.length, 5, 'Claude took it: later work stays in the foreground');
 });
 
+test('an answer is on its way until it is written, though its request is gone at once; one Claude takes back is settled at once', async t => {
+  const written: Record<string, any>[] = [], happened: string[] = [];
+  let arrives: (() => void) | undefined;
+  const control = new ClaudeControl({ write: message => { written.push(message); return message.type === 'control_response' ? new Promise(resolve => { arrives = resolve; }) : Promise.resolve(); },
+    onApproval: () => {}, onCancelled: id => happened.push(`${id} gone, sending: ${control.sending()}`), onSettled: () => happened.push(`settled, sending: ${control.sending()}`), onError: error => assert.fail(error) });
+  t.after(() => control.close());
+  control.start({ type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: 'hi' } }); control.allowPrompt();
+  control.handle({ type: 'control_response', response: { subtype: 'success', request_id: written[0].request_id } });
+  for (const id of ['one', 'two']) control.handle({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} } });
+  const answered = control.respond('one', 'allow');
+  assert.deepEqual(happened, ['one gone, sending: true'], 'nothing may end the process before the answer is out');
+  arrives!(); await answered;
+  control.handle({ type: 'control_cancel_request', request_id: 'two' });
+  assert.deepEqual(happened.slice(1), ['settled, sending: false', 'two gone, sending: false', 'settled, sending: false']);
+});
+
 test('steering rejects a different session without writing', async t => {
   const f = fixture(); t.after(() => f.control.close()); f.initialize();
   await assert.rejects(f.control.steer({ ...f.input, uuid: 'steer-1', session_id: 'other' }), { disposition: 'rejected' });

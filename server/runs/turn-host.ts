@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'n
 import type { Provider, Run, Session } from '../../shared/types.js';
 import type { AttachmentStore } from '../stores/attachments.js';
 import type { ClaudeControl } from './claude-control.js';
+import type { LimitPassed } from './claude-turn-state.js';
 import type { CodexBridgeOptions, CodexBridgeRun } from './codex-bridge.js';
 import type { CodexStdioOptions, CodexStdioResult, CodexStdioRun } from './codex-stdio.js';
 import type { LimitStop } from './limit-resume.js';
@@ -19,6 +20,8 @@ export interface OwnedProcess {
   killTimer?: ReturnType<typeof setTimeout>;
   claude?: ClaudeControl;
   finishInput?: () => void;
+  /** It broke, takes no further run and runs on only for its background work: the conversation's next run starts beside it. */
+  setAside?: true;
   /** Whether `adopt` would take a run now. */
   canAdopt?: () => boolean;
   /**
@@ -110,7 +113,7 @@ export type CodexBridgeResult = Parameters<CodexBridgeOptions['onFinished']>[0];
 /** How a Claude process ended, as the manager decides the run's outcome from it. */
 export interface ClaudeExitSummary {
   code: number | null; signal: NodeJS.Signals | null; streamError?: string; stderr: string;
-  sawCompletion: boolean; sawSessionId: boolean; waitTimedOut: boolean; inputClosedByTower: boolean;
+  sawCompletion: boolean; sawSessionId: boolean; waitTimedOut?: LimitPassed; inputClosedByTower: boolean;
   /** Background work still running or unread, and a notice Tower handed over that Claude has not taken. */
   outstanding: number; noticePending: boolean; runningTasks: number; unreadTasks: number;
   pendingApproval: boolean; pendingSteer: boolean;

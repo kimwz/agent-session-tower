@@ -29,10 +29,13 @@ export type On =
   | { out: Frame[] } | { raw: string } | { err: string }
   /** The clock moves on by this many milliseconds; every timer due on the way runs out at its own time. */
   | { wait: number }
-  /** Claude's process is over: `gone` while something it started still holds its output open, `exit` once that has closed. */
-  | { gone: number | NodeJS.Signals } | { exit: number | NodeJS.Signals }
-  /** What Tower writes to Claude fails from now on. */
-  | { breaks: 'input' }
+  /**
+   * Claude's process is over: `gone` while something it started still holds its output open, `exit` once that has closed.
+   * `process`: not the last one started, but the first, second… (1, 2…).
+   */
+  | { gone: number | NodeJS.Signals } | { exit: number | NodeJS.Signals; process?: number }
+  /** The pipe Tower writes to: Claude `closed` its end, it is `broken` itself, or `full` until it `flows` again. */
+  | { pipe: 'closed' | 'broken' | 'full' | 'flows' }
   /** The owner (or the master for them) sends a message, which becomes the run of this name; `insert`: "insert now". */
   | { send: string; insert?: true; by?: 'master' }
   /** The owner answers a permission request, or stops a run. */
@@ -53,7 +56,7 @@ export interface RunChange {
 }
 /** Everything that changed outside after a step; what is not listed did not change. */
 export interface Then {
-  /** Written to Claude, in order. */
+  /** Written to Claude, in order. This, the input and the signals are the last process's, unless they name another. */
   sent?: string[];
   input?: 'closed' | 'open';
   signals?: string[];
@@ -128,7 +131,7 @@ function clock(t: TestContext) {
     restore: () => { globalThis.setTimeout = mocked.set; globalThis.clearTimeout = mocked.clear; t.mock.timers.reset(); } };
 }
 
-interface FakeChild { child: ChildProcessWithoutNullStreams; ended: boolean; broken: boolean }
+interface FakeChild { child: ChildProcessWithoutNullStreams; ended: boolean; pipe: 'closed' | 'full' | 'flows'; waiting?: () => void }
 type Seen = { input: string; timers: number[]; saving: string[] | null; runs: Record<string, Record<string, unknown>> };
 
 /**
@@ -142,7 +145,8 @@ export class Replay {
   private manager!: RunManager;
   private time!: ReturnType<typeof clock>;
   private directory!: string;
-  private process?: FakeChild;
+  private readonly processes: FakeChild[] = [];
+  private get process(): FakeChild | undefined { return this.processes.at(-1); }
   private held = false;
   private waiting?: { rows: string[]; end(how: 'ok' | 'refused' | 'lost' | 'lost, but written'): void };
   private log: { sent: string[]; signals: string[]; refusedAction: string[] } = { sent: [], signals: [], refusedAction: [] };
@@ -205,8 +209,8 @@ export class Replay {
     else if ('err' in on) this.process!.child.stderr.push(on.err);
     else if ('wait' in on) await this.wait(on.wait);
     else if ('gone' in on) Object.assign(this.process!.child, typeof on.gone === 'number' ? { exitCode: on.gone } : { signalCode: on.gone });
-    else if ('exit' in on) this.exit(on.exit);
-    else if ('breaks' in on) this.process!.broken = true;
+    else if ('exit' in on) this.exit(on.exit, this.processes.at((on.process ?? 0) - 1)!);
+    else if ('pipe' in on) this.pipe(on.pipe);
     else if ('send' in on) {
       const run = await this.manager.enqueue([...this.manager.list()][0].sessionId, `Message ${on.send}`, {}, { origin: { kind: 'owner' }, ...(on.by ? { sender: on.by } : {}) });
       this.names.set(run.id, on.send);
@@ -236,19 +240,31 @@ export class Replay {
     this.time.tick(end - Date.now());
   }
 
+  private pipe(how: 'closed' | 'broken' | 'full' | 'flows'): void {
+    const made = this.process!;
+    if (how === 'broken') { made.child.stdin.destroy(Object.assign(new Error('write ECONNRESET'), { code: 'ECONNRESET' })); return; }
+    made.pipe = how;
+    if (how === 'flows') { const waiting = made.waiting; made.waiting = undefined; waiting?.(); }
+  }
+
   private spawn(): ChildProcessWithoutNullStreams {
-    const made: FakeChild = { ended: false, broken: false, child: Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null,
-      kill: (signal: string) => { this.log.signals.push(signal); if (this.closing) this.exit(signal as NodeJS.Signals); return true; },
+    const number = this.processes.length + 1, named = (what: string): string => number === this.processes.length ? what : `${what} (process ${number})`;
+    const made: FakeChild = { ended: false, pipe: 'flows', child: Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null,
+      kill: (signal: string) => { this.log.signals.push(named(signal)); if (this.closing) this.exit(signal as NodeJS.Signals, made); return true; },
       stdin: new Writable({
-        write: (chunk, _encoding, done) => { if (made.broken) { done(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })); return; } this.log.sent.push(this.received(JSON.parse(String(chunk)))); done(); },
+        write: (chunk, _encoding, done) => {
+          if (made.pipe === 'closed') { done(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })); return; }
+          const arrives = () => { this.log.sent.push(named(this.received(JSON.parse(String(chunk))))); done(); };
+          if (made.pipe === 'full') made.waiting = arrives; else arrives();
+        },
         final: done => { made.ended = true; done(); },
       }) }) as unknown as ChildProcessWithoutNullStreams };
-    this.process = made;
+    this.processes.push(made);
     return made.child;
   }
 
-  private exit(how: number | NodeJS.Signals): void {
-    const { child } = this.process!, code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
+  private exit(how: number | NodeJS.Signals, { child }: FakeChild): void {
+    const code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
     Object.assign(child, { exitCode: code, signalCode: signal });
     child.stdin.destroy();
     child.emit('close', code, signal);
