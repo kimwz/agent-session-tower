@@ -1,5 +1,6 @@
 /**
- * Everything the coordinator tells agents, the owner's intent judge and the owner about replying. It is written for a
+ * The channel's standing guidance to agents about replying, and the prompt of the owner's intent judge; what belongs to
+ * one moment (a start, a result, a receipt) is written where it happens, in conversations.ts. It is written for a
  * channel from the start, never rewritten from another channel's text, so what a rule, a message or a failure of
  * someone else says is left as it is, and changing one channel's words cannot change the other's unnoticed.
  */
@@ -12,8 +13,6 @@ export interface CoordinatorChannel {
   korean: string;
   /** What the owner may call it in a chat command, as regular expressions: in most of them, in an English one, and when asking to be told after the work. */
   names: { any: string; english: string; notify: string };
-  /** Reaction names the channel accepts. */
-  validReaction(name: string): boolean;
   /** How a message shown to the agent names a participant. */
   person(user: string): string;
   /** The thread message that is the request itself, when it is not at the request's own `ts`. */

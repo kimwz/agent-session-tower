@@ -13,6 +13,7 @@ import { SLACK_SESSION_TOOLS } from '../../../server/slack/channel.js';
 import { SlackService } from '../../../server/slack/service.js';
 import { SlackApiError } from '../../../server/slack/client.js';
 import { GitHubCoordinator, GITHUB_SESSION_TOOLS, issueMention } from '../../../server/triggers/github-coordinator.js';
+import { issueOf } from '../../../server/triggers/github.js';
 import { until } from '../../helpers/until.js';
 import type { RunAdmission } from '../../../server/runs/manager.js';
 import type { SlackMention, SlackMessage, SlackRule } from '../../../shared/slack.js';
@@ -136,17 +137,17 @@ async function open(t: TestContext, kind: Kind, language: 'ko' | 'en' = 'ko') {
   t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
   const automation = service.automation;
   /** The request a conversation begins with, as each channel makes it. */
-  const mention = (id: string, text: string, review?: 'comment' | 'any'): SlackMention => kind === 'slack' ? { id, teamId: 'T1', channel: 'C1', user: 'U2', ts: '1.1', threadTs: '1.0', text }
+  const mention = (id: string, text: string, body: string, review?: 'comment' | 'any'): SlackMention => kind === 'slack' ? { id, teamId: 'T1', channel: 'C1', user: 'U2', ts: '1.1', threadTs: '1.0', text }
     : issueMention({ id, triggerId: 'trigger-1', input: { ...(review ? { review: { verdicts: review } } : {}) },
-      payload: { repository: 'octo/app', number: 2, title: text, body: 'It crashes.', author: 'reporter', isPullRequest: !!review, reviewRequested: !!review } } as unknown as TriggerEvent);
-  const thread = (text: string): SlackMessage[] => kind === 'slack'
+      payload: { ...issueOf({ number: 2, title: text, body, user: { login: 'reporter' }, ...(review ? { pull_request: {} } : {}) }, 'octo/app'), reviewRequested: !!review } } as unknown as TriggerEvent);
+  const thread = (text: string, body: string): SlackMessage[] => kind === 'slack'
     ? [{ user: 'U3', ts: '1.0', text: 'The build is red' }, { user: 'U2', ts: '1.1', text, files: [{ id: 'F1', name: 'log.txt', mimetype: 'text/plain', size: 2048 }] }, { user: 'U3', ts: '1.2', text: 'It says slack_tools in Slack (슬랙)' }]
-    : [{ user: 'reporter', ts: 'issue', text: `${text}\n\nIt crashes.` }, { user: 'teammate', ts: '5', text: 'It says slack_tools in Slack (슬랙)' }];
+    : [{ user: 'reporter', ts: 'issue', text: `${text}\n\n${body}` }, { user: 'teammate', ts: '5', text: 'It says slack_tools in Slack (슬랙)' }];
   /** A conversation whose first turn is over. */
-  const begin = async (id: string, options: { text?: string; thread?: SlackMessage[]; rules?: SlackRule[]; approvals?: 'auto' | 'owner'; review?: 'comment' | 'any' } = {}) => {
-    const text = options.text ?? 'Please review';
-    if (!(state.thread instanceof Error)) state.thread = options.thread ?? thread(text);
-    const request = mention(id, text, options.review);
+  const begin = async (id: string, options: { text?: string; body?: string; thread?: SlackMessage[]; rules?: SlackRule[]; approvals?: 'auto' | 'owner'; review?: 'comment' | 'any' } = {}) => {
+    const text = options.text ?? 'Please review', body = options.body ?? 'It crashes.';
+    if (!(state.thread instanceof Error)) state.thread = options.thread ?? thread(text, body);
+    const request = mention(id, text, body, options.review);
     const item = await automation.ingest(request, options.rules ?? RULES, kind === 'github' ? options.approvals ?? 'auto' : undefined);
     await automation.tick();
     const current = () => automation.list().find(value => value.id === item.id)!;
@@ -323,8 +324,11 @@ test('a GitHub request names people as GitHub does and shows its issue once, as 
   assert.equal(await asked('grown', { thread: [issue('Please review\n\nIt crashes. Since 1.2.'), comment] }), 'GitHub request from @reporter in octo/app:\nPlease review\n\nIt crashes. Since 1.2.\n\nThread:\n@teammate (5): On main too');
   assert.equal(await asked('edited', { thread: [issue('Never mind\n\nFixed.'), comment] }), 'GitHub request from @reporter in octo/app:\nPlease review\n\nIt crashes.\n\nThread:\n@reporter (issue): Never mind\n\nFixed.\n@teammate (5): On main too', 'what was asked is not lost');
   assert.match(await asked('review', { review: 'any' }) ?? '', /^GitHub request from @reporter in octo\/app:\nPlease review\n\nIt crashes\.\n\nPull request https:[^\n]*\n\nThread:\n@teammate \(5\)/);
-  // Shown twice, it would not fit a turn.
-  assert.ok((await asked('long', { text: 'x'.repeat(20_000) }))!.length < 32_000);
+  // The event carries a long issue cut short: it is the same issue still, which shown twice would not fit a turn.
+  const long = `${'x'.repeat(24_990)}the end.`;
+  assert.equal(await asked('long', { body: long, thread: [issue(`Please review\n\n${long}`)] }), `GitHub request from @reporter in octo/app:\nPlease review\n\n${long}`);
+  assert.match(await asked('long-edited', { body: long, thread: [issue(`Please review\n\nShort now.`)] }) ?? '', /x… \[cut\]\n\nThread:\n@reporter \(issue\): Please review\n\nShort now\.$/);
+  assert.match(await asked('renamed', { thread: [{ ...issue('Please review\n\nIt crashes.'), user: 'reporter-two' }] }) ?? '', /^GitHub request from @reporter-two /);
 });
 
 test('the other language, and approvals the owner keeps, change only what they should', async t => {

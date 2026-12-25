@@ -1,11 +1,9 @@
 import { coordinatorTools, requestKey, toolInput } from '../coordinator/tools.js';
 import type { CoordinatorChannel } from '../coordinator/policy.js';
-import { validEmoji } from '../coordinator/storage-codec.js';
 
 export const SLACK_CHANNEL: CoordinatorChannel = {
   key: 'slack', label: 'Slack', korean: '슬랙',
   names: { any: '(?:슬랙|Slack)', english: 'Slack', notify: '슬랙' },
-  validReaction: validEmoji,
   person: user => `<@${user}>`,
   followsThread: true,
   mentionGuide: 'To mention a thread participant, write <@USER_ID>; other mentions are escaped.',

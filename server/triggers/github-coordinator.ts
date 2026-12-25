@@ -22,7 +22,6 @@ const ISSUE_TS = 'issue';
 export const GITHUB_CHANNEL: CoordinatorChannel = {
   key: 'github', label: 'GitHub', korean: '깃허브',
   names: { any: NAMES, english: NAMES, notify: NAMES },
-  validReaction: name => GITHUB_REACTIONS.includes(name),
   person: login => `@${login}`,
   requestTs: ISSUE_TS,
   followsThread: false,

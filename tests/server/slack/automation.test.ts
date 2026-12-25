@@ -979,7 +979,7 @@ test('a handoff flush checks actual SQL readiness while stale legacy paths are i
 test('the same coordinator serves another channel under its own name, tools and state file', async t => {
   const f = await fixture(t);
   const names = '(?:깃허브|GitHub)';
-  const channel: CoordinatorChannel = { key: 'github', label: 'GitHub', korean: '깃허브', names: { any: names, english: names, notify: names }, validReaction: name => ['+1', 'eyes', 'rocket'].includes(name),
+  const channel: CoordinatorChannel = { key: 'github', label: 'GitHub', korean: '깃허브', names: { any: names, english: names, notify: names },
     person: user => `@${user}`, followsThread: false, mentionGuide: 'To mention someone, write @login.', openReplies: false };
   let prompt = '';
   const reacted: string[] = [];

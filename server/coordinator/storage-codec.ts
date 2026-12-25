@@ -12,6 +12,7 @@ export const MAX_REACTIONS = 20, MAX_FOLLOW_UPS = 100, MAX_FOLLOW_UP_TEXT = 8_00
 export const GITHUB_REACTIONS = ['+1', '-1', 'laugh', 'confused', 'heart', 'hooray', 'rocket', 'eyes'];
 export const validEmoji = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_+'-]{1,100}$/.test(v);
 export type WorkflowChannel = 'slack' | 'github';
+export const validReaction = (channel: WorkflowChannel, name: unknown): name is string => channel === 'github' ? GITHUB_REACTIONS.includes(name as string) : validEmoji(name);
 export function validateSlackRules(value: unknown, label = 'Slack'): asserts value is SlackRule[] {
   if (!Array.isArray(value) || value.length > 100 || value.some(rule => !record(rule) || !text(rule.id, 100)
     || !text(rule.name, 200) || typeof rule.enabled !== 'boolean' || !text(rule.condition, 4000)
@@ -38,7 +39,6 @@ export function slackRequestId(mention: SlackMention): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 export function validateAutomationSource(saved:unknown,channel:WorkflowChannel): asserts saved is { rules:SlackRule[];workflows:SlackWorkflow[] } {
-const validReaction=channel==='github'?(name:unknown)=>typeof name==='string'&&GITHUB_REACTIONS.includes(name):validEmoji;
       if (!record(saved) || !Array.isArray(saved.workflows) || saved.workflows.length > 10_000) throw new Error('Saved Slack automation state is invalid.');
       validateSlackRules(saved.rules);
       for (const item of saved.workflows) {
@@ -67,7 +67,7 @@ const validReaction=channel==='github'?(name:unknown)=>typeof name==='string'&&G
             || (consent.evidence !== undefined && !text(consent.evidence, 4000))) throw new Error('Saved Slack conditional authorization is invalid.');
         }
         if (item.reactions !== undefined && (!Array.isArray(item.reactions) || item.reactions.length > MAX_REACTIONS || item.reactions.some(reaction => !record(reaction)
-          || !(typeof reaction.name === 'string' && (validReaction)(reaction.name)) || !['add', 'remove'].includes(String(reaction.action)) || !text(reaction.at, 100)))) throw new Error('Saved Slack reactions are invalid.');
+          || !validReaction(channel, reaction.name) || !['add', 'remove'].includes(String(reaction.action)) || !text(reaction.at, 100)))) throw new Error('Saved Slack reactions are invalid.');
         if (item.followUps !== undefined && (!Array.isArray(item.followUps) || item.followUps.length > MAX_FOLLOW_UPS || item.followUps.some(followUp => !record(followUp)
           || !text(followUp.ts, 200) || !text(followUp.user, 200) || typeof followUp.text !== 'string' || followUp.text.length > MAX_FOLLOW_UP_TEXT || !text(followUp.receivedAt, 100)
           || !['received', 'pending', 'delivering', 'delivered', 'skipped', 'error', 'uncertain'].includes(String(followUp.status))
