@@ -82,6 +82,10 @@
   body:not(.workspace-overlay-stacked) .run-approval :has(+ .run-approval-actions) { margin-bottom: -176px; }
   body:not(.workspace-overlay-stacked) .run-approval-actions::before { content: ''; position: absolute; inset: auto 0 100%; height: 16px; background: linear-gradient(#26251f00, #26251f); pointer-events: none; }
 }
+/* On a low screen the files of a message take one row and scroll in it. */
+@media (max-width: 680px) and (max-height: 560px), (pointer: coarse) and (max-height: 560px) {
+  .draft-attachments { max-height: 66px; }
+}
 /* On its side a phone has the width for one line of controls and not the height for two. */
 @media (min-width: 681px) and (max-height: 560px) and (pointer: coarse) {
   .composer-section { padding-block: 8px; }
