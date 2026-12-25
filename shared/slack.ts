@@ -104,4 +104,77 @@ export interface SlackPublicStatus {
   events: SlackWorkflow[];
 }
 
+/**
+ * One conversation as lists show it: what cards, read marks and hiding finished sessions need, without any message
+ * body. The whole record is read on its own when it is opened.
+ */
+export interface SlackWorkflowSummary extends Pick<SlackWorkflow, 'id' | 'mode' | 'status' | 'sessionId' | 'runId' | 'autoPromptId' | 'createdAt' | 'reason' | 'error'> {
+  /** `slackCompletionRevision` of the whole record. */
+  revision: string;
+  /** `slackActivityAt` of the whole record. */
+  activityAt: string;
+  /** The mention without Slack's markup, cut to a card's title; empty when nothing else was written. */
+  title: string;
+  mention: Omit<SlackMention, 'id' | 'text' | 'review'>;
+  rule?: Pick<SlackRule, 'id' | 'name'>;
+  /** A reply reached Slack. */
+  replied?: true;
+  /** How many replies the conversation has proposed or sent. */
+  replyCount?: number;
+  /** The start of the latest reply; `replyCut` when there is more of it. */
+  reply?: string;
+  replyCut?: true;
+  /** Finished delegated work that has a session of its own; other delegated work is not listed. */
+  delegatedTasks?: Array<{ createdSessionId: string; delegatedFinished: true }>;
+}
+/** The connection with every conversation summarized. */
+export interface SlackStatusSummary extends Omit<SlackPublicStatus, 'events'> { events: SlackWorkflowSummary[] }
+
+const TITLE_LENGTH = 160;
+/** Every page holds the excerpt of every conversation, so it stays short. */
+export const SLACK_REPLY_EXCERPT = 50;
+/** Follow-ups the conversation took up or is taking up; unjudged, skipped and failed ones are not its activity. */
+const takenUp = new Set<SlackFollowUp['status']>(['pending', 'delivering', 'delivered', 'uncertain']);
+
+/** When the conversation last had something new: its mention, or the latest later message it took up. */
+export function slackActivityAt(workflow: SlackWorkflow): string {
+  return (workflow.followUps ?? []).reduce((latest, followUp) => takenUp.has(followUp.status) && followUp.receivedAt > latest ? followUp.receivedAt : latest, workflow.createdAt);
+}
+
+/**
+ * Names the result of a finished conversation, empty while there is none. Run identity changes on each completed
+ * coordinator turn; incidental setting/selection saves do not. Browsers keep these values as their read marks: another
+ * way of computing them would show every finished conversation as unread again.
+ */
+export function slackCompletionRevision(workflow: SlackWorkflow): string {
+  if (workflow.status !== 'completed') return '';
+  const content = JSON.stringify([workflow.runId || workflow.createdAt, workflow.reason || '', workflow.replies?.length ? '' : workflow.reply || '', (workflow.replies || []).map(reply => [reply.requestKey, reply.text])]);
+  let hash = 2166136261;
+  for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
+  return `${workflow.runId || workflow.createdAt}:${hash >>> 0}`;
+}
+
+export function summarizeSlackWorkflow(workflow: SlackWorkflow): SlackWorkflowSummary {
+  const { teamId, channel, user, ts, threadTs, text } = workflow.mention;
+  const finished = (workflow.delegatedTasks ?? []).flatMap(task => task.createdSessionId && task.delegatedFinished ? [{ createdSessionId: task.createdSessionId, delegatedFinished: true as const }] : []);
+  // Not cut inside an emoji, which would leave half of it.
+  const excerpt = workflow.reply?.slice(0, SLACK_REPLY_EXCERPT).replace(/[\uD800-\uDBFF]$/, '');
+  return {
+    id: workflow.id, mode: workflow.mode, status: workflow.status, sessionId: workflow.sessionId, runId: workflow.runId, revision: slackCompletionRevision(workflow), autoPromptId: workflow.autoPromptId,
+    createdAt: workflow.createdAt, activityAt: slackActivityAt(workflow),
+    title: text.replace(/<@[^>]+>/g, '').replace(/<([^>|]+)\|([^>]+)>/g, '$2').replace(/\s+/g, ' ').trim().slice(0, TITLE_LENGTH),
+    mention: { teamId, channel, user, ts, threadTs },
+    ...(workflow.rule ? { rule: { id: workflow.rule.id, name: workflow.rule.name } } : {}),
+    reason: workflow.reason, error: workflow.error,
+    ...(workflow.replyTs || workflow.replies?.some(reply => reply.status === 'sent') ? { replied: true } : {}),
+    ...(workflow.replies?.length ? { replyCount: workflow.replies.length } : {}),
+    ...(excerpt ? { reply: excerpt, ...(excerpt.length < workflow.reply!.length ? { replyCut: true } : {}) } : {}),
+    ...(finished.length ? { delegatedTasks: finished } : {}),
+  };
+}
+
+export function summarizeSlackStatus(status: SlackPublicStatus): SlackStatusSummary {
+  return { ...status, events: status.events.map(summarizeSlackWorkflow) };
+}
+
 export interface SlackToneGuide { guide: string; enabled: boolean; status: 'idle' | 'collecting' | 'ready' | 'error'; sampleCount?: number; updatedAt?: string; error?: string }

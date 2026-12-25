@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { SlackWorkflow } from '../../../shared/slack.js';
+import { summarizeSlackWorkflow, type SlackWorkflowSummary } from '../../../shared/slack.js';
 import { slackChatSelection, slackCoordinatorSessionIds } from '../../../client/src/slack/slack-chat-selection.js';
 
-function workflow(id: string, sessionId?: string, mode?: 'conversation'): SlackWorkflow {
-  return { id, sessionId, mode, status: 'running', createdAt: '', updatedAt: '', rules: [], mention: { id, teamId: '', channel: '', user: '', ts: '', threadTs: '', text: '' } };
+function workflow(id: string, sessionId?: string, mode?: 'conversation'): SlackWorkflowSummary {
+  return summarizeSlackWorkflow({ id, sessionId, mode, status: 'running', createdAt: '', updatedAt: '', rules: [], mention: { id, teamId: '', channel: '', user: '', ts: '', threadTs: '', text: '' } });
 }
 const events = [workflow('chat', 'coordinator', 'conversation'), workflow('pending', undefined, 'conversation'), workflow('legacy', 'work-session')];
 

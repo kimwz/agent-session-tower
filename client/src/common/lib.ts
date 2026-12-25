@@ -66,21 +66,23 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number, disposition?: string, code?: string) { super(message); this.name = 'ApiError'; if (disposition) this.disposition = disposition; if (code) this.code = code; }
 }
 export const AUTH_REQUIRED_EVENT = 'tower:auth-required';
+/** What a refused or failed answer means for the page, a lost sign-in included. */
+export async function apiFailure(path: string, response: Response): Promise<ApiError> {
+  // A refused password is not a lost sign-in: the login and the Tower-password check for secret values answer 401 too.
+  if (response.status === 401 && !path.startsWith('/api/auth/') && path !== '/api/secrets/view-unlock' && typeof window !== 'undefined') window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+  let message = t("요청을 처리하지 못했습니다 ({0})", { 0: response.status });
+  let disposition: string | undefined;
+  let code: string | undefined;
+  try {
+    const body = await response.json(); message = body.error || message;
+    disposition = typeof body.disposition === 'string' ? body.disposition : undefined;
+    code = typeof body.code === 'string' ? body.code : undefined;
+  } catch { /* non-JSON errors retain status */ }
+  return new ApiError(message, response.status, disposition, code);
+}
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
-  if (!response.ok) {
-    // A refused password is not a lost sign-in: the login and the Tower-password check for secret values answer 401 too.
-    if (response.status === 401 && !path.startsWith('/api/auth/') && path !== '/api/secrets/view-unlock' && typeof window !== 'undefined') window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
-    let message = t("요청을 처리하지 못했습니다 ({0})", { 0: response.status });
-    let disposition: string | undefined;
-    let code: string | undefined;
-    try {
-      const body = await response.json(); message = body.error || message;
-      disposition = typeof body.disposition === 'string' ? body.disposition : undefined;
-      code = typeof body.code === 'string' ? body.code : undefined;
-    } catch { /* non-JSON errors retain status */ }
-    throw new ApiError(message, response.status, disposition, code);
-  }
+  if (!response.ok) throw await apiFailure(path, response);
   return response.json() as Promise<T>;
 }
 

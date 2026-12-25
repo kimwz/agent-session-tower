@@ -42,7 +42,8 @@ import { sessionKey, type AuthStore } from '../auth/store.js';
 import { VaultPassword, type Viewer } from '../auth/vault-password.js';
 import { ownerIdentity, sessionCookie, setSessionCookie } from './auth.js';
 import type { AuthStatus } from '../../shared/auth.js';
-import type { SlackPublicStatus } from '../../shared/slack.js';
+import type { SlackPublicStatus, SlackStatusSummary, SlackWorkflow } from '../../shared/slack.js';
+import type { Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView } from '../../shared/public-agents.js';
 import { OPERATIONS, isOperationName } from '../../shared/api/operations.js';
 import type { RepositoryAction, RepositoryStatus } from '../../shared/repositories.js';
@@ -66,6 +67,10 @@ export interface Backend {
   api?(operation: string, input: unknown, context?: RequestContext): Promise<unknown>;
   slackOverview?(): Promise<SlackPublicStatus>;
   slackMutate?(action: string, body: Record<string, unknown>): Promise<SlackPublicStatus>;
+  /** `held` is the tag of the answer the page already has; the same one comes back without its value. */
+  slackSummary?(held?: string): Promise<Tagged<SlackStatusSummary>>;
+  slackWorkflow?(id: string, held?: string): Promise<Tagged<SlackWorkflow>>;
+  slackChange?(action: string, body: Record<string, unknown>): Promise<void>;
   /** Public agents: managed only from this Tower's own pages, never by a controlling computer. */
   publicAgents?: {
     overview(): Promise<PublicAgentOverview>;
@@ -240,6 +245,15 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     sendBody(res, JSON.stringify(body));
   };
+  /** Answers a page that follows a value: only its tag when the page already holds that content. */
+  const conditional = (res: ServerResponse, answer: Tagged<unknown>) => {
+    res.setHeader('ETag', `"${answer.etag}"`);
+    if (answer.value !== undefined) return json(res, 200, answer.value);
+    res.statusCode = 304;
+    res.end();
+  };
+  /** Also from a weak tag: a proxy in front of Tower that compresses anew marks it so. */
+  const heldTag = (req: IncomingMessage) => /[0-9a-f]{64}/.exec(req.headers['if-none-match'] ?? '')?.[0];
   /**
    * `/mcp` for a caller not at this computer: the owner's outside MCP client, through an HTTPS public address (where
    * Cloudflare Access already let only the owner in), with a Tower key. Refusals are 403, never 401, so a client signed
@@ -562,13 +576,24 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         }
       }
       if (path === '/api/slack' && req.method === 'GET') {
-        if (!backend.slackOverview) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
+        // Pages opened before an update go on reading every whole conversation; newer ones ask for the summary.
+        const summary = url.searchParams.get('view') === 'summary';
+        if (summary && backend.slackSummary) return conditional(res, await backend.slackSummary(heldTag(req)));
+        if (summary || !backend.slackOverview) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
         return json(res, 200, await backend.slackOverview());
+      }
+      if (path === '/api/slack/event' && req.method === 'GET') {
+        if (!backend.slackWorkflow) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
+        const id = url.searchParams.get('id');
+        if (!id || id.length > 200) return json(res, 400, { error: '멘션을 지정하세요.' });
+        return conditional(res, await backend.slackWorkflow(id, heldTag(req)));
       }
       const slackAction = path.match(/^\/api\/slack\/(connect|disconnect|settings|rules|tone\/collect|tone\/save|replies\/approve)$/);
       if (slackAction && req.method === 'POST') {
         if (!backend.slackMutate) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
         const body = await readJson(req, 1_000_000);
+        // The page reads the state on its own after a change, so it asks not to be sent every whole conversation here.
+        if (url.searchParams.get('view') === 'none' && backend.slackChange) { await backend.slackChange(slackAction[1], body); return json(res, 200, { ok: true }); }
         return json(res, 200, await backend.slackMutate(slackAction[1], body));
       }
       if (path === '/api/public-agents' && req.method === 'GET') {

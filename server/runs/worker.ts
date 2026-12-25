@@ -95,7 +95,7 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -204,7 +204,7 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 
 /** Only these read state; every other request is refused while the worker hands off, never half-accepted. */
 const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'attachment', 'cancel', 'respondToApproval', 'terminalInput', 'terminalResize', 'terminalClose', 'compactionGet']);
-const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment', 'slackOverview', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
+const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
 
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
 export async function startRunnerHost(options: RunnerHostOptions) {
@@ -503,11 +503,16 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         if (operation === 'close-session') { await secrets.endSession(String(args[1])); return { closed: true }; }
         break;
       }
-      case 'slackOverview': if (options.slack) return options.slack.overview(); break;
+      case 'slackOverview': if (options.slack) {
+        const { summary, etag } = record(args[0]);
+        return summary === true ? options.slack.summary(typeof etag === 'string' ? etag : undefined) : options.slack.overview();
+      } break;
+      case 'slackWorkflow': if (options.slack) return options.slack.workflow(String(args[0]), typeof args[1] === 'string' ? args[1] : undefined); break;
       case 'slackMutate': if (options.slack) {
         // Read before the change so a disconnect is still recorded under the account it removed.
         const before = options.slack.projection();
-        const result = await options.slack.mutate(args[0] as string, args[1] as Record<string, unknown>);
+        const change = [args[0] as string, args[1] as Record<string, unknown>] as const;
+        const result = record(args[2]).answer === false ? await options.slack.change(...change) : await options.slack.mutate(...change);
         const projection = options.slack.projection() ?? before;
         if (projection && ['settings', 'rules', 'connect', 'disconnect'].includes(args[0] as string)) await options.triggers?.recordSlack({ kind: 'owner', via: 'ui' }, projection.id, `Slack ${args[0] as string} changed`);
         return result;

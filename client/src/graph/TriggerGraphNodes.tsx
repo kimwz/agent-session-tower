@@ -4,6 +4,7 @@ import { ArrowUpRight, CalendarClock, CircleDot, Globe, GripHorizontal, Play, Ra
 import type { TriggerEvent } from '../../../shared/triggers';
 import { translate as t, useI18n } from '../i18n/i18n';
 import { relativeTime } from '../common/lib';
+import { useClock } from '../common/use-clock';
 import { eventStatusLabel } from '../triggers/trigger-helpers';
 import { emptyTabText, MonitorTabs } from '../triggers/MonitorTabs';
 import { triggerEventWorking, type MonitorTab, type MonitorTabId } from '../triggers/trigger-monitor';
@@ -48,6 +49,7 @@ export const TriggerMonitorNode = memo(function TriggerMonitorNode({ data }: Nod
 
 export const TriggerEventNode = memo(function TriggerEventNode({ data }: NodeProps<Node<TriggerEventData>>) {
   useI18n();
+  useClock();
   const event = data.event;
   const working = triggerEventWorking(event);
   const failed = event.status === 'error' || event.status === 'uncertain' || event.status === 'cancelled';

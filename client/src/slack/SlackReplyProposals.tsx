@@ -1,11 +1,37 @@
 import { useRef, useState } from 'react';
-import type { SlackWorkflow } from '../../../shared/slack';
-import { authPost } from '../auth/AuthGate';
+import type { SlackWorkflow, SlackWorkflowSummary } from '../../../shared/slack';
 import { useI18n, translateMessage } from '../i18n/i18n';
-import { SLACK_CHANGED_EVENT } from './use-slack-monitor';
+import { SlackConversationAlert } from './SlackConversationAlert';
+import { slackPost } from './slack-reads';
+import { SLACK_CHANGED_EVENT, useSlackWorkflow } from './use-slack-monitor';
+
+/** Above a coordinator conversation's chat: what went wrong in it, and the replies the owner can send from here. */
+export function SlackConversationBanner({ workflow, token, connected }: { workflow?: SlackWorkflowSummary; token: string; connected: boolean }) {
+  const { workflow: record, error, refresh } = useSlackWorkflow(workflow?.replyCount ? workflow.id : undefined, connected);
+  return <>
+    <SlackConversationAlert workflow={workflow} />
+    {record ? <SlackReplyProposals key={record.id} token={token} workflow={record} />
+      : !!workflow?.replyCount && <SlackReplyProposalsPending count={workflow.replyCount} error={error} onRetry={() => void refresh()} />}
+  </>;
+}
+
+/** Holds the proposals' place until their text is here, or says why it is not. */
+export function SlackReplyProposalsPending({ count, error, onRetry }: { count: number; error: string; onRetry: () => void }) {
+  const { t } = useI18n();
+  return <details className="slack-reply-proposals" open>
+    <summary>{t('Slack 답변 제안')} <span className="slack-reply-count">({count})</span></summary>
+    <SlackRecordPending error={error} onRetry={onRetry} />
+  </details>;
+}
+
+/** A whole conversation that is on its way, or could not be read. */
+export function SlackRecordPending({ error, onRetry }: { error: string; onRetry: () => void }) {
+  const { t } = useI18n();
+  return error ? <p role="alert">{translateMessage(error)} <button type="button" className="slack-monitor-back" onClick={onRetry}>{t('다시 시도')}</button></p> : <p role="status">{t('불러오는 중')}</p>;
+}
 
 /** Displays persisted proposals and provides direct approval alongside chat authorization. */
-export function SlackReplyProposals({ workflow, token = '' }: { workflow?: SlackWorkflow; token?: string }) {
+export function SlackReplyProposals({ workflow, token = '' }: { workflow?: Pick<SlackWorkflow, 'id' | 'mode' | 'replies'>; token?: string }) {
   const { t } = useI18n();
   const locked = useRef(new Set<string>());
   const [local, setLocal] = useState<Partial<Record<string, 'sending' | 'sent' | 'uncertain'>>>({});
@@ -18,7 +44,7 @@ export function SlackReplyProposals({ workflow, token = '' }: { workflow?: Slack
     setLocal(previous => ({ ...previous, [requestKey]: 'sending' }));
     setError('');
     try {
-      await authPost('/api/slack/replies/approve', token, { workflowId: workflow.id, requestKey, text });
+      await slackPost('replies/approve', token, { workflowId: workflow.id, requestKey, text });
       setLocal(previous => ({ ...previous, [requestKey]: 'sent' }));
     } catch (cause) {
       setLocal(previous => ({ ...previous, [requestKey]: 'uncertain' }));

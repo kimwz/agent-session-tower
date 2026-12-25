@@ -9,6 +9,7 @@ import { useSessionTasksPeek } from '../sessions/SessionTasksPeek';
 import { SessionContextIcon } from '../sessions/SessionContextIcon';
 import { TowerVersionsBadge, type ShellFolder, type TowerVersions } from './TowerVersions';
 import { outcomeLabels } from '../sessions/SessionOutcomeBadge';
+import { useClock } from '../common/use-clock';
 import { api, cleanPreview, providerLabels, relativeTime, sessionActivityAt, sessionState, sessionTitle } from '../common/lib';
 import { ProjectGroupHeader, type ProjectGroupHeaderData } from '../project-groups/ProjectGroupHeader';
 import { ProviderUsage } from '../providers/ProviderUsage';
@@ -42,6 +43,7 @@ function linkLabel(link: HostLink): string {
 
 export const AgentNode = memo(function AgentNode({ data }: NodeProps<Node<AgentData>>) {
   useI18n();
+  useClock();
   const contextDescriptionId = useId();
   const session = data.session;
   const viewport = useViewport();

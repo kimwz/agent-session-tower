@@ -1,10 +1,10 @@
-import type { SlackWorkflow } from '../../../shared/slack';
+import type { SlackWorkflowSummary } from '../../../shared/slack';
 
-export function slackCoordinatorSessionIds(events: SlackWorkflow[]) {
+export function slackCoordinatorSessionIds(events: SlackWorkflowSummary[]) {
   return new Set(events.filter(event => event.mode === 'conversation' && event.sessionId).map(event => event.sessionId!));
 }
 
-export function slackChatSelection(events: SlackWorkflow[], requestedMentionId: string | null | undefined, sessionId: string | null) {
+export function slackChatSelection(events: SlackWorkflowSummary[], requestedMentionId: string | null | undefined, sessionId: string | null) {
   const directMention = requestedMentionId === undefined && sessionId
     ? events.find(event => event.mode === 'conversation' && event.sessionId === sessionId)
     : undefined;

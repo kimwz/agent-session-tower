@@ -10,6 +10,8 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { summarizeSlackStatus, type SlackPublicStatus } from '../../../shared/slack.js';
+import { tagged } from '../../../server/slack/reads.js';
 import { test } from 'node:test';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { TowerError } from '../../../shared/errors.js';
@@ -567,6 +569,70 @@ test('a Claude Code or Codex update in flight keeps the execution worker alive w
   assert.equal(idle, false, 'the worker keeps its lock, and a new web its way back in, until the update ends');
   updating = false;
   await until(() => idle);
+});
+
+const slackStatus: SlackPublicStatus = { connected: true, enabled: true, status: 'connected', rules: [], events: [{ id: 'mention', mode: 'conversation', status: 'completed', runId: 'r', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z', rules: [], prompt: 'BODY',
+  mention: { id: 'Ev1', teamId: 'T', channel: 'C', user: 'U', ts: '1', threadTs: '1', text: 'review please' } }] };
+
+test('a page follows Slack through summaries and single conversations, during a worker handoff too', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  await f.host.close();
+  const asked: unknown[][] = [];
+  const slack = {
+    overview: () => { asked.push(['overview']); return slackStatus; },
+    summary: (held?: string) => { asked.push(['summary', held]); return tagged(summarizeSlackStatus(slackStatus), held); },
+    workflow: (id: string, held?: string) => { asked.push(['workflow', id, held]); return tagged(slackStatus.events[0], held); },
+    projection: () => undefined,
+    mutate: async (action: string) => { asked.push(['mutate', action]); return slackStatus; },
+    change: async (action: string) => { asked.push(['change', action]); },
+    coordinatorSessionIds: () => [], sessionMcp: () => undefined, sessionThread: () => undefined, hasActive: () => true,
+  } as unknown as SlackService;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let entered = false, handedOff = false;
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, slack,
+    quiesce: async () => { entered = true; await gate; }, startSuccessor: () => { handedOff = true; } });
+  t.after(() => host.close());
+  const client = await f.connect();
+  assert.equal(client.supports('slackSummary'), true);
+  const followed = async () => {
+    const list = await client.slackSummary(), open = await client.slackWorkflow('mention');
+    assert.deepEqual(list, JSON.parse(JSON.stringify(tagged(summarizeSlackStatus(slackStatus)))));
+    assert.deepEqual(open.value, slackStatus.events[0]);
+    assert.deepEqual(await client.slackSummary(list.etag), { etag: list.etag });
+    assert.deepEqual(await client.slackWorkflow('mention', open.etag), { etag: open.etag });
+  };
+  await followed();
+  assert.ok(!asked.some(([method]) => method === 'overview'), 'no whole conversation is copied to make a list');
+  assert.deepEqual(await client.slackOverview(), slackStatus, 'a page from before the update still gets everything');
+  assert.deepEqual(await client.slackMutate('settings', { enabled: true }), slackStatus);
+  assert.equal(await client.slackChange('settings', { enabled: true }), undefined);
+  assert.deepEqual(asked.slice(-2), [['mutate', 'settings'], ['change', 'settings']]);
+  await client.requestHandoff(true);
+  await until(() => entered);
+  await followed();
+  await assert.rejects(client.slackChange('settings', { enabled: true }), { kind: 'unavailable', disposition: 'handoff' });
+  release();
+  await until(() => handedOff);
+});
+
+test('behind an older worker the web process makes the summary and finds the single conversation itself', async t => {
+  const directory = await temporaryFixture('tower-legacy-slack-');
+  const stateDir = join(directory, 'state');
+  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, { slackOverview: slackStatus, slackMutate: slackStatus });
+  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  assert.equal(client.supports('slackSummary'), false);
+  const list = await client.slackSummary();
+  assert.deepEqual(list.value, summarizeSlackStatus(slackStatus));
+  assert.deepEqual(await client.slackSummary(list.etag), { etag: list.etag });
+  const open = await client.slackWorkflow('mention');
+  assert.deepEqual(open.value, slackStatus.events[0]);
+  assert.deepEqual(await client.slackWorkflow('mention', open.etag), { etag: open.etag });
+  await assert.rejects(client.slackWorkflow('missing'), { kind: 'not-found' });
+  assert.equal(await client.slackChange('settings', { language: 'ko' }), undefined, 'its whole answer goes no further');
+  assert.deepEqual([...new Set(legacy.methods.filter(method => method !== 'snapshot'))], ['slackOverview', 'slackMutate']);
 });
 
 test('only the owner’s own message can approve a Slack send; agent work and correlation IDs never can', async t => {

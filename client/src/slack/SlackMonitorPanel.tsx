@@ -1,19 +1,21 @@
 import { SlackTonePanel } from './SlackTonePanel';
 import { slackCardState } from './slack-read-state';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { CornerUpRight } from 'lucide-react';
-import type { SlackPublicStatus, SlackWorkflow } from '../../../shared/slack';
+import type { SlackStatusSummary, SlackWorkflow, SlackWorkflowSummary } from '../../../shared/slack';
 import type { AutoPromptJob } from '../../../shared/types';
 import { SessionTail } from '../chat/SessionTail';
 import { SLACK_PAGE_SIZE, visibleSlackMentions } from '../graph/slack-graph';
 import { useI18n, translateMessage } from '../i18n/i18n';
-import { SlackReplyProposals } from './SlackReplyProposals';
-import { slackActivityAt, slackMentionTitle, slackWorkflowLabel, slackWorkflowWorking } from './slack-monitor';
+import { SlackRecordPending, SlackReplyProposals } from './SlackReplyProposals';
+import { slackMentionTitle, slackWorkflowLabel, slackWorkflowWorking } from './slack-monitor';
+import { useSlackWorkflow } from './use-slack-monitor';
+import { useSlackRecordRead } from './use-slack-read-state';
 
 const FOLLOW_UP_LABELS: Record<NonNullable<SlackWorkflow['followUps']>[number]['status'], string> = { received: '판단 대기', pending: '대화에 전달 대기', delivering: '대화에 전달 중', delivered: '대화에 전달함', skipped: '전달하지 않음', error: '오류', uncertain: '작업 접수 확인 필요' };
 
 /** Slack's part of the trigger monitor: the connection, reply tone and received mentions. */
-export function SlackOverview({ slack, token, unreadIds, onSelectMention }: { slack: SlackPublicStatus | null; token: string; unreadIds?: ReadonlySet<string>; onSelectMention: (id: string) => void }) {
+export function SlackOverview({ slack, token, unreadIds, onSelectMention }: { slack: SlackStatusSummary | null; token: string; unreadIds?: ReadonlySet<string>; onSelectMention: (id: string) => void }) {
   const { t } = useI18n();
   const [mentionLimit, setMentionLimit] = useState(SLACK_PAGE_SIZE);
   return <>
@@ -23,23 +25,35 @@ export function SlackOverview({ slack, token, unreadIds, onSelectMention }: { sl
     {slack?.error && <p role="alert">{translateMessage(slack.error)}</p>}
     {!slack?.events.length && <p>{t('아직 받은 멘션이 없습니다.')}</p>}
     {visibleSlackMentions(slack?.events || [], mentionLimit).map(event => { const state = slackCardState(event, !!unreadIds?.has(event.id));
-      return <button key={event.id} className={`slack-monitor-entry ${state}`} onClick={() => onSelectMention(event.id)}><strong>{slackMentionTitle(event)}{state === 'replied' && <CornerUpRight className="slack-replied-mark" size={13} aria-label={t('Slack에 전송됨')} />}</strong><span>{slackWorkflowLabel(event.status)}</span><time>{new Date(slackActivityAt(event)).toLocaleString()}</time></button>; })}
+      return <button key={event.id} className={`slack-monitor-entry ${state}`} onClick={() => onSelectMention(event.id)}><strong>{slackMentionTitle(event)}{state === 'replied' && <CornerUpRight className="slack-replied-mark" size={13} aria-label={t('Slack에 전송됨')} />}</strong><span>{slackWorkflowLabel(event.status)}</span><time>{new Date(event.activityAt).toLocaleString()}</time></button>; })}
     {slack && slack.events.length > mentionLimit && <button className="slack-monitor-back" onClick={() => setMentionLimit(limit => limit + SLACK_PAGE_SIZE)}>{t('멘션 더 보기')} ({slack.events.length - mentionLimit})</button>}
   </>;
 }
 
 /** One Slack mention: what came in, what the agent decided, and the conversation that did the work. */
-export function SlackMentionDetail({ workflow, job, token, onRead, onNavigate }: { workflow: SlackWorkflow; job?: AutoPromptJob; token: string; onRead?: () => void; onNavigate: (id: string) => void }) {
+export function SlackMentionDetail({ workflow, job, token, connected, onRead, onNavigate }: { workflow: SlackWorkflowSummary; job?: AutoPromptJob; token: string; connected: boolean; onRead?: () => void; onNavigate: (id: string) => void }) {
   const { t } = useI18n();
-  useEffect(() => { onRead?.(); }, [workflow, onRead]);
+  const { workflow: record, error, refresh } = useSlackWorkflow(workflow.id, connected);
+  useSlackRecordRead(record, workflow.revision, onRead);
   const sessionId = workflow.sessionId || job?.sessionId;
   return <>
-    <SlackWorkflowSummary token={token} workflow={workflow} job={job} />
+    {record ? <SlackWorkflowRecord key={record.id} token={token} workflow={record} job={job} /> : <SlackWorkflowPreview workflow={workflow} />}
+    {(!record || error) && <SlackRecordPending error={error} onRetry={() => void refresh()} />}
     {sessionId ? <SessionTail sessionId={sessionId} selection={workflow.id} onNavigate={onNavigate} /> : <p>{t('아직 실행 세션이 생성되지 않았습니다.')}</p>}
   </>;
 }
 
-export function SlackWorkflowSummary({ workflow, job, token = '' }: { workflow: SlackWorkflow; job?: AutoPromptJob; token?: string }) {
+/** What the list already knows of a mention, until its whole record is here. */
+export function SlackWorkflowPreview({ workflow }: { workflow: SlackWorkflowSummary }) {
+  const { t } = useI18n();
+  return <>
+    <div className={`slack-monitor-state ${slackWorkflowWorking(workflow) ? 'working' : ''}`} role="status">{slackWorkflowLabel(workflow)}</div>
+    <section><h3>{t('받은 멘션')}</h3><p className="slack-monitor-muted">{workflow.mention.user} · {workflow.mention.channel} · {new Date(workflow.createdAt).toLocaleString()}</p><p className="slack-monitor-text">{slackMentionTitle(workflow)}</p></section>
+    {workflow.error && <p role="alert">{translateMessage(workflow.error)}</p>}
+  </>;
+}
+
+export function SlackWorkflowRecord({ workflow, job, token = '' }: { workflow: SlackWorkflow; job?: AutoPromptJob; token?: string }) {
   const { t } = useI18n();
   const routeLabels: Record<AutoPromptJob['status'], string> = { queued: t('대기 중'), routing: t('라우팅 중'), dispatching: t('작업 준비 중'), completed: t('라우팅 완료'), error: t('오류'), cancelled: t('취소됨'), uncertain: t('작업 접수 확인 필요') };
   return <>

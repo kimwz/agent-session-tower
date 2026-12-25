@@ -5,9 +5,9 @@ import { RUNNER_PROTOCOL, runnerPaths, type RunnerReply, type RunnerSnapshot } f
 
 /**
  * Speaks the runner protocol exactly as 1.12.x workers do: snapshots carry no capabilities, and
- * any operation the build does not know fails with 400 "Unknown runner operation.".
+ * any operation the build does not know fails with 400 "Unknown runner operation.". `results` are its answers to those it does.
  */
-export async function startLegacyRunner(stateDir: string, content: Pick<RunnerSnapshot, 'runs' | 'sessions' | 'nativeIds' | 'settled' | 'autoPrompts'>) {
+export async function startLegacyRunner(stateDir: string, content: Pick<RunnerSnapshot, 'runs' | 'sessions' | 'nativeIds' | 'settled' | 'autoPrompts'>, results: Record<string, unknown> = {}) {
   const paths = await runnerPaths(stateDir);
   const token = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '');
   const instance = randomUUID();
@@ -23,6 +23,7 @@ export async function startLegacyRunner(stateDir: string, content: Pick<RunnerSn
     methods.push(input.method);
     const reply: RunnerReply = { protocol: RUNNER_PROTOCOL, stateDir: paths.stateDir, instance };
     if (!known.has(input.method)) { reply.error = { message: 'Unknown runner operation.', statusCode: 400 }; reply.snapshot = snapshot; }
+    else if (input.method in results) reply.result = results[input.method];
     else if (input.method !== 'snapshot' || input.revision !== snapshot.revision || input.instance !== instance) reply.snapshot = snapshot;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(reply));

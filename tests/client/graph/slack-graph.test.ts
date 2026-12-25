@@ -7,10 +7,10 @@ import { parseSlackPosition, visibleSlackMentions, SLACK_PAGE_SIZE, slackMention
 import { SlackMentionNode } from '../../../client/src/graph/SlackGraphNodes.js';
 import { TriggerMonitorNode } from '../../../client/src/graph/TriggerGraphNodes.js';
 import { monitorTabs } from '../../../client/src/triggers/trigger-monitor.js';
-import type { SlackFollowUp, SlackWorkflow } from '../../../shared/slack.js';
-import { slackActivityAt } from '../../../client/src/slack/slack-monitor.js';
-const event = (id: string, status: SlackWorkflow['status'] = 'running'): SlackWorkflow => ({ id, status, createdAt: `2026-09-${id.padStart(2, '0')}T00:00:00Z`, updatedAt: '2026-09-22T00:00:00Z', rules: [], mention: { id, teamId: 'team', channel: 'channel', user: 'user', ts: '1', threadTs: '1', text: 'Please review this PR' } });
-const lane = (mentions: SlackWorkflow[] = [], values: Partial<Parameters<typeof monitorTabs>[0]> = {}) => { const tabs = monitorTabs({ mentions, runs: [], triggers: [], more: false, ...values }); return { tabs, tab: tabs[0], onTab() {}, enabledTriggers: 0, remaining: 0, onMore() {} }; };
+import { summarizeSlackWorkflow, type SlackFollowUp, type SlackWorkflow, type SlackWorkflowSummary } from '../../../shared/slack.js';
+/** Cards are given what the server makes of a whole record. */
+const event = (id: string, status: SlackWorkflow['status'] = 'running', values: Partial<SlackWorkflow> = {}): SlackWorkflowSummary => summarizeSlackWorkflow({ id, status, createdAt: `2026-09-${id.padStart(2, '0')}T00:00:00Z`, updatedAt: '2026-09-22T00:00:00Z', rules: [], mention: { id, teamId: 'team', channel: 'channel', user: 'user', ts: '1', threadTs: '1', text: 'Please review this PR' }, ...values });
+const lane = (mentions: SlackWorkflowSummary[] = [], values: Partial<Parameters<typeof monitorTabs>[0]> = {}) => { const tabs = monitorTabs({ mentions, runs: [], triggers: [], more: false, ...values }); return { tabs, tab: tabs[0], onTab() {}, enabledTriggers: 0, remaining: 0, onMore() {} }; };
 const node = (component: unknown, data: unknown) => renderToStaticMarkup(createElement(ReactFlowProvider, null, createElement(component as FunctionComponent<{ data: unknown }>, { data })));
 test('Slack position accepts finite coordinates and ignores corrupt storage', () => {
   assert.deepEqual(parseSlackPosition('{"x":-55,"y":90}'), { x: -55, y: 90 });
@@ -41,28 +41,28 @@ const followUp = (status: SlackFollowUp['status'], receivedAt: string): SlackFol
 test('conversations are ordered by their latest activity: a later message they took up moves them to the front', () => {
   const events = Array.from({ length: 12 }, (_, index) => event(String(index + 1)));
   for (const status of ['pending', 'delivering', 'delivered', 'uncertain'] as const) {
-    const followed = events.map(item => item.id === '1' ? { ...item, followUps: [followUp(status, '2026-09-30T00:00:00Z')] } : item);
+    const followed = events.map(item => item.id === '1' ? event('1', 'running', { followUps: [followUp(status, '2026-09-30T00:00:00Z')] }) : item);
     assert.deepEqual(visibleSlackMentions(followed, SLACK_PAGE_SIZE).map(item => item.id), ['1', '12', '11', '10', '9'], status);
-    assert.equal(slackActivityAt(followed[0]), '2026-09-30T00:00:00Z');
+    assert.equal(followed[0].activityAt, '2026-09-30T00:00:00Z');
     // More pages continue the same order.
     assert.deepEqual(visibleSlackMentions(followed, SLACK_PAGE_SIZE * 2).map(item => item.id), ['1', '12', '11', '10', '9', '8', '7', '6', '5', '4'], status);
   }
   // Messages it has not taken up leave it where its mention put it.
   for (const status of ['received', 'skipped', 'error'] as const) {
-    const ignored = events.map(item => item.id === '1' ? { ...item, followUps: [followUp(status, '2026-09-30T00:00:00Z')] } : item);
-    assert.equal(slackActivityAt(ignored[0]), ignored[0].createdAt, status);
+    const ignored = events.map(item => item.id === '1' ? event('1', 'running', { followUps: [followUp(status, '2026-09-30T00:00:00Z')] }) : item);
+    assert.equal(ignored[0].activityAt, ignored[0].createdAt, status);
     assert.deepEqual(visibleSlackMentions(ignored, SLACK_PAGE_SIZE).map(item => item.id), ['12', '11', '10', '9', '8'], status);
   }
   // The latest taken-up message counts, not the last one in the list; an older one does not lower the mention's time.
-  const mixed = { ...event('5'), followUps: [followUp('delivered', '2026-09-20T00:00:00Z'), followUp('skipped', '2026-09-29T00:00:00Z'), followUp('delivered', '2026-09-01T00:00:00Z')] };
-  assert.equal(slackActivityAt(mixed), '2026-09-20T00:00:00Z');
-  assert.equal(slackActivityAt({ ...event('5'), followUps: [followUp('delivered', '2026-09-01T00:00:00Z')] }), event('5').createdAt);
+  const mixed = event('5', 'running', { followUps: [followUp('delivered', '2026-09-20T00:00:00Z'), followUp('skipped', '2026-09-29T00:00:00Z'), followUp('delivered', '2026-09-01T00:00:00Z')] });
+  assert.equal(mixed.activityAt, '2026-09-20T00:00:00Z');
+  assert.equal(event('5', 'running', { followUps: [followUp('delivered', '2026-09-01T00:00:00Z')] }).activityAt, event('5').createdAt);
   // Equal activity is settled by id, whatever order the snapshot sent.
   const same = (id: string) => ({ ...event('3'), id });
   assert.deepEqual(visibleSlackMentions([same('a'), same('c'), same('b')], 3).map(item => item.id), ['c', 'b', 'a']);
   assert.deepEqual(visibleSlackMentions([same('b'), same('a'), same('c')], 3).map(item => item.id), ['c', 'b', 'a']);
   // The card shows the time it is ordered by.
-  const markup = node(SlackMentionNode, { event: { ...event('1'), followUps: [followUp('delivered', '2026-09-30T00:00:00Z')] }, selected: false });
+  const markup = node(SlackMentionNode, { event: event('1', 'running', { followUps: [followUp('delivered', '2026-09-30T00:00:00Z')] }), selected: false });
   assert.match(markup, /dateTime="2026-09-30T00:00:00Z"/);
 });
 test('the trigger monitor offers a draggable header, overview and empty state even with no sessions', () => {
@@ -80,7 +80,7 @@ test('an active monitor and working mention cards reuse the session activity bor
 });
 
 test('a mention answered in Slack is marked beside its title, not by a working-style border', () => {
-  const sent = node(SlackMentionNode, { event: { ...event('1', 'completed'), replyTs: '2' }, selected: false });
+  const sent = node(SlackMentionNode, { event: event('1', 'completed', { replyTs: '2' }), selected: false });
   assert.match(sent, /agent-card slack-mention-card replied/);
   assert.match(sent, /agent-card-title[^>]*><span>[^<]*<\/span><svg[^>]*slack-replied-mark/);
   assert.doesNotMatch(node(SlackMentionNode, { event: event('1', 'completed'), selected: false }), /slack-replied-mark/);
