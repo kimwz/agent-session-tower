@@ -6,7 +6,7 @@ import { Worker, type WorkerOptions } from 'node:worker_threads';
 import { helloRefusal, storageBuildContext, type FailedStorageBundle, type StorageBuildContext, type StorageBundleCapture } from './bundle.js';
 import {
   StorageCommandError, storageLimits, writeResult,
-  type CommitDisposition, type OpenResult, type PrepareResult, type PrepareThreadResult, type ReceiptLookup, type RecoveryHoldSummary, type RuntimeInfo,
+  type CommitDisposition, type OpenResult, type PrepareResult, type PrepareThreadResult, type PruneResult, type ReceiptLookup, type RecoveryHoldSummary, type RuntimeInfo,
   type SchemaState, type SnapshotThreadResult, type StorageBuildIdentity, type StorageErrorCode, type StorageErrorPhase,
   type StorageExpectation, type StorageFailure, type StorageInspection, type StorageLimits, type StorageOpenCheck, type StorageState, type StorageStatus, type ThreadHello,
   type ThreadRequest, type ThreadResponse, type WriteResult,
@@ -109,6 +109,7 @@ export class StorageClient {
   #layout?: StorageLayout;
   /** While opening: the thread failed (exit, deadline, unreadable answer). #open turns it into the failure, compared. */
   #lost?: StorageFailure;
+  #unsettledWrite = false;
   #transition: Promise<unknown> = Promise.resolve();
 
   /** Use openStorage(). Limits outside their ranges throw here. */
@@ -137,6 +138,13 @@ export class StorageClient {
       ...(this.#openCheck ? { openCheck: this.#openCheck } : {}),
     });
   }
+
+  /**
+   * A domain's write of this client did not end as `not-committed`, so its domain may ask for its receipt, now or later,
+   * after a reopen too. Never taken back: the domain settles it on its own time, and what it keeps of it (in memory;
+   * permissions also keep a file, which holds the next worker) ends with this worker.
+   */
+  get unsettledWrite(): boolean { return this.#unsettledWrite; }
 
   /**
    * Whether durable work of `scope` (`core` or a domain) may go ahead now: the storage is ready and claimed by this
@@ -274,10 +282,19 @@ export class StorageClient {
   /** A registered domain write command, committed once per command ID with its receipt. */
   async write<T = unknown>(domain: string, command: string, payload: unknown, commandId: string): Promise<WriteResult<T>> {
     const text = this.#payload(payload, commandId);
-    if (!this.#claim && this.#state === 'ready') throw new StorageCommandError({ phase: 'command', code: 'not-prepared', message: 'The storage was not prepared by this worker.', disposition: 'not-committed', retryable: false, commandId });
+    if (!this.#claim && this.#state === 'ready') throw this.#unprepared(commandId);
     // Not ready: #send refuses with the storage's own state or failure.
     const value = await this.#send({ id: 0, op: 'write', domain, command, payload: text, commandId, ownerEpoch: this.#claim?.ownerEpoch ?? 0 }, 'write', 'command', this.#limits.commandDeadlineMs, commandId) as { result: T; replayed: boolean };
     return writeResult(value.result, value.replayed, commandId);
+  }
+
+  /**
+   * Removes one batch of the oldest receipts, those committed before `before`: at most `limit`, and no further one once
+   * `budgetMs` has passed in the thread. Only for receipts no domain can ask for any more (see receipt-cleanup.ts).
+   */
+  async pruneReceipts(input: { before: Date; limit: number; budgetMs: number }): Promise<PruneResult> {
+    if (!this.#claim && this.#state === 'ready') throw this.#unprepared();
+    return await this.#send({ id: 0, op: 'prune-receipts', before: input.before.toISOString(), limit: input.limit, budgetMs: input.budgetMs, ownerEpoch: this.#claim?.ownerEpoch ?? 0 }, 'write', 'command', this.#limits.commandDeadlineMs) as PruneResult;
   }
 
   /**
@@ -320,6 +337,10 @@ export class StorageClient {
   #refusal(phase: StorageErrorPhase, commandId?: string, disposition: CommitDisposition = 'not-committed'): StorageCommandError {
     const code: StorageErrorCode = this.#state === 'unavailable' ? this.#failure?.code ?? 'not-ready' : 'not-ready';
     return new StorageCommandError({ phase, code, message: this.#stateReason(), disposition, retryable: this.#failure?.retryable ?? true, commandId });
+  }
+
+  #unprepared(commandId?: string): StorageCommandError {
+    return new StorageCommandError({ phase: 'command', code: 'not-prepared', message: 'The storage was not prepared by this worker.', disposition: 'not-committed', retryable: false, commandId });
   }
 
   /** The error of a prepare whose open ended, or was replaced by another, while it waited. */
@@ -637,10 +658,13 @@ export class StorageClient {
       const { error } = response;
       // The thread decides the disposition of its own transaction; a read never commits anything.
       const disposition: CommitDisposition = pending.kind === 'write' ? error.disposition : 'not-committed';
+      if (pending.request.op === 'write' && disposition !== 'not-committed') this.#unsettledWrite = true;
       pending.reject(new StorageCommandError({ phase: pending.phase, code: error.code, message: error.message, disposition, retryable: error.retryable, commandId: pending.commandId }));
       // A domain format refusal is local. SQLite corruption or failed I/O makes
       // the shared connection unsafe: reuse the worker's existing intake hold.
-      if (['corrupt', 'not-a-database', 'io-error', 'no-space', 'read-only'].includes(error.code)) {
+      // Except a clean-up that found no room and was rolled back: nobody needs it, so it holds nothing back.
+      const spared = pending.request.op === 'prune-receipts' && error.code === 'no-space' && disposition === 'not-committed';
+      if (!spared && ['corrupt', 'not-a-database', 'io-error', 'no-space', 'read-only'].includes(error.code)) {
         this.#threadFailed(failureOf(pending.phase, error.code, error.message, error.retryable));
         return;
       }
@@ -668,6 +692,7 @@ export class StorageClient {
     const queued = this.#queue.splice(0);
     if (inflight) {
       clearTimeout(inflight.timer);
+      if (inflight.request.op === 'write') this.#unsettledWrite = true;
       inflight.reject(new StorageCommandError({ phase: failure.phase, code: failure.code, message: failure.message, disposition: inflight.kind === 'write' ? 'unknown' : 'not-committed', retryable: failure.retryable, commandId: inflight.commandId }));
     }
     for (const pending of queued) pending.reject(new StorageCommandError({ phase: failure.phase, code: failure.code, message: failure.message, disposition: 'not-committed', retryable: failure.retryable, commandId: pending.commandId }));

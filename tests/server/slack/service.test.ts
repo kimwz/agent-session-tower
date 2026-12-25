@@ -9,6 +9,7 @@ import { MAX_AGENT_MENTIONS_PER_THREAD, SlackService } from '../../../server/sla
 import { SlackApiError } from '../../../server/slack/client.js';
 import type { SlackSocketOptions } from '../../../server/slack/socket.js';
 import type { DecisionEngine } from '../../../server/decisions/engine.js';
+import { summarizeSlackStatus } from '../../../shared/slack.js';
 import type { Run } from '../../../shared/types.js';
 
 test('Slack connection stays private, admits only personal mentions, and pauses without losing accepted work', async t => {
@@ -659,6 +660,56 @@ test('connecting again, as the missing scope message asks, clears that message',
   await service.mutate('connect', { appToken: 'xapp-test-1234567890', userToken: 'xoxp-test-1234567890' });
   assert.equal(service.overview().error, undefined);
 });
+
+test('the list and an open conversation are followed by the tags of their own content', async t => {
+  const f = await followed(t);
+  const list = f.service.summary(), id = list.value!.events[0].id;
+  assert.deepEqual(JSON.parse(JSON.stringify(list.value)), JSON.parse(JSON.stringify(summarizeSlackStatus(f.service.overview()))), 'lists see the overview, summarized');
+  assert.equal(list.value!.events[0].status, 'completed', 'with the state of the latest turn, which the saved record does not have');
+  assert.deepEqual(f.service.summary(list.etag), { etag: list.etag });
+  const open = f.service.workflow(id);
+  assert.deepEqual(open.value, f.service.overview().events[0]);
+  assert.deepEqual(f.service.workflow(id, open.etag), { etag: open.etag });
+  assert.throws(() => f.service.workflow('00000000-0000-4000-8000-000000000000'), { kind: 'not-found' });
+
+  // A later message judged not to be for the owner changes the open conversation and nothing a list shows.
+  await f.reply('100.002', 'thanks'); await f.service.automation.tick();
+  assert.deepEqual(f.service.summary(list.etag), { etag: list.etag });
+  const later = f.service.workflow(id, open.etag);
+  assert.notEqual(later.etag, open.etag);
+  assert.deepEqual(later.value!.followUps?.map(item => [item.text, item.status]), [['thanks', 'skipped']]);
+  assert.equal(later.value!.updatedAt, open.value!.updatedAt, 'its update time does not tell');
+
+  assert.equal(await f.service.change('settings', { language: 'en' }), undefined, 'a change that is read separately answers nothing');
+  const changed = f.service.summary(list.etag);
+  assert.equal(changed.value!.language, 'en');
+  await assert.rejects(f.service.change('settings', { language: 'fr' }), { kind: 'invalid' });
+});
+
+/** A conversation whose first turn is over, and a way to write in its thread; later messages are judged not for the owner. */
+async function followed(t: import('node:test').TestContext) {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-reads-'));
+  const storage = await externalStorageFixture(t, stateDir);
+  let socket: SlackSocketOptions | undefined;
+  const runs: Run[] = [];
+  const service: SlackService = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('Must not delegate'); } }, refresh: async () => {},
+    followUpEngine: async () => ({ provider: 'jev', label: 'Jev', decide: async () => ({ audience: { choice: 'others', probabilities: { owner: 0.05, others: 0.95 }, confidence: 0.9 } }) as never }),
+    runs: { list: () => runs, enqueue: (async () => { throw new Error('Must not resume'); }) as never,
+      create: (async (request: { prompt: string }) => { const run = { id: 'coordinator-run', sessionId: 'coordinator', prompt: request.prompt, status: 'completed', createdAt: '2026-10-01T00:00:00.000Z', output: '' } as Run; runs.push(run); return { session: { id: run.sessionId }, run }; }) as never },
+  }, {
+    client: () => ({ auth: async () => ({ teamId: 'T1', userId: 'U1' }), thread: async () => [{ user: 'U2', ts: '100.001', text: '<@U1> review please' }], reply: async () => { throw new Error('Must not send'); } }),
+    socket: options => { socket = options; return { start() {}, stop() {} }; },
+    model: async () => { throw new Error('Must not start a provider'); },
+  });
+  t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
+  await service.start(); await service.startRuntimeEffects();
+  await service.mutate('connect', { appToken: 'xapp-test-1234567890', userToken: 'xoxp-test-1234567890' });
+  await service.mutate('rules', { rules: [{ id: 'review', name: 'Review', enabled: true, condition: 'review', instructions: 'Review it', replyInstructions: 'Say done', provider: 'claude' }] });
+  await service.mutate('settings', { enabled: true });
+  await socket!.onEvent({ team_id: 'T1', event_id: 'Ev1', event: { type: 'message', channel: 'C1', user: 'U2', ts: '100.001', text: '<@U1> review please' } });
+  await service.automation.tick();
+  return { service, reply: (ts: string, text: string) => socket!.onEvent({ team_id: 'T1', event_id: `Ev${ts}`, event: { type: 'message', channel: 'C1', user: 'U3', ts, thread_ts: '100.001', text } }) };
+}
 
 test('two agents cannot keep mentioning each other in one thread without limit', async t => {
   const { service, send } = await agentMentionFixture(t, async () => true);

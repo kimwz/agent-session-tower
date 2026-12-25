@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { SlackReplyProposals } from '../../../client/src/slack/SlackReplyProposals.js';
+import { SlackReplyProposals, SlackReplyProposalsPending } from '../../../client/src/slack/SlackReplyProposals.js';
 import { slackChatSelection } from '../../../client/src/slack/slack-chat-selection.js';
-import type { SlackWorkflow } from '../../../shared/slack.js';
+import { summarizeSlackWorkflow, type SlackWorkflow } from '../../../shared/slack.js';
 
 const render = (replies: SlackWorkflow['replies']) => renderToStaticMarkup(createElement(SlackReplyProposals, { token: 'test-token', workflow: { id: 'mention', mode: 'conversation', replies } as SlackWorkflow }));
 
@@ -39,11 +39,19 @@ test('sending, sent and uncertain replies cannot be submitted again from the pro
 test('direct coordinator navigation renders persisted reply approval controls after Slack data arrives', () => {
   const sessionId = 'claude:coordinator';
   assert.equal(slackChatSelection([], undefined, sessionId).chatId, sessionId);
-  const workflow = { id: 'mention', mode: 'conversation', sessionId, replies: [{ requestKey: 'option-1', text: 'Approved candidate', status: 'proposed' }] } as SlackWorkflow;
+  const workflow = { id: 'mention', mode: 'conversation', sessionId, mention: { id: 'mention', teamId: 'T', channel: 'C', user: 'U', ts: '1', threadTs: '1', text: '' }, replies: [{ requestKey: 'option-1', text: 'Approved candidate', status: 'proposed' }] } as unknown as SlackWorkflow;
   const events = [workflow];
-  const selection = slackChatSelection(events, undefined, sessionId);
+  const selection = slackChatSelection(events.map(summarizeSlackWorkflow), undefined, sessionId);
   const html = renderToStaticMarkup(createElement(SlackReplyProposals, { token: 'test-token', workflow: events.find(event => event.id === selection.mentionId) }));
   assert.equal(selection.chatId, sessionId);
   assert.match(html, /Approved candidate/);
   assert.match(html, /이 내용으로 Slack에 전송/);
+});
+
+test('proposals keep their place while their text loads, and say why it did not come', () => {
+  const pending = (error: string) => renderToStaticMarkup(createElement(SlackReplyProposalsPending, { count: 3, error, onRetry() {} }));
+  assert.match(pending(''), /Slack 답변 제안 <span class="slack-reply-count">\(3\)<\/span>/);
+  assert.match(pending(''), /role="status">불러오는 중/);
+  assert.doesNotMatch(pending(''), /<button/);
+  assert.match(pending('offline <b>'), /role="alert">offline &lt;b&gt; <button[^>]*>다시 시도/);
 });

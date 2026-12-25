@@ -1,64 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
-import { transformSync } from 'esbuild';
 import { startSlackMonitorPoll } from '../../../client/src/slack/slack-monitor-poll.js';
 import { slackChatSelection } from '../../../client/src/slack/slack-chat-selection.js';
-import type { SlackPublicStatus } from '../../../shared/slack.js';
+import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../../shared/slack.js';
+import { hookFixture } from './hook-fixture.js';
 
-type HookResult = { slack: SlackPublicStatus | null; error: string; loadError: string; refresh(): Promise<void> };
+type Hooks = {
+  SLACK_CHANGED_EVENT: string;
+  useSlackMonitor(connected: boolean, token?: string): { slack: SlackStatusSummary | null; error: string; loadError: string; refresh(): Promise<void> };
+  useSlackWorkflow(id: string | undefined, connected: boolean): { workflow: SlackWorkflow | null; error: string; refresh(): Promise<void> };
+};
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 
-/** Run the real hook's effects against deterministic HTTP fixtures, without a browser or native provider. */
+/** Run the real hooks' effects against deterministic HTTP fixtures, without a browser or native provider. */
 function fixture(languageFailure = false) {
-  let cursor = 0;
-  const slots: Array<{ value?: unknown; deps?: unknown[]; cleanup?: () => void }> = [];
-  let effects: Array<() => void> = [];
-  const pending: Array<{ resolve(value: SlackPublicStatus): void; reject(cause: Error): void }> = [];
+  const pending: Array<{ resolve(value: unknown): void; reject(cause: Error): void }> = [];
   const calls: string[] = [];
-  const react = {
-    useState(initial: unknown) {
-      const slot = slots[cursor++] ??= { value: initial };
-      return [slot.value, (value: unknown) => { slot.value = value; }];
-    },
-    useRef(initial: unknown) { const slot = slots[cursor++] ??= { value: { current: initial } }; return slot.value; },
-    useCallback(callback: unknown) { return callback; },
-    useEffect(effect: () => (() => void) | void, deps: unknown[]) {
-      const slot = slots[cursor++] ??= {};
-      if (slot.deps && deps.every((value, index) => Object.is(value, slot.deps![index]))) return;
-      effects.push(() => { slot.cleanup?.(); slot.cleanup = effect() || undefined; });
-      slot.deps = deps;
-    },
-  };
   const window = new EventTarget();
-  const module = { exports: {} as { useSlackMonitor(connected: boolean, token?: string): HookResult } };
-  const code = transformSync(readFileSync(new URL('../../../client/src/slack/use-slack-monitor.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'cjs' }).code;
-  runInNewContext(code, { module, exports: module.exports, window, Error, require(name: string) {
-    if (name === 'react') return react;
-    if (name === './slack-monitor-poll') return { startSlackMonitorPoll };
-    if (name === '../i18n/i18n') return { useI18n: () => ({ language: 'ko' }), translate: (value: string) => value };
-    if (name === '../../../shared/app-identity') return { REQUEST_TOKEN_HEADER: 'X-Agent-Monitor-Token' };
-    if (name === '../common/lib') return { api(path: string) {
-      calls.push(path);
-      if (path === '/api/slack/settings') return languageFailure ? Promise.reject(new Error('language failed')) : Promise.resolve();
-      return new Promise((resolve, reject) => pending.push({ resolve, reject }));
-    } };
-    throw new Error(`Unexpected import ${name}`);
-  } });
+  const reader = (path: string) => () => { calls.push(path); return new Promise((resolve, reject) => pending.push({ resolve, reject })); };
+  const f = hookFixture<Hooks>('use-slack-monitor.ts', {
+    './slack-monitor-poll': { startSlackMonitorPoll },
+    '../i18n/i18n': { useI18n: () => ({ language: 'ko' }), translate: (value: string) => value },
+    './slack-reads': { readSlackSummary: reader('summary'), slackWorkflowReader: (id: string) => reader(id),
+      slackPost: (action: string) => { calls.push(action); return languageFailure ? Promise.reject(new Error('language failed')) : Promise.resolve(); } },
+  }, { window });
   return {
-    calls, pending,
-    render(connected: boolean, token = '') {
-      cursor = 0;
-      const result = module.exports.useSlackMonitor(connected, token);
-      const next = effects; effects = []; next.forEach(effect => effect());
-      return result;
-    },
-    dispose() { slots.forEach(slot => slot.cleanup?.()); },
+    calls, pending, draws: f.draws, dispose: f.dispose,
+    changed: () => { window.dispatchEvent(new Event(f.exports.SLACK_CHANGED_EVENT)); },
+    render: (connected: boolean, token = '') => f.render(() => f.exports.useSlackMonitor(connected, token)),
+    open: (id: string | undefined, connected = true) => f.render(() => f.exports.useSlackWorkflow(id, connected)),
   };
 }
-const overview: SlackPublicStatus = { connected: false, enabled: false, status: 'off', rules: [], events: [{ id: 'workflow', mode: 'conversation', sessionId: 'coordinator',
+const whole: SlackPublicStatus = { connected: false, enabled: false, status: 'off', rules: [], events: [{ id: 'workflow', mode: 'conversation', sessionId: 'coordinator',
   mention: { id: 'mention', teamId: 'test', channel: 'test', user: 'test', ts: '1', threadTs: '1', text: '' }, status: 'completed', createdAt: '', updatedAt: '', rules: [] }] };
+const overview = summarizeSlackStatus(whole);
 
 test('first overview stays missing until its response; language errors do not become visibility errors', async () => {
   const f = fixture(true);
@@ -74,7 +49,7 @@ test('first overview stays missing until its response; language errors do not be
     const loaded = f.render(true, 'token');
     assert.equal(loaded.slack, overview, 'disabled Slack is a successful empty-account overview');
     assert.equal(loaded.loadError, '');
-    assert.deepEqual(f.calls, ['/api/slack', '/api/slack/settings']);
+    assert.deepEqual(f.calls, ['summary', 'settings']);
   } finally { f.dispose(); }
 });
 
@@ -104,6 +79,40 @@ test('a failed first overview can be retried without requesting a session snapsh
     const retry = failed.refresh();
     f.pending[1].resolve(overview); await retry;
     assert.equal(f.render(true).slack, overview);
-    assert.deepEqual(f.calls, ['/api/slack', '/api/slack']);
+    assert.deepEqual(f.calls, ['summary', 'summary']);
+  } finally { f.dispose(); }
+});
+
+test('an unchanged list draws nothing again', async () => {
+  const f = fixture();
+  try {
+    f.render(true); f.pending[0].resolve(overview); await flush();
+    const loaded = f.render(true), draws = f.draws();
+    const again = loaded.refresh(); f.pending[1].resolve(overview); await again;
+    assert.equal(f.draws(), draws);
+    assert.equal(f.render(true).slack, overview);
+  } finally { f.dispose(); }
+});
+
+test('an open conversation is read by itself, again after a change made here, and never shown for another one', async () => {
+  const f = fixture();
+  const record = (id: string): SlackWorkflow => ({ ...whole.events[0], id });
+  try {
+    assert.equal(f.open(undefined).workflow, null);
+    assert.deepEqual(f.calls, [], 'with nothing open nothing is read');
+    assert.equal(f.open('a').workflow, null);
+    f.pending[0].resolve(record('a')); await flush();
+    assert.equal(f.open('a').workflow?.id, 'a');
+    f.changed();
+    assert.deepEqual(f.calls, ['a', 'a']);
+    f.pending[1].reject(new Error('offline')); await flush();
+    const stale = f.open('a');
+    assert.equal(stale.workflow?.id, 'a'); assert.equal(stale.error, 'offline', 'the last record stays beside the reason');
+    assert.equal(f.open('a', false).workflow?.id, 'a', 'also across a disconnect');
+    const other = f.open('b');
+    assert.equal(other.workflow, null); assert.equal(other.error, '');
+    f.pending.at(-1)!.resolve(record('b')); await flush();
+    assert.equal(f.open('b').workflow?.id, 'b');
+    assert.equal(f.open(undefined).workflow, null);
   } finally { f.dispose(); }
 });

@@ -70,11 +70,52 @@ test('duplicate pending frames are idempotent but changed input cannot reuse app
   assert.match(f.errors[0].message, /changed a pending permission/); assert.equal(f.written.length, 2);
 });
 
-test('invalid and oversized approval input stops the permission connection without granting anything', t => {
+test('a request too large to show is refused by itself: the turn goes on, and nothing is approved', async t => {
   const f = fixture(); t.after(() => f.control.close()); f.initialize();
-  f.ask('permission-1', { text: 'x'.repeat(64_001) });
-  assert.match(f.errors[0].message, /oversized/); assert.equal(f.approvals.length, 0);
-  assert.equal(f.written.length, 2);
+  f.ask('large', { text: 'x'.repeat(64_001) });
+  assert.equal(f.errors.length, 0); assert.equal(f.approvals.length, 0);
+  const { request_id, response } = f.written.at(-1)!.response;
+  assert.equal(request_id, 'large'); assert.equal(response.behavior, 'deny'); assert.equal(response.toolUseID, 'tool-1'); assert.match(response.message, /smaller steps/);
+  f.ask('small'); await f.control.respond('small', 'allow');
+  assert.equal(f.written.at(-1)!.response.response.behavior, 'allow');
+  f.ask('large', { text: 'x'.repeat(64_001) });
+  assert.match(f.errors[0].message, /already settled/);
+});
+
+test('more requests than the owner can be shown at once wait in order and lose nothing', async t => {
+  const f = fixture(); t.after(() => f.control.close()); f.initialize();
+  const ids = Array.from({ length: 20 }, (_, index) => `ask-${index}`);
+  for (const id of ids) f.ask(id, { command: id });
+  const shown = () => f.approvals.map(approval => approval.id);
+  assert.deepEqual(f.errors, []); assert.deepEqual(shown(), ids.slice(0, 8));
+  await assert.rejects(f.control.respond('ask-8', 'allow'), { kind: 'conflict' }, 'one the owner was not shown is not answered');
+  f.ask('ask-9', { command: 'ask-9' });
+  assert.equal(shown().length, 8, 'a repeated waiting request is still one');
+  // Claude takes one back that was shown, and one that still waited: the page hears only of the first.
+  for (const id of ['ask-0', 'ask-10']) f.control.handle({ type: 'control_cancel_request', request_id: id });
+  assert.deepEqual(f.cancelled, ['ask-0']); assert.deepEqual(shown(), ids.slice(0, 9));
+  for (const id of ids.filter(id => id !== 'ask-0' && id !== 'ask-10')) await f.control.respond(id, 'allow');
+  assert.deepEqual(shown(), ids.filter(id => id !== 'ask-10'));
+  assert.deepEqual(f.written.filter(message => message.type === 'control_response').map(message => message.response.request_id), ids.filter(id => id !== 'ask-0' && id !== 'ask-10'));
+});
+
+test('large requests wait by size, a changed waiting request approves nothing, and closing tells only of shown ones', async t => {
+  const f = fixture(); t.after(() => f.control.close()); f.initialize();
+  for (let index = 0; index < 6; index++) f.ask(`ask-${index}`, { text: 'x'.repeat(60_000) });
+  assert.equal(f.approvals.length, 4);
+  await f.control.respond('ask-0', 'deny');
+  assert.equal(f.approvals.length, 5);
+  f.ask('ask-5', { text: 'changed' });
+  assert.match(f.errors[0].message, /changed a pending permission/);
+  assert.deepEqual(f.cancelled, ['ask-0', 'ask-1', 'ask-2', 'ask-3', 'ask-4']);
+});
+
+test('past the waiting limit only the newest request is refused', t => {
+  const f = fixture(); t.after(() => f.control.close()); f.initialize();
+  for (let index = 0; index < 257; index++) f.ask(`ask-${index}`, { command: String(index) });
+  assert.deepEqual(f.errors, []);
+  const { request_id, response } = f.written.at(-1)!.response;
+  assert.equal(request_id, 'ask-256'); assert.equal(response.behavior, 'deny'); assert.match(response.message, /already waiting/);
 });
 
 test('a failed initialization never submits an instruction and unknown controls are not permissions', t => {

@@ -1,8 +1,10 @@
-import { createContext, lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { workspaceMinimumWidth as minimumWidth, workspaceOverlayLayout } from './overlay-layout';
 import { translate as t } from '../i18n/i18n';
+import { AreaBoundary } from '../common/AreaBoundary';
+import { lazyPart } from '../common/lazy-part';
 
-const WorkspacePage = lazy(() => import('./WorkspacePage').then(module => ({ default: module.WorkspacePage })));
+const WorkspacePage = lazyPart(() => import('./WorkspacePage').then(module => ({ default: module.WorkspacePage })));
 type Tool = 'editor' | 'terminal';
 /**
  * Opens a folder's workspace; `machine` names the joined computer a scoped folder belongs to, and `file`, a path
@@ -56,6 +58,6 @@ export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) 
       onPointerMove={event => { if (dragging.current) changeWidth(dragging.current.width + dragging.current.x - event.clientX); }}
       onPointerUp={event => { dragging.current = null; if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onPointerCancel={() => { dragging.current = null; }} onLostPointerCapture={() => { dragging.current = null; }}
       onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); changeWidth(width + (event.key === 'ArrowLeft' ? 20 : -20)); } }} />}
-    <Suspense fallback={<div className="chat-loading">{t('브라우저 작업 공간')}<button onClick={close}>{t('닫기')}</button></div>}><WorkspacePage key={workspace.cwd} cwd={workspace.cwd} machine={workspace.machine} initialTool={workspace.tool} file={workspace.file} toolRequest={workspace.request} onClose={close} registerGuard={registerGuard} /></Suspense>
+    <AreaBoundary area={t('작업 공간')} showing={`${workspace.cwd} ${workspace.request}`} onClose={close}><Suspense fallback={<div className="chat-loading">{t('브라우저 작업 공간')}<button onClick={close}>{t('닫기')}</button></div>}><WorkspacePage key={workspace.cwd} cwd={workspace.cwd} machine={workspace.machine} initialTool={workspace.tool} file={workspace.file} toolRequest={workspace.request} onClose={close} registerGuard={registerGuard} /></Suspense></AreaBoundary>
   </aside>}</WorkspaceContext.Provider>;
 }

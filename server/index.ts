@@ -100,7 +100,7 @@ import { TowerAutoUpdate } from './updates/tower.js';
 import { autoUpdateEnabled, publicToolUpdates, readToolUpdates, unlessUpdating } from './updates/tools.js';
 import type { AutoUpdateStatus } from '../shared/link.js';
 import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run, Session } from '../shared/types.js';
-import { defaultStateDir } from './state-dir.js';
+import { defaultStateDir, isDefaultStateDir } from './state-dir.js';
 import { PublicListener } from './public-agents/listener.js';
 import { NotificationService, type FollowingComputer } from './notifications/service.js';
 import { judgeTurn } from './notifications/attention.js';
@@ -255,7 +255,7 @@ async function main() {
     throw new Error('Configure an account first: start with --host 127.0.0.1 or --host 0.0.0.0, then open local Account management.');
   }
   // Only the owner's own Tower (default state directory) points their global instructions at itself.
-  if (stateDir === defaultStateDir()) {
+  if (isDefaultStateDir(stateDir)) {
     await installAgentGuidance({ stateDir, claudeHome: process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), codexHome: process.env.CODEX_HOME || join(homedir(), '.codex') })
       .catch(error => console.error(`Agent guidance was not updated: ${error instanceof Error ? error.message : String(error)}`));
   }
@@ -380,7 +380,7 @@ async function main() {
   // sign-in: a fixture or check Tower elsewhere would copy and renew the same tokens (one with a Claude config folder of its
   // own touches only that). An environment sign-in has nothing to switch.
   const claudeAccountsOff = claudeEnvironmentSignIn(process.env) ? '이 컴퓨터의 Claude는 환경 변수의 로그인을 써서 계정을 전환할 수 없습니다.'
-    : resolve(stateDir) !== resolve(defaultStateDir()) && !process.env.CLAUDE_CONFIG_DIR ? '기본 상태 폴더의 Tower에서만 Claude 계정을 전환할 수 있습니다.' : undefined;
+    : !isDefaultStateDir(stateDir) && !process.env.CLAUDE_CONFIG_DIR ? '기본 상태 폴더의 Tower에서만 Claude 계정을 전환할 수 있습니다.' : undefined;
   const claudeAccounts = new ClaudeAccounts({ stateDir, onChange: changed, refreshMeter: () => { void capabilities.refresh(); } });
   const claudeLogin = new ClaudeLogin({ directory: claudeAccounts.directory, adopt: directory => claudeAccounts.adopt(directory), onChange: changed });
   const claudeAccountRoutes: ClaudeAccountRoutes = { accounts: claudeAccounts, login: claudeLogin, unavailable: () => claudeAccountsOff };
@@ -400,6 +400,7 @@ async function main() {
   // reinstall a broken CLI; controllers do not.
   const autoUpdate = (local = false): AutoUpdateStatus => {
     const tower = towerUpdates.status();
+    // The installed service is named after the folder as it is written, so only the exact default leaves it out.
     const serviceCommand = local && tower.kind === 'unmanaged' && tower.latest && newerVersion(tower.latest, APP_VERSION)
       ? `npx --yes ${releasePackage(tower.latest)} service install --port ${port}${stateDir === defaultStateDir() ? '' : ` --state-dir '${stateDir.replace(/'/g, `'\\''`)}'`}` : undefined;
     return { enabled: autoUpdateEnabled(), tower: { ...tower, ...(serviceCommand ? { serviceCommand } : {}) }, tools: local ? toolUpdates : publicToolUpdates(toolUpdates) };
@@ -448,7 +449,7 @@ async function main() {
       todoRevision: todos.revision(),
       repositories: repositories.list(),
       providers: capabilities.list().map(provider => ({ ...provider, sessionCount: all.filter(session => session.provider === provider.provider && !session.master).length })),
-      runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: history.indexing, hostname: hostname(), version: APP_VERSION,
+      runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: history.indexing || !runs.sessionsKnown(), hostname: hostname(), version: APP_VERSION,
       ...(runs.triggerOverview() ? { triggers: runs.triggerOverview() } : {}),
       ...(runs.supports('compaction') ? { compaction: true as const } : {}),
       ...(runs.supports('secretSharing') ? { secretSharing: true as const } : {}),
@@ -572,6 +573,9 @@ async function main() {
     slackOverview: () => runs.slackOverview(),
     api: (operation, input, context) => runs.api(operation, input, context && admit(context)),
     slackMutate: (action, body) => runs.slackMutate(action, body),
+    slackSummary: held => runs.slackSummary(held),
+    slackWorkflow: (id, held) => runs.slackWorkflow(id, held),
+    slackChange: (action, body) => runs.slackChange(action, body),
     publicAgents: {
       overview: async () => ({ ...await runs.publicAgentsOverview(), listener: publicListener.status() }),
       conversation: (agentId, conversationId) => runs.publicAgentsConversation(agentId, conversationId),
@@ -637,8 +641,8 @@ async function main() {
   // Issue masters follow their todos (todo/agents.ts): their sessions are handed to retention and taken back here.
   const todoAgents = new TodoAgents({
     stateDir, store: todos,
-    // Only once the worker answered and its sessions are known: an empty list would look like masters gone missing.
-    sessions: () => runs.runnerVersion() && runs.storageStatus()?.sessionsAvailable !== false ? sessionViews() : undefined,
+    // An empty list would look like masters gone missing.
+    sessions: () => runs.sessionsKnown() ? sessionViews() : undefined,
     run: id => runs.list().find(run => run.id === id),
     jobs: () => runs.autoPromptList(),
     reopen: id => backend.setClosed!(id, false),

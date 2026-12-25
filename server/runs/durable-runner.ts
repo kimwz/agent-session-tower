@@ -9,7 +9,8 @@ import { open } from 'node:fs/promises';
 import { request, type ClientRequest } from 'node:http';
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
-import type { SlackPublicStatus } from '../../shared/slack.js';
+import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../shared/slack.js';
+import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
 import type { Attachment, AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
 import type { RunAdmission } from './manager.js';
@@ -17,6 +18,7 @@ import type { WorkspaceTerminalBackend } from '../workspace-terminals.js';
 import { markMaster, subscriptionOnly } from './subscription.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
 import { readHandoff } from './handoff.js';
+import { stillRuns } from '../instance/process-start.js';
 import type { TriggerOverview } from '../../shared/triggers.js';
 import { APP_VERSION } from '../../shared/app-identity.js';
 import { newerVersion } from '../link/service.js';
@@ -28,13 +30,17 @@ import type { SecretShareNotice } from '../../shared/secrets.js';
 import type { StreamSink } from '../streams/sink.js';
 
 interface Options { stateDir: string; workerEntry?: string; startupTimeoutMs?: number; pollMs?: number; version?: string;
-  /** How long a handed-off worker's successor may stay silent before this web starts a worker itself. */
+  /** How long the worker may stay silent before this web, once that worker is proven gone, starts one itself. */
   successorTimeoutMs?: number;
   /** While an update of this computer is being tried, the worker is not handed over to this web's build; rejects when that cannot be told. */
   handoffHeld?: () => Promise<boolean>;
   /** Meanwhile a worker that has to be started is the previous version's, from this entry point. */
   heldWorkerEntry?: () => Promise<string | undefined>;
   spawn?: (command: { execPath: string; args: string[] }) => void }
+
+/** A worker that ends sooner than this after this web started it is started again only after a growing pause. */
+const WORKER_SETTLED_MS = 10 * 60_000;
+const MAX_RESTART_DELAY_MS = 60_000;
 
 /** A disposable UI connection. Only the independent worker owns provider lifetimes. */
 /**
@@ -61,8 +67,12 @@ export class DurableRunManager extends EventEmitter {
   private closedIds = new Set<string>();
   private archiveRequestedIds = new Set<string>();
   private unreachableSince?: number;
-  /** Set once a proven handoff's successor stayed silent; retried with backoff until a worker answers. */
+  /** The attached worker, once proven gone: whichever worker answers next takes its place. Its last state stays shown until then. */
+  private gone?: string;
+  /** Set once the silent worker is proven gone (handed off, or its process ended); retried with backoff until a worker answers. */
   private recovery?: { nextAt: number; delay: number };
+  /** The last worker started that way, and the pause before the next one if it ends soon as well. */
+  private restarted?: { at: number; delay: number };
   private timer?: ReturnType<typeof setInterval>;
   private polling = false;
   private closed = false;
@@ -108,6 +118,7 @@ export class DurableRunManager extends EventEmitter {
     let held: string | undefined;
     try { held = await this.options.heldWorkerEntry?.(); }
     catch (error) { console.error('Previous worker could not be verified; current worker must start behind its storage gate:', error); }
+    if (this.closed) throw new TowerError('unavailable', 'This web is closing.');
     const command = held ? { execPath: process.execPath, args: [held, '--runner-worker', this.paths!.stateDir] } : this.workerCommand();
     let spawnError: Error | undefined;
     if (this.options.spawn) this.options.spawn(command);
@@ -121,7 +132,7 @@ export class DurableRunManager extends EventEmitter {
       if (spawnError) throw spawnError;
       try { await this.call('snapshot'); break; }
       catch (retryError) {
-        if ((retryError as { incompatible?: boolean }).incompatible || Date.now() >= deadline) throw retryError;
+        if (this.closed || (retryError as { incompatible?: boolean }).incompatible || Date.now() >= deadline) throw retryError;
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     }
@@ -158,12 +169,13 @@ export class DurableRunManager extends EventEmitter {
    */
   async forceUpdate(deadlineMs = FORCE_UPDATE_DEADLINE_MS): Promise<{ deadline: string }> {
     const own = this.options.version ?? APP_VERSION;
-    const worker = this.snapshot?.version;
+    const { version: worker, instance } = this.snapshot ?? {};
     if (!this.snapshot || !worker || worker === own || newerVersion(worker, own)) throw new TowerError('conflict', 'The execution worker already runs this version.');
     if (!this.supports('forceUpdate')) throw new TowerError('conflict', 'This execution worker predates updating on request; it switches at its next quiet moment.');
     // While a service update is still being verified, the web may yet go back to the version the worker runs.
     await this.refuseWhileHeld('Tower is still verifying this update. Try again in a few minutes.');
-    return await this.call('forceHandoff', [this.workerCommand(), { deadlineMs }]) as { deadline: string };
+    // Meant for that worker only: one that took its place meanwhile refuses it, and its turns go on.
+    return await this.call('forceHandoff', [this.workerCommand(), { deadlineMs }], instance) as { deadline: string };
   }
 
   /** While a forced update waits for running turns to wrap up. */
@@ -172,21 +184,40 @@ export class DurableRunManager extends EventEmitter {
   private async poll(): Promise<void> {
     try { await this.call('snapshot'); this.unreachableSince = undefined; this.recovery = undefined; await this.releaseHandoff(); return; }
     catch (error) {
-      if ((error as { incompatible?: boolean }).incompatible || statusOf(error) !== 503) return;
+      if ((error as { incompatible?: boolean }).incompatible) {
+        // Another web replaced the worker after it ended: attach to that one, as a restarted web would.
+        if (await this.workerEnded()) this.letGo();
+        return;
+      }
+      if (statusOf(error) !== 503) return;
     }
     if (!this.recovery) {
-      // A worker that handed off started its successor. If that successor never answers, start one here.
+      // A worker that handed off started its successor, and one that lives may still answer. Only when that successor
+      // stays silent, or the worker's own process has ended (a crash, an idle close), is a worker started here.
       this.unreachableSince ??= Date.now();
-      if (Date.now() - this.unreachableSince < (this.options.successorTimeoutMs ?? 20_000) || !this.snapshot || !(await this.handoffFrom(this.snapshot.instance))) return;
-      // From here it is exactly a web restart: start a worker, then attach to whichever worker holds the lock.
-      this.recovery = { nextAt: 0, delay: 1000 };
-      this.snapshot = undefined;
-      this.closedIds.clear(); this.archiveRequestedIds.clear();
+      if (Date.now() - this.unreachableSince < (this.options.successorTimeoutMs ?? 20_000) || !this.snapshot
+        || !(await this.handoffFrom(this.snapshot.instance)) && !(await this.workerEnded())) return;
+      const again = this.restarted && Date.now() - this.restarted.at < WORKER_SETTLED_MS ? this.restarted.delay : undefined;
+      this.recovery = { nextAt: again ? Date.now() + again : 0, delay: again ?? 1000 };
+      this.letGo();
     }
     const recovery = this.recovery;
-    if (Date.now() < recovery.nextAt) return;
-    try { await this.spawnWorker(); this.recovery = undefined; this.unreachableSince = undefined; }
-    catch { recovery.nextAt = Date.now() + recovery.delay; recovery.delay = Math.min(recovery.delay * 2, 60_000); }
+    if (this.closed || Date.now() < recovery.nextAt) return;
+    const longer = Math.min(recovery.delay * 2, MAX_RESTART_DELAY_MS);
+    try { await this.spawnWorker(); this.recovery = undefined; this.unreachableSince = undefined; this.restarted = { at: Date.now(), delay: longer }; }
+    catch { recovery.nextAt = Date.now() + recovery.delay; recovery.delay = longer; }
+  }
+
+  /** Whether the attached worker's process is proven to have ended. A worker that never said which process it is proves nothing. */
+  private async workerEnded(): Promise<boolean> {
+    const worker = this.snapshot?.process;
+    return worker !== undefined && !(await stillRuns(worker));
+  }
+
+  /** From here it is like a web restart: attach to whichever worker holds the lock, and ask an outdated one to hand off. */
+  private letGo(): void {
+    this.gone = this.snapshot?.instance;
+    this.handoffDue = true;
   }
 
   private async releaseHandoff(): Promise<void> {
@@ -224,6 +255,11 @@ export class DurableRunManager extends EventEmitter {
     return this.call('storageRecovery', [action, input]);
   }
   list(): Run[] { return structuredClone(this.snapshot?.runs ?? []); }
+  /**
+   * Whether the worker answered, could read its storage and restored its runs and jobs. Until then its lists are empty,
+   * which says nothing about the work.
+   */
+  sessionsKnown(): boolean { return this.snapshot !== undefined && !this.snapshot.restoring && this.snapshot.storage?.sessionsAvailable !== false; }
   /** The attached worker keeps its own code until it is idle, so it can lag behind the web version. */
   runnerVersion(): string | undefined { return this.snapshot ? this.snapshot.version ?? 'legacy' : undefined; }
   settledRunIds(): ReadonlySet<string> { return new Set(this.snapshot?.settled ?? []); }
@@ -381,11 +417,22 @@ export class DurableRunManager extends EventEmitter {
     return this.call('api', [operation, input, { origin: internal.origin, ...(internal.requestId ? { requestId: internal.requestId } : {}), ...(internal.callerCapability ? { callerCapability: internal.callerCapability } : {}) }]);
   }
   async slackOverview(): Promise<SlackPublicStatus> { return this.call('slackOverview', []) as Promise<SlackPublicStatus>; }
+  /** What a page follows: the list, and the one conversation it has open. An older worker only gives everything whole. */
+  async slackSummary(held?: string): Promise<Tagged<SlackStatusSummary>> {
+    if (this.supports('slackSummary')) return this.call('slackOverview', [{ summary: true, ...(held ? { etag: held } : {}) }]) as Promise<Tagged<SlackStatusSummary>>;
+    return tagged(summarizeSlackStatus(await this.slackOverview()), held);
+  }
+  async slackWorkflow(id: string, held?: string): Promise<Tagged<SlackWorkflow>> {
+    if (this.supports('slackSummary')) return this.call('slackWorkflow', held ? [id, held] : [id]) as Promise<Tagged<SlackWorkflow>>;
+    return tagged(found((await this.slackOverview()).events.find(event => event.id === id)), held);
+  }
   async secretCall(operation: string, args: unknown[] = []): Promise<unknown> {
     if (!this.supports('secrets')) throw new TowerError('unavailable', '실행 워커가 아직 새 버전으로 바뀌지 않았습니다. 진행 중인 작업이 끝나면 시크릿을 사용할 수 있습니다.');
     return this.call('secretCall', [operation, ...args]);
   }
   async slackMutate(action: string, body: Record<string, unknown>): Promise<SlackPublicStatus> { return this.call('slackMutate', [action, body]) as Promise<SlackPublicStatus>; }
+  /** The same change without the overview it otherwise answers with. An older worker ignores the option; its answer goes no further. */
+  async slackChange(action: string, body: Record<string, unknown>): Promise<void> { await this.call('slackMutate', [action, body, { answer: false }]); }
   /** Public agents run in the worker; an older worker has none yet. */
   private requirePublicAgents(): void {
     if (!this.supports('publicAgents')) throw new TowerError('unavailable', 'The execution worker has not updated yet. Public agents become available once it hands over to the new version.');
@@ -487,9 +534,10 @@ export class DurableRunManager extends EventEmitter {
     });
   }
 
-  private async call(method: string, args: unknown[] = []): Promise<unknown> {
+  /** `instance` names the one worker a request is meant for; otherwise it is the attached one. */
+  private async call(method: string, args: unknown[] = [], instance?: string): Promise<unknown> {
     const token = await this.credential();
-    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance: this.snapshot?.instance, revision: this.snapshot?.revision });
+    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance: instance ?? this.snapshot?.instance, revision: this.snapshot?.revision });
     const reply = await new Promise<RunnerReply>((resolve, reject) => {
       const req = request({ socketPath: this.paths!.socket, method: 'POST', path: '/rpc', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => {
         const chunks: Buffer[] = []; let size = 0;
@@ -510,9 +558,9 @@ export class DurableRunManager extends EventEmitter {
     if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== this.paths!.stateDir) throw incompatible();
     let adopted = false;
     if (this.snapshot && reply.instance !== this.snapshot.instance) {
-      // Only the successor that the attached worker recorded and started may replace it.
-      const record = await this.handoffFrom(this.snapshot.instance);
-      if (!record || !reply.snapshot || reply.snapshot.instance !== reply.instance || reply.snapshot.handoff !== record.successor) throw incompatible();
+      // Only the successor that the attached worker recorded and started may replace it, or any once that worker is gone.
+      const gone = this.gone === this.snapshot.instance, record = gone ? undefined : await this.handoffFrom(this.snapshot.instance);
+      if (!reply.snapshot || reply.snapshot.instance !== reply.instance || !gone && (!record || reply.snapshot.handoff !== record.successor)) throw incompatible();
       this.snapshot = undefined;
       this.closedIds.clear(); this.archiveRequestedIds.clear();
       adopted = true;

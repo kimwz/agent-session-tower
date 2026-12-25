@@ -23,13 +23,14 @@ import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl } from './
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
-import { draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, markComposerSending, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
+import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
+import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
 import { EffortPicker, ModelPicker, supportedEffort } from './ModelPicker';
 import { useChatAppearance } from './chat-appearance';
 import { PanelResizeHandle } from '../common/panel-resize';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { localPart, nodeHeaders, nodeOf, pathFor, scopeDetail, scopedId, settleRequest } from '../remote/scope';
+import { localPart, nodeOf, pathFor, scopeDetail, scopedId } from '../remote/scope';
 import { SecretComposer, SecretChips, SecretComposerProvider } from '../secrets/SecretChatDialog';
 import { RemoteContent } from '../remote/remote-content';
 
@@ -55,7 +56,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const [loadingOlder, setLoadingOlder] = useState(false);
   const subscribe = useCallback((listener: () => void) => subscribeComposer(sessionId, listener), [sessionId]);
   const readComposer = useCallback(() => getComposerState(sessionId), [sessionId]);
-  const { draft, stage, error: sendError } = useSyncExternalStore(subscribe, readComposer, readComposer);
+  const composerState = useSyncExternalStore(subscribe, readComposer, readComposer);
+  const { draft, stage, error: sendError, unconfirmed } = composerState;
   const { prompt, attachments } = draft;
   const sending = !!stage;
   const setSendError = useCallback((error: string) => setComposerError(sessionId, error), [sessionId]);
@@ -156,6 +158,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   } : null, [openWorkspace, roots, host?.name, filesUnavailable]);
   const currentRuns = useMemo(() => runs.filter(run => run.sessionId === sessionId), [runs, sessionId]);
   useEffect(() => { restoreComposerEffort(sessionId, currentRuns, effort => supportedEffort(provider, current?.model || provider?.defaultModel, effort)); }, [sessionId, currentRuns, provider, current?.model]);
+  useEffect(() => { if (unconfirmed && !stage) confirmSend(sessionId, currentRuns); }, [sessionId, currentRuns, unconfirmed, stage]);
   const controlRuns = useMemo(() => currentRuns.filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
   const approvalKey = controlRuns.flatMap(run => run.status === 'error' ? [] : run.approvals?.map(approval => `${run.id}:${approval.id}`) || []).join('|');
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
@@ -205,17 +208,13 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (!submitted) return;
     try {
       const prepared = await prepareDraftAttachments(submitted.attachments, { kind: 'chat', sessionId: id, token });
-      markComposerSending(id);
       const body = JSON.stringify({ prompt: message, ...prepared, ...(submitted.model ? { model: submitted.model } : {}), ...(submitted.effort ? { effort: submitted.effort } : {}) });
-      await api<{ run: Run }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/messages`), { method: 'POST', headers: nodeHeaders(nodeOf(id), { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, `message:${id}`, body), body }).catch(error => {
-        settleRequest(nodeOf(id), `message:${id}`, error);
-        throw error;
-      });
-      settleRequest(nodeOf(id), `message:${id}`);
+      const headers = sendingHeaders(id, submitted, body, currentRuns, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
+      await api<{ run: Run }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/messages`), { method: 'POST', headers, body });
       finishComposerSend(id, submitted);
       if (mounted.current && sessionRef.current === id) { followRef.current = true; setFollowing(true); }
       onSnapshotRefresh();
-    } catch (error) { finishComposerSend(id, submitted, error instanceof Error ? error.message : t("요청을 보내지 못했습니다.")); }
+    } catch (error) { finishComposerSend(id, submitted, error instanceof Error ? error.message : t("요청을 보내지 못했습니다."), error); }
   }
 
   const cancelRun = useCallback(async (id: string) => {
@@ -305,6 +304,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       {/* Floats just above the section, whatever it holds (task line, run controls, errors). */}
       {!following && <button className="jump-latest" onClick={scrollToBottom}><ArrowDown size={13} />{t("최신 대화")}</button>}
       {current?.resumable === false && current.parentId && <button className="parent-session-link" onClick={() => onNavigate(current.parentId!)}><GitBranch size={14} /><span>{t("부모 세션에서 이어가기")}</span><ArrowUp size={13} /></button>}
+      <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
       {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!reachable || !token || !!cancelling || !!dismissing || !!steering} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}

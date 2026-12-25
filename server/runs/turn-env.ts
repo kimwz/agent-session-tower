@@ -31,12 +31,22 @@ export function sessionEnv(env: NodeJS.ProcessEnv, session: Session | undefined,
 }
 
 /**
+ * Defaults for Claude Code (2.1.285 and later) under Tower; what the owner set wins.
+ * - A background command (a dev server, a long test) is stopped after 30 minutes; this makes it two hours, the most
+ *   Claude Code takes without raising the foreground limit too.
+ * - A conversation begun with another of the owner's accounts goes on: Tower switches accounts itself.
+ * - A finished answer is not a failed turn because automatic mode could not check one of its actions; that action was
+ *   refused, and the answer says so.
+ */
+const CLAUDE_DEFAULTS = { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: '7200000', CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1', CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: '1' };
+
+/**
  * A provider turn's environment, the same for Codex and Claude: the provider's folders on PATH, the launch shims first,
  * a caller capability only from the turn's own tools, and no marker of a provider this worker itself may run inside.
  * The master's turns never see API keys (see subscription.ts).
  */
 export function turnEnv(base: NodeJS.ProcessEnv | undefined, master: boolean, tools: RunTools, launch: LaunchMarks | undefined): NodeJS.ProcessEnv {
-  const env = master ? withoutKeys({ ...process.env, ...base }) : { ...process.env, ...base };
+  const env: NodeJS.ProcessEnv = { ...CLAUDE_DEFAULTS, ...(master ? withoutKeys({ ...process.env, ...base }) : { ...process.env, ...base }) };
   env.PATH = providerDirectories(env).join(delimiter);
   markLaunches(env, launch);
   delete env[CALLER_CAPABILITY_ENV];

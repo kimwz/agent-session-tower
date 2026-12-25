@@ -217,6 +217,11 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     owned = { child, done: new Promise<void>((resolve) => { finish = resolve; }) };
     return owned;
   };
+  /** A request in a kept process that no run is there to ask the owner about. */
+  const denyUnasked = (id: string) => {
+    void owned.claude?.respond(id, 'deny', 'No Tower task is open in this conversation to ask the owner; the owner can ask for this in their next message.')
+      .catch(error => console.error('Claude permission request in a kept process could not be answered:', error));
+  };
   const start = (): void => {
     owned.claude = new ClaudeControl({
       write: message => new Promise<void>((resolve, reject) => {
@@ -225,8 +230,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       }),
       onApproval: approval => {
         if (current?.status === 'running') { current.approvals = [...(current.approvals || []), approval]; host.changed(current); return; }
-        // A turn Claude started by itself in a kept process: no Tower task is there to ask the owner.
-        void owned.claude?.respond(approval.id, 'deny', 'No Tower task is open in this conversation to ask the owner; the owner can ask for this in their next message.').catch(error => console.error('Claude permission request in a kept process could not be answered:', error));
+        denyUnasked(approval.id);
       },
       onCancelled: id => {
         const served = current;
@@ -247,6 +251,16 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       if (timer === 'followUp') followUpTimer = handle; else waitTimer = handle;
     };
     /**
+     * The process serves this run no more. Agents may still be asking in it: nobody can answer them there, and
+     * unanswered they would hold back the requests of the next run in this process.
+     */
+    const leave = (served: Run) => {
+      current = undefined; replies = undefined;
+      const unanswered = served.approvals ?? [];
+      delete served.approvals;
+      for (const approval of unanswered) denyUnasked(approval.id);
+    };
+    /**
      * Ends the current run at its answer while the process keeps running background work no run waits for any more.
      * The run keeps `backgroundWait` while its process is kept, so its conversation counts as in use (retention).
      */
@@ -257,7 +271,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       tasks.detach();
       // A notice Tower handed over and Claude has not taken yet is now for a turn no run waits for.
       noticeId = undefined;
-      current = undefined; replies = undefined;
+      leave(served);
       const count = tasks.detachedCount;
       if (count) served.backgroundWait = { since: new Date().toISOString(), tasks: count, work: tasks.detachedWorkCount };
       else delete served.backgroundWait;
@@ -404,7 +418,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     /** The adopted run's message never reached Claude: the process is kept for its background work again. */
     owned.disown = (next, previous) => {
       if (current !== next || turnActive) return false;
-      current = undefined; last = previous; replies = undefined;
+      leave(next); last = previous;
       owned.finishInput?.();
       return true;
     };

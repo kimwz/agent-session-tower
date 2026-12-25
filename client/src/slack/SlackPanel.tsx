@@ -4,10 +4,9 @@ import { ModelPicker } from '../chat/ModelPicker';
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Slack, Plus, Trash2, X } from 'lucide-react';
-import { api } from '../common/lib';
-import { authPost } from '../auth/AuthGate';
 import { translateMessage, useI18n } from '../i18n/i18n';
-import type { SlackRule, SlackPublicStatus } from '../../../shared/slack';
+import type { SlackRule, SlackStatusSummary, SlackWorkflow, SlackWorkflowSummary } from '../../../shared/slack';
+import { readSlackSummary, slackPost, slackWorkflowReader } from './slack-reads';
 import { SLACK_CHANGED_EVENT } from './use-slack-monitor';
 
 type Tab = 'rules' | 'account' | 'activity';
@@ -23,7 +22,7 @@ export function SlackButton({ token, providers = [] }: { token: string; provider
 export function SlackPanel({ token, onClose, providers = [], projects = [] }: { token: string; onClose: () => void; providers?: ProviderHealth[]; projects?: [string, string][] }) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [overview, setOverview] = useState<SlackPublicStatus | null>(null);
+  const [overview, setOverview] = useState<SlackStatusSummary | null>(null);
   const [tab, setTab] = useState<Tab | null>(null);
   const [rules, setRules] = useState<SlackRule[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -46,7 +45,7 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
     async function refresh() {
       const requestRevision = revision.current;
       try {
-        const next = await api<SlackPublicStatus>('/api/slack');
+        const next = await readSlackSummary();
         if (!disposed && requestRevision === revision.current) { setOverview(next); if (!dirtyRef.current) setRules(next.rules); }
       } catch (cause) { if (!disposed && requestRevision === revision.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     }
@@ -60,11 +59,11 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
   function edit(next: SlackRule[]) { dirtyRef.current = true; setDirty(true); setRules(next); setNotice(''); }
   function add(rule: Omit<SlackRule, 'id'>) { const id = crypto.randomUUID(); edit([...rules, { id, ...rule }]); setExpanded(id); }
   function discard() { dirtyRef.current = false; setDirty(false); setError(''); if (overview) setRules(overview.rules); }
-  async function mutate(path: string, body: unknown, savedRules = false) {
+  async function mutate(action: string, body: unknown, savedRules = false) {
     if (inFlight.current) return false;
     inFlight.current = true; ++revision.current; setBusy(true); setError(''); setNotice('');
     try {
-      await authPost(path, token, body);
+      await slackPost(action, token, body);
       window.dispatchEvent(new Event(SLACK_CHANGED_EVENT));
       if (savedRules) { dirtyRef.current = false; setDirty(false); setNotice(t('지침을 저장했습니다.')); }
       await refreshRef.current();
@@ -76,7 +75,7 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
     // Collapsed editors are not rendered, so browser validation cannot reach them; open the first incomplete one.
     const missing = rules.find(incomplete);
     if (missing) { setExpanded(missing.id); setError(t('필수 항목을 입력하세요.')); return; }
-    void mutate('/api/slack/rules', { rules }, true);
+    void mutate('rules', { rules }, true);
   }
   const tabs: Array<[Tab, string, number?]> = [['rules', t('처리 지침'), rules.length], ['account', t('연결 및 감시')], ['activity', t('처리 기록'), overview?.events.length]];
   return createPortal(<dialog ref={dialog} className="slack-dialog" aria-labelledby="slack-title" onCancel={event => { event.preventDefault(); close(); }}><div className="slack-panel">
@@ -86,17 +85,17 @@ export function SlackPanel({ token, onClose, providers = [], projects = [] }: { 
       {error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}{notice && <p role="status" className="slack-notice">{notice}</p>}
       {!overview ? <p role="status">{t('연결 중')}</p> : current === 'account' ? <section>{overview.connected ? <>
         <div className="slack-settings">
-          <label className="slack-check"><input type="checkbox" checked={overview.enabled} disabled={busy} onChange={event => void mutate('/api/slack/settings', { enabled: event.target.checked })} /><span><strong>{t('멘션 감시')}</strong><small>{t('새 멘션마다 전용 대화를 열고 지침에 따라 처리합니다.')}</small></span></label>
-          <label className="slack-check"><input type="checkbox" checked={overview.allowSelfMentions === true} disabled={busy} onChange={event => void mutate('/api/slack/settings', { allowSelfMentions: event.target.checked })} /><span><strong>{t('내 멘션도 처리 (테스트용)')}</strong><small>{t('직접 멘션해 지침을 시험할 수 있습니다. 실제 작업이 실행됩니다.')}</small></span></label>
-          <form className="slack-working-reaction" onSubmit={event => { event.preventDefault(); if (workingReaction !== null) void mutate('/api/slack/settings', { workingReaction: workingReaction.trim() }).then(ok => { if (ok) setWorkingReaction(null); }); }}>
+          <label className="slack-check"><input type="checkbox" checked={overview.enabled} disabled={busy} onChange={event => void mutate('settings', { enabled: event.target.checked })} /><span><strong>{t('멘션 감시')}</strong><small>{t('새 멘션마다 전용 대화를 열고 지침에 따라 처리합니다.')}</small></span></label>
+          <label className="slack-check"><input type="checkbox" checked={overview.allowSelfMentions === true} disabled={busy} onChange={event => void mutate('settings', { allowSelfMentions: event.target.checked })} /><span><strong>{t('내 멘션도 처리 (테스트용)')}</strong><small>{t('직접 멘션해 지침을 시험할 수 있습니다. 실제 작업이 실행됩니다.')}</small></span></label>
+          <form className="slack-working-reaction" onSubmit={event => { event.preventDefault(); if (workingReaction !== null) void mutate('settings', { workingReaction: workingReaction.trim() }).then(ok => { if (ok) setWorkingReaction(null); }); }}>
             <label>{t('작업 중 표시 이모지')}<small>{t('멘션이나 이어진 요청을 받자마자 이 이모지를 달고, 작업이 끝나면 뗍니다. 비우면 쓰지 않습니다.')}</small>
               <input value={workingReaction ?? overview.workingReaction ?? ''} placeholder="loading" autoComplete="off" spellCheck={false} disabled={busy} onChange={event => setWorkingReaction(event.target.value)} /></label>
             {workingReaction !== null && workingReaction.trim().replace(/^:|:$/g, '') !== (overview.workingReaction ?? '') && <button className="secondary-button" disabled={busy}>{t('저장')}</button>}
           </form>
         </div>
         <p>{t('상태')}: {overview.status}</p>{overview.error && <p role="alert" className="slack-error">{overview.error}</p>}
-        <button className="secondary-button" disabled={busy} onClick={() => void mutate('/api/slack/disconnect', {})}>{t('연결 해제')}</button>
-      </> : <form className="slack-connect" onSubmit={event => { event.preventDefault(); void mutate('/api/slack/connect', { appToken, userToken }).then(ok => { if (ok) { setAppToken(''); setUserToken(''); } }); }}><p>{t('Slack 앱의 Socket Mode 토큰과 사용자 OAuth 토큰을 입력하세요.')}</p><SlackSetupGuide /><label>App token (xapp)<input type="password" required autoComplete="off" value={appToken} onChange={event => setAppToken(event.target.value)} /></label><label>User OAuth token (xoxp)<input type="password" required autoComplete="off" value={userToken} onChange={event => setUserToken(event.target.value)} /></label><button className="primary-button" disabled={busy}>{t('계정 연결')}</button></form>}</section>
+        <button className="secondary-button" disabled={busy} onClick={() => void mutate('disconnect', {})}>{t('연결 해제')}</button>
+      </> : <form className="slack-connect" onSubmit={event => { event.preventDefault(); void mutate('connect', { appToken, userToken }).then(ok => { if (ok) { setAppToken(''); setUserToken(''); } }); }}><p>{t('Slack 앱의 Socket Mode 토큰과 사용자 OAuth 토큰을 입력하세요.')}</p><SlackSetupGuide /><label>App token (xapp)<input type="password" required autoComplete="off" value={appToken} onChange={event => setAppToken(event.target.value)} /></label><label>User OAuth token (xoxp)<input type="password" required autoComplete="off" value={userToken} onChange={event => setUserToken(event.target.value)} /></label><button className="primary-button" disabled={busy}>{t('계정 연결')}</button></form>}</section>
       : current === 'activity' ? <section><SlackActivity events={overview.events} /></section>
       : <form id="slack-rules-form" onSubmit={event => { event.preventDefault(); save(); }}><fieldset disabled={busy} className="slack-rules">
         <div className="slack-rules-intro"><p>{t('위에서부터 확인하여 처음 일치하는 활성 지침으로 작업합니다. 저장한 지침만 적용됩니다.')}</p><SlackRuleActions rules={rules} onAdd={add} /></div>
@@ -167,12 +166,22 @@ export function SlackRules({ rules, onChange, providers = [], projects = [], exp
   })}</ol><datalist id={folders}>{projects.map(([cwd, title]) => <option key={cwd} value={cwd}>{title}</option>)}</datalist></>;
 }
 
-export function SlackActivity({ events }: { events: SlackPublicStatus['events'] }) {
+export function SlackActivity({ events }: { events: SlackWorkflowSummary[] }) {
   const { t } = useI18n();
   const [shown, setShown] = useState(ACTIVITY_PAGE);
   const recent = [...events].reverse().slice(0, shown);
-  return events.length ? <><ol className="slack-activity">{recent.map(event => <li key={event.id}><strong>{event.rule?.name ? `${event.rule.name} · ` : ''}{event.status}</strong><a href={`https://app.slack.com/client/${encodeURIComponent(event.mention.teamId)}/${encodeURIComponent(event.mention.channel)}?thread_ts=${encodeURIComponent(event.mention.threadTs)}&message_ts=${encodeURIComponent(event.mention.ts)}`} target="_blank" rel="noreferrer">{t('Slack 스레드 열기')}</a>{event.autoPromptId && <span>Auto Prompt: {event.autoPromptId}</span>}{event.runId && <span>Run: {event.runId}</span>}{event.reason && <p>{event.reason}</p>}{event.reply && <p>{event.reply}</p>}{event.error && <p className="slack-error">{event.error}</p>}</li>)}</ol>
+  return events.length ? <><ol className="slack-activity">{recent.map(event => <li key={event.id}><strong>{event.rule?.name ? `${event.rule.name} · ` : ''}{event.status}</strong><a href={`https://app.slack.com/client/${encodeURIComponent(event.mention.teamId)}/${encodeURIComponent(event.mention.channel)}?thread_ts=${encodeURIComponent(event.mention.threadTs)}&message_ts=${encodeURIComponent(event.mention.ts)}`} target="_blank" rel="noreferrer">{t('Slack 스레드 열기')}</a>{event.autoPromptId && <span>Auto Prompt: {event.autoPromptId}</span>}{event.runId && <span>Run: {event.runId}</span>}{event.reason && <p>{event.reason}</p>}{event.reply && <ActivityReply key={`${event.replyTs} ${event.reply}`} event={event} />}{event.error && <p className="slack-error">{event.error}</p>}</li>)}</ol>
     {events.length > shown && <button type="button" className="secondary-button" onClick={() => setShown(shown + ACTIVITY_PAGE)}>{t('더 보기')}</button>}</> : <p>{t('아직 처리 기록이 없습니다.')}</p>;
+}
+
+/** The start of a long reply, and all of it on request: the list carries only excerpts. */
+function ActivityReply({ event }: { event: SlackWorkflowSummary }) {
+  const { t } = useI18n();
+  const [whole, setWhole] = useState<SlackWorkflow | null>(null);
+  const [error, setError] = useState('');
+  if (whole || !event.replyCut) return <p>{whole?.reply ?? event.reply}</p>;
+  const load = () => { setError(''); slackWorkflowReader(event.id)().then(setWhole, cause => setError(cause instanceof Error ? cause.message : String(cause))); };
+  return <><p>{event.reply}… <button type="button" className="text-button" onClick={load}>{t('답글 전체 보기')}</button></p>{error && <p role="alert" className="slack-error">{translateMessage(error)}</p>}</>;
 }
 
 function SlackSetupGuide() {

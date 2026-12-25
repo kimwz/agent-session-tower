@@ -5,10 +5,18 @@ import { SteeringError } from './steering.js';
 import { TowerError } from '../../shared/errors.js';
 
 type Message = Record<string, unknown>;
-type Pending = { requestId: string; approval: RunApproval; serializedInput: string; toolUseId?: string };
+/** `shown`: the owner sees it and may answer. The others wait for their turn, in the order Claude asked. */
+type Pending = { requestId: string; approval: RunApproval; serializedInput: string; toolUseId?: string; shown?: true };
+/** The largest single request the owner can be shown, and how much is shown at once; subagents ask at the same time. */
+const MAX_INPUT_BYTES = 64_000;
+const MAX_SHOWN = 8;
+const MAX_SHOWN_BYTES = 256_000;
+/** With what waits behind them. */
+const MAX_PENDING = 256;
 const record = (value: unknown): value is Message => !!value && typeof value === 'object' && !Array.isArray(value);
 const validId = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\x00-\x1f]/.test(value);
 const failed = (message: string) => new TowerError('conflict', message);
+const bytes = (items: Iterable<Pending>) => [...items].reduce((sum, item) => sum + Buffer.byteLength(item.serializedInput), 0);
 
 /** Claude keys its returned answers by question text; Tower uses stable per-request IDs. */
 function questionInteraction(input: Message): RunApproval['interaction'] {
@@ -114,9 +122,13 @@ export class ClaudeControl {
       return true;
     }
     if (this.settled.has(requestId)) { this.fail(new Error('Claude Code repeated a permission request that was already settled. Nothing was approved again.')); return true; }
-    const total = [...this.pending.values()].reduce((sum, item) => sum + Buffer.byteLength(item.serializedInput), 0);
-    if (Buffer.byteLength(input) > 64_000 || total + Buffer.byteLength(input) > 256_000 || this.pending.size >= 8) {
-      this.fail(new Error('Claude Code sent too many or oversized permission requests. Nothing was approved.')); return true;
+    const toolUseId = validId(request.tool_use_id) ? request.tool_use_id : undefined;
+    // Only this request is refused: the turn, and the work of the agents beside it, go on.
+    if (Buffer.byteLength(input) > MAX_INPUT_BYTES) {
+      this.refuse(requestId, toolUseId, `Agent Session Tower cannot show the owner a request larger than ${MAX_INPUT_BYTES} bytes, so it was not approved and nothing ran. Do it in smaller steps.`); return true;
+    }
+    if (this.pending.size >= MAX_PENDING) {
+      this.refuse(requestId, toolUseId, 'Too many permission requests are already waiting for the owner, so this one was not approved and nothing ran. Wait for those first.'); return true;
     }
     const approval: RunApproval = { id: requestId, toolName: request.tool_name, input: JSON.parse(input),
       ...(typeof request.description === 'string' ? { description: request.description.slice(0, 2000) } : {}) };
@@ -125,15 +137,32 @@ export class ClaudeControl {
       catch (error) { this.fail(error as Error); return true; }
     }
     this.pending.set(requestId, { requestId, approval, serializedInput: input,
-      ...(validId(request.tool_use_id) ? { toolUseId: request.tool_use_id } : {}) });
-    this.options.onApproval(structuredClone(approval));
+      ...(toolUseId ? { toolUseId } : {}) });
+    this.showWaiting();
     return true;
+  }
+
+  /** Shows the owner the oldest requests that fit; the first one always does. */
+  private showWaiting(): void {
+    for (const next of this.pending.values()) {
+      if (next.shown) continue;
+      const shown = [...this.pending.values()].filter(item => item.shown);
+      if (shown.length >= MAX_SHOWN || bytes(shown) + Buffer.byteLength(next.serializedInput) > MAX_SHOWN_BYTES) return;
+      next.shown = true;
+      this.options.onApproval(structuredClone(next.approval));
+    }
+  }
+
+  private refuse(requestId: string, toolUseId: string | undefined, message: string): void {
+    this.settle(requestId);
+    void this.send({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
+      response: { behavior: 'deny', message, ...(toolUseId ? { toolUseID: toolUseId } : {}) } } });
   }
 
   /** `denial` is what Claude is told when Tower, not the owner, denies it. */
   async respond(id: string, decision: RunApprovalResponse, denial = 'The user denied this tool request in Agent Session Tower.'): Promise<void> {
     const pending = this.pending.get(id);
-    if (this.closed || !pending) throw failed('This permission request is no longer pending. Refresh the conversation.');
+    if (this.closed || !pending?.shown) throw failed('This permission request is no longer pending. Refresh the conversation.');
     const validated = validateApprovalResponse(pending.approval, decision);
     const updatedInput = JSON.parse(pending.serializedInput);
     if (typeof validated === 'object' && 'answers' in validated && pending.approval.interaction?.type === 'questions') {
@@ -235,15 +264,20 @@ export class ClaudeControl {
     }
     this.steers.clear();
     if (this.timer) clearTimeout(this.timer);
-    for (const pending of this.pending.values()) this.options.onCancelled(pending.approval.id);
+    for (const pending of this.pending.values()) if (pending.shown) this.options.onCancelled(pending.approval.id);
     this.pending.clear(); this.settled.clear();
   }
 
   private remove(pending: Pending): void {
     this.pending.delete(pending.requestId);
-    this.settled.add(pending.requestId);
+    this.settle(pending.requestId);
+    if (pending.shown) this.options.onCancelled(pending.approval.id);
+    this.showWaiting();
+  }
+
+  private settle(requestId: string): void {
+    this.settled.add(requestId);
     if (this.settled.size > 1000) this.settled.delete(this.settled.values().next().value!);
-    this.options.onCancelled(pending.approval.id);
   }
   private async send(message: Message): Promise<void> {
     if (this.closed) return;

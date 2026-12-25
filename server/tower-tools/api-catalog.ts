@@ -45,7 +45,8 @@ Other computers (joined to this one)
 - GET /api/remote/exclusions · POST /api/remote/exclusions {add}|{remove}|{reset:true} · POST /api/nodes/{node}/view {cwd, pinned?, hidden?}
 
 Slack, public agents, notifications, fast judgments
-- GET /api/slack · POST /api/slack/(connect|disconnect|settings|rules|tone/collect|tone/save|replies/approve)
+- GET /api/slack/summary — the connection, tone, rules, and every Slack conversation without its messages (id, title, status, sessionId, replied, replyCount, start of the reply). GET /api/slack/event?id= — one whole conversation: thread, prompt, follow-ups, replies and their requestKey. GET /api/slack is all of them whole, several MB; do not read it.
+- POST /api/slack/(connect|disconnect|settings|rules|tone/collect|tone/save|replies/approve)?view=none — without view=none the answer is that whole overview.
 - GET /api/public-agents · GET /api/public-agents/conversation?agent=&id= · POST /api/public-agents/(create|update|password|rotate|delete|reset|delete-conversation|listener)
 - GET /api/notifications · POST /api/notifications/(update|remove|test) {id,...} · POST /api/notifications/subscribe (needs the owner's browser)
 - GET /api/decisions · POST /api/decisions/settings {provider?, apiKey?|null, features?} · POST /api/decisions/test {}

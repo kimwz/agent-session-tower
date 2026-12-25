@@ -8,7 +8,7 @@ import { TriggerEventDetail, TriggerMonitorPanel } from '../../../client/src/tri
 import { keepTriggerEvents, laneWorthy, RecheckQueue, reconcileSnapshot, mergeTriggerEvents, monitorItems, monitorVisible, monitorTabs, monitorCountText, defaultMonitorTab, readOlderRuns, triggerEventTab, readMonitorPosition, readTriggerState, triggerUnread, TRIGGER_POSITION_KEY } from '../../../client/src/triggers/trigger-monitor.js';
 import { MonitorTabs } from '../../../client/src/triggers/MonitorTabs.js';
 import { SLACK_POSITION_KEY } from '../../../client/src/graph/slack-graph.js';
-import type { SlackWorkflow } from '../../../shared/slack.js';
+import { summarizeSlackWorkflow, type SlackWorkflow, type SlackWorkflowSummary } from '../../../shared/slack.js';
 import type { TriggerEvent, TriggerSummary } from '../../../shared/triggers.js';
 
 const run = (id: string, minute: number, status: TriggerEvent['status'] = 'completed', values: Partial<TriggerEvent> = {}): TriggerEvent => ({
@@ -16,8 +16,8 @@ const run = (id: string, minute: number, status: TriggerEvent['status'] = 'compl
   receivedAt: `2026-09-24T00:${String(minute).padStart(2, '0')}:00Z`, updatedAt: `2026-09-24T00:${String(minute).padStart(2, '0')}:30Z`, status, summary: 'Scheduled',
   input: { instructions: '', provider: 'codex', approvals: 'auto', target: { node: 'local', mode: 'auto' }, untrustedInput: false, overlap: 'skip' }, requestId: id, ...values,
 });
-const mention = (id: string, minute: number): SlackWorkflow => ({ id, status: 'completed', createdAt: `2026-09-24T00:${String(minute).padStart(2, '0')}:00Z`, updatedAt: '', rules: [],
-  mention: { id, teamId: 'T', channel: 'C', user: 'U', ts: '1', threadTs: '1', text: 'Please look' } });
+const mention = (id: string, minute: number, values: Partial<SlackWorkflow> = {}): SlackWorkflowSummary => summarizeSlackWorkflow({ id, status: 'completed', createdAt: `2026-09-24T00:${String(minute).padStart(2, '0')}:00Z`, updatedAt: '', rules: [],
+  mention: { id, teamId: 'T', channel: 'C', user: 'U', ts: '1', threadTs: '1', text: 'Please look' }, ...values });
 const node = (data: unknown) => renderToStaticMarkup(createElement(ReactFlowProvider, null, createElement(TriggerEventNode as unknown as FunctionComponent<{ data: unknown }>, { data })));
 
 const summary = (id: string, kind: TriggerSummary['kind'], values: Partial<TriggerSummary> = {}): TriggerSummary => ({ id, name: id, enabled: true, kind, revision: 1, updatedAt: '', updatedBy: { kind: 'owner', via: 'ui' }, ...values });
@@ -87,7 +87,7 @@ test('the panel lists only the shown tab, and an empty one says whether history 
   t.after(() => { if (original) Object.defineProperty(globalThis, 'window', original); else Reflect.deleteProperty(globalThis, 'window'); });
   const panel = (tab: number, values: Partial<Parameters<typeof monitorTabs>[0]>, eventId: string | null = null) => {
     const all = tabs(values);
-    return renderToStaticMarkup(createElement(TriggerMonitorPanel, { token: '', monitor: { tabs: all, tab: all[tab], pick() {}, loadMore() {} }, slack: { connected: true, enabled: true, status: 'connected', rules: [], events: values.mentions ?? [] },
+    return renderToStaticMarkup(createElement(TriggerMonitorPanel, { token: '', connected: false, monitor: { tabs: all, tab: all[tab], pick() {}, loadMore() {} }, slack: { connected: true, enabled: true, status: 'connected', rules: [], events: values.mentions ?? [] },
       slackError: '', mentionId: null, jobs: [], events: values.runs ?? [], eventId, onEventUpdate() {}, onClose() {}, onSelectMention() {}, onSelectEvent() {}, onNavigate() {} }));
   };
   const data = { mentions: [mention('m1', 1)], runs: [run('r', 2)], triggers: [summary('g', 'github')] };
@@ -115,7 +115,7 @@ test('runs that were skipped or merged stay out, and the later copy of a run win
 });
 
 test('a Slack conversation takes its place in the lane from the latest message it took up', () => {
-  const followed = { ...mention('m1', 1), followUps: [{ ts: '2', user: 'U2', text: 'One more question', mentioned: true, status: 'delivered' as const, receivedAt: '2026-09-24T00:50:00Z' }] };
+  const followed = mention('m1', 1, { followUps: [{ ts: '2', user: 'U2', text: 'One more question', mentioned: true, status: 'delivered', receivedAt: '2026-09-24T00:50:00Z' }] });
   const [slack] = tabs({ mentions: [mention('m3', 30), followed] });
   assert.deepEqual(monitorItems(slack.items, 2).map(item => item.id), ['m1', 'm3']);
 });

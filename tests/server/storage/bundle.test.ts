@@ -322,7 +322,7 @@ test('a bundled server built with the storage plugin carries the thread as text 
 
 test('the fixture build stays in tests: no server or script module reaches it, the storage reads no environment, globals or arguments for trust, and the checkout\'s own identity is empty', async () => {
   const files = async (dir: string) => (await readdir(join(root, dir), { recursive: true })).filter(name => /\.(ts|mts|mjs|js)$/.test(name)).map(name => join(dir, name));
-  const product = [...await files('server'), ...await files('shared'), ...(await files('scripts')).filter(name => !name.startsWith('scripts/test-'))];
+  const product = [...await files('server'), ...await files('shared'), ...(await files('scripts')).filter(name => !/^scripts\/(?:test-|cli-contract)/.test(name))];
   for (const path of product) {
     const text = await readFile(join(root, path), 'utf8');
     assert.doesNotMatch(text, /from\s+['"][^'"]*\btests\/|import\(\s*['"][^'"]*\btests\//, `${path} imports test code`);

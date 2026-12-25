@@ -75,9 +75,9 @@ const codexError = (value: unknown): string => {
  * summary, recalled memory adds to it), something that ran (hooks and background tasks never do here), and another
  * model taking over, whose decision would pass for the chosen model's.
  */
-const stopsRouting = (frame: Record<string, any>): boolean => frame.subtype === 'compact_boundary' || frame.subtype === 'memory_recall'
+const stopsRouting = (frame: Record<string, any>): boolean => frame.subtype === 'memory_recall'
   || frame.subtype === 'status' && (frame.status === 'compacting' || frame.compact_result !== undefined || frame.compact_error !== undefined)
-  || typeof frame.subtype !== 'string' || /^(?:hook|task|model)_/.test(frame.subtype);
+  || typeof frame.subtype !== 'string' || /^(?:hook|task|model)_|compact/.test(frame.subtype);
 
 // Installed Codex 0.153.4 exposes these config controls. Its own temporary
 // structured-thread path disables the same execution and utility features.
@@ -107,9 +107,11 @@ function codexArgs(options: AutoPromptModelRequest, directory: string, images: s
     ...Object.fromEntries(CODEX_DISABLED_FEATURES.map(feature => [`features.${feature}`, false])),
     'features.skip_host_skill_discovery': true,
     // Codex (0.160) makes every tool call, MCP included, through its code-mode host: without it the tools are offered
-    // but fail. The shell stays off, so the host can reach only these tools.
+    // but fail. The shell stays off, so the host can reach only these tools. Codex waits only briefly for a server that
+    // is not `required`, and then lets the model decide without its tools.
     ...(options.readTools ? { 'features.code_mode': true, 'features.code_mode_host': true,
-      [`mcp_servers.${options.readTools.server}.command`]: options.readTools.command, [`mcp_servers.${options.readTools.server}.args`]: options.readTools.args } : {}),
+      [`mcp_servers.${options.readTools.server}.command`]: options.readTools.command, [`mcp_servers.${options.readTools.server}.args`]: options.readTools.args,
+      [`mcp_servers.${options.readTools.server}.required`]: true } : {}),
   };
   return ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--strict-config',
     '--skip-git-repo-check', '-C', directory, '--sandbox', 'read-only', ...(options.model ? ['--model', options.model] : []),

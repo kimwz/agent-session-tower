@@ -23,7 +23,7 @@ function fixture() {
   const requests: Array<{ signal: AbortSignal; resolve: (value: SlackPublicStatus) => void; reject: (error: Error) => void }> = [];
   const shown: SlackPublicStatus[] = [];
   const errors: string[] = [];
-  const poll = startSlackMonitorPoll({ read: signal => new Promise((resolve, reject) => requests.push({ signal, resolve, reject })),
+  const poll = startSlackMonitorPoll<SlackPublicStatus>({ read: signal => new Promise((resolve, reject) => requests.push({ signal, resolve, reject })),
     loaded: value => shown.push(value), failed: error => errors.push(error.message), timeoutMessage: () => 'timed out' }, clock);
   return { clock, requests, shown, errors, poll };
 }

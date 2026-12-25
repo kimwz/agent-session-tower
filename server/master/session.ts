@@ -21,6 +21,8 @@ import { TowerError } from '../../shared/errors.js';
 const FOLLOW_MS = 5_000;
 /** Work Tower cannot find for this long is reported as unknown. */
 const UNKNOWN_MS = 30 * 60_000;
+/** A Tower that does not know its sessions yet (`scanning`) shows empty lists: nothing is judged from them. */
+const known = (state: Snapshot | undefined): Snapshot | undefined => state && !state.scanning ? state : undefined;
 const MASTER_RUNS = 500;
 const FOLLOWED = 300;
 /** Longest report message: well under what a session takes (32,000 characters), so a report is never refused for size. */
@@ -463,13 +465,13 @@ export class MasterSession {
   private async followOnce(): Promise<void> {
     const binding = this.binding();
     if (this.closed || !binding || !this.options.tower.hasCredentials()) return;
-    const snapshot = await this.options.live.fresh();
+    const snapshot = known(await this.options.live.fresh());
     // Let go of (an issue master closed) while it waited: it looks no further and reports nothing.
     if (!snapshot || this.closed) return;
     let changed = this.discover(snapshot, binding);
     for (const item of this.file.followed.filter(entry => entry.state === 'running')) {
       if (this.closed) return;
-      const where = item.node ? this.options.live.node(item.node) ?? await this.nodeSnapshot(item.node) : snapshot;
+      const where = item.node ? known(this.options.live.node(item.node) ?? await this.nodeSnapshot(item.node)) : snapshot;
       const current = item.currentRunId;
       if (where && await this.check(item, where)) changed = true;
       // Saved as soon as it moves, so the chain is still found after a restart.
@@ -802,7 +804,7 @@ export class MasterSession {
   private watchApprovals(snapshot: Snapshot): boolean {
     const waits = this.file.approvalWaits ??= [];
     const streaming = new Set((snapshot.nodes ?? []).filter(node => node.streaming).map(node => node.id));
-    const stateOf = (node?: string) => node ? streaming.has(node) ? this.options.live.node(node) : undefined : snapshot;
+    const stateOf = (node?: string) => node ? streaming.has(node) ? known(this.options.live.node(node)) : undefined : snapshot;
     const now = this.now();
     let changed = false;
     const seen = new Set<string>();
@@ -873,8 +875,8 @@ export class MasterSession {
    */
   async approvalGate(input: { node?: string; runId: string; approvalId: string; body: unknown }): Promise<string | undefined> {
     const binding = this.binding();
-    const snapshot = await this.options.live.fresh();
-    const where = input.node ? this.options.live.node(input.node) : snapshot;
+    const snapshot = known(await this.options.live.fresh());
+    const where = input.node ? known(this.options.live.node(input.node)) : snapshot;
     if (!binding || !snapshot || !where) return 'Tower의 현재 상태를 받지 못해 승인에 답하지 않았습니다. 잠시 뒤 상태를 확인해 주세요.';
     const pending = pendingApprovals(where.runs ?? [], (where.runs ?? []).find(run => run.id === input.runId)?.sessionId ?? '').find(item => item.run.id === input.runId && item.approval.id === input.approvalId);
     if (!pending) return '이 승인 요청은 이미 처리됐거나 더 기다리고 있지 않습니다. 보내지 않았습니다.';

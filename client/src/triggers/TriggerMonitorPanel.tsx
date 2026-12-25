@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, CalendarClock, CircleDot, ExternalLink, Globe, Play, X, Zap } from 'lucide-react';
-import type { SlackPublicStatus } from '../../../shared/slack';
+import type { SlackStatusSummary } from '../../../shared/slack';
 import type { TriggerEvent } from '../../../shared/triggers';
 import type { AutoPromptJob } from '../../../shared/types';
 import { useChatAppearance } from '../chat/chat-appearance';
@@ -18,8 +18,8 @@ import type { MonitorView } from './use-trigger-monitor';
  * The side panel for the canvas trigger monitor. Without a selection it lists the shown tab's Slack mentions or
  * runs; a selected run or mention shows what happened and the conversation that did the work.
  */
-export function TriggerMonitorPanel({ token, monitor, slack, slackError, mentionId, jobs, slackUnreadIds, onSlackRead, events, eventId, triggerUnreadIds, onTriggerRead, onEventUpdate, onClose, onSelectMention, onSelectEvent, onNavigate }: {
-  token: string; monitor: MonitorView; slack: SlackPublicStatus | null; slackError: string; mentionId: string | null | undefined; jobs: AutoPromptJob[];
+export function TriggerMonitorPanel({ token, connected, monitor, slack, slackError, mentionId, jobs, slackUnreadIds, onSlackRead, events, eventId, triggerUnreadIds, onTriggerRead, onEventUpdate, onClose, onSelectMention, onSelectEvent, onNavigate }: {
+  token: string; connected: boolean; monitor: MonitorView; slack: SlackStatusSummary | null; slackError: string; mentionId: string | null | undefined; jobs: AutoPromptJob[];
   slackUnreadIds?: ReadonlySet<string>; onSlackRead?: () => void;
   events: TriggerEvent[]; eventId: string | null; triggerUnreadIds?: ReadonlySet<string>; onTriggerRead?: (event: TriggerEvent) => void;
   onEventUpdate: (event: TriggerEvent) => void;
@@ -45,7 +45,7 @@ export function TriggerMonitorPanel({ token, monitor, slack, slackError, mention
       {slackError && <p role="alert">{translateMessage(slackError)}</p>}
       {!overview && <button className="slack-monitor-back" onClick={() => onSelectMention(null)}><ArrowLeft size={14} />{t('전체 보기')}</button>}
       {eventId ? <TriggerEventDetail key={eventId} eventId={eventId} initial={event} token={token} onRead={onTriggerRead} onUpdate={onEventUpdate} onNavigate={onNavigate} />
-        : mentionId ? workflow ? <SlackMentionDetail workflow={workflow} job={job} token={token} onRead={onSlackRead} onNavigate={onNavigate} /> : <p>{t('이 멘션 기록을 찾을 수 없습니다.')}</p>
+        : mentionId ? workflow ? <SlackMentionDetail workflow={workflow} job={job} token={token} connected={connected} onRead={onSlackRead} onNavigate={onNavigate} /> : <p>{t('이 멘션 기록을 찾을 수 없습니다.')}</p>
         : <>
           {/* Kept while another tab is shown: it can hold a reply tone being written. */}
           <div hidden={tab.id !== 'slack'}><SlackOverview slack={slack} token={token} unreadIds={slackUnreadIds} onSelectMention={onSelectMention} /></div>

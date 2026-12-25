@@ -23,7 +23,8 @@ import type { DecisionEngine } from '../decisions/engine.js';
 import type { WorkflowRepository } from './storage-repository.js';
 import { TowerError } from '../../shared/errors.js';
 import type { TodoSlackThread } from '../../shared/todo/types.js';
-import type { SlackWorkflow } from '../../shared/slack.js';
+import type { SlackStatusSummary, SlackWorkflow } from '../../shared/slack.js';
+import { found, tagged, type Tagged } from './reads.js';
 import { StorageCommandError } from '../storage/contract.js';
 import { MAX_PROMPT } from '../runs/run-records.js';
 
@@ -211,11 +212,17 @@ export class SlackService extends EventEmitter {
   /** Stops receiving and advancing mentions without discarding anything, for a worker handoff. */
   pause() { this.socket?.stop(); this.socket = undefined; if (this.timer) clearInterval(this.timer); this.timer = undefined; }
   async resume(): Promise<void> { await this.effectsGate(); await this.restartSocket(); this.startTicking(); }
-  overview() {
+  /** Everything pages are told but the conversations. */
+  private connection() {
     return { tone: this.tone.overview(), language: this.settings.language ?? 'ko', connected: Boolean(this.settings.userToken), enabled: this.settings.enabled, allowSelfMentions: this.settings.allowSelfMentions === true, ...(this.settings.workingReaction ? { workingReaction: this.settings.workingReaction } : {}), status: this.status,
       ...(this.error ? { error: this.error } : {}), ...(this.settings.account ? { account: { ...this.settings.account } } : {}),
-      rules: this.automation.rules(), events: this.automation.list() };
+      rules: this.automation.rules() };
   }
+  overview() { return { ...this.connection(), events: this.automation.list() }; }
+  /** The overview for lists; nothing but the tag when the reader already holds it. */
+  summary(held?: string): Tagged<SlackStatusSummary> { return tagged({ ...this.connection(), events: this.automation.summaries() }, held); }
+  /** One whole conversation, for the page that has it open. */
+  workflow(id: string, held?: string): Tagged<SlackWorkflow> { return tagged(found(this.automation.workflow(id)), held); }
   /** Every session and request ID Slack work touched. Those conversations contain Slack content. */
   linkedSessions(): { sessionIds: Set<string>; requestIds: Set<string> } {
     const requestIds = new Set<string>();
@@ -286,18 +293,21 @@ export class SlackService extends EventEmitter {
     return this.makeClient(this.settings.userToken);
   }
   private makeClient(token: string) { return this.dependencies.client?.(token) ?? new SlackClient(token); }
-  mutate(action: string, body: Record<string, unknown>) {
-    const work = this.operations.then(() => this.update(action, body));
+  mutate(action: string, body: Record<string, unknown>) { return this.serially(async () => { await this.update(action, body); return this.overview(); }); }
+  /** The same for a caller that reads the state on its own: every whole conversation is not copied for nothing. */
+  change(action: string, body: Record<string, unknown>): Promise<void> { return this.serially(() => this.update(action, body)); }
+  private serially<T>(operation: () => Promise<T>): Promise<T> {
+    const work = this.operations.then(operation);
     this.operations = work.catch(() => {});
     return work;
   }
-  private async update(action: string, body: Record<string, unknown>) {
+  private async update(action: string, body: Record<string, unknown>): Promise<void> {
     await this.effectsGate();
     const fields: Record<string, string[]> = { connect: ['appToken', 'userToken'], settings: ['enabled', 'allowSelfMentions', 'language', 'workingReaction'], rules: ['rules'], disconnect: [], 'tone/collect': [], 'tone/save': ['guide', 'enabled'], 'replies/approve': ['workflowId', 'requestKey', 'text'] };
     if (!body || typeof body !== 'object' || Array.isArray(body) || !fields[action] || Object.keys(body).some(key => !fields[action].includes(key))) throw invalid('Slack 설정 요청이 올바르지 않습니다.');
     if (action === 'tone/save') {
       if (typeof body.guide !== 'string' || body.guide.length > 4000 || typeof body.enabled !== 'boolean' || !this.settings.account) throw invalid('말투 가이드 설정이 올바르지 않습니다.');
-      await this.tone.save(body.guide, body.enabled); return this.overview();
+      await this.tone.save(body.guide, body.enabled); return;
     }
     if (action === 'tone/collect') {
       const account = this.settings.account;
@@ -325,12 +335,12 @@ export class SlackService extends EventEmitter {
         if (typeof result?.guide !== 'string') throw new Error('invalid_guide');
         return { guide: result.guide, sampleCount: samples.length };
       });
-      return this.overview();
+      return;
     }
     if (action === 'replies/approve') {
       if (typeof body.workflowId !== 'string' || typeof body.requestKey !== 'string' || typeof body.text !== 'string') throw invalid('댓글 승인 요청이 올바르지 않습니다.');
       await this.automation.approveReply(body.workflowId, body.requestKey, body.text);
-      return this.overview();
+      return;
     }
     if (action === 'connect') {
       if (typeof body.appToken !== 'string' || !/^xapp-[\w-]{10,500}$/.test(body.appToken) || typeof body.userToken !== 'string' || !/^xoxp-[\w-]{10,500}$/.test(body.userToken)) throw invalid('Slack App 토큰(xapp)과 사용자 토큰(xoxp)을 입력하세요.');
@@ -365,7 +375,6 @@ export class SlackService extends EventEmitter {
     } else throw invalid('지원하지 않는 Slack 설정입니다.');
     this.changedAt = new Date().toISOString();
     this.emit('change');
-    return this.overview();
   }
   /** A turn's prompt with the Slack files of its messages attached, and a note on those that could not be. */
   private async withFiles(workflow: SlackWorkflow, prompt: string, files: SlackFileRef[] | null | undefined) {
