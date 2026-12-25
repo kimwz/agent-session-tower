@@ -212,6 +212,8 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
   /** What it was told while it handled an entry, or was paused: the entries after that one. */
   private readonly told: (() => void)[] = [];
   private paused?: 'for now' | 'for good';
+  /** What happened while nobody had it is still being read: none of its times is up before that, as what they wait for may be there. */
+  private behind = false;
   private readonly timers = new Map<string, { due: number; handle: ReturnType<typeof setTimeout> }>();
   private readonly saving = new Set<Save>();
   private report?: Promise<void>;
@@ -345,6 +347,9 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
     this.previous &&= real(this.previous);
     this.output.serve(servedRun(this.state));
     this.live = { host, pipe: open(this), ...(config ? { config: { remove: () => removeMcpConfig(config) } } : {}) };
+    const { caughtUp } = this.live.pipe;
+    this.behind = Boolean(caughtUp);
+    void caughtUp?.then(() => { this.behind = false; this.arm(); });
     // A step is in the journal before what it did to the runs is saved, so only they can have missed how a run ended.
     for (const { id, error } of this.answers.splice(0)) { const run = runs(id); if (run) host.answered(run, error?.text, error?.limit); }
     const { last } = this.state;
@@ -379,7 +384,7 @@ export class ClaudeTurn implements LiveTurn, PipeReader {
 
   /** Sets the timers the turn waits for now, begins its saves, and reports its end: all from what it is, however it became that. */
   private arm(): void {
-    const due = new Map([...Object.entries(dueTimes(this.state)).filter(([, at]) => at !== undefined), ...this.claude.dues()]);
+    const due = new Map(this.behind ? [] : [...Object.entries(dueTimes(this.state)).filter(([, at]) => at !== undefined), ...this.claude.dues()]);
     for (const [name, timer] of this.timers) if (due.get(name) !== timer.due) { clearTimeout(timer.handle); this.timers.delete(name); }
     for (const [name, at] of due) {
       if (this.timers.has(name)) continue;

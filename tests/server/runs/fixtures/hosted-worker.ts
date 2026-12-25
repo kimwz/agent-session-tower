@@ -48,15 +48,17 @@ export class FakeClaude {
     createInterface({ input: socket }).on('error', () => {}).on('line', text => {
       const said = JSON.parse(text);
       if (said.pid) { this.pid = said.pid; this.args = said.args; } else if (said.line) this.lines.push(said.line); else this.told.push(said);
+      // Started as Codex, it is asked this first by whoever wants something of it.
+      if (said.line?.method === 'initialize') this.do({ out: `${JSON.stringify({ id: said.line.id, result: {} })}\n` });
     });
   }
   do(what: { out?: string; exit?: number; stubborn?: true; busy?: true; deaf?: true; server?: true }): void { this.said += (what.out ?? '').split('\n').length - 1; this.socket.write(`${JSON.stringify(what)}\n`); }
-  /** Lines it writes at once; every frame gets the conversation's ID unless it has one. */
-  say(...frames: Frame[]): void { this.do({ out: frames.map(frame => `${JSON.stringify({ session_id: NATIVE, ...frame })}\n`).join('') }); }
+  /** Lines it writes at once; every frame gets the ID of the conversation it was started for. */
+  say(...frames: Frame[]): void { this.do({ out: frames.map(frame => `${JSON.stringify({ session_id: this.args[this.args.indexOf('--resume') + 1], ...frame })}\n`).join('') }); }
   exit(code = 0): void { this.do({ exit: code }); }
   has(what: string): Promise<Record<string, any>> { return this.hears(() => this.told.find(said => what in said)); }
   got(is: (line: Record<string, any>) => unknown): Promise<Record<string, any>> { return this.hears(() => this.lines.find(is)); }
-  private hears<T>(look: () => T | undefined): Promise<T> { return until(() => { const found = look(); if (!found && this.gone) throw new Error('This Claude has ended.'); return found; }); }
+  private hears<T>(look: () => T | undefined): Promise<T> { return until(() => { const found = look(); if (!found && this.gone) throw new Error('This Claude has ended.'); return found; }, 60_000); }
   request(subtype: string): Promise<Record<string, any>> { return this.got(line => line.request?.subtype === subtype); }
   /** Answers the first request, and waits for the prompt. */
   async open(): Promise<void> {

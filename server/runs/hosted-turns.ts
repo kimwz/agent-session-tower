@@ -89,16 +89,16 @@ export class HostedTurns {
     }
   }
 
-  /** The way to process `id`; `rest`: the journal of one that runs, from where its turn goes on. */
-  private pipe(id: string, rest?: AsyncIterable<JournalEntry>): OpenPipe {
+  /** The way to process `id`; `found`: one that runs already, with its journal from where its turn goes on. */
+  private pipe(id: string, found?: Pick<Found, 'rest' | 'caughtUp'>): OpenPipe {
     const { client, table, tools } = this.parts;
     return reader => {
       const way: Way = { id, reader, over: false };
-      if (rest) void this.follow(way, rest);
+      if (found) void this.follow(way, found.rest);
       /** Whether the process is there: steps follow its start. */
       let begun = Promise.resolve(true);
       return {
-        held: true,
+        held: true, caughtUp: found?.caughtUp,
         start: async spec => {
           const started = client!.start(id, { ...spec, meta: { ...spec.meta as Meta, credentials: tools()?.credentials?.ofRun(id) } });
           begun = this.sent(started.then(() => true, () => false)); // best-effort: its failure is handled right below
@@ -278,10 +278,10 @@ export class HostedTurns {
     for (const run of table.all()) if (run.turn && !run.turn.ended && !this.found.some(({ held }) => held.id === run.turn!.id)) {
       if (run.turn.started === undefined) run.turn.ended = true; else this.linger(run);
     }
-    for (const { held: { id, meta }, turn, rest } of goingOn) {
+    for (const { held: { id, meta }, turn, ...found } of goingOn) {
       // Before the turn goes on: a message it never took is settled before its end is.
       for (const [runId, delivery] of turn.deliveries) inserts.resume(find(runId), turn, delivery, turn.runIds.at(-2));
-      turn.goOn(host, this.pipe(id, rest), find, (meta as Meta)?.config);
+      turn.goOn(host, this.pipe(id, found), find, (meta as Meta)?.config);
     }
     this.catchingUp = Promise.all(goingOn.map(({ caughtUp }) => caughtUp));
   }
@@ -364,6 +364,8 @@ export class HostedTurns {
     for (const client = this.parts.client!; !this.closed; await pause(last === 'stop' ? 100 : 1000)) {
       try {
         if (last) await client.record(id, { seen: 0, key: `let-go-${last}`, step: [last === 'stop' ? { stop: true } : { end: true }] });
+        // A worker that finds a run as it was, and no process of it any more, takes it for interrupted.
+        if (last === 'stop') await this.saved();
         await client.forget(id);
         return;
       } catch (error) {

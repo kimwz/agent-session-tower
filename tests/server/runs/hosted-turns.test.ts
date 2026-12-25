@@ -149,6 +149,53 @@ test('a worker whose start is over shows all its turns had come to before it, al
   assert.deepEqual([next.manager.get(run.id)!.output, next.manager.get(run.id)!.approvals?.map(({ id }) => id)], ['Looking.\n\n', ['ask-1']]);
 });
 
+test('a message Claude took while no worker was there is delivered, however long ago it was sent', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  // It has nothing else to do, so it is to say soon that it took this.
+  const { claude } = await world.kept(), message = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  await claude.got(line => line.uuid === message.id);
+  await world.caughtUp();
+  world.now.kill();
+  const next = world.add(), read = next.client.read.bind(next.client), day = 86_400_000;
+  await next.client.attach();
+  const { entries } = (await world.held())[0]!;
+  claude.say(taken(message.id, 'And this'));
+  await until(async () => (await world.held())[0]!.entries === entries + 1);
+  next.client.read = async function* (id, from) {
+    for await (const entry of read(id, from)) {
+      if (entry.n > entries) { await new Promise(resolve => setTimeout(resolve, 20)); yield entry; continue; }
+      yield { ...entry, at: entry.at - day, ...('step' in entry ? { step: entry.step.map(part => 'note' in part ? { note: { ...part.note as { at: number }, at: (part.note as { at: number }).at - day } } : part) } : {}) };
+    }
+  };
+  await next.start();
+  claude.say(says('Done too.'), result());
+  await world.reached(manager => manager.get(message.id)?.finishedAt);
+  assert.deepEqual([next.manager.get(message.id)!.status, next.manager.get(message.id)!.error], ['completed', undefined]);
+});
+
+test('a request that never left waits again also when the worker that found that dies before it could save it', async t => {
+  const world = await World.open(t);
+  await world.worker();
+  const run = await world.manager.enqueue(SESSION, 'Do the work', {}, OWNER), first = await world.claude();
+  await first.request('initialize');
+  await world.reached(manager => manager.get(run.id)?.status === 'running');
+  await world.caughtUp();
+  world.now.kill();
+  const next = world.add(), forget = next.client.forget.bind(next.client), forgotten: string[] = [];
+  next.saves = false;
+  next.client.forget = id => { forgotten.push(world.saved(run.id)!.status); return forget(id); };
+  const started = next.start();
+  await until(() => first.gone);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  next.kill();
+  await started;
+  assert.deepEqual(forgotten, []);
+  await world.worker();
+  await (await world.claude(2)).open();
+  assert.deepEqual([world.claudes.map(item => item.messages()), world.manager.get(run.id)!.status], [[[], ['Do the work']], 'running']);
+});
+
 test('a message accepted before the request had reached Claude waits behind it in the next worker too, whatever an unfinished write left', async t => {
   const world = await World.open(t);
   await world.worker();
