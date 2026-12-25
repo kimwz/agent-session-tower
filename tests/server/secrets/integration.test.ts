@@ -276,7 +276,7 @@ test('owner HTTP secret API requires sign-in and page token; generic remote rout
   const service = await secretService(stateDir); const runs = new FixtureRuns(); runs.session('codex:http-session', link);
   const runtime = new SecretRuntime({ stateDir, service, runs }); t.after(() => runtime.close());
   const auth = await createRemoteAuthFixture(stateDir); const masterSecret = 'a'.repeat(64); let secretCalls = 0; let olderWorker = false;
-  // The web's owner control in front of this worker, as server/index.ts wires it. An older worker is asked for no secret at all (`OLD_WORKER_OPERATIONS`).
+  // The web's owner control in front of this worker, as server/web.ts wires it. An older worker is asked for no secret at all (`OLD_WORKER_OPERATIONS`).
   const worker = { secretCall: async (operation: string, args: unknown[] = []) => {
     if (olderWorker) throw workerUpdatePending();
     secretCalls++;

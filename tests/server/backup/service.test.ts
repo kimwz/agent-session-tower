@@ -25,14 +25,14 @@ const applyWorkerFiles = async (stateDir: string, files: Parameters<typeof apply
 const PASS = 'correct horse battery';
 const skills: SkillBackup = { bundle: { format: 'agent-session-tower.skills', version: 1, exportedAt: '', from: 'a', skills: [] }, guidance: 'Be brief.', settings: { enabled: true, provider: 'claude' } };
 
-async function computer(t: TestContext, options: { now?: () => number; host?: string; triggers?: () => Promise<TriggerBackup | undefined> } = {}) {
+async function computer(t: TestContext, options: { now?: () => number; host?: string; triggers?: () => Promise<TriggerBackup | undefined>; restartWorker?: (stateDir: string) => Promise<boolean> } = {}) {
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-backup-'));
   const settings = await workerSettingsFixture(stateDir);
   t.after(async () => { await settings.close(); await rm(stateDir, { recursive: true, force: true }); });
   const groups = new ProjectGroupStore(stateDir), exclusions = new RemoteExclusionStore(stateDir), decisions = new DecisionService(stateDir);
   await groups.start(); await exclusions.start(); await decisions.start();
   const handoffs: number[] = [], master: Record<string, unknown>[] = [];
-  const service = new BackupService({ stateDir, settings: (await workerSettingsFixture(stateDir)).collect, triggers: options.triggers ?? (() => collectTriggers(stateDir)), version: '1.91.0', skills: async () => structuredClone(skills), restartWorker: async () => { handoffs.push(Date.now()); return true; },
+  const service = new BackupService({ stateDir, settings: (await workerSettingsFixture(stateDir)).collect, triggers: options.triggers ?? (() => collectTriggers(stateDir)), version: '1.91.0', skills: async () => structuredClone(skills), restartWorker: async () => { handoffs.push(Date.now()); return await options.restartWorker?.(stateDir) ?? true; },
     stores: { groups, exclusions, decisions }, master: async body => { master.push(body); }, ...(options.now ? { now: options.now } : {}), host: options.host ?? 'studio' });
   await service.start();
   settings.beforeClose.push(async () => { service.close(); await service.flush(); });
@@ -78,7 +78,7 @@ test('a backup made on one computer restores on another: web settings now, the w
   assert.deepEqual(b.exclusions.list(), ['/work/private']);
   assert.equal(b.decisions.overview().keyHint, '…1234');
   assert.deepEqual(b.master, [{ voice: { voiceId: 'abcdefghij' }, voiceKey: 'eleven-key-1' }], 'the master session binding stays this computer’s');
-  assert.equal(b.handoffs.length, 1, 'the worker is asked to hand over');
+  assert.equal(b.handoffs.length, 2, 'the worker is asked to hand over');
   assert.deepEqual(JSON.parse(await readFile(join(report.before!, 'permissions.json'), 'utf8')).rules, [permissionRule('old')], 'replaced files are kept aside');
   assert.equal(((await stat(join(b.stateDir, 'restore', 'pending-worker.json'))).mode & 0o777), 0o600);
   // A worker on the other side of the restore sees the backup's exclusions as newer than its own copy.
@@ -100,6 +100,25 @@ test('a backup made on one computer restores on another: web settings now, the w
   assert.equal(done?.status, 'applied');
   assert.deepEqual(done?.worker.sort(), ['github', 'permissions', 'skills', 'slack', 'triggers']);
   assert.equal(await takeWorkerRestore(b.stateDir), undefined, 'a later worker has nothing to take');
+});
+
+test('the worker is asked before the restored settings are there and once they are; only the second ask is reported on', async t => {
+  const a = await computer(t);
+  await write(a.stateDir, 'permissions.json', { version: 1, rules: [permissionRule('r1')], requests: [], codex: [] });
+  const { text } = await a.service.export(PASS);
+  const refusal = 'Tower is still verifying an update.';
+  for (const [first, second] of [['asked', 'asked'], ['refused', 'asked'], ['asked', 'refused']]) {
+    const answers = [first, second], there: boolean[] = [];
+    const b = await computer(t, { restartWorker: async stateDir => {
+      there.push(await readPendingWorker(stateDir) !== undefined);
+      if (answers.shift() === 'refused') throw new Error(refusal);
+      return true;
+    } });
+    const report = await b.service.apply((await b.service.check(text, PASS)).id);
+    assert.deepEqual(there, [false, true], 'a handover under way has ended before its next worker could find them');
+    assert.equal(report.status, 'waiting-worker');
+    assert.deepEqual(report.errors.map(error => error.includes(refusal)), second === 'refused' ? [true, false] : []);
+  }
 });
 
 test('a waiting restore can be cancelled, and a different Slack account never replaces one with work under way', async t => {

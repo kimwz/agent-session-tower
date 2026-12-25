@@ -13,6 +13,8 @@ export class LiveTurns {
   readonly preparing = new Set<string>();
   /** A run whose Claude process went on to serve another run, while that process lives. */
   private readonly handedOver = new Map<string, string>();
+  /** Conversations, by run, in which a process may still write that nothing here reaches any more (see HostedTurns.linger). */
+  readonly lingering = new Map<string, string>();
   /** When the last turn seen to its end here ended, by conversation. */
   private readonly endedAt = new Map<string, number>();
 
@@ -25,13 +27,19 @@ export class LiveTurns {
   submitted(): [runId: string, turn: LiveTurn][] { return this.entries().filter(([id, turn]) => turn.provider === 'codex-app' && this.table.runs.get(id)?.status === 'queued'); }
 
   add(runId: string, turn: LiveTurn): void { this.turns.set(runId, turn); }
+  /** A turn an earlier worker left goes on: `runIds` are the runs its process has served, the last one now. */
+  restore(runIds: readonly string[], turn: LiveTurn): void {
+    const serving = runIds.at(-1)!;
+    this.turns.set(serving, turn);
+    for (const id of runIds.slice(0, -1)) this.handedOver.set(id, serving);
+  }
   /** Its provider is gone, and what it held serves nothing any more. */
   remove(runId: string): void {
     this.turns.delete(runId);
     for (const [from, to] of this.handedOver) if (to === runId) this.handedOver.delete(from);
   }
 
-  occupied(): string[] { return [...this.preparing, ...[...this.turns.values()].map(turn => turn.sessionId)]; }
+  occupied(): string[] { return [...this.preparing, ...this.lingering.values(), ...[...this.turns.values()].map(turn => turn.sessionId)]; }
   occupies(sessionId: string): boolean { return this.occupied().includes(sessionId); }
 
   /** The Claude process kept for background work after its last run ended (see ClaudeTurn), as that run. */
@@ -59,6 +67,8 @@ export class LiveTurns {
   private move(from: string, to: string): void {
     const turn = this.turns.get(from)!;
     this.turns.delete(from); this.turns.set(to, turn);
+    const [last, next] = [from, to].map(id => this.table.runs.get(id));
+    if (last?.turn && next) { next.turn = last.turn; delete last.turn; this.table.touch(from, to); }
     for (const [id, serving] of this.handedOver) if (serving === from) this.handedOver.set(id, to);
   }
 

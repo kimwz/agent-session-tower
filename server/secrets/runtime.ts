@@ -21,9 +21,11 @@ import type { SecretUseReviewer } from './reviewer.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
 import { SECRET_LOCKED_LIST, SECRET_LOCKED_UNINDEXED, SECRET_LOCKED_USE, SECRET_NO_VAULT, SECRET_NOT_SHARED_LIST, SECRET_USE_INSTRUCTIONS } from './notices.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
-import { TowerError, kindOf, type ErrorKind } from '../../shared/errors.js';
+import { handingOver, TowerError, kindOf, type ErrorKind } from '../../shared/errors.js';
 
 const fail = (message: string, kind: ErrorKind = 'invalid') => new TowerError(kind, message);
+/** What `secrets_cli` is told first to start a program. */
+const RUNS = ['run', 'pipe'];
 const ref = z.string().min(1).max(4096);
 const runInput = z.object({ operationId: z.string().min(1).max(100), command: z.string().min(1).max(4096), args: z.array(z.string().max(32768)).max(256).optional(), cwd: z.string().max(4096).optional(), timeoutMs: z.number().int().positive().max(600000).optional(), env: z.record(z.string(), ref).optional(), envBundle: ref.optional(), stdin: ref.optional(), files: z.record(z.string(), ref).optional() }).strict();
 const schemas = {
@@ -99,6 +101,7 @@ export class SecretRuntime {
   readonly broker: SecretBroker;
   private blocked = false;
   private paused = false;
+  private commandsHeld = false;
   private housekeeping = 0;
   private closures: Promise<unknown> = Promise.resolve();
   private readonly closedSessions = new Set<string>();
@@ -174,6 +177,12 @@ export class SecretRuntime {
   }
   pause(): void { this.paused = true; }
   resume(): void { this.paused = false; }
+  /**
+   * A handover has waited long for commands to end: those under way go on, and any other is refused, also one that asks
+   * again for the result of one that is done, which it gets from the next worker. Everything else is answered.
+   */
+  holdCommands(): void { this.commandsHeld = true; }
+  releaseCommands(): void { this.commandsHeld = false; }
   async sweep(): Promise<void> {
     if (this.paused || this.blocked || this.housekeeping || this.options.service.status().locked) return;
     this.housekeeping++;
@@ -262,6 +271,8 @@ export class SecretRuntime {
     }
   }
   private async unlockedTool(capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>): Promise<unknown> {
+    // Before the vault gives this run its task.
+    if (this.commandsHeld && (name === 'secrets_run' || name === 'secrets_cli' && RUNS.includes(schemas.secrets_cli.parse(args).argv[0]))) throw handingOver();
     const context = await this.context(capability);
     if (name === 'secrets_list') {
       const secrets = await this.broker.list(context); const followed = await this.following();
@@ -274,7 +285,7 @@ export class SecretRuntime {
     if (name === 'secrets_fingerprint') { const parsed = schemas.secrets_fingerprint.parse(args); return this.broker.fingerprint(context, parsed.reference, parsed.domain); }
     const parsed = schemas.secrets_cli.parse(args);
     const argv = [...parsed.argv];
-    if (parsed.operationId && ['run','pipe'].includes(argv[0])) {
+    if (parsed.operationId && RUNS.includes(argv[0])) {
       const existing = argv.indexOf('--operation-id');
       if (existing >= 0 && argv[existing + 1] !== parsed.operationId) throw fail('operationId가 일치하지 않습니다.');
       if (existing < 0) argv.splice(1, 0, '--operation-id', parsed.operationId);

@@ -42,6 +42,9 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'sessionSearch', 'cancel', 'respondToApproval', 'compactionGet', 'stopTask', 'taskOutput']);
 const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
 
+/** Of a run whose worker is still starting: it may be one that is not read yet. */
+const OF_A_RUN = new Set(['respondToApproval', 'cancel', 'stopTask', 'taskOutput']);
+
 const unknownOperation = () => new TowerError('invalid', 'Unknown runner operation.');
 
 /** Operations that write are refused while storage is held, whoever asks; asked again right before the write. */
@@ -82,6 +85,7 @@ export function workerRpc(options: RunnerHostOptions, host: RpcHost) {
       ...(options.handoffNonce ? { handoff: options.handoffNonce } : {}),
       ...(options.triggers ? { triggers: options.triggers.overview() } : {}),
       coordinators: [...new Set([...(options.slack?.coordinatorSessionIds() ?? []), ...(options.github?.coordinatorSessionIds() ?? [])])],
+      endingTurns: handover.endingTurns(), heldUp: handover.heldUp(),
       ...(handover.wrappingUp ? { updateDrain: options.runs.updateDrainStatus() } : {}),
       ...(secretBlocks.length ? { secretBlocks } : {}),
       ...(secretShares.length ? { secretShares } : {}) };
@@ -234,6 +238,10 @@ export function workerRpc(options: RunnerHostOptions, host: RpcHost) {
     }
     if (handover.draining && !READS_DURING_HANDOFF.has(method)) {
       throw new TowerError('unavailable', 'Tower is replacing its execution worker right now. Nothing was submitted; retry in a few seconds.', { disposition: 'handoff' });
+    }
+    // As in a change of workers, the web asks again: the turn the owner answers or stops may go on here in a moment.
+    if (options.restoring && OF_A_RUN.has(method) && !options.runs.get(args[0] as string)) {
+      throw new TowerError('unavailable', 'Tower is still reading its tasks. Nothing was submitted; retry in a few seconds.', { disposition: 'handoff' });
     }
     switch (method) {
       case 'snapshot': return undefined;

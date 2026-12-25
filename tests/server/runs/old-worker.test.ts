@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { rm } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
-import { MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS } from '../../../server/runs/runner-protocol.js';
+import { writeHandoff } from '../../../server/runs/handoff.js';
+import { MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS, runnerPaths } from '../../../server/runs/runner-protocol.js';
 import type { Run, Session } from '../../../shared/types.js';
 import { APP_VERSION } from '../../../shared/app-identity.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
@@ -22,7 +23,7 @@ async function attached(t: TestContext, version: string | null, results: Record<
   const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000, ...web });
   t.after(async () => { await client.close(); await worker.close(); await removeTemporaryFixture(directory); await rm(worker.directory, { recursive: true, force: true }); });
   await client.start();
-  return { client, asked: () => worker.methods.filter(method => method !== 'snapshot') };
+  return { client, worker, stateDir, asked: () => worker.methods.filter(method => method !== 'snapshot') };
 }
 
 /** Everything the web asks of a worker beyond what an old one is still asked, one call for each operation. */
@@ -93,6 +94,29 @@ test('a worker that says no version is served like an old one, and is neither ha
   await assert.rejects(f.client.enqueue(session.id, 'Work for someone else', {}, { origin: { kind: 'agent', runId: REQUEST } }), { code: 'worker-update-pending' });
   await f.client.cancel('running');
   assert.deepEqual(f.asked(), ['cancel']);
+});
+
+test('a worker that waits to be updated is told of a restore all the same, so that it waits for everything', async t => {
+  const f = await attached(t, MIN_WORKER_VERSION);
+  assert.equal(f.worker.taken.requestHandoff?.length, 1, 'asked for the update as the web started');
+  assert.equal(await f.client.restartWorker(), true);
+  assert.deepEqual(f.worker.taken.requestHandoff?.[1], { patient: true });
+});
+
+test('a handover asked for while another one happens is not sent on to a worker that needs none, but is to one still behind', async t => {
+  for (const [version, wanted] of [[APP_VERSION, false], ['99.0.0', false], [MIN_WORKER_VERSION, true]] as const) for (const ask of ['requestHandoff', 'restartWorker'] as const) {
+    if (ask === 'restartWorker' && version === APP_VERSION) continue; // A restore needs a new worker of this version too.
+    const f = await attached(t, MIN_WORKER_VERSION);
+    await f.worker.close();
+    const { runtime } = await runnerPaths(f.stateDir);
+    await mkdir(runtime);
+    await writeHandoff(runtime, { previous: f.worker.instance, successor: 'next', version, clean: true, at: new Date().toISOString() });
+    const asked = f.client[ask]();
+    const next = await startLegacyRunner(f.stateDir, { runs: [run], sessions: [session], nativeIds: {}, settled: [], autoPrompts: [], handoff: 'next' }, {}, version);
+    t.after(() => next.close());
+    assert.equal(await asked, wanted, `${ask}, ${version}`);
+    assert.equal('requestHandoff' in next.taken, wanted, `${ask}, ${version}`);
+  }
 });
 
 test('a worker from before refusals were listed is not asked to have one retried', async t => {

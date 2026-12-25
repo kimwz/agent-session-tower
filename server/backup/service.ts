@@ -517,6 +517,10 @@ export class BackupService {
       ...(worker.length || pendingSecretImports.length ? {} : { appliedAt: requestedAt }) };
     await writeReport(stateDir, report);
     if (!worker.length) return report;
+    // Asked before the settings are there too: a handover for an update may be under way, whose turns go on by the old
+    // ones while its worker would start by these. From here on the worker waits for its turns, and one that is leaving
+    // has left once it is asked.
+    await this.options.restartWorker().catch(() => {}); // best-effort: the ask below counts, and its failure is reported
     try { await writePendingWorker(stateDir, { ...payload.worker, id: report.id }); }
     catch (error) {
       const failed: RestoreReport = { ...report, status: 'cancelled', errors: [...errors, `실행 워커의 설정을 복원 대기열에 쓰지 못했습니다: ${error instanceof Error ? error.message : String(error)}`] };

@@ -121,6 +121,9 @@ test('this computer’s host node shows its own Tower version', () => {
   assert.match(versions, /aria-label="Tower 버전: 화면 서버 v1\.56\.0, 실행 워커 v1\.53\.2, 터미널 호스트 실행 중 아님, 마스터 호스트 v1\.56\.0"/, 'every process is named for hover, focus and screen readers');
   assert.match(versions, /class="tower-versions-trigger behind"[^>]*>v1\.56\.0<i/, 'an older worker is marked on the version');
   assert.doesNotMatch(host({ versions: { web: '1.56.0', worker: '1.56.0' } }), /behind/);
+  const turnHost = host({ versions: { web: '1.56.0', worker: '1.56.0', turnHost: { version: '1.55.0', turns: 2, memory: 90 * 1024 * 1024, journals: 0 } } });
+  assert.match(turnHost, /실행 워커 v1\.56\.0, 턴 호스트 v1\.55\.0"/);
+  assert.doesNotMatch(turnHost, /behind/, 'a turn host ends with its last turn; it waits for no update');
   const joined = host({ versions: { web: '1.23.0', worker: '1.23.0' }, link: { status: 'connected', live: true, version: '1.23.0' } });
   assert.doesNotMatch(joined, /이 컴퓨터/, 'a joined computer shows its own version only');
   assert.match(joined, /<span role="status">연결됨<\/span> · <span class="tower-versions/, 'only the connection state is announced, the version button sits beside it');

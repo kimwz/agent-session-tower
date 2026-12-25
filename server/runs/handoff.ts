@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, rm } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { writePrivateJson } from '../stores/private-json.js';
 import { TowerError } from '../../shared/errors.js';
@@ -9,7 +9,12 @@ import { TowerError } from '../../shared/errors.js';
 export interface SuccessorCommand { execPath: string; args: string[] }
 
 /** Written by a worker that stopped on its own after handing off: with this proof a web takes its successor at once, without first proving that the worker's process ended. */
-export interface HandoffRecord { previous: string; successor: string; version: string; clean: true; at: string; storageTransition?: boolean }
+export interface HandoffRecord { previous: string; successor: string; version: string; clean: true; at: string; storageTransition?: boolean;
+  /** The turns that ran on without the worker, for the next one to take over. Absent from workers that waited for all of them. */
+  turns?: string[] }
+
+/** Room for the turns: a computer runs tens of them at once at most. */
+const MAX_RECORD = 64 * 1024;
 
 export function handoffPath(runtime: string): string { return join(runtime, 'handoff.json'); }
 
@@ -30,15 +35,19 @@ export async function writeHandoff(runtime: string, record: HandoffRecord): Prom
   await writePrivateJson(handoffPath(runtime), JSON.stringify(record));
 }
 
+/** The worker stays after all: left behind, the record would make each of its later refusals look like a change of workers. */
+export async function removeHandoff(runtime: string): Promise<void> { await rm(handoffPath(runtime), { force: true }); }
+
 export async function readHandoff(runtime: string): Promise<HandoffRecord | undefined> {
   let file;
   try { file = await open(handoffPath(runtime), constants.O_RDONLY | constants.O_NOFOLLOW); }
   catch { return undefined; }
   try {
     const info = await file.stat();
-    if (!info.isFile() || (info.mode & 0o077) || (process.getuid && info.uid !== process.getuid()) || info.size > 4096) return undefined;
+    if (!info.isFile() || (info.mode & 0o077) || (process.getuid && info.uid !== process.getuid()) || info.size > MAX_RECORD) return undefined;
     const value = JSON.parse(await file.readFile('utf8')) as Partial<HandoffRecord>;
-    return typeof value.previous === 'string' && typeof value.successor === 'string' && value.clean === true && typeof value.version === 'string' && typeof value.at === 'string' && (value.storageTransition === undefined || typeof value.storageTransition === 'boolean') ? value as HandoffRecord : undefined;
+    return typeof value.previous === 'string' && typeof value.successor === 'string' && value.clean === true && typeof value.version === 'string' && typeof value.at === 'string' && (value.storageTransition === undefined || typeof value.storageTransition === 'boolean')
+      && (value.turns === undefined || Array.isArray(value.turns) && value.turns.every(id => typeof id === 'string')) ? value as HandoffRecord : undefined;
   } catch { return undefined; } finally { await file.close(); }
 }
 

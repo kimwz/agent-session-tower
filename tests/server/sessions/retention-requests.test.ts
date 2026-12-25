@@ -203,6 +203,20 @@ test('a restore without reopening keeps the request; cancelling clears it durabl
   } finally { await service.quiesce(); }
 }));
 
+test('what quiesce waits for is under way, also a change asked for outside a cycle', async () => fixture(async path => {
+  const native = join(path, 'native'), originals = join(path, 'originals');
+  const store = new RetentionStore(join(path, 'journal'), { storage: actualStorage(path) }); await store.start(now);
+  const service = new RetentionService({ store, archive: new RetentionArchive(join(path, 'bundles'), [native], [originals]), adapter: movingAdapter(native, originals), observe: async () => observation([]), onError: () => {} });
+  assert.equal(service.inFlight(), false);
+  const failing = service.exportBundle('nothing', join(path, 'none')), kept = service.cancelArchiveRequest('master');
+  assert.equal(service.inFlight(), true);
+  await assert.rejects(failing);
+  assert.equal(service.inFlight(), true, 'one is still queued');
+  await kept;
+  await service.quiesce();
+  assert.equal(service.inFlight(), false);
+}));
+
 test('a requested 21st parent with 150 descendants leaves in one cycle despite the budget', async () => fixture(async path => {
   const native = join(path, 'native'), originals = join(path, 'originals'), root = join(path, 'state'); await mkdir(native); await mkdir(originals);
   const parents = Array.from({ length: 21 }, (_, i) => `p${String(i).padStart(2, '0')}`), children = Array.from({ length: 150 }, (_, i) => `c${i}`);

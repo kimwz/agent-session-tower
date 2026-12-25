@@ -203,7 +203,7 @@ test('"update now" reaches only the worker the owner saw, never one that took it
   let hold: (() => void) | undefined, asked = false;
   const web = await f.web(() => {}, { version: '2.0.0', handoffHeld: () => asked ? new Promise(resolve => { hold = () => resolve(false); }) : Promise.resolve(true) });
   asked = true;
-  const forced = assert.rejects(web.client.forceUpdate(), { kind: 'conflict', message: 'Incompatible runner request.' });
+  const forced = assert.rejects(web.client.forceUpdate(), { kind: 'unavailable', disposition: 'not-admitted', message: /was not submitted/ });
   await until(() => hold);
   const release = hold!;
   asked = false;

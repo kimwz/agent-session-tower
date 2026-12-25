@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, realpath, readdir, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -18,6 +18,7 @@ import { runSecretsCommand } from '../../../server/secrets/cli.js';
 import { SECRET_USE_INSTRUCTIONS } from '../../../server/secrets/notices.js';
 import { inheritedRunFields } from '../../../server/runs/continuations.js';
 import { fastVaultKdf } from '../../helpers/fast-kdf.js';
+import { until } from '../../helpers/until.js';
 
 fastVaultKdf();
 
@@ -489,6 +490,34 @@ test('owner password and secret control bypass generic ledger; restart is locked
     const locked = await f.list(token) as { secrets: SecretMetadata[]; locked?: boolean };
     assert.equal(locked.locked, true); assert.deepEqual(locked.secrets.map(item => item.reference), [reference]);
     await assert.rejects(f.call(token, 'secrets_run', { ...command, operationId: 'fixture-child-locked' }), /locked/);
+  } finally { await f.cleanup(); }
+});
+
+test('while a handover waits for commands, new ones are refused before anything is recorded, and the rest is answered', async () => {
+  const f = await fixture();
+  try {
+    await f.initialize();
+    const token = f.tokenFor(f.addRun('run-handover')), first = f.tokenFor(f.addRun('run-first'));
+    const go = join(f.projectRoot, 'go'), node = (script: string) => ({ command: process.execPath, args: ['-e', script] });
+    // It ends only when the test says so.
+    const under = f.call(token, 'secrets_run', { operationId: 'under-way', ...node(`const wait = () => require('node:fs').existsSync(${JSON.stringify(go)}) ? process.stdout.write('done') : setTimeout(wait, 20); wait();`) }) as Promise<SecretRunResult>;
+    await until(() => f.runtime.inFlight());
+    f.runtime.holdCommands();
+    const refused = { kind: 'unavailable', message: 'Tower가 교체 중입니다. 1분 뒤 다시 하세요' }, again = { operationId: 'again', ...node("process.stdout.write('ran')") };
+    await assert.rejects(f.call(token, 'secrets_run', again), refused);
+    await assert.rejects(f.call(token, 'secrets_cli', { argv: ['run', '--', process.execPath, '-e', ''], operationId: 'by-cli' }), refused);
+    // A run's first request binds it to its task in the vault; a refused one does not get that far.
+    let bound = 0;
+    const bindRun = f.service.bindRun.bind(f.service);
+    f.service.bindRun = (...args) => { bound++; return bindRun(...args); };
+    await assert.rejects(f.call(first, 'secrets_run', { ...again, operationId: 'first' }), refused);
+    await assert.rejects(f.call(first, 'secrets_cli', { argv: ['pipe', '--secret', 'tower-secret://a/b@1', '--', 'cat'] }), refused);
+    assert.equal(bound, 0);
+    assert.deepEqual((await f.list(token)).secrets, []);
+    await writeFile(go, '');
+    assert.equal((await under).stdout, 'done');
+    f.runtime.releaseCommands();
+    assert.equal((await f.call(token, 'secrets_run', again) as SecretRunResult).stdout, 'ran', 'the same operation runs a minute later');
   } finally { await f.cleanup(); }
 });
 

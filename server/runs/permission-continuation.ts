@@ -30,6 +30,9 @@ export class PermissionContinuations {
   private readonly deliveries = new Map<string, Promise<Run>>();
   constructor(private readonly table: Pick<RunTable, 'all' | 'runs' | 'touch' | 'changed' | 'flush' | 'supersede' | 'wake' | 'admitting' | 'stopping'>, private readonly host: PermissionHost) {}
 
+  /** Decisions being recorded, or whose notice still has to reach its turn. */
+  get deciding(): number { return this.deliveries.size; }
+
   /** The requesting turn's own native task outcome says its goal is done, inside that exact provider turn. */
   private goalFinished(target: Run | undefined): boolean {
     if (!target || target.status !== 'completed' || !target.finishedAt) return false;

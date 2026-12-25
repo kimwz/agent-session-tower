@@ -103,7 +103,7 @@ export function TowerUpdateBadge({ snapshot }: { snapshot: Pick<Snapshot, 'versi
  * wrap up, stops those still running after ten minutes, and resumes them on the new version; meanwhile the badge
  * counts down.
  */
-export function RunnerUpdateBadge({ snapshot, token }: { snapshot: Pick<Snapshot, 'version' | 'runnerVersion' | 'runnerUpdate' | 'runnerForceUpdate' | 'updateDrain' | 'runs'> | null | undefined; token: string }) {
+export function RunnerUpdateBadge({ snapshot, token }: { snapshot: Pick<Snapshot, 'version' | 'runnerVersion' | 'runnerUpdate' | 'runnerForceUpdate' | 'runnerTurns' | 'runnerHeldUp' | 'updateDrain' | 'runs'> | null | undefined; token: string }) {
   const { t } = useI18n();
   const [now, setNow] = useState(() => Date.now());
   const [sending, setSending] = useState(false);
@@ -120,12 +120,15 @@ export function RunnerUpdateBadge({ snapshot, token }: { snapshot: Pick<Snapshot
       <LoaderCircle size={12} className="spin" aria-hidden="true" />{drain.running ? t('업데이트 중 · 턴 {0}개 마무리 대기 · {1}', { 0: drain.running, 1: clock }) : t('새 버전으로 전환 중')}</span>;
   }
   const outdated = outdatedRunner(snapshot);
-  if (!snapshot || !outdated) return null;
-  const title = snapshot.runnerUpdate === 'automatic'
-    ? t('요청은 이전 버전({0}) 실행 워커에서 처리되어 최근 기능이 적용되지 않습니다. 진행 중인 작업이 모두 끝나는 순간 새 버전으로 자동 교체됩니다.', { 0: outdated })
+  const turns = snapshot?.runnerTurns;
+  // One that waits for nothing is replaced within seconds: there is nothing to tell or to hurry.
+  if (!snapshot || !outdated || snapshot.runnerHeldUp === false) return null;
+  const title = turns ? t('이전 버전({0}) 실행 워커가 Codex처럼 워커와 함께 끝나는 턴 {1}개가 끝나면 새 버전으로 자동 교체됩니다. 다른 Claude 턴은 교체되는 동안에도 계속됩니다.', { 0: outdated, 1: turns })
+    : turns === 0 ? t('이전 버전({0}) 실행 워커가 하던 일(앱에 보낸 Codex 메시지, 명령, 백그라운드 프로세스 등)이 끝나면 새 버전으로 자동 교체됩니다. Claude 턴은 교체되는 동안에도 계속됩니다.', { 0: outdated })
+    : snapshot.runnerUpdate === 'automatic' ? t('요청은 이전 버전({0}) 실행 워커에서 처리되어 최근 기능이 적용되지 않습니다. 진행 중인 작업이 모두 끝나는 순간 새 버전으로 자동 교체됩니다.', { 0: outdated })
     : t('요청은 이전 버전({0}) 실행 워커에서 처리되어 최근 기능이 적용되지 않습니다. 진행 중인 작업과 터미널이 없고 Slack 감시를 끈 상태에서 Tower를 종료하고 30초 뒤 다시 시작하면 교체됩니다.', { 0: outdated === 'legacy' ? t('이전') : outdated });
   const updateNow = async () => {
-    const running = snapshot.runs.filter(run => run.status === 'running' && !run.steering).length;
+    const running = turns ?? snapshot.runs.filter(run => run.status === 'running' && !run.steering).length;
     if (!window.confirm(t('진행 중인 턴 {0}개에 마무리를 요청하고 새 작업은 대기시킵니다. 최대 10분 뒤 남은 턴을 중지하고 새 버전으로 전환한 다음, 중단된 대화를 이어서 진행합니다. 지금 업데이트할까요?', { 0: running }))) return;
     setSending(true);
     try { await api('/api/runner/force-update', { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); }

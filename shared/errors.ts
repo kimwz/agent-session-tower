@@ -55,6 +55,8 @@ export const internal = make('internal');
 export const upstream = make('upstream');
 export const unavailable = make('unavailable');
 export const storageFull = make('storage-full');
+/** The answer to a command an agent asks for while Tower's worker waits to be replaced. Nothing was done or saved for this call. */
+export const handingOver = () => unavailable('Tower가 교체 중입니다. 1분 뒤 다시 하세요');
 
 const relayed = (error: TowerError) => Object.hasOwn(error, 'relayedStatus');
 

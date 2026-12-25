@@ -68,14 +68,24 @@ export interface LiveTurn {
   adopt?(run: Run, attachments: readonly StoredAttachment[]): Promise<void> | undefined;
   /** An adopted run's message did not reach Claude: the process serves none again, the run before it was its last. */
   disown?(run: Run): boolean;
+  /** Whether its process is one of the turn host's, from when that is asked for: it goes on when this worker ends (see HostedTurns). */
+  outlives?(): boolean;
+  /** Its request is on its way to Claude, or there. Until then no other worker goes on with the turn: its run is started again. */
+  readonly prompted?: boolean;
+  /** Once this has settled, the turn changes nothing any more, here or for its process, until `resume`. */
+  pause?(): Promise<void>;
+  resume?(): void;
 }
+
+/** Where a turn's process runs, decided before its tools are composed: they may have to be reached somewhere else there. */
+export interface TurnPlace { open: OpenPipe; toolPort?: number }
 
 /** What a turn module may read of the runner's options. */
 export interface TurnOptions {
   env?: NodeJS.ProcessEnv;
   /** The launch shims put first in every turn's PATH (see turn-env.ts). */
   launchMarks?: LaunchMarks;
-  /** How Claude's process is started and used; without it, started here with `spawnProcess` (see directPipe). */
+  /** How Claude's process is started and used where no turn host has it (see directPipe). */
   openPipe?: OpenPipe;
   spawnProcess?: SpawnProcess;
   /** How the master's Claude sign-in is checked before its turn (tests replace it). */
@@ -127,7 +137,9 @@ export interface TurnHost {
    * through `exited`, for the last run it served.
    */
   answered(run: Run, error?: string, limit?: LimitStop): void;
-  runTools(run: Run, session: Session): RunTools;
+  /** Where the run's process is to run; undefined while that cannot be said, and the run waits. */
+  placeFor(run: Run): Promise<TurnPlace | undefined>;
+  runTools(run: Run, session: Session, toolPort?: number): RunTools;
   executable(provider: Provider): Promise<string | undefined>;
   getSession(id: string): Session | undefined;
   /** Whether someone else may be writing in the conversation now (see LiveTurns). */
@@ -165,6 +177,8 @@ export interface ClaudeExitSummary {
 
 export type TurnExit =
   | { kind: 'claude'; run: Run; summary: ClaudeExitSummary }
+  /** Its process was never there, or never got the run's request: the run may start again. */
+  | { kind: 'unstarted'; run: Run }
   /**
    * Tower's own Codex or the open app's. `settled`: the provider is known to be done with the run; `withdrawn`: the app
    * gave it back before it started it.

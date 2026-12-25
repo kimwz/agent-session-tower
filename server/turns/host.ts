@@ -11,7 +11,7 @@ import { acquireStateLock } from '../instance/state-lock.js';
 import { localHost, type HostReply } from '../ipc/host.js';
 import { hostLock, outliveWeb } from '../ipc/launch.js';
 import { MAX_RPC_BYTES, RUNNER_PROTOCOL, runnerPaths } from '../runs/runner-protocol.js';
-import { Journal, lineSplitter, type ProcessExit, type StepPart } from './journal.js';
+import { Journal, LinesOut, lineSplitter, type ProcessExit, type StepPart } from './journal.js';
 import { openToolPort } from './tool-port.js';
 
 /**
@@ -55,8 +55,8 @@ interface Held {
   seen: number[];
   /** The steps taken, so none is done twice. */
   keys: Set<string>;
-  /** Lines the pipe has not taken yet. */
-  writing: Set<{ key: string; line: number }>;
+  /** Its lines the pipe has not taken yet. */
+  lines: LinesOut;
   exit?: ProcessExit;
 }
 
@@ -95,28 +95,27 @@ export async function startTurnHost(options: TurnHostOptions) {
     // A group of its own, so a stop reaches what the provider started too.
     const child = spawn(command, args, { cwd, env, detached: true, stdio: 'pipe', shell: false });
     if (child.pid === undefined) throw new TowerError('unprocessable', ((await once(child, 'error'))[0] as Error).message);
-    const turn: Held = { child, meta, version, journal: new Journal(join(paths.journals, `${id}.jsonl`)), seen: [], keys: new Set(), writing: new Set() };
+    const journal = new Journal(join(paths.journals, `${id}.jsonl`));
+    const turn: Held = { child, meta, version, journal, seen: [], keys: new Set(), lines: new LinesOut(item => journal.add(item)) };
     held.set(id, turn);
     // A failed line is told by its own write, an end by `close`; an error nobody listens to would end every turn.
     for (const source of [child, child.stdin, child.stdout, child.stderr]) source.on('error', () => {});
     let stderr = '';
-    const lines = lineSplitter((out, cut) => turn.journal.add({ out, ...(cut ? { cut } : {}) }), MAX_LINE);
+    const lines = lineSplitter((out, cut) => journal.add({ out, ...(cut ? { cut } : {}) }), MAX_LINE);
     child.stdout.on('data', (chunk: Buffer) => lines.push(chunk));
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-8000); });
+    child.on('exit', (code, signal) => { journal.add({ left: { code, signal } }); });
     child.on('close', (code, signal) => {
       lines.end();
-      for (const failed of turn.writing) turn.journal.add({ failed });
-      turn.writing.clear();
+      turn.lines.end();
       turn.exit = { code, signal, stderr };
-      turn.journal.add({ exit: turn.exit });
+      journal.add({ exit: turn.exit });
     });
     return { pid: child.pid };
   };
-  const write = ({ child: { stdin }, writing, journal }: Held, line: string, at: { key: string; line: number }) => {
+  const write = ({ child: { stdin }, lines }: Held, text: string, key: string, line: number) => {
     // Written after its end, the pipe would drop the lines it still holds as well.
-    if (!stdin.writable) { journal.add({ failed: at }); return; }
-    writing.add(at);
-    stdin.write(`${line}\n`, error => { if (writing.delete(at) && error) journal.add({ failed: at }); });
+    if (stdin.writable) stdin.write(`${text}\n`, error => lines.over(key, line, Boolean(error))); else lines.over(key, line, true);
   };
   /** Ours to the end, whatever becomes of the worker; and to that of the whole group, which may outlive the process itself. */
   const stop = ({ child, exit }: Held) => {
@@ -140,8 +139,9 @@ export async function startTurnHost(options: TurnHostOptions) {
     turn.keys.add(key);
     turn.seen.push(seen);
     turn.journal.add({ seen, key, step: step.map(part => 'in' in part ? { in: part.kept ?? part.in } : part) });
+    turn.lines.begin(key, step);
     for (const [line, part] of step.entries()) {
-      if ('in' in part) write(turn, part.in, { key, line });
+      if ('in' in part) write(turn, part.in, key, line);
       else if ('end' in part) turn.child.stdin.end();
       else if ('stop' in part) stop(turn);
     }

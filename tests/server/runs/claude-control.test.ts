@@ -9,7 +9,7 @@ function connect(options: Partial<Options> = {}) {
   const written: Record<string, any>[] = [];
   let ids = 0, now = 0;
   const control = new ClaudeControl({ now: () => now, newId: () => `id-${++ids}`, onApproval: () => {}, onCancelled: () => {}, onError: error => assert.fail(error),
-    write: message => { written.push(message); if (message.type === 'control_response') queueMicrotask(() => control.answers().forEach(step => control.written(step))); }, ...options });
+    write: message => { written.push(message); if (message.type === 'control_response') { const step = `id-${ids}`; queueMicrotask(() => control.written(step)); } }, ...options });
   const later = (ms: number): void => { now += ms; for (const [id, due] of control.dues()) if (due <= now) control.overdue(id); };
   return { control, written, later };
 }
@@ -281,10 +281,9 @@ test('an answer is on its way until it is written, though its request is gone at
   for (const id of ['one', 'two']) control.handle({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} } });
   const answered = control.respond('one', 'allow');
   assert.deepEqual(happened, ['one gone, sending: true'], 'nothing may end the process before the answer is out');
-  const [step] = control.answers();
   control.written('another step');
   assert.equal(control.sending(), true);
-  control.written(step); await answered;
+  control.written('id-2'); await answered;
   control.handle({ type: 'control_cancel_request', request_id: 'two' });
   assert.deepEqual(happened.slice(1), ['settled, sending: false', 'two gone, sending: false', 'settled, sending: false']);
 });
@@ -295,9 +294,9 @@ test('steering rejects a different session without writing', async t => {
   assert.equal(f.written.length, 2); assert.equal(f.control.hasPendingSteers(), false);
 });
 
-test('a steering write failure is uncertain and does not kill the running permission channel', async t => {
+test('an instruction that surely did not reach Claude may be sent again, and does not kill the running permission channel', async t => {
   const f = fixture(); t.after(() => f.control.close()); f.initialize(); f.failWrites();
-  await assert.rejects(f.control.steer({ ...f.input, uuid: 'steer-1' }), { disposition: 'uncertain' });
+  await assert.rejects(f.control.steer({ ...f.input, uuid: 'steer-1' }), { disposition: 'rejected' });
   assert.equal(f.control.hasPendingSteers(), false);
   assert.equal(f.control.canSteer(), true); assert.deepEqual(f.errors, []);
 });

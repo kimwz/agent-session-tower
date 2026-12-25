@@ -77,11 +77,12 @@ export function publicToolUpdates(saved: SavedToolUpdates, local = false): Parti
 /** Where a CLI is installed, from the file its command resolves to. Only installs whose update is known are kept current. */
 export type Install = { method: 'native' } | { method: 'npm'; prefix: string } | { method: 'unsupported' };
 export function classifyInstall(provider: Provider, real: string): Install {
-  // Claude Code's installer keeps each version as its own file and points the command at one.
-  if (provider === 'claude' && /[/\\]claude[/\\]versions[/\\]\d+\.\d+\.\d+[^/\\]*$/.test(real)) return { method: 'native' };
   const marker = `${sep}lib${sep}node_modules${sep}${PACKAGES[provider].split('/').join(sep)}${sep}`;
   const at = real.indexOf(marker);
-  return at > 0 ? { method: 'npm', prefix: real.slice(0, at) } : { method: 'unsupported' };
+  if (at > 0) return { method: 'npm', prefix: real.slice(0, at) };
+  // Claude Code's installer keeps each version in its own versions folder and points the command at one: a file named
+  // by the version, or a link of that name into an app bundle under `bundles` (macOS). Anything else there is not its own.
+  return provider === 'claude' && /[/\\]claude[/\\]versions[/\\](?:\d+\.\d+\.\d+[^/\\]*|bundles[/\\].+)$/.test(real) ? { method: 'native' } : { method: 'unsupported' };
 }
 
 function alive(pid: number): boolean {

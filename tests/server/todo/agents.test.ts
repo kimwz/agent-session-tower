@@ -73,7 +73,7 @@ async function fixture(t: TestContext) {
     now: () => clock.getTime(),
   });
   t.after(async () => { agents.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
-  // As the web answers a change (server/index.ts): the masters it moved, at the revision that moved them.
+  // As the web answers a change (server/web.ts): the masters it moved, at the revision that moved them.
   const apply = (...ops: TodoOp[]) => {
     const answer = store.apply(TodoRequestSchema.parse({ requestId: randomUUID(), ops }), 'owner');
     const moved = agents.settle(answer.tasks.map(task => task.id));

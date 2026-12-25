@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { SERVICE_NAMES, WorkerServices, type Exit, type HoldReason, type ServiceName } from '../../../server/runs/worker-services.js';
+import { leaving, SERVICE_NAMES, WorkerServices, type Exit, type HoldReason, type ServiceName } from '../../../server/runs/worker-services.js';
 
 type Calls = string[];
 /** Stands in for any service: writes down what is called on it, at any depth (`automation.transient`). */
@@ -15,8 +15,8 @@ const settled = () => new Promise(resolve => setImmediate(resolve));
 
 interface Row {
   /** `reason: hold / release`; a service that lists no reason goes on while it holds. */
-  startup?: string; storage?: string; intake?: string; leaving?: string;
-  /** What each exit asks: `ordinary / forced / storage`, or one question for all three. */
+  startup?: string; storage?: string; waiting?: string; overdue?: string; intake?: string; settling?: string; leaving?: string;
+  /** What each exit asks: `ordinary / handoff / forced / storage`, or one question for all four. */
   busy?: string; flush?: string; close?: string;
 }
 /**
@@ -25,31 +25,32 @@ interface Row {
  * neighbours is said beside its declaration (worker-services.ts).
  */
 const TABLE: Record<ServiceName, Row> = {
-  runs: { startup: 'holdStorage / releaseStorage', storage: 'holdStorage pauseAttachmentCleanup / releaseStorage resumeAttachmentCleanup', intake: 'holdGoalFollowing(true) / holdGoalFollowing(false)', leaving: 'pauseAttachmentCleanup / resumeAttachmentCleanup', flush: 'flushState' },
-  autoPrompts: { startup: 'holdStorage / releaseStorage', storage: 'holdStorage pauseAttachmentCleanup / releaseStorage resumeAttachmentCleanup', leaving: 'pauseAttachmentCleanup / resumeAttachmentCleanup', flush: 'flush' },
+  runs: { startup: 'holdStorage / releaseStorage', storage: 'holdStorage pauseAttachmentCleanup / releaseStorage resumeAttachmentCleanup', intake: 'holdGoalFollowing(true) / holdGoalFollowing(false)', settling: 'pauseAttachmentCleanup / resumeAttachmentCleanup', leaving: 'pauseAttachmentCleanup / resumeAttachmentCleanup', flush: 'flushState' },
+  autoPrompts: { startup: 'holdStorage / releaseStorage', storage: 'holdStorage pauseAttachmentCleanup / releaseStorage resumeAttachmentCleanup', settling: 'pauseAttachmentCleanup / resumeAttachmentCleanup', leaving: 'pauseAttachmentCleanup / resumeAttachmentCleanup', flush: 'flush' },
   ledger: { flush: 'flush' },
   // While it started, a held worker once waited for whole conversations (`inFlight`): with one unfinished it never handed over.
-  github: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / automation.transient / automation.transient', flush: 'flush', close: 'close' },
-  slack: { storage: 'holdNewWork / releaseNewWork', intake: 'holdNewWork / releaseNewWork', leaving: 'pause / resume', busy: 'hasInFlight / hasTransient / hasTransient', flush: 'flush', close: 'close' },
+  github: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / automation.transient / automation.transient / automation.transient', flush: 'flush', close: 'close' },
+  slack: { storage: 'holdNewWork / releaseNewWork', intake: 'holdNewWork / releaseNewWork', leaving: 'pause / resume', busy: 'hasInFlight / hasTransient / hasTransient / hasTransient', flush: 'flush', close: 'close' },
   publicAgents: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
-  skills: { storage: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
+  skills: { storage: 'pause / resume', waiting: 'pause / resume', intake: 'pause / resume', settling: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
   restoredSkills: { busy: 'inFlight' },
-  tasks: { storage: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
+  tasks: { storage: 'pause / resume', waiting: 'pause / resume', intake: 'pause / resume', settling: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
   // The storage retry once released it although nothing had held it for the storage.
-  compactions: { intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / creating / inFlight', flush: 'flush', close: 'close' },
-  permissions: { storage: 'pauseForStorage / resume', leaving: 'pause / resume', flush: 'flush', close: 'close flush' },
-  runner: { storage: 'holdStorage / releaseStorage', busy: 'inFlight / inFlight / active', close: 'flush' },
-  reviewer: { startup: 'hold / release', storage: 'hold / release', intake: 'hold / release', leaving: 'hold flush / release', busy: 'inFlight', close: 'close flush' },
-  worktrees: { storage: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
+  compactions: { intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / inFlight / creating / inFlight', flush: 'flush', close: 'close' },
+  // While a turn is what the worker waits for, its commands go on; see WorkerHandover.
+  permissions: { storage: 'pauseForStorage / resume', overdue: 'holdCommands / releaseCommands', leaving: 'pause / resume', flush: 'flush', close: 'close flush' },
+  runner: { storage: 'holdStorage / releaseStorage', overdue: 'holdCommands / releaseCommands', busy: 'inFlight / inFlight / inFlight / active', close: 'flush' },
+  reviewer: { startup: 'hold / release', storage: 'hold / release', intake: 'hold / release', settling: 'hold / release', leaving: 'hold flush / release', busy: 'inFlight', close: 'close flush' },
+  worktrees: { storage: 'pause / resume', intake: 'pause / resume', settling: 'pause flush / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
   triggers: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close settle' },
-  secrets: { leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
-  tools: { leaving: 'pause / resume', busy: 'busy', close: 'stop' },
+  secrets: { overdue: 'holdCommands / releaseCommands', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
+  tools: { settling: 'pause / resume', leaving: 'pause / resume', busy: 'busy', close: 'stop' },
   notices: { storage: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', close: 'close' },
-  temporary: { storage: 'quiesce / resume', leaving: 'quiesce / resume', close: 'close' },
-  retention: { storage: 'quiesce / resume', leaving: 'quiesce / resume', close: 'stop' },
-  receipts: { leaving: 'hold / release', close: 'stop' },
+  temporary: { storage: 'quiesce / resume', settling: 'quiesce / resume', leaving: 'quiesce / resume', busy: 'inFlight', close: 'close' },
+  retention: { storage: 'quiesce / resume', settling: 'quiesce / resume', leaving: 'quiesce / resume', busy: 'inFlight', close: 'stop' },
+  receipts: { settling: 'hold / release', leaving: 'hold / release', close: 'stop' },
 };
-const REASONS: HoldReason[] = ['startup', 'storage', 'intake', 'leaving'];
+const REASONS: HoldReason[] = ['startup', 'storage', 'waiting', 'overdue', 'intake', 'settling', 'leaving'];
 
 /** The service alone in a worker that serves, with what it was called so far forgotten. */
 function serving(name: ServiceName, answers?: Record<string, () => unknown>) {
@@ -71,7 +72,7 @@ for (const name of SERVICE_NAMES) test(`what the worker does with its ${name}`, 
     const released = taken();
     if (held || released) row[reason] = `${held} / ${released}`;
   }
-  const asked = (['ordinary', 'forced', 'storage'] as Exit[]).map(exit => { const { services, taken } = serving(name); services.busy(exit); return taken(); });
+  const asked = (['ordinary', 'handoff', 'forced', 'storage'] as Exit[]).map(exit => { const { services, taken } = serving(name); services.busy(exit); return taken(); });
   if (asked.some(Boolean)) row.busy = new Set(asked).size === 1 ? asked[0] : asked.join(' / ');
   for (const moment of ['flush', 'close'] as const) {
     const { services, taken } = serving(name);
@@ -100,6 +101,30 @@ test('services start again in the order they are declared, and stop in the rever
   assert.deepEqual(calls.splice(0), ['slack.resume', 'permissions.resume', 'reviewer.release', 'triggers.resume']);
   await services.close();
   assert.deepEqual(calls, ['triggers.close', 'triggers.settle', 'reviewer.close', 'reviewer.flush', 'permissions.close', 'permissions.flush', 'slack.close']);
+});
+
+test('what may take longer than a write ends before a handover takes the tools from the turns; then only saving is left', async () => {
+  const calls: Calls = [], ends: Record<string, () => void> = {};
+  /** Under way at first, and over by a second look. */
+  const slow = (name: string) => () => { calls.push(name); return ends[name] ? undefined : new Promise<void>(resolve => { ends[name] = resolve; }); };
+  const services = new WorkerServices();
+  services.add('runs', { pauseAttachmentCleanup: slow('sweep'), resumeAttachmentCleanup: () => {}, releaseStorage: () => {}, holdStorage: () => {}, flushState: async () => { calls.push('runs saved'); } } as never);
+  services.add('receipts', { hold: slow('receipts'), release: () => { calls.push('receipts again'); } } as never);
+  services.release('startup');
+  calls.length = 0;
+  const steps = leaving({ services, sessions: { quiesce: slow('scan') as () => Promise<void>, stop: () => {} }, runs: {} as never, autoPrompts: {} as never, stopTimers: () => {}, show: () => { calls.push('sessions again'); } });
+  let settledAll = false;
+  const settling = steps.settle().then(() => { settledAll = true; });
+  assert.deepEqual(calls.splice(0), ['sweep', 'receipts', 'scan'], 'none begins once the step has');
+  ends.scan!(); ends.sweep!();
+  await settled();
+  assert.equal(settledAll, false);
+  ends.receipts!();
+  await settling;
+  await steps.quiesce();
+  assert.deepEqual(calls.splice(0), ['receipts', 'sweep', 'runs saved'], 'the sessions are neither read nor waited for again');
+  steps.resume();
+  assert.deepEqual(calls.splice(0), ['sessions again', 'receipts again']);
 });
 
 test('a service added while something holds its kind is held at once', () => {
