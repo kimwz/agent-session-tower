@@ -1050,11 +1050,11 @@ export class RunManager extends EventEmitter {
 
   /**
    * A message the owner wrote that nothing has begun to act on. One the Codex app has, one being inserted, one Tower acted
-   * on when it came (`instructions.required`) and the first of a conversation, which nothing could be written in without
-   * it, stay.
+   * on when it came (`instructions.required`), one an issue master of a controlling computer sent for its todo, and the
+   * first of a conversation, which nothing could be written in without it, stay.
    */
   private takeable(run: Run): boolean {
-    return run.status === 'queued' && ownerMessage(run) && !run.sender && !run.instructions?.required
+    return run.status === 'queued' && ownerMessage(run) && !run.sender && !run.hostTodo && !run.instructions?.required
       && !run.handedToApp && !this.admissions.has(run.id) && this.registry.creationRun(run.sessionId) !== run.id;
   }
 
