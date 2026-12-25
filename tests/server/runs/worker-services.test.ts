@@ -15,8 +15,8 @@ const settled = () => new Promise(resolve => setImmediate(resolve));
 
 interface Row {
   /** `reason: hold / release`; a service that lists no reason goes on while it holds. */
-  startup?: string; storage?: string; intake?: string; leaving?: string;
-  /** What each exit asks: `ordinary / forced / storage`, or one question for all three. */
+  startup?: string; storage?: string; waiting?: string; overdue?: string; intake?: string; leaving?: string;
+  /** What each exit asks: `ordinary / handoff / forced / storage`, or one question for all four. */
   busy?: string; flush?: string; close?: string;
 }
 /**
@@ -29,27 +29,28 @@ const TABLE: Record<ServiceName, Row> = {
   autoPrompts: { startup: 'holdStorage / releaseStorage', storage: 'holdStorage pauseAttachmentCleanup / releaseStorage resumeAttachmentCleanup', leaving: 'pauseAttachmentCleanup / resumeAttachmentCleanup', flush: 'flush' },
   ledger: { flush: 'flush' },
   // While it started, a held worker once waited for whole conversations (`inFlight`): with one unfinished it never handed over.
-  github: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / automation.transient / automation.transient', flush: 'flush', close: 'close' },
-  slack: { storage: 'holdNewWork / releaseNewWork', intake: 'holdNewWork / releaseNewWork', leaving: 'pause / resume', busy: 'hasInFlight / hasTransient / hasTransient', flush: 'flush', close: 'close' },
+  github: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / automation.transient / automation.transient / automation.transient', flush: 'flush', close: 'close' },
+  slack: { storage: 'holdNewWork / releaseNewWork', intake: 'holdNewWork / releaseNewWork', leaving: 'pause / resume', busy: 'hasInFlight / hasTransient / hasTransient / hasTransient', flush: 'flush', close: 'close' },
   publicAgents: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
-  skills: { storage: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
+  skills: { storage: 'pause / resume', waiting: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
   restoredSkills: { busy: 'inFlight' },
-  tasks: { storage: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
+  tasks: { storage: 'pause / resume', waiting: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
   // The storage retry once released it although nothing had held it for the storage.
-  compactions: { intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / creating / inFlight', flush: 'flush', close: 'close' },
-  permissions: { storage: 'pauseForStorage / resume', leaving: 'pause / resume', flush: 'flush', close: 'close flush' },
-  runner: { storage: 'holdStorage / releaseStorage', busy: 'inFlight / inFlight / active', close: 'flush' },
+  compactions: { intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight / inFlight / creating / inFlight', flush: 'flush', close: 'close' },
+  // While a turn is what the worker waits for, its commands go on; see WorkerHandover.
+  permissions: { storage: 'pauseForStorage / resume', overdue: 'holdCommands / releaseCommands', leaving: 'pause / resume', flush: 'flush', close: 'close flush' },
+  runner: { storage: 'holdStorage / releaseStorage', overdue: 'holdCommands / releaseCommands', busy: 'inFlight / inFlight / inFlight / active', close: 'flush' },
   reviewer: { startup: 'hold / release', storage: 'hold / release', intake: 'hold / release', leaving: 'hold flush / release', busy: 'inFlight', close: 'close flush' },
   worktrees: { storage: 'pause / resume', intake: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close flush' },
   triggers: { storage: 'hold / release', intake: 'hold / release', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close settle' },
-  secrets: { leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
+  secrets: { overdue: 'holdCommands / releaseCommands', leaving: 'pause / resume', busy: 'inFlight', flush: 'flush', close: 'close' },
   tools: { leaving: 'pause / resume', busy: 'busy', close: 'stop' },
   notices: { storage: 'pause / resume', leaving: 'pause / resume', busy: 'inFlight', close: 'close' },
-  temporary: { storage: 'quiesce / resume', leaving: 'quiesce / resume', close: 'close' },
-  retention: { storage: 'quiesce / resume', leaving: 'quiesce / resume', close: 'stop' },
+  temporary: { storage: 'quiesce / resume', leaving: 'quiesce / resume', busy: 'inFlight', close: 'close' },
+  retention: { storage: 'quiesce / resume', leaving: 'quiesce / resume', busy: 'inFlight', close: 'stop' },
   receipts: { leaving: 'hold / release', close: 'stop' },
 };
-const REASONS: HoldReason[] = ['startup', 'storage', 'intake', 'leaving'];
+const REASONS: HoldReason[] = ['startup', 'storage', 'waiting', 'overdue', 'intake', 'leaving'];
 
 /** The service alone in a worker that serves, with what it was called so far forgotten. */
 function serving(name: ServiceName, answers?: Record<string, () => unknown>) {
@@ -71,7 +72,7 @@ for (const name of SERVICE_NAMES) test(`what the worker does with its ${name}`, 
     const released = taken();
     if (held || released) row[reason] = `${held} / ${released}`;
   }
-  const asked = (['ordinary', 'forced', 'storage'] as Exit[]).map(exit => { const { services, taken } = serving(name); services.busy(exit); return taken(); });
+  const asked = (['ordinary', 'handoff', 'forced', 'storage'] as Exit[]).map(exit => { const { services, taken } = serving(name); services.busy(exit); return taken(); });
   if (asked.some(Boolean)) row.busy = new Set(asked).size === 1 ? asked[0] : asked.join(' / ');
   for (const moment of ['flush', 'close'] as const) {
     const { services, taken } = serving(name);

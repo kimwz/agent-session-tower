@@ -82,6 +82,7 @@ export function workerRpc(options: RunnerHostOptions, host: RpcHost) {
       ...(options.handoffNonce ? { handoff: options.handoffNonce } : {}),
       ...(options.triggers ? { triggers: options.triggers.overview() } : {}),
       coordinators: [...new Set([...(options.slack?.coordinatorSessionIds() ?? []), ...(options.github?.coordinatorSessionIds() ?? [])])],
+      endingTurns: handover.endingTurns(),
       ...(handover.wrappingUp ? { updateDrain: options.runs.updateDrainStatus() } : {}),
       ...(secretBlocks.length ? { secretBlocks } : {}),
       ...(secretShares.length ? { secretShares } : {}) };

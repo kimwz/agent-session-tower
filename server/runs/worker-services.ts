@@ -22,17 +22,19 @@ import type { RunnerHostOptions } from './worker-host.js';
 
 /**
  * Why services start nothing new. `startup`: the worker is not serving yet. `storage`: storage is held until the
- * owner's retry. `intake`: a handoff waited too long for a quiet moment, or the owner asked to update now. `leaving`:
- * the worker saves everything to hand over, or to close because nothing needs it.
+ * owner's retry. `waiting`: a handoff waits for something other than a turn; `overdue`: for ten minutes already.
+ * `intake`: a handoff waited too long for a quiet moment, or the owner asked to update now. `leaving`: the worker saves
+ * everything to hand over, or to close because nothing needs it.
  */
-export type HoldReason = 'startup' | 'storage' | 'intake' | 'leaving';
+export type HoldReason = 'startup' | 'storage' | 'waiting' | 'overdue' | 'intake' | 'leaving';
 
 /**
- * Who asks whether something is still under way. `ordinary`: a handoff waiting for a quiet moment, and the idle close.
- * `forced`: the owner's "update now", which leaves to the next worker whatever it can take up. `storage`: a handoff
- * while storage is held, which starts nothing but waits for what was already accepted.
+ * Who asks whether something is still under way. `ordinary`: a restore's handoff and the idle close, which leave nothing
+ * unfinished. `handoff`: a newer worker takes over, and with it whatever is saved. `forced`: the same as the owner's
+ * "update now", which also throws away what only costs time to do again. `storage`: a handoff while storage is held,
+ * which starts nothing but waits for what was already accepted.
  */
-export type Exit = 'ordinary' | 'forced' | 'storage';
+export type Exit = 'ordinary' | 'handoff' | 'forced' | 'storage';
 
 interface Hold {
   for: readonly HoldReason[];
@@ -81,7 +83,7 @@ const SERVICES = {
       { for: ['storage', 'intake'], hold: () => github.hold(), release: () => github.release() },
       { for: ['leaving'], hold: () => github.pause(), release: () => github.resume() },
     ],
-    // A conversation waiting for a turn is saved and followed by the next worker, so only an ordinary handoff waits for it.
+    // A conversation waiting for a turn is saved and followed by the next worker: only a restore and the idle close wait.
     busy: exit => exit === 'ordinary' ? github.inFlight() : github.automation.transient(),
     flush: () => github.flush(),
     close: () => github.close(),
@@ -106,7 +108,8 @@ const SERVICES = {
     close: () => { publicAgents.close(); return publicAgents.flush(); },
   }),
   skills: (skills: SkillService) => ({
-    holds: [{ for: ['storage', 'intake', 'leaving'], hold: () => skills.pause(), release: () => skills.resume() }],
+    // An analysis takes minutes, and the next one follows on it.
+    holds: [{ for: ['storage', 'waiting', 'intake', 'leaving'], hold: () => skills.pause(), release: () => skills.resume() }],
     busy: () => skills.inFlight(),
     flush: () => skills.flush(),
     close: () => { skills.close(); return skills.flush(); },
@@ -114,7 +117,7 @@ const SERVICES = {
   /** The skills of a restored backup, written once the worker serves: it leaves only after them. */
   restoredSkills: (restoredSkills: { inFlight(): boolean }) => ({ busy: () => restoredSkills.inFlight() }),
   tasks: (tasks: SessionTasks) => ({
-    holds: [{ for: ['storage', 'intake', 'leaving'], hold: () => tasks.pause(), release: () => tasks.resume() }],
+    holds: [{ for: ['storage', 'waiting', 'intake', 'leaving'], hold: () => tasks.pause(), release: () => tasks.resume() }],
     busy: () => tasks.inFlight(),
     flush: () => tasks.flush(),
     close: () => tasks.close(),
@@ -132,13 +135,19 @@ const SERVICES = {
   }),
   permissions: (permissions: PermissionService) => ({
     // Not for the intake: turns still wrapping up may ask, and the owner may answer, until the worker leaves.
-    holds: [{ for: ['storage', 'leaving'], hold: reason => reason === 'storage' ? permissions.pauseForStorage() : permissions.pause(), release: () => permissions.resume() }],
+    holds: [
+      { for: ['storage', 'leaving'], hold: reason => reason === 'storage' ? permissions.pauseForStorage() : permissions.pause(), release: () => permissions.resume() },
+      { for: ['overdue'], hold: () => permissions.holdCommands(), release: () => permissions.releaseCommands() },
+    ],
     flush: () => permissions.flush(),
     close: () => { permissions.close(); return permissions.flush(); },
   }),
   runner: (runner: PermissionRunner) => ({
-    // An approved command that waits is saved as waiting, and the next worker starts it: only the storage holds it back.
-    holds: [{ for: ['storage'], hold: () => runner.holdStorage(), release: () => runner.releaseStorage() }],
+    // An approved command that waits is saved as waiting, and the next worker starts it.
+    holds: [
+      { for: ['storage'], hold: () => runner.holdStorage(), release: () => runner.releaseStorage() },
+      { for: ['overdue'], hold: () => runner.holdCommands(), release: () => runner.releaseCommands() },
+    ],
     busy: exit => exit === 'storage' ? runner.active() : runner.inFlight(),
     close: () => runner.flush(),
   }),
@@ -166,7 +175,10 @@ const SERVICES = {
   }),
   secrets: (secrets: SecretRuntime) => ({
     // Running turns go on using their keys; each use asks for the storage itself (`requireEffects`).
-    holds: [{ for: ['leaving'], hold: () => secrets.pause(), release: () => secrets.resume() }],
+    holds: [
+      { for: ['overdue'], hold: () => secrets.holdCommands(), release: () => secrets.releaseCommands() },
+      { for: ['leaving'], hold: () => secrets.pause(), release: () => secrets.resume() },
+    ],
     busy: () => secrets.inFlight(),
     flush: () => secrets.flush(),
     close: () => secrets.close(),
@@ -185,11 +197,13 @@ const SERVICES = {
   }),
   temporary: (temporary: TemporaryCollector) => ({
     holds: [{ for: ['storage', 'leaving'], hold: () => temporary.quiesce(), release: () => temporary.resume() }],
+    // Waited for before the turns pause for the handover, not while they do.
+    busy: () => temporary.inFlight(),
     close: () => temporary.close(),
   }),
-  // Not counted as busy, as the collector above: leaving waits for a pass under way when it holds them.
   retention: (retention: RetentionService) => ({
     holds: [{ for: ['storage', 'leaving'], hold: () => retention.quiesce(), release: () => retention.resume() }],
+    busy: () => retention.inFlight(),
     close: () => retention.stop(),
   }),
   receipts: (receipts: ReceiptCleanup) => ({

@@ -1,0 +1,272 @@
+import { existsSync } from 'node:fs';
+import { mkdir, realpath, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import type { Run } from '../../../shared/types.js';
+import { readHandoff } from '../../../server/runs/handoff.js';
+import { WorkerHandover } from '../../../server/runs/worker-handover.js';
+import type { RunnerHostOptions } from '../../../server/runs/worker-host.js';
+import type { Exit } from '../../../server/runs/worker-services.js';
+import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
+import { settle, until } from '../../helpers/until.ts';
+
+/** What a worker that leaves goes through, in order: every step before the record is undone when a later one fails. */
+const STEPS = ['hold starts', 'hold tools', 'tools settled', 'pause turns', 'pause services', 'close storage'];
+const MINUTE = 60_000;
+
+/** A worker's handover with everything around it written down in `calls`, and as busy as `state` says. */
+async function fixture(t: TestContext, options: Partial<RunnerHostOptions> = {}) {
+  const directory = await realpath(await temporaryFixture('tower-handover-'));
+  const runtime = join(directory, 'runner-runtime');
+  await mkdir(runtime, { recursive: true });
+  t.after(() => removeTemporaryFixture(directory));
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const reports = t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  /** `fail`: the step that fails; `during`: what happens while a step runs; `settled`: whether the tool calls under way end in time. */
+  const state = { ownsWork: false, busy: [] as Exit[], requests: 0, settled: true, routing: false, jobs: [] as { status: string }[], runs: [] as Partial<Run>[],
+    dueSoon: false, storage: true, fail: undefined as string | undefined, during: {} as Record<string, () => unknown> };
+  const step = async (name: string) => {
+    calls.push(name);
+    await state.during[name]?.();
+    if (state.fail === name) throw new Error(`fixture: ${name} failed`);
+  };
+  const runs = {
+    busy: () => state.ownsWork || state.runs.some(run => run.status === 'running'),
+    ownsWork: () => state.ownsWork,
+    outlives: () => !state.ownsWork,
+    list: () => state.runs,
+    hasWorkWithin: () => state.dueSoon,
+    beginUpdateDrain: (deadline: number) => { calls.push(deadline > clock ? 'wrap up' : 'hold starts'); state.during['hold starts']?.(); if (state.fail === 'hold starts') throw new Error('fixture: hold starts failed'); },
+    endUpdateDrain: () => { calls.push('starts again'); },
+    driveUpdateDrain: () => {},
+    serveTools: async (port: number | null) => { if (port === null) await step('hold tools'); else calls.push(`tools at ${port}`); },
+    pauseTurns: () => step('pause turns'),
+    resumeTurns: () => { calls.push('turns again'); },
+    pauseAttachmentCleanup: async () => {},
+  };
+  let successors = 0;
+  const handover = new WorkerHandover({
+    stateDir: directory, runs, sessions: {}, autoPrompts: { busy: () => state.routing, list: () => state.jobs, pauseAttachmentCleanup: async () => {} },
+    storage: () => ({ admissionOpen: state.storage }),
+    busy: (exit: Exit) => state.busy.includes(exit), hold: (reason: string) => { calls.push(`hold ${reason}`); }, release: (reason: string) => { calls.push(`release ${reason}`); },
+    quiesce: () => step('pause services'), resume: () => { calls.push('services again'); }, closeStorage: () => step('close storage'),
+    startSuccessor: () => { successors++; }, onHandedOff: () => { calls.push('handed off'); }, ...options,
+  } as unknown as RunnerHostOptions, {
+    instance: 'this-worker', runtime, stateDir: directory, pending: () => state.requests, lastRequest: () => clock, changed: () => {},
+    toolPort: () => 4100, toolsSettled: async () => { await step('tools settled'); return state.settled; },
+    shut: async () => { calls.push('shut'); },
+  });
+  const command = { execPath: '/fixture/node', args: ['/fixture/tower.mjs', '--runner-worker', directory] };
+  return { handover, state, calls, reports, runtime, command, successors: () => successors,
+    ask: (how?: unknown) => handover.request(command, how),
+    /** What was called since the last look. */
+    taken: () => calls.splice(0),
+    pass: (ms: number) => { clock += ms; } };
+}
+
+test('a worker whose turns go on without it leaves at once: starts, tools, turns, services, storage, successor', async t => {
+  const f = await fixture(t);
+  f.state.runs = [{ id: 'hosted', status: 'running', approvals: [{ id: 'a' }] as never }];
+  f.state.dueSoon = true;
+  f.state.jobs = [{ status: 'queued' }];
+  f.ask();
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), [...STEPS, 'close storage', 'shut', 'handed off'], 'waiting approvals, queued messages and jobs are the next worker’s');
+  assert.equal(f.successors(), 1);
+  assert.equal((await readHandoff(f.runtime))?.previous, 'this-worker');
+});
+
+test('it waits for what ends with it, and stops nothing meanwhile', async t => {
+  const f = await fixture(t);
+  f.ask();
+  for (const [name, set, clear] of [
+    ['a direct or Codex turn', () => { f.state.ownsWork = true; }, () => { f.state.ownsWork = false; }],
+    ['a prompt being routed', () => { f.state.routing = true; }, () => { f.state.routing = false; }],
+    ['a command an agent waits for', () => { f.state.busy = ['handoff']; }, () => { f.state.busy = []; }],
+    ['a request or tool call being answered', () => { f.state.requests = 1; }, () => { f.state.requests = 0; }],
+  ] as const) {
+    set();
+    await f.handover.attempt();
+    assert.deepEqual(f.taken().filter(call => !/^(hold|release) waiting$/.test(call)), [], name);
+    clear();
+  }
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1);
+});
+
+test('a restore waits for everything, as its worker starts from other settings', async t => {
+  const f = await fixture(t);
+  f.ask({ patient: true });
+  for (const [name, set, clear] of [
+    ['a turn that would go on', () => { f.state.runs = [{ id: 'hosted', status: 'running' }]; }, () => { f.state.runs = []; }],
+    ['a conversation of a coordinator', () => { f.state.busy = ['ordinary']; }, () => { f.state.busy = []; }],
+    ['a queued job', () => { f.state.jobs = [{ status: 'queued' }]; }, () => { f.state.jobs = [{ status: 'completed' }]; }],
+    ['work due soon', () => { f.state.dueSoon = true; }, () => { f.state.dueSoon = false; }],
+  ] as const) {
+    set();
+    await f.handover.attempt();
+    assert.deepEqual(f.taken(), [], name);
+    clear();
+  }
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1);
+});
+
+test('a worker with its storage held stops no starts: it starts nothing', async t => {
+  const f = await fixture(t);
+  f.state.storage = false;
+  f.ask();
+  f.state.runs = [{ id: 'one', status: 'running' }];
+  await f.handover.attempt();
+  assert.deepEqual(f.taken().filter(call => !/^(hold|release) waiting$/.test(call)), []);
+  f.state.runs = [];
+  await f.handover.attempt();
+  assert.deepEqual(f.taken().slice(0, 5), STEPS.slice(1));
+  assert.equal((await readHandoff(f.runtime))?.storageTransition, true);
+});
+
+/** What goes on again when a step fails, last stopped first. */
+const AGAIN = ['services again', 'turns again', 'tools at 4100', 'starts again'];
+const FAILURES: Record<string, string[]> = {
+  'hold starts': ['starts again'],
+  'hold tools': AGAIN.slice(2),
+  'tools settled': AGAIN.slice(2),
+  'pause turns': AGAIN.slice(1),
+  'pause services': AGAIN,
+  'the record': AGAIN,
+  'close storage': AGAIN,
+};
+for (const [failing, again] of Object.entries(FAILURES)) test(`a handover that fails at "${failing}" leaves the same worker in service, and is tried again`, async t => {
+  const f = await fixture(t);
+  f.ask();
+  if (failing === 'the record') f.state.during['pause services'] = () => rm(f.runtime, { recursive: true });
+  else f.state.fail = failing;
+  await f.handover.attempt();
+  assert.deepEqual(f.taken().slice(STEPS.includes(failing) ? STEPS.indexOf(failing) + 1 : 5), again);
+  assert.deepEqual([f.handover.draining, f.handover.closing, f.successors()], [false, false, 0], 'requests are taken again');
+  assert.equal(f.reports.mock.callCount(), 1, 'said once');
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), [], 'not again right away');
+  f.state.fail = undefined; f.state.during = {};
+  await mkdir(f.runtime, { recursive: true });
+  f.pass(MINUTE);
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1);
+  assert.equal(existsSync(join(f.runtime, 'handoff.json')), true);
+});
+
+test('a tool call that does not end in time keeps the worker, and the held calls reach it again', async t => {
+  const f = await fixture(t);
+  f.ask();
+  f.state.settled = false;
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold starts', 'hold tools', 'tools settled', 'tools at 4100', 'starts again']);
+  assert.equal(f.reports.mock.callCount(), 0, 'nothing failed');
+  f.state.settled = true;
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), [], 'the turns have their tools for a while');
+  f.pass(MINUTE / 2);
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1);
+});
+
+test('requests are taken until the tool calls are over, since those ask back; then nothing new is, and the accepted ones are answered', async t => {
+  const f = await fixture(t);
+  f.ask();
+  const taken: Record<string, boolean> = {};
+  let answer!: () => void;
+  for (const step of STEPS) f.state.during[step] = () => { taken[step] = !f.handover.draining; };
+  f.state.during['tools settled'] = () => { taken['tools settled'] = !f.handover.draining; f.state.requests = 1; answer = () => { f.state.requests = 0; }; };
+  const leaving = f.handover.attempt();
+  await until(() => f.handover.draining);
+  await settle();
+  assert.deepEqual(f.calls, STEPS.slice(0, 3), 'the turns go on while a request is being answered');
+  answer();
+  await leaving;
+  assert.deepEqual(taken, { 'hold starts': true, 'hold tools': true, 'tools settled': true, 'pause turns': false, 'pause services': false, 'close storage': false });
+  assert.equal(f.successors(), 1);
+});
+
+test('work that started while the services paused keeps the worker', async t => {
+  const f = await fixture(t);
+  f.ask();
+  f.state.during['pause services'] = () => { f.state.routing = true; };
+  await f.handover.attempt();
+  assert.deepEqual(f.taken().slice(5), AGAIN);
+  assert.equal(f.successors(), 0);
+  f.state.during = {}; f.state.routing = false;
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1, 'at the next look');
+});
+
+test('"update now" said while the worker is about to leave goes on when it stays after all', async t => {
+  const f = await fixture(t);
+  f.ask();
+  f.state.settled = false;
+  f.state.during['tools settled'] = () => { f.handover.force(f.command, { deadlineMs: MINUTE }); };
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold starts', 'hold tools', 'tools settled', 'hold intake', 'wrap up', 'tools at 4100'], 'its own hold of the starts stays');
+  f.state.during = {}; f.state.settled = true;
+  f.pass(MINUTE / 2);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken().slice(0, 2), ['hold tools', 'tools settled']);
+  assert.equal(f.successors(), 1);
+});
+
+test('what follows on by itself waits while the worker does, and after ten minutes commands too, unless a turn is what it waits for', async t => {
+  const f = await fixture(t);
+  f.ask();
+  f.state.busy = ['handoff'];
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold waiting']);
+  f.pass(10 * MINUTE - 1);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), []);
+  f.pass(1);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold overdue']);
+  // Holding would not hasten a turn, and would refuse it its own commands. One that only starts is over in seconds.
+  f.state.ownsWork = true;
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), []);
+  f.pass(MINUTE);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['release waiting', 'release overdue']);
+  f.state.ownsWork = false;
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold waiting', 'hold overdue']);
+});
+
+test('a restore holds nothing back, however long it waits', async t => {
+  const f = await fixture(t);
+  f.ask({ patient: true });
+  f.state.busy = ['ordinary'];
+  await f.handover.attempt();
+  f.pass(7 * 60 * MINUTE);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), []);
+});
+
+test('an update asked for now that could not switch lets everything go on, commands too', async t => {
+  const f = await fixture(t);
+  f.handover.force(f.command, { deadlineMs: 0 });
+  f.state.busy = ['forced', 'handoff'];
+  await f.handover.attempt();
+  f.pass(10 * MINUTE);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['hold intake', 'hold starts', 'hold waiting', 'hold overdue']);
+  f.pass(10 * MINUTE);
+  await f.handover.attempt();
+  assert.deepEqual(f.taken(), ['starts again', 'release intake', 'release overdue']);
+});
+
+test('an idle worker does not close while it is about to leave', async t => {
+  const f = await fixture(t, { onIdle: () => { throw new Error('closed idle'); }, idleMs: 0 });
+  f.ask();
+  f.state.during['tools settled'] = () => { f.handover.closeIdle(); };
+  await f.handover.attempt();
+  assert.equal(f.successors(), 1);
+});

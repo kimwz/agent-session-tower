@@ -37,6 +37,7 @@ import { runnerContext, type RunnerContext } from './runner-context.js';
 import { MAX_RPC_BYTES, RUNNER_PROTOCOL, runnerPaths, type RunnerReply, type SecretBlockNotice } from './runner-protocol.js';
 import { WorkerHandover } from './worker-handover.js';
 import { refuseHeldWrite, workerRpc } from './worker-rpc.js';
+import type { Exit, HoldReason } from './worker-services.js';
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -75,16 +76,11 @@ export interface RunnerHostOptions {
   onIdle?: () => void | Promise<void>;
   /** Startup owns this lock before loading any engine state. */
   releaseStateLock?: () => Promise<void>;
-  /** Work accepted outside runs, such as a Slack mention being processed, that must finish before a handoff. */
-  inFlight?: () => boolean;
-  /** Stops automatic intake from starting new work when a handoff has waited too long for a quiet moment. */
-  holdIntake?: () => void;
-  /** Undoes `holdIntake` when a forced update gives up and this worker stays in service. */
-  releaseIntake?: () => void;
-  /** Only work underway this instant; a forced update waits for this instead of `inFlight`. */
-  transient?: () => boolean;
-  /** Storage patient handoffs also wait for helpers already accepted before the hold. */
-  storageBusy?: () => boolean;
+  /** Whether anything besides runs and Auto Prompt jobs must end before the worker leaves in this way. */
+  busy?: (exit: Exit) => boolean;
+  /** Stops the services this reason concerns from starting new work, until it is released. */
+  hold?: (reason: HoldReason) => void;
+  release?: (reason: HoldReason) => void;
   /** Delegated work of a Slack or GitHub workflow: a forced update neither wraps it up nor resumes it. */
   delegated?: (run: Run) => boolean;
   /** Pauses automatic intake and saves pending writes at a quiet moment. Nothing is cancelled or closed. */
@@ -187,6 +183,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   const handover: WorkerHandover = new WorkerHandover(options, {
     instance, runtime: paths.runtime, stateDir: paths.stateDir,
     pending: () => host.pending() + toolCalls, lastRequest: () => lastRequest, changed: () => rpc.changed(),
+    toolPort: () => toolEndpoint!.port, toolsSettled: ms => toolEndpoint!.settled(ms),
     shut: async () => {
       stopChecks?.();
       for (const source of sources()) source?.off('change', rpc.changed);
@@ -221,8 +218,9 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     guest: async (req, res) => {
       const capability = req.headers.authorization?.match(/^Capability ([a-f\d]{64})$/)?.[1];
       if (!capability) return false;
-      const leaving = handover.closing || handover.draining;
-      if (leaving || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(leaving ? 503 : 404); res.end(); return true; }
+      // Nor before the runs are restored: their credentials would be refused as if their turns had ended.
+      const away = handover.closing || handover.draining || options.restoring;
+      if (away || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(away ? 503 : 404); res.end(); return true; }
       sendReply(res, await readJson(req, 1_000_000, 'Tool request too large.').then(body => answerTool(capability, body as Parameters<typeof answerTool>[1]))
         .then(result => ({ result }), error => ({ error: { message: error instanceof Error ? error.message : 'Tool failed.' } })));
       return true;

@@ -115,8 +115,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const closedSessions = new ClosedSessionStore(stateDir);
   const everyHost: RunnerHostOptions = { ...testing, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
     storage: () => storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(),
-    inFlight: () => services.busy('ordinary'), transient: () => services.busy('forced'), storageBusy: () => storage.busy() || services.busy('storage'),
-    holdIntake: () => { void services.hold('intake'); }, releaseIntake: () => services.release('intake') };
+    busy: exit => exit === 'storage' && storage.busy() || services.busy(exit), hold: reason => { void services.hold(reason); }, release: reason => services.release(reason) };
   /** The diagnostic host: pages see why the start waits or failed, and the owner can retry, recover or hand over. */
   const serveHeld = async () => {
     host ??= await startRunnerHost({ ...everyHost, restoring: true,

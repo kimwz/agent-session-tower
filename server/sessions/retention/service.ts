@@ -226,6 +226,8 @@ export class RetentionService {
     return this.serial(work).finally(() => { for (const id of ids) if (this.intents.get(id)?.seq === seq) this.intents.delete(id); });
   }
   stop(): void { this.stopped = true; if (this.timer) clearTimeout(this.timer); this.timer = undefined; }
+  /** A pass under way: it reads and moves conversations, for up to minutes. */
+  inFlight(): boolean { return this.checking !== undefined || this.inspecting !== undefined; }
   async quiesce(): Promise<void> {
     this.stop();
     // Queued errors are already reported by serial/cycle; maintenance failures must not strand the worker lock.

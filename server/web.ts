@@ -27,6 +27,7 @@ import { limitedBefore } from './runs/limit-resume.js';
 import { sessionDetails } from './runs/session-detail.js';
 import { TerminalHostClient } from './terminals/client.js';
 import { turnHostVersions } from './turns/client.js';
+import { turnHostUsage } from './turns/usage.js';
 import { MasterClient } from './master/client.js';
 import { BackupService } from './backup/service.js';
 import { masterRoutes } from './master/routes.js';
@@ -47,7 +48,7 @@ import { claudeEnvironmentSignIn, ProviderCapabilities, type ClaudeCredential } 
 import { ClaudeAccounts } from './providers/claude-accounts/accounts.js';
 import { ClaudeLogin } from './providers/claude-accounts/login.js';
 import { claudeAccountLink, type ClaudeAccountRoutes } from './http/claude-account-routes.js';
-import { RepositoryMonitor, watchedRepositoryPaths } from './repositories/monitor.js';
+import { RepositoryMonitor, repositoryInUse, watchedRepositoryPaths } from './repositories/monitor.js';
 import { installAgentGuidance } from './agent-guidance/install.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../shared/skills.js';
 import { todoToolsKey } from './todo/agent-mcp.js';
@@ -60,7 +61,6 @@ import { FollowingSecrets } from './link/secret-follow.js';
 import { SECRET_EXCLUSIONS_FEATURE, SECRET_MACHINES_FEATURE, SECRET_SHARING_FEATURE } from './secrets/folders.js';
 import type { SecretPeer } from '../shared/secrets.js';
 import type { RemoteSecretResponse } from './secrets/remote.js';
-import { overlapsRepository } from '../shared/repositories.js';
 import { RemoteExclusionStore } from './remote/exclusions.js';
 import { createRemoteRouter } from './remote/router.js';
 import type { RequestContext } from './http/request-context.js';
@@ -305,8 +305,7 @@ export async function runWeb({ command, port, host, open, stateDir, publicUrls }
   runs.on('change', changed);
   const repositories = new RepositoryMonitor({
     watched: () => watchedRepositoryPaths(runs.sessionList(), withoutMasterFolder(groups.list(), stateDir)),
-    busy: status => runs.sessionList().some(session => session.status === 'working' && overlapsRepository(status, session.cwd))
-      || runs.list().some(run => (run.status === 'running' || (run.status === 'queued' && !(run.scheduled && Date.parse(run.scheduled.at) > Date.now()))) && overlapsRepository(status, runs.getSession(run.sessionId)?.cwd ?? '')),
+    busy: status => repositoryInUse(status, runs),
     onChange: changed,
   });
   let controlledBy = (): string[] => [];
@@ -356,6 +355,7 @@ export async function runWeb({ command, port, host, open, stateDir, publicUrls }
       // Only an older worker is waiting to be replaced; a newer one left by an update that was undone stays as it is.
       ...(runs.runnerVersion() && (runs.runnerVersion() === 'legacy' || newerVersion(APP_VERSION, runs.runnerVersion()!)) ? { runnerUpdate: runs.runnerVersion() === 'legacy' ? 'manual' as const : 'automatic' as const } : {}),
       ...(runs.runnerVersion() && runs.runnerVersion() !== 'legacy' && newerVersion(APP_VERSION, runs.runnerVersion()!) ? { runnerForceUpdate: true } : {}),
+      ...(runs.endingTurns() !== undefined ? { runnerTurns: runs.endingTurns() } : {}),
       ...(runs.updateDrain() ? { updateDrain: runs.updateDrain() } : {}),
       ...(controllers.length ? { controlledBy: controllers } : {}),
       ...(joined ? { controllerJoined: joined } : {}),
@@ -711,18 +711,20 @@ export async function runWeb({ command, port, host, open, stateDir, publicUrls }
   const backups = new BackupService({ stateDir, version: APP_VERSION, skills: () => runs.skillsBackup(), triggers: () => runs.triggersBackup(), settings: () => runs.settingsBackup(), restartWorker: () => runs.restartWorker(),
     stores: { groups, exclusions, decisions }, master: body => master.call('settings', { body }), todos: todoBackup, onChange: () => { changed(); void todoAgents.recheckAll(); } });
   await backups.start();
-  // The terminal and master hosts keep their own code until they restart; what they run is looked at every half
-  // minute, never starting one and never keeping one alive (the master host does not count pings as use; the terminal
-  // host is asked once per run of it), so the page can show every version Tower runs here.
+  // The terminal, master and turn hosts keep their own code until they restart; what they run is looked at every half
+  // minute, never starting one and never keeping one alive (the master and turn hosts do not count pings as use; the
+  // terminal host is asked once per run of it), so the page can show every version Tower runs here.
   // A process that could not be asked is left out (unknown), never shown as not running; one look at a time.
   let asking = false;
   const askComponents = async () => {
     if (asking) return;
     asking = true;
     try {
-      const [terminalHost, masterHost] = await Promise.all([workspaceTerminals.displayVersion().catch(() => undefined), master.hostVersion().catch(() => undefined)]);
+      const [terminalHost, masterHost, turnHost] = await Promise.all([workspaceTerminals.displayVersion().catch(() => undefined), master.hostVersion().catch(() => undefined),
+        // best-effort: a turn host that does not answer is left out of the versions table; the next look asks again.
+        turnHostUsage(stateDir).catch(() => undefined)]);
       const next: ComponentVersions = { ...(terminalHost !== undefined ? { terminalHost } : {}), ...(terminalHost && workspaceTerminals.hostCurrent() ? { terminalHostCurrent: true } : {}),
-        ...(masterHost !== undefined ? { master: masterHost } : {}) };
+        ...(masterHost !== undefined ? { master: masterHost } : {}), ...(turnHost !== undefined ? { turnHost } : {}) };
       if (JSON.stringify(next) !== JSON.stringify(componentVersions)) { componentVersions = next; changed(); }
     } finally { asking = false; }
   };
