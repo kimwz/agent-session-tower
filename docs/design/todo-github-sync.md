@@ -190,7 +190,7 @@ CREATE TABLE todo_github_files (
 | `server/triggers/github.ts` | `DELETE` |
 | `shared/todo/types.ts` | `TodoComment.external`, 개요의 이슈·연결 정보 |
 | `server/http/todo-routes.ts` | 연결 확인·생성·해제(소유자 전용) |
-| `server/index.ts` | sync 생성·시작·종료, 할 일 변경 뒤 nudge |
+| `server/web.ts` | sync 생성·시작·종료, 할 일 변경 뒤 nudge |
 | `client/src/todo/GitHubBindingDialog.tsx`(신규), `TodoSidebar.tsx`, `TaskCard.tsx`, `TaskDetail.tsx` | 화면 |
 | 테스트 2–3개 + 가짜 GitHub | 정상 흐름 |
 | `CHANGELOG.md`, `package.json` | 릴리스 |

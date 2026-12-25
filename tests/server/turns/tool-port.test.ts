@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
 import test, { type TestContext } from 'node:test';
+import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
 import { openToolPort } from '../../../server/turns/tool-port.js';
 import { callTool, post } from '../../helpers/tool-endpoint.js';
@@ -100,15 +101,40 @@ test("the worker's own tool endpoint is served through it, also a call that outl
   const bridge = { name: 'tower', listTools: async () => [], callTool: async (name: string) => { asked.push(name); await new Promise<void>(resolve => { finish = resolve; }); return { done: true }; } };
   const endpoint = await openToolEndpoint((_server, given) => given === credential ? bridge : undefined, { keepAliveMs: 1 });
   t.after(() => endpoint.close());
-  const own = endpoint.server('tower', credential);
-  tools.serve(Number(new URL(own.url).port));
-  // Until the wiring tells the endpoint the host's address, a caller has to name the endpoint's own.
-  const through = { url: `http://127.0.0.1:${tools.port}/mcp/tower`, headers: { ...own.headers, host: new URL(own.url).host } };
-  const answer = callTool(through, 'slow');
+  tools.serve(endpoint.port);
+  const answer = callTool(endpoint.server('tower', credential, tools.port), 'slow');
   await until(() => asked.length === 1);
+  // How a worker hands over: new calls are held at the port, and it waits for those it took.
   tools.serve(null);
+  assert.equal(await endpoint.settled(1), false);
+  const settled = endpoint.settled(60_000);
   finish();
   assert.deepEqual((await answer).value, { done: true });
+  assert.equal(await settled, true);
+});
+
+test('a turn keeps its address and its credential across workers, and a call made between them is carried out once', async t => {
+  const { tools } = await opened(t), asked: string[] = [];
+  const next = async (name: string) => {
+    const registry = new CapabilityRegistry();
+    const endpoint = await openToolEndpoint((_server, credential) => registry.usable(credential) && { name: 'tower', listTools: async () => [], callTool: async tool => { asked.push(`${name} ${tool}`); return { by: name }; } });
+    t.after(() => endpoint.close());
+    return { registry, endpoint };
+  };
+  const first = await next('first'), second = await next('second');
+  const capability = { kind: 'owner-run', runId: 'one', sessionId: 'claude:one' } as const;
+  const server = first.endpoint.server('tower', first.registry.issue(capability), tools.port);
+  tools.serve(first.endpoint.port);
+  assert.deepEqual((await callTool(server, 'before')).value, { by: 'first' });
+  tools.serve(null);
+  assert.equal(await first.endpoint.settled(60_000), true);
+  const between = callTool(server, 'between');
+  await until(() => tools.waiting() === 1);
+  second.registry.restore(JSON.parse(JSON.stringify(first.registry.ofRun('one'))));
+  second.endpoint.through(tools.port);
+  tools.serve(second.endpoint.port);
+  assert.deepEqual((await between).value, { by: 'second' });
+  assert.deepEqual(asked, ['first before', 'second between']);
 });
 
 test('a worker learns that the caller of a call under way has left', async t => {

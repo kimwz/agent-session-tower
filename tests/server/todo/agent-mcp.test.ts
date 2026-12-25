@@ -13,7 +13,7 @@ import { answerTodoTools, TODO_TOOL_NAMES, TODO_TOOLS_PATH } from '../../../serv
 import type { Snapshot } from '../../../shared/types.js';
 import { until } from '../../helpers/until.js';
 
-/** A web with todos and the agents' todo tools, like server/index.ts composes it. */
+/** A web with todos and the agents' todo tools, like server/web.ts composes it. */
 async function web(t: TestContext, dir: string, store: TodoStore, key: string) {
   let changes = 0;
   const calls = { overview: () => store.overview(), detail: (id: string) => store.detail(id), completed: (input: Parameters<TodoStore['completed']>[0]) => store.completed(input),

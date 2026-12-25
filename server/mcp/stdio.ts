@@ -1,6 +1,7 @@
 import { request } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
-import { lockOwners } from '../instance/state-lock.js';
+import { lockHeld, lockOwners } from '../instance/state-lock.js';
+import { readHandoff } from '../runs/handoff.js';
 import { MAX_RPC_BYTES, runnerPaths } from '../runs/runner-protocol.js';
 
 export interface ToolBridge {
@@ -70,26 +71,54 @@ export async function serveToolBridge(bridge: ToolBridge, input: Readable = proc
 }
 
 /**
+ * How long a call waits for a worker that is being replaced by the next one: more than that takes, and less than any
+ * provider's own limit for a call.
+ */
+const REPLACED_WITHIN_MS = 50_000;
+const PACE = { wait: () => new Promise<void>(resolve => { setTimeout(resolve, 200); }), now: () => Date.now() };
+
+/** Nobody listens at the worker's socket, though one runs that is starting or leaving, or has just named the next one. */
+async function workerExpected(runtime: string, now: number): Promise<boolean> {
+  // best-effort: a lock that cannot be read names no worker, and the call fails as it does without Tower
+  if (await lockHeld(runtime).catch(() => false)) return true;
+  const handoff = await readHandoff(runtime);
+  return handoff !== undefined && now - Date.parse(handoff.at) < REPLACED_WITHIN_MS;
+}
+
+/**
  * Sends one tool request to the execution worker with this server's capability. The capability comes
  * from the environment the worker gave this process; the worker's own RPC credential is never read.
+ * While the worker is being replaced the request is sent again, but only one no worker has taken: its connection was
+ * never made, or the worker said it takes nothing more (503). `pace` is a test's own time.
  */
-export async function callWorkerTools(stateDir: string, capability: string | undefined, body: Record<string, unknown>): Promise<unknown> {
+export async function callWorkerTools(stateDir: string, capability: string | undefined, body: Record<string, unknown>, pace = PACE): Promise<unknown> {
   if (!capability || !/^[a-f\d]{64}$/.test(capability)) throw new Error('This tool server was started without a Tower capability. Tower tools are available only in turns Tower starts.');
   const paths = await runnerPaths(stateDir);
   const payload = JSON.stringify(body);
-  const reply = await new Promise<{ result?: unknown; error?: { message: string } }>((resolve, reject) => {
-    const req = request({ socketPath: paths.socket, method: 'POST', path: '/mcp', headers: { authorization: `Capability ${capability}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } }, res => {
+  const failed = () => new Error('Tower connection failed. The operation was not retried; check before trying again.');
+  /** The worker's answer; undefined when it is leaving, `absent` when there was none to ask. */
+  const send = () => new Promise<{ result?: unknown; error?: { message: string } } | undefined>((resolve, reject) => {
+    // A connection of its own each time: one to a worker that has left is never reused for the next call.
+    const req = request({ socketPath: paths.socket, method: 'POST', path: '/mcp', agent: false, headers: { authorization: `Capability ${capability}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } }, res => {
+      if (res.statusCode === 503) { res.resume(); resolve(undefined); return; }
       const chunks: Buffer[] = []; let size = 0;
       res.on('data', (chunk: Buffer) => { size += chunk.length; if (size > MAX_RPC_BYTES) res.destroy(new Error('Tool response too large.')); else chunks.push(chunk); });
       res.on('error', reject);
       res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('Invalid Tower tool response.')); } });
     });
     req.setTimeout(60_000, () => req.destroy(new Error('Tool delivery is uncertain. No automatic retry was made; check the same requestKey before sending again.')));
-    req.on('error', () => reject(new Error('Tower connection failed. The operation was not retried; check before trying again.')));
+    req.on('error', error => reject(Object.assign(failed(), { absent: ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '') })));
     req.end(payload);
   });
-  if (reply.error) throw new Error(reply.error.message);
-  return reply.result;
+  for (const started = pace.now(); ; await pace.wait()) {
+    const reply = await send().catch(async (error: Error & { absent?: boolean }) => {
+      if (error.absent && await workerExpected(paths.runtime, pace.now())) return undefined;
+      throw error;
+    });
+    if (reply?.error) throw new Error(reply.error.message);
+    if (reply) return reply.result;
+    if (pace.now() - started >= REPLACED_WITHIN_MS) throw failed();
+  }
 }
 
 /**

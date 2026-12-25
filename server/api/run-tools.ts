@@ -33,16 +33,19 @@ export function sessionBrowsers(stateDir: string, runs: Pick<RunManager, 'sessio
  * sent for one of its own todos also gets that todo's tools (todo/host-tools.ts).
  *
  * All but the browsers are served by this worker (`endpoint`; see turn-tools.ts for what answers them), each opened by a
- * credential of this run alone: a later turn, even in the same conversation, gets its own.
+ * credential of this run alone: a later turn, even in the same conversation, gets its own. `toolPort` is that of the turn
+ * host the turn's process is about to be started on, whose address it is then given; a turn of this worker's own has none.
  */
 export function runToolResolver(options: { stateDir: string; runs: Pick<RunManager, 'sessionOrigin'>; endpoint: Pick<ToolEndpoint, 'server'>; slack?: Pick<SlackService, 'sessionWorkflow' | 'sessionThread'>; github?: Pick<GitHubCoordinator, 'sessionWorkflow'>; capabilities: CapabilityRegistry; secrets?: Pick<SecretRuntime, 'initialized' | 'subject'>; browsers?: () => BrowserEnvironment }) {
-  const served = (name: string, capability: Capability): SessionMcpServers => ({ [name]: options.endpoint.server(name, options.capabilities.issue(capability)) });
+  /** The one place that says at which address a turn reaches a server. */
+  const servedAt = (toolPort?: number) => (name: string, capability: Capability): SessionMcpServers => ({ [name]: options.endpoint.server(name, options.capabilities.issue(capability), toolPort) });
+  type Served = ReturnType<typeof servedAt>;
   /**
    * What every turn but the heartbeat gets, whatever started it: the browsers and the todo tools. The owner opened the
    * todos to every agent Tower runs, outside input and controlling computers' turns included; a Slack conversation's
    * turns link the tasks they add to its thread.
    */
-  const withBrowsers = (run: Run, session: Session, tools: RunTools): RunTools => {
+  const withBrowsers = (served: Served, run: Run, session: Session, tools: RunTools): RunTools => {
     const browsers = sessionBrowsers(options.stateDir, options.runs, session, options.browsers?.());
     const slackThread = options.slack?.sessionThread(session.id);
     const todos = served(TODO_TOOLS_SERVER, { kind: 'todo-tools', runId: run.id, sessionId: session.id, ...(slackThread ? { slackThread } : {}) });
@@ -53,21 +56,22 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
    * Without a vault only the owner's own turns get it, so one the owner creates meanwhile works there.
    * Connection notices follow what was composed (runs/tool-notices.ts).
    */
-  const secretTools = (run: Run, session: Session): SessionMcpServers => {
+  const secretTools = (served: Served, run: Run, session: Session): SessionMcpServers => {
     const subject = options.secrets?.subject(session, run, 'issue').mode;
     if (!subject || subject === 'none' || (subject !== 'owner' && !options.secrets!.initialized())) return {};
     return served('tower_secrets', { kind: 'secret-run', runId: run.id, sessionId: session.id });
   };
-  return (run: Run, session: Session): RunTools => {
+  return (run: Run, session: Session, toolPort?: number): RunTools => {
+    const served = servedAt(toolPort);
     const provenance = options.runs.sessionOrigin(session.id);
-    const secrets = secretTools(run, session);
+    const secrets = secretTools(served, run, session);
     if (run.heartbeat?.targets?.length && run.sessionId === session.id && !run.ownerStopped && run.origin?.kind === 'agent' && !run.origin.controllerId
       && !provenance?.untrustedInput && (!provenance || provenance.kind === 'owner') && subscriptionOnly(options.stateDir, session.cwd) && !todoMasterTaskId(options.stateDir, session.cwd)) {
       return { servers: { ...served(MASTER_TOOLS_SERVER, { kind: 'caller-run', runId: run.id, sessionId: run.sessionId }), ...secrets }, required: true };
     }
-    const tools = resolve(run, session, secrets);
+    const tools = resolve(served, run, session, secrets);
     if (run.origin?.controllerId) {
-      const remote = withBrowsers(run, session, tools);
+      const remote = withBrowsers(served, run, session, tools);
       return run.hostTodo ? { ...remote, servers: { ...remote.servers, ...served(HOST_TODO_SERVER, { kind: 'host-todo', runId: run.id, sessionId: session.id }) } } : remote;
     }
     const caller: Capability = { kind: 'caller-run', runId: run.id, sessionId: run.sessionId };
@@ -76,10 +80,10 @@ export function runToolResolver(options: { stateDir: string; runs: Pick<RunManag
     const local = tools.towerTools === 'attached' && !inMasterFolder(options.stateDir, session.cwd) ? served(OWNER_TOOLS_SERVER, caller) : {};
     // Given here too, so they work even where the user configuration does not name them.
     const lookups = served(SESSION_TOOLS_SERVER, { kind: 'session-tools', runId: run.id, sessionId: session.id });
-    return withBrowsers(run, session, { ...tools, env: { [CALLER_CAPABILITY_ENV]: options.capabilities.issue(caller) }, servers: { ...tools.servers, ...local, ...lookups } });
+    return withBrowsers(served, run, session, { ...tools, env: { [CALLER_CAPABILITY_ENV]: options.capabilities.issue(caller) }, servers: { ...tools.servers, ...local, ...lookups } });
   };
   /** `secrets` joins whatever else the turn gets; a turn that gains only them never waits or fails for them (`required` unchanged). */
-  function resolve(run: Run, session: Session, secrets: SessionMcpServers): RunTools {
+  function resolve(served: Served, run: Run, session: Session, secrets: SessionMcpServers): RunTools {
     const origin = run.origin;
     const bound = { runId: run.id, sessionId: session.id };
     const slack = options.slack?.sessionWorkflow(session.id);

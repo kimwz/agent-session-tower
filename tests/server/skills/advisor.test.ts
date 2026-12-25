@@ -27,19 +27,20 @@ async function fixture(t: test.TestContext, answer: (request: AutoPromptModelReq
   const runs: Run[] = [];
   const histories = new Map<string, ChatMessage[]>();
   const calls: AutoPromptModelRequest[] = [];
-  const service = new SkillService({
+  const start = async () => { const made = new SkillService({
     stateDir, homes: { home, agentsHome: join(home, '.agents'), claudeHome: join(home, '.claude'), codexHome: join(home, '.codex'), trash: join(stateDir, 'trash'), store: join(stateDir, 'skills'), journal: join(stateDir, 'skills-moves.json') },
     sessions: () => sessions, runs: () => runs, history: async item => histories.get(item.id),
     model: async request => { calls.push(request); return answer(request); }, advise: false,
-  });
-  await service.start();
+  }); await made.start(); opened.push(made); internalsOf(made).advisor.deps.now = () => NOW; return made; };
+  const internalsOf = (made: SkillService) => made as unknown as { state: { update(change: (state: { startedAt: string }) => void): Promise<void> }; advisor: { tick(): Promise<void>; backfill(days: number): Promise<number>; deps: { now?: () => number } } };
+  const opened: SkillService[] = [], service = await start(), internals = internalsOf(service);
   // State writes the test started without waiting finish before the folder goes.
-  t.after(async () => { service.close(); await service.flush().catch(() => {}); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { for (const made of opened) { made.close(); await made.flush().catch(() => {}); } await rm(root, { recursive: true, force: true }); });
   // Requests before the advisor started are left to the 7-day analysis; these fixtures begin earlier than that.
-  const internals = service as unknown as { state: { update(change: (state: { startedAt: string }) => void): Promise<void> }; advisor: { tick(): Promise<void>; now: () => number; deps: { now?: () => number } } };
-  internals.advisor.deps.now = () => NOW;
   await internals.state.update(state => { state.startedAt = minutes(24 * 60); });
-  return { service, sessions, runs, histories, calls, project, other, stateDir, tick: () => internals.advisor.tick() };
+  return { service, sessions, runs, histories, calls, project, other, stateDir, tick: () => internals.advisor.tick(),
+    /** The next worker's service on the same state, once this one has saved. */
+    next: async () => { await service.flush(); const made = await start(); return { service: made, tick: () => internalsOf(made).advisor.tick() }; }, backfill: (days: number) => internals.advisor.backfill(days) };
 }
 
 const reflection = (patch: Record<string, unknown> = {}) => ({ note: 'Asked for a design, a Codex review, then implementation.', action: 'new', proposalId: '',
@@ -260,6 +261,56 @@ test('a session the owner closes while the advisor is busy is not read or sent a
   const sent = f.calls.at(-1)!.prompt;
   assert.match(sent, /Session first/);
   assert.doesNotMatch(sent, /Session third/);
+});
+
+test('a worker about to leave stops after the session it is reading, and the next one reads the rest', async t => {
+  let leaving = () => {};
+  const f = await fixture(t, () => { leaving(); return reflection({ action: 'none' }); });
+  f.sessions.push(session('first', f.project, { updatedAt: minutes(31) }), session('second', f.project));
+  for (const item of f.sessions) f.histories.set(item.id, [message('user', 'A request long enough to be worth reading.', 40)]);
+  leaving = () => f.service.pause();
+  const read = () => f.calls.map(call => call.prompt.match(/Session "([^"]+)"/)?.[1]);
+  await f.tick();
+  assert.deepEqual([read(), f.service.inFlight()], [['Session first'], false], 'what was asked is still saved');
+  await f.tick();
+  assert.equal(f.calls.length, 1);
+  await (await f.next()).tick();
+  assert.deepEqual(read(), ['Session first', 'Session second']);
+});
+
+test('an analysis the owner asked for gives way before the model is asked, and is done by the next worker, once', async t => {
+  const f = await fixture(t, () => ({ proposals: [] }));
+  f.sessions.push(session('first', f.project), session('second', f.project));
+  let read = 0;
+  for (const item of f.sessions) f.histories.set(item.id, [message('user', 'A request long enough to be worth reading.', 40)]);
+  const { deps } = (f.service as unknown as { advisor: { deps: { history: (session: Session, limit: number) => Promise<ChatMessage[] | undefined> } } }).advisor, history = deps.history;
+  deps.history = async (item, limit) => { read++; f.service.pause(); return history(item, limit); };
+  // It works also while the advisor does nothing by itself.
+  await f.service.mutate('settings', { enabled: false });
+  await f.backfill(12);
+  assert.deepEqual([read, f.calls.length, f.service.inFlight()], [1, 0, false]);
+  const next = await f.next();
+  await next.tick();
+  assert.equal(f.calls.length, 1);
+  assert.match(f.calls[0]!.prompt, /over the last 12 days/);
+  await next.tick();
+  assert.equal(f.calls.length, 1, 'done, and not again');
+  // Kept by its own worker after all, when that one stays.
+  f.service.resume();
+  deps.history = history;
+  await f.tick();
+  assert.equal(f.calls.length, 2);
+});
+
+test('an analysis the model was already asked for finishes in the worker that asked', async t => {
+  const f = await fixture(t, () => { f.service.pause(); return { proposals: [{ name: 'cross-review', description: 'd', body: 'b', scope: 'global', project: '', explicit: false, reason: 'r', sessions: ['S1'] }] }; });
+  f.sessions.push(session('first', f.project));
+  f.histories.set('claude:first', [message('user', 'A request long enough to be worth reading.', 40)]);
+  assert.equal(await f.backfill(7), 1);
+  const next = await f.next();
+  assert.deepEqual((await next.service.overview()).proposals.map(item => item.name), ['cross-review']);
+  await next.tick();
+  assert.equal(f.calls.filter(call => /over the last 7 days/.test(call.prompt)).length, 1);
 });
 
 test('a pin on either copy of a skill pins it, and merging the copies keeps it pinned', async t => {

@@ -160,6 +160,10 @@ test('only owner turns in the owner’s own conversations receive Tower tools; e
   const lookups = (tools: ReturnType<typeof resolve>) => Object.keys(tools.servers ?? {}).sort();
   assert.deepEqual(lookups(native), ['browser', 'browser_light', 'tower', 'tower_local', 'tower_sessions', 'tower_todos']);
   assert.deepEqual([opens(native, 'tower_sessions')?.kind, opens(native, 'tower_todos')?.kind], ['session-tools', 'todo-tools'], 'credentials of this run, not the standing keys in the state directory');
+  // On a turn host, every one of them is reached at the host's port, with nothing else changed.
+  const held = resolver(turn('codex:native', owner), session('codex:native'), 41_001).servers!, addresses = (servers: typeof held) => Object.values(servers).flatMap(server => 'url' in server ? [server.url] : []);
+  assert.deepEqual(addresses(held), addresses(native.servers!).map(url => url.replace('127.0.0.1:1/', '127.0.0.1:41001/')));
+  assert.equal(addresses(held).length, 4);
   const issue = resolve(owner, session('codex:issue'));
   assert.deepEqual([issue.towerTools, lookups(issue)], ['external-input', ['browser', 'browser_light', 'tower_sessions', 'tower_todos']]);
   const browser = (tools: ReturnType<typeof resolve>) => (tools.servers!.browser as StdioMcpServer).args;

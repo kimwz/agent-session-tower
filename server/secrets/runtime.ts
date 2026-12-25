@@ -21,7 +21,7 @@ import type { SecretUseReviewer } from './reviewer.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
 import { SECRET_LOCKED_LIST, SECRET_LOCKED_UNINDEXED, SECRET_LOCKED_USE, SECRET_NO_VAULT, SECRET_NOT_SHARED_LIST, SECRET_USE_INSTRUCTIONS } from './notices.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
-import { TowerError, kindOf, type ErrorKind } from '../../shared/errors.js';
+import { handingOver, TowerError, kindOf, type ErrorKind } from '../../shared/errors.js';
 
 const fail = (message: string, kind: ErrorKind = 'invalid') => new TowerError(kind, message);
 const ref = z.string().min(1).max(4096);
@@ -99,6 +99,7 @@ export class SecretRuntime {
   readonly broker: SecretBroker;
   private blocked = false;
   private paused = false;
+  private commandsHeld = false;
   private housekeeping = 0;
   private closures: Promise<unknown> = Promise.resolve();
   private readonly closedSessions = new Set<string>();
@@ -174,6 +175,13 @@ export class SecretRuntime {
   }
   pause(): void { this.paused = true; }
   resume(): void { this.paused = false; }
+  /** A handover has waited long for commands to end: those under way go on, a new one is refused. Everything else is answered. */
+  holdCommands(): void { this.commandsHeld = true; }
+  releaseCommands(): void { this.commandsHeld = false; }
+  private command(context: SecretContext, input: Parameters<SecretBroker['run']>[1]): ReturnType<SecretBroker['run']> {
+    if (this.commandsHeld) throw handingOver();
+    return this.broker.run(context, input);
+  }
   async sweep(): Promise<void> {
     if (this.paused || this.blocked || this.housekeeping || this.options.service.status().locked) return;
     this.housekeeping++;
@@ -269,7 +277,7 @@ export class SecretRuntime {
       const notShared = followed ? await this.broker.notShared(context, followed, secrets) : [];
       return { secrets: [...secrets, ...notShared], unavailableSources: this.broker.unavailableSources(context), ...(notShared.length ? { notice: SECRET_NOT_SHARED_LIST } : {}), usage: descriptions.secrets_cli };
     }
-    if (name === 'secrets_run') return this.broker.run(context, runInput.parse(args));
+    if (name === 'secrets_run') return this.command(context, runInput.parse(args));
     if (name === 'secrets_compare') { const parsed = schemas.secrets_compare.parse(args); return this.broker.compare(context, parsed.left, parsed.right); }
     if (name === 'secrets_fingerprint') { const parsed = schemas.secrets_fingerprint.parse(args); return this.broker.fingerprint(context, parsed.reference, parsed.domain); }
     const parsed = schemas.secrets_cli.parse(args);
@@ -281,7 +289,7 @@ export class SecretRuntime {
     }
     const cli = parseSecretCli(argv);
     if (cli.kind === 'list') return this.tool(capability, 'secrets_list', {});
-    if (cli.kind === 'run') return this.broker.run(context, { ...cli.input, ...(parsed.operationId ? { operationId: parsed.operationId } : {}) });
+    if (cli.kind === 'run') return this.command(context, { ...cli.input, ...(parsed.operationId ? { operationId: parsed.operationId } : {}) });
     if (cli.kind === 'compare') return this.broker.compare(context, cli.left, cli.right);
     return this.broker.fingerprint(context, cli.reference, cli.domain);
   }

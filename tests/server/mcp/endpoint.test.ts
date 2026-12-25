@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
+import { connect } from 'node:net';
 import test, { type TestContext } from 'node:test';
 import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
 import { MAX_MCP_INPUT, type ToolBridge } from '../../../server/mcp/stdio.js';
@@ -125,4 +126,44 @@ test('closing the endpoint ends the calls under way and serves nothing after', a
   await until(() => closed);
   assert.equal(seen.ended, false);
   assert.equal(await stillServed(server), false);
+});
+
+test('a call made through a turn host names its port, which may be another later; nothing else is taken for one', async t => {
+  const { endpoint, server } = await fixture(t);
+  assert.equal(new URL(server.url).port, String(endpoint.port));
+  const made = endpoint.server('tower', CREDENTIAL, 41_001);
+  assert.deepEqual(made, { url: 'http://127.0.0.1:41001/mcp/tower', headers: server.headers });
+  const named = async (port: number) => (await post(server, CALL, { headers: { Host: `127.0.0.1:${port}` } })).status;
+  assert.deepEqual([await named(41_001), await named(41_002)], [200, 403], 'an address given to a turn is one it is reached at');
+  endpoint.through(41_002);
+  assert.deepEqual([await named(41_001), await named(41_002), await named(endpoint.port)], [200, 200, 200], 'an earlier host may still run beside it');
+  const rebound = await post(server, CALL, { headers: { Host: 'rebound.example:41002' } });
+  assert.equal(rebound.status, 403);
+});
+
+test('a worker about to leave waits for every call to be carried out and answered, and for no longer than it says', async t => {
+  const finish: Array<() => void> = [];
+  const { endpoint, server, calls } = await fixture(t, name => new Promise(resolve => { finish.push(() => resolve({ name })); }));
+  assert.equal(await endpoint.settled(60_000), true, 'nothing was asked');
+  const answered = callTool(server, 'first'), left = open(server, CALL);
+  await until(() => calls.length === 2);
+  assert.equal(await endpoint.settled(1), false);
+  // A caller that has left loses only its answer: what it asked for still goes on here.
+  left.req.destroy();
+  finish[0]!();
+  assert.deepEqual(await answered, { value: { name: 'first' } });
+  assert.equal(await endpoint.settled(1), false);
+  const settled = endpoint.settled(60_000);
+  finish[1]!();
+  assert.equal(await settled, true);
+});
+
+test('a call whose connection was only just made counts too, before anything of it was read', async t => {
+  const { endpoint } = await fixture(t);
+  const caller = connect(endpoint.port, '127.0.0.1');
+  const settled = await new Promise<boolean>(resolve => { caller.once('connect', () => { void endpoint.settled(1).then(resolve); }); });
+  assert.equal(settled, false);
+  const last = endpoint.settled(60_000);
+  caller.destroy();
+  assert.equal(await last, true);
 });
