@@ -84,15 +84,17 @@ async function overStdio(start: (input: Readable, output: Writable) => Promise<v
 
 /**
  * A web of this state directory, found the way tool servers find it; `answer` gives each request's reply. While `restarting`
- * it is not found, and refuses whoever still holds its old page token before looking at the request, as the next one does.
+ * it is not found. The page token from before is refused from then on, whenever a request with it is read, as the next web does.
  */
 async function web(t: TestContext, stateDir: string, answer: (path: string, headers: Record<string, unknown>, body: any) => unknown) {
-  const state = { restarting: false };
+  let restarts = 0;
+  const token = () => String(restarts).padStart(64, 'e');
+  const state = { down: false, set restarting(down: boolean) { state.down = down; if (down) restarts++; } };
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    if (state.restarting) { res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: '연결 인증이 만료되었습니다.' })); return; }
-    const reply = req.url === '/api/health' ? { ok: true, application: HEALTH_APPLICATION_ID } : req.url === '/api/bootstrap' ? { token: 'e'.repeat(64) }
+    if (state.down || (req.headers['x-agent-monitor-token'] ?? token()) !== token()) { res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: '연결 인증이 만료되었습니다.' })); return; }
+    const reply = req.url === '/api/health' ? { ok: true, application: HEALTH_APPLICATION_ID } : req.url === '/api/bootstrap' ? { token: token() }
       : answer(req.url!, req.headers, chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined);
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
   });
