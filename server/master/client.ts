@@ -45,7 +45,7 @@ export class MasterClient {
   private resumeFailed = false;
 
   constructor(private readonly options: MasterClientOptions) {
-    this.host = new HostConnection({ label: 'Master', host: 'master host', absent: 'The master host is not running.', timedOut: 'Master host response timed out.' },
+    this.host = new HostConnection({ label: 'Master', host: 'master host', absent: 'The master host is not running.', away: 'The master host cannot be reached at the moment. Try again in a few seconds.', timedOut: 'Master host response timed out.' },
       () => masterPaths(options.stateDir), MAX_REPLY);
   }
 

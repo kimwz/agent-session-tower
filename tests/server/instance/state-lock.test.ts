@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireStateLock, commandEnvironment, COMMAND_ENV, lockOwners } from '../../../server/instance/state-lock.js';
+import { acquireStateLock, commandEnvironment, COMMAND_ENV, lockHeld, lockOwners } from '../../../server/instance/state-lock.js';
 
 async function fixture(t: { after: (fn: () => unknown) => void }) {
   const stateDir = await mkdtemp(join(tmpdir(), 'agent-monitor-lock-'));
@@ -84,4 +84,21 @@ test('a recorded environment is put back as it was: what it set is set again, an
   const base = { PATH: '/now/bin', CODEX_HOME: '/now/codex', SECRET: 'kept as it is' };
   assert.deepEqual(commandEnvironment({ PATH: '/then/bin', CLAUDE_CONFIG_DIR: '/then/claude' }, base), { PATH: '/then/bin', CLAUDE_CONFIG_DIR: '/then/claude', SECRET: 'kept as it is' });
   assert.equal(commandEnvironment(undefined, base), base, 'an older record changes nothing');
+});
+
+test('a lock is held only while the very process that took it runs, whatever port it has', async t => {
+  const stateDir = await fixture(t);
+  const lock = join(stateDir, '.instance-lock'), marker = join(lock, 'owner-11111111-1111-4111-8111-111111111111.json');
+  assert.equal(await lockHeld(stateDir), false, 'nobody took it');
+  const release = await acquireStateLock(stateDir, 0);
+  assert.equal(await lockHeld(stateDir), true);
+  await release();
+  assert.equal(await lockHeld(stateDir), false);
+  await mkdir(lock);
+  for (const [owner, held] of [[{ pid: 2147483647 }, false], [{ pid: process.pid, started: 'another boot:1' }, false], [{ pid: process.pid }, true]] as const) {
+    await writeFile(marker, JSON.stringify({ ...owner, port: 0 }));
+    assert.equal(await lockHeld(stateDir), held, JSON.stringify(owner));
+  }
+  await writeFile(marker, 'not a record');
+  await assert.rejects(lockHeld(stateDir), 'what cannot be read says nothing about its owner');
 });

@@ -18,7 +18,7 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
   private readonly host: HostConnection<Awaited<ReturnType<typeof terminalHostPaths>>>;
   private starting?: Promise<void>;
   constructor(private readonly options: Options) {
-    this.host = new HostConnection({ label: 'Terminal', host: 'terminal host', absent: 'The terminal host is not running.', timedOut: 'Terminal host response timed out.' },
+    this.host = new HostConnection({ label: 'Terminal', host: 'terminal host', absent: 'The terminal host is not running.', away: '터미널에 잠시 연결할 수 없습니다. 열린 터미널은 그대로 있습니다. 몇 초 뒤 다시 시도하세요.', timedOut: 'Terminal host response timed out.' },
       () => terminalHostPaths(options.stateDir), MAX_RPC_BYTES);
   }
 
@@ -40,7 +40,7 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
   async close(id: string): Promise<void> { await this.shell('close', [id]); }
   dispose(): void { this.host.dispose(); }
 
-  /** A host that is not running took its shells with it: such a shell is gone, as one the host does not know is. */
+  /** A host that does not run took its shells with it: such a shell is gone, as one the host does not know is. */
   private async shell(method: string, args: unknown[]): Promise<void> {
     try { await this.call(method, args); }
     catch (error) { throw hostAbsent(error) ? gone() : error; }
@@ -78,9 +78,9 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
     let token: string;
     try { token = await this.host.credential(); }
     catch (error) { if (hostAbsent(error)) { this.seen = undefined; return null; } throw error; }
-    // A host that crashed leaves its credential and its socket file behind.
+    // A host that crashed leaves its credential and its socket file behind; one whose socket was deleted still runs.
     if (this.seen?.token === token) {
-      if (await listening((await this.host.files()).socket)) return this.seen.version;
+      if (await listening((await this.host.files()).socket) || await this.host.running()) return this.seen.version;
       this.seen = undefined;
       return null;
     }
@@ -111,7 +111,6 @@ export class TerminalHostClient implements WorkspaceTerminalBackend {
       if (upstream.statusCode !== 200) throw fromStatus(upstream.statusCode || 502, '터미널에 연결하지 못했습니다.');
       sink.open();
       upstream.pipe(sink.body);
-    // A host that is not running, or that this web let go of, cannot own this terminal.
-    }).catch(error => { throw hostAbsent(error) || this.host.closed ? gone() : error; });
+    }).catch(error => { throw hostAbsent(error) ? gone() : error; });
   }
 }

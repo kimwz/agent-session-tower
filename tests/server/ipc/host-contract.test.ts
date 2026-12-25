@@ -4,6 +4,7 @@ import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/pr
 import { createServer } from 'node:http';
 import test, { type TestContext } from 'node:test';
 import { acquireStateLock } from '../../../server/instance/state-lock.js';
+import { hostAbsent } from '../../../server/ipc/client.js';
 import { statusOf } from '../../../shared/errors.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
 import { filesOf, HOSTS, send } from './fixtures/hosts.ts';
@@ -96,5 +97,36 @@ for (const kind of HOSTS) {
     const web = kind.web(f.stateDir); f.after(() => web.close());
     await web.ask();
     assert.deepEqual(asked[0], { method: 'POST', url: '/rpc', authorization: `Bearer ${'c'.repeat(64)}`, type: 'application/json', length: true, body: { protocol: 1, ...kind.sent } });
+  });
+
+  test(`${kind.name}: one that runs without its files is out of reach, not gone`, async t => {
+    const f = await state(t);
+    const files = await filesOf(kind, f.stateDir);
+    const failed = async () => {
+      const web = kind.web(f.stateDir);
+      try { return await web.ask().then(() => assert.fail('nobody listens'), (error: Error & { disposition?: string }) => ({ status: statusOf(error), disposition: error.disposition, absent: hostAbsent(error) })); } finally { await web.close(); }
+    };
+    const away = { status: 503, disposition: 'not-admitted', absent: false };
+    const release = await acquireStateLock(files.runtime, 0); f.after(release);
+    assert.deepEqual(await failed(), away, 'neither socket nor credential');
+    await mkdir(files.directory, { mode: 0o700, recursive: true });
+    await writeFile(files.token, 'c'.repeat(64), { mode: 0o600 });
+    assert.deepEqual(await failed(), away, 'no socket');
+    await release();
+    assert.equal((await failed()).status, kind.absent, 'nobody runs');
+  });
+
+  test(`${kind.name}: a request it refuses at the door was not taken`, async t => {
+    const f = await state(t);
+    const files = await filesOf(kind, f.stateDir);
+    const ending = createServer((req, res) => { req.resume(); res.writeHead(403).end(); });
+    await mkdir(files.directory, { mode: 0o700 });
+    await writeFile(files.token, 'c'.repeat(64), { mode: 0o600 });
+    await new Promise<void>((resolve, reject) => { ending.once('error', reject); ending.listen(files.socket, resolve); });
+    f.after(() => new Promise(resolve => { ending.close(resolve); ending.closeAllConnections(); }));
+    const web = kind.web(f.stateDir); f.after(() => web.close());
+    const error = await web.ask().then(() => assert.fail('it is refused'), (caught: Error & { sent?: boolean }) => caught);
+    assert.equal(statusOf(error), 503);
+    assert.notEqual(error.sent, true);
   });
 }

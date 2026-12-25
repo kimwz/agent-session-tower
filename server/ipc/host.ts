@@ -24,8 +24,12 @@ const ifMissing = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT
  * A host's socket and credential, kept usable for as long as it runs. They live in /tmp, where cleaners delete old files
  * and people whole folders: a host whose files vanished still holds its lock, so no replacement can start and its
  * clients are locked out. So a check every few seconds puts back what is missing, under the same names and with the same
- * credential; connections already open are not touched. Both files are made under a private name and linked into place:
- * a client never meets half a credential, and a file another process put there meanwhile is never replaced.
+ * credential; connections already open are not touched. Both files are made under a private name and linked into place,
+ * so a client never meets half a credential.
+ *
+ * Every host opens these paths only while it holds the lock they belong to, and removes its files before it lets go of
+ * the lock. So while this one runs no other host is at them, and what it finds there and did not make was left by
+ * something that ended: it is replaced. A process that listens there all the same keeps the socket and its credential.
  */
 export class Endpoint {
   /** The socket file this host put in place: another file at its path is another process's. */
@@ -78,8 +82,8 @@ export class Endpoint {
     const owned = await this.owned();
     if (!owned) {
       if (owned === false) {
-        // A process that listens there keeps the path, and the credential beside it is that process's.
         if (await listening(this.files.socket)) return;
+        // No host can have taken the path since that look: it would need this host's lock.
         await this.clear();
       }
       const listener = createListener({ allowHalfOpen: true }, connection => { this.server.emit('connection', connection); });
@@ -88,11 +92,10 @@ export class Endpoint {
       this.reopened?.close();
       this.reopened = listener;
       console.error(`${this.files.socket} was gone; it is open again.`);
-      await this.publishCredential();
-      return;
     }
     await this.refresh(this.files.socket);
-    await this.refresh(this.files.token).catch(error => { ifMissing(error); return this.publishCredential(); });
+    await this.publishCredential();
+    await this.refresh(this.files.token);
   }
 
   private async refresh(path: string): Promise<void> {
@@ -166,9 +169,9 @@ export interface LocalHostOptions<Reply extends HostReply> {
   /** What every reply says of this host. */
   identity: Reply;
   maxBytes: number;
-  /** While true, every request is refused as one without the credential is: not ready yet, or ending. */
+  /** While true, every request but a guest's is refused as one without the credential is: not ready yet, or ending. */
   refusing: () => boolean;
-  /** Answers a request with a credential of its own kind; false for every other. */
+  /** Asked first: answers, or refuses, a request with a credential of its own kind; false for every other. */
   guest?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
   /** Answers the web's requests for a stream; false for every other. */
   stream?: (req: IncomingMessage, res: ServerResponse) => boolean;
@@ -183,7 +186,7 @@ export interface LocalHostOptions<Reply extends HostReply> {
   keepIntervalMs?: number;
 }
 
-/** A host's listener: only this user reaches the socket, and only a process that can read the credential is answered. */
+/** A host's listener: only this user reaches the socket, and only a process that can read the credential, or a `guest`, is answered. */
 export function localHost<Reply extends HostReply>(options: LocalHostOptions<Reply>) {
   const { label, identity } = options;
   const credential = randomBytes(32).toString('hex');

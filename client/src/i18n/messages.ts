@@ -849,6 +849,7 @@ export const english: Record<string, string> = {
   '터미널 출력 위치가 올바르지 않습니다.': 'Invalid terminal output position.',
   '터미널에 연결된 창이 너무 많습니다.': 'Too many windows are connected to this terminal.',
   '터미널을 찾을 수 없습니다. 새 터미널을 여세요.': 'Terminal not found. Open a new terminal.',
+  '터미널에 잠시 연결할 수 없습니다. 열린 터미널은 그대로 있습니다. 몇 초 뒤 다시 시도하세요.': 'The terminal cannot be reached at the moment. Your open terminals are still there. Try again in a few seconds.',
   '종료된 터미널입니다. 새 터미널을 여세요.': 'This terminal has exited. Open a new terminal.',
   '터미널 입력이 너무 많습니다. 잠시 후 다시 시도하세요.': 'Too much terminal input. Try again shortly.',
   '파일이나 폴더가 더 이상 존재하지 않습니다.': 'File or directory no longer exists.',

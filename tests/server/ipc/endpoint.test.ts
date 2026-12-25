@@ -46,16 +46,32 @@ test('files older than an hour are touched so /tmp cleaners keep them', async t 
   await until(() => fresh(f.token) && fresh(f.socket));
 });
 
-test('an existing credential is never replaced beside a socket in place, and nothing is written once closed', async t => {
+test('nothing is written once closed, and a credential of another process is not this host’s to remove', async t => {
   const f = await endpoint(t, 5);
-  await writeFile(f.token, OTHER, { mode: 0o600 });
+  await rm(f.token);
+  await until(() => readFile(f.token, 'utf8').then(text => text === CREDENTIAL, () => false));
+  clearInterval((f.made as unknown as { timer: ReturnType<typeof setInterval> }).timer);
   await f.look();
-  assert.equal(await readFile(f.token, 'utf8'), OTHER);
+  await writeFile(f.token, OTHER, { mode: 0o600 });
   await f.made.close();
-  assert.deepEqual(await readdir(f.directory), ['token'], 'the credential there was not this host’s to remove');
+  assert.deepEqual(await readdir(f.directory), ['token']);
   await rm(f.token);
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.deepEqual(await readdir(f.directory), []);
+});
+
+test('a credential that is not its own beside its own socket is replaced, however often that takes', async t => {
+  const f = await endpoint(t);
+  // What a process that held the path left: its socket is gone, its credential is not, and the disk is full.
+  await rm(f.socket); await writeFile(f.token, OTHER, { mode: 0o600 });
+  const restore = patch(t, 'writeFile', () => async () => { throw Object.assign(new Error('no space'), { code: 'ENOSPC' }); });
+  await f.look(); await f.look();
+  assert.equal(await f.answers(), 'answered');
+  assert.equal(await readFile(f.token, 'utf8'), OTHER);
+  restore();
+  await f.look();
+  assert.equal(await readFile(f.token, 'utf8'), CREDENTIAL, 'every web was refused until then');
+  assert.deepEqual((await readdir(f.directory)).sort(), ['rpc.sock', 'token']);
 });
 
 test('closing waits for a credential being written, so it never lands after the files were removed', async t => {

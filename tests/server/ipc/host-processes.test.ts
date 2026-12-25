@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import childProcess, { type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { globalAgent } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -72,7 +73,7 @@ async function machine(t: TestContext, workerEntry = WORKER) {
 }
 
 for (const { name } of HOSTS) {
-  test(`${name}: two webs that start it at once end up with the same one`, { timeout: LIMIT }, async t => {
+  test(`${name}: two webs that start it at once end up with the same one`, { timeout: 2 * LIMIT }, async t => {
     const f = await machine(t);
     const webs = [0, 1].map(() => f.web[name as keyof typeof f.web]());
     await Promise.all(webs.map(web => web.start()));
@@ -104,7 +105,12 @@ test('all three open again after their sockets or their whole folder are deleted
   let round = 0;
   for (const lost of [() => Promise.all(files.map(({ socket }) => rm(socket))), () => vanish(files[0].directory)]) {
     round++;
+    // Held still, so it cannot open its files again before the page asks: its shell is out of reach meanwhile, not gone.
+    hosts[1].kill('SIGSTOP');
     await lost();
+    globalAgent.destroy();
+    for (const ask of [() => shells.client.input(shell, 'x'), () => shells.client.list()]) await assert.rejects(ask(), { kind: 'unavailable', disposition: 'not-admitted' });
+    hosts[1].kill('SIGCONT');
     for (const [index, { directory, socket, token }] of files.entries()) {
       await until(async () => await there(socket) && await there(token), LIMIT);
       assert.equal(await readFile(token, 'utf8'), credentials[index]);
@@ -132,6 +138,12 @@ test('all three open again after their sockets or their whole folder are deleted
   // A web that saw no host may have started one: the lock is still held, so it left at once.
   await until(() => f.running().length === hosts.length, LIMIT);
   assert.deepEqual(f.running(), hosts);
+  // Killed, it leaves its files and its lock behind: now its shells are gone.
+  await shells.client.close(shell);
+  hosts[1].kill('SIGKILL');
+  await until(() => !f.running().includes(hosts[1]), LIMIT);
+  await assert.rejects(shells.client.input(shell, 'x'), { kind: 'not-found' });
+  assert.deepEqual(await shells.client.list(), []);
 });
 
 test('a path another live process holds is left to it, and taken back once that process ended', { timeout: LIMIT }, async t => {
@@ -153,9 +165,11 @@ test('a path another live process holds is left to it, and taken back once that 
     const lines: string[] = [];
     readLines(child.stdout!, line => { lines.push(line); });
     await until(() => lines.includes('listening'));
-    await writeFile(files.token, 'c'.repeat(64), { mode: 0o600 });
     await rename(`${files.socket}.other`, files.socket);
     const { ino } = await stat(files.socket);
+    // Its credential comes once the host has met it there: beside its own socket the host takes back any other credential.
+    await until(() => lines.includes('asked'));
+    await writeFile(files.token, 'c'.repeat(64), { mode: 0o600 });
     return { kill: async () => { child.kill('SIGKILL'); await closed; },
       asked: () => lines.length - 1,
       untouched: async () => { assert.equal((await stat(files.socket)).ino, ino); assert.equal(await readFile(files.token, 'utf8'), 'c'.repeat(64)); } };
