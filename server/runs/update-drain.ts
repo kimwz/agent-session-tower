@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { TOWER_NOTICE } from '../../shared/task-notification.js';
 import type { Run } from '../../shared/types.js';
-import type { CodexBridgeRun } from './codex-bridge.js';
-import { inheritedRunFields } from './continuations.js';
+import { continuation } from './continuations.js';
+import type { LiveTurns } from './live-turns.js';
 import { UPDATE_RESUME_WAIT } from './run-history.js';
 import { FINISHED, admissionUncertain } from './run-records.js';
+import type { RunTable } from './run-table.js';
 
 export const UPDATE_WAIT = 'Waiting: Tower is switching to its new version; this starts right after.';
 const WRAP_UP_RETRY_MS = 30_000;
@@ -28,18 +29,8 @@ export interface UpdateTarget { delegated: boolean; retryAt: number;
 interface DrainState { sequence: number; startedAt: number; deadline: number; delegated: (run: Run) => boolean; active: boolean; targets: Map<string, UpdateTarget>; stoppingBridges: Set<string>; wrapUps: Set<string> }
 
 export interface DrainHost {
-  /** The manager's runs: read, and added to (wrap-up requests, continuations). */
-  readonly runs: Map<string, Run>;
-  /** Codex app submissions, by run. */
-  readonly bridged: ReadonlyMap<string, CodexBridgeRun>;
-  /** Runs the owner asked to stop. */
-  ownerStopped(runId: string): boolean;
-  stopping(): boolean;
   steer(runId: string, options: { targetRunId?: string }): Promise<Run>;
   cancel(runId: string, reason?: string): Promise<void>;
-  changed(...runs: Run[]): void;
-  touch(...ids: string[]): void;
-  pump(): void;
   /** A forced update carries the turn on once: a permission continuation waiting for it becomes the update's. */
   mergePermission(run: Run, scheduled: NonNullable<Run['scheduled']>, resumeNotice: string, resumeWait: string): boolean;
 }
@@ -52,16 +43,16 @@ export interface DrainHost {
  */
 export class UpdateDrain {
   private state?: DrainState;
-  constructor(private readonly host: DrainHost) {}
+  constructor(private readonly table: RunTable, private readonly live: LiveTurns, private readonly host: DrainHost) {}
 
   /** While a forced update holds new turns back. */
   get active(): boolean { return this.state?.active === true; }
 
   begin(deadline: number, delegated: (run: Run) => boolean): void {
-    if (this.active || this.host.stopping()) return;
+    if (this.active || this.table.stopping) return;
     // Turns from an earlier forced update that gave up are still followed until they end.
     this.state = { sequence: (this.state?.sequence ?? 0) + 1, startedAt: Date.now(), deadline, delegated, active: true, targets: this.state?.targets ?? new Map(), stoppingBridges: new Set(), wrapUps: this.state?.wrapUps ?? new Set() };
-    this.host.changed();
+    this.table.changed();
   }
 
   /**
@@ -71,63 +62,68 @@ export class UpdateDrain {
   end(): void {
     if (!this.state?.active) return;
     this.state.active = false;
-    this.host.changed();
-    this.host.pump();
+    this.table.changed();
+    this.table.wake();
   }
 
   /** Shown while a forced update waits for running turns to wrap up. */
   status(): { startedAt: string; deadline: string; running: number } | undefined {
     const drain = this.state;
     if (!drain?.active) return undefined;
-    const running = [...drain.targets.keys()].filter(id => this.host.runs.get(id)?.status === 'running').length
-      + [...this.host.bridged.keys()].filter(id => this.host.runs.get(id)?.status === 'queued').length;
+    const running = [...drain.targets.keys()].filter(id => this.table.runs.get(id)?.status === 'running').length
+      + this.live.submitted().length;
     return { startedAt: new Date(drain.startedAt).toISOString(), deadline: new Date(drain.deadline).toISOString(), running };
   }
 
   /** Called about once a second while a forced update waits: wrap-up requests, Codex app submissions, the deadline. */
   drive(now = Date.now()): void {
     const drain = this.state;
-    if (!drain?.active || this.host.stopping()) return;
-    for (const [id, bridge] of this.host.bridged) {
-      const run = this.host.runs.get(id);
-      if (run?.status !== 'queued') continue;
-      if (now < drain.deadline) void bridge.withdraw?.().catch(() => {});
+    if (!drain?.active || this.table.stopping) return;
+    for (const [id, turn] of this.live.submitted()) {
+      if (now < drain.deadline) void turn.withdraw?.().catch(() => {});
       else if (!drain.stoppingBridges.has(id)) { drain.stoppingBridges.add(id); void this.host.cancel(id, UPDATE_NOT_STARTED).catch(() => {}); }
     }
     for (const [id, target] of drain.targets) {
-      const run = this.host.runs.get(id);
+      const run = this.table.runs.get(id);
       if (run?.status !== 'running') continue;
       if (now >= drain.deadline) {
         if (target.stopSent !== drain.sequence) { target.stopSent = drain.sequence; target.stopping = true; void this.host.cancel(id, target.delegated ? DELEGATED_STOPPED : UPDATE_STOPPED).catch(() => {}); }
       } else if (!target.delegated && !target.stopping && !target.reached && !target.sending && now >= target.retryAt) this.sendWrapUp(run, target);
     }
+    // No turn holds a process kept for background work: at the deadline it stops like the turns, or the worker
+    // could never hand over. The run it served keeps its outcome.
+    if (now >= drain.deadline) for (const [id, turn] of this.live.entries()) {
+      const run = this.table.runs.get(id);
+      // best-effort: a Codex turn refuses a stop nobody confirmed, but has reported its end by then.
+      if (run && FINISHED.has(run.status)) void turn.stop().catch(() => {});
+    }
   }
 
   /** Inserts the wrap-up request into a running turn. A request that surely did not reach it is removed and tried again. */
   private sendWrapUp(target: Run, state: UpdateTarget): void {
-    // The turn's own origin and delegation: an insert goes only into a turn of the same authority (RunManager.steering).
+    // The turn's own origin and delegation: an insert goes only into a turn of the same authority (Inserts.into).
     const wrapUp: Run = { id: randomUUID(), sessionId: target.sessionId, origin: target.origin ?? { kind: 'unknown' }, ...(target.delegation ? { delegation: { ...target.delegation } } : {}), prompt: WRAP_UP_NOTICE, status: 'queued',
       createdAt: new Date().toISOString(), updateWrapUp: true,
       output: 'Asking the running turn to wrap up for a Tower update.', ...(target.model ? { model: target.model } : {}), ...(target.effort ? { effort: target.effort } : {}) };
-    this.host.runs.set(wrapUp.id, wrapUp);
+    this.table.runs.set(wrapUp.id, wrapUp);
     this.state!.wrapUps.add(wrapUp.id);
     state.sending = true;
     state.retryAt = Date.now() + WRAP_UP_RETRY_MS;
-    this.host.changed(wrapUp);
+    this.table.changed(wrapUp);
     let uncertain = false;
     void this.host.steer(wrapUp.id, { targetRunId: target.id }).catch(error => { uncertain = admissionUncertain(error); }).finally(() => {
       if (uncertain) return;
       state.sending = false;
       // Put back in the queue means it was never handed over; it must not start later as a turn of its own.
-      if (wrapUp.status !== 'queued' || wrapUp.steering || this.host.runs.get(wrapUp.id) !== wrapUp) return;
-      this.host.runs.delete(wrapUp.id); this.host.touch(wrapUp.id);
+      if (wrapUp.status !== 'queued' || wrapUp.steering || this.table.runs.get(wrapUp.id) !== wrapUp) return;
+      this.table.remove(wrapUp.id);
       state.reached = false;
       // The turn ended meanwhile, counted as asked to wrap up: it was not, so it is not carried on.
-      const turn = this.host.runs.get(target.id);
+      const turn = this.table.runs.get(target.id);
       if (turn?.status === 'completed') {
-        for (const run of [...this.host.runs.values()]) if (run.status === 'queued' && run.scheduled?.resume === 'update' && run.scheduled.afterRunId === turn.id) { this.host.runs.delete(run.id); this.host.touch(run.id); }
+        for (const run of this.table.all()) if (run.status === 'queued' && run.scheduled?.resume === 'update' && run.scheduled.afterRunId === turn.id) this.table.remove(run.id);
       }
-      this.host.changed();
+      this.table.changed();
     });
   }
 
@@ -148,12 +144,12 @@ export class UpdateDrain {
   track(): void {
     const drain = this.state;
     if (!drain) return;
-    if (drain.active) for (const run of this.host.runs.values()) {
+    if (drain.active) for (const run of this.table.runs.values()) {
       if (run.status !== 'running' || run.steering || drain.targets.has(run.id)) continue;
       drain.targets.set(run.id, { delegated: drain.delegated(run), retryAt: 0 });
     }
     for (const [id, target] of drain.targets) {
-      const run = this.host.runs.get(id);
+      const run = this.table.runs.get(id);
       if (!run) { drain.targets.delete(id); continue; }
       if (!FINISHED.has(run.status)) continue;
       drain.targets.delete(id);
@@ -169,18 +165,16 @@ export class UpdateDrain {
    * that shows the turn ended, so no watcher sees one without the other; it replaces the agent's own wakeup.
    */
   settle(run: Run, target: UpdateTarget): void {
-    if (target.delegated || this.host.ownerStopped(run.id)) return;
+    if (target.delegated || run.ownerStopped) return;
     // A stop the deadline asked for counts only once confirmed ('cancelled'): an unconfirmed one may still be running there.
     if (!((target.stopping && run.status === 'cancelled') || (run.status === 'completed' && target.reached))) return;
     const now = new Date().toISOString();
     const scheduled = { at: now, afterRunId: run.id, resume: 'update' as const };
     if (this.host.mergePermission(run, scheduled, RESUME_NOTICE, UPDATE_RESUME_WAIT)) return;
-    for (const other of [...this.host.runs.values()]) {
-      if (other.status === 'queued' && other.scheduled?.afterRunId === run.id && other.scheduled.resume !== 'update') { this.host.runs.delete(other.id); this.host.touch(other.id); }
+    for (const other of this.table.all()) {
+      if (other.status === 'queued' && other.scheduled?.afterRunId === run.id && other.scheduled.resume !== 'update') this.table.remove(other.id);
     }
-    const id = randomUUID();
-    this.host.touch(id);
-    this.host.runs.set(id, { id, sessionId: run.sessionId, ...inheritedRunFields(run), prompt: RESUME_NOTICE, status: 'queued',
-      createdAt: now, output: UPDATE_RESUME_WAIT, scheduled });
+    const next = continuation(run, { prompt: RESUME_NOTICE, output: UPDATE_RESUME_WAIT, scheduled, createdAt: now });
+    this.table.runs.set(next.id, next); this.table.touch(next.id);
   }
 }

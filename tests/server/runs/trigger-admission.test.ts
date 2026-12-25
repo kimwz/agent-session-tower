@@ -198,11 +198,11 @@ for (const response of ['known','lost'] as const) test(`actual dispatch local tr
   };
   const delivery = dispatch.dispatch();
   await saving; manager.markReady();
-  await (manager as unknown as { pump(): Promise<void> }).pump(); assert.equal(providers,0);
+  await manager.queue.pump(); assert.equal(providers,0);
   release(); await delivery; client.write = write;
   if (response === 'lost') {
     assert.ok(manager.pendingAdmission());
-    await (manager as unknown as { pump(): Promise<void> }).pump(); assert.equal(providers,0);
+    await manager.queue.pump(); assert.equal(providers,0);
   } else {
     await until(() => providers > 0);
   }
@@ -220,7 +220,7 @@ for (const response of ['known','lost'] as const) test(`actual dispatch local tr
   }
   manager.releaseStorage();
   await until(() => manager.list().some(run => run.id === saved.dispatch?.runId && run.status === 'completed'));
-  await (manager as unknown as { flush(): Promise<void> }).flush();
+  await manager.table.flush();
   await dispatch.track();
   const completed = (await new TriggersRepository(client).exportCurrent()).documents.events[0];
   assert.equal(completed.status,'completed');

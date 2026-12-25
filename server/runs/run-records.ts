@@ -1,11 +1,9 @@
 import { MASTER_MESSAGE_MARK, REPORT_MARK, TOWER_NOTICE } from '../../shared/task-notification.js';
-import type { Run } from '../../shared/types.js';
+import { isAbsolute } from 'node:path';
+import type { Run, Session } from '../../shared/types.js';
 import { TowerError, type ErrorKind, type TowerErrorOptions } from '../../shared/errors.js';
 
-/**
- * What a run record is and how it ends, shared by the run manager and the modules that own a part of its runs.
- * `RunError` is part of the manager's API and is exported from there as well.
- */
+/** What a run record is and how it ends, shared by the run manager and its parts. */
 export class RunError extends TowerError {
   /** Nothing was accepted and the same request may succeed a little later (a full queue, a save that failed). */
   retryable?: boolean;
@@ -16,10 +14,14 @@ export function notAdmitted(error: RunError): RunError { if (error.disposition =
 
 export const MAX_PROMPT = 32_000;
 export const MAX_OUTPUT = 64_000;
+/** Instructions waiting at once, and continuations set for later. */
+export const MAX_QUEUED = 32;
 /** This many turns in a row that a usage limit ended before they got anywhere: Tower stops trying by itself. */
 export const MAX_LIMITS = 5;
 
 export const FINISHED = new Set<Run['status']>(['completed', 'error', 'cancelled']);
+/** Whether a queued run's time has come. */
+export const due = (run: Run, now = Date.now()) => !run.scheduled || Date.parse(run.scheduled.at) <= now;
 /** When a run finished, for keeping the most recently finished ones. */
 export const finishedTime = (run: Run) => Date.parse(run.finishedAt ?? run.createdAt) || 0;
 /**
@@ -35,6 +37,14 @@ export function ownerMessage(run: Run): boolean {
 /** A run as anything outside the worker sees it: without its hidden instructions and the ID of the request that made it. */
 export function shown(run: Run): Run { const { instructions: _hidden, request: _request, ...rest } = run; return { ...rest }; }
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+/** A conversation Tower may send a turn to; there is nothing native to look at of one being created. */
+export function assertResumable(session: Session | undefined, creating = false): asserts session is Session {
+  if (!session) throw new RunError('Session no longer exists. Refresh and select another session.', 'not-found');
+  if (creating) return;
+  if (!session.resumable) throw new RunError('This session cannot be resumed by its provider.');
+  if (!/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(session.nativeId)) throw new RunError('The native session ID is invalid.');
+  if (!isAbsolute(session.cwd)) throw new RunError('The session has no valid working directory.');
+}
 /** Why a turn ended before its provider got the prompt (see TurnHost.runSaved). */
 export const startNotSaved = (error: unknown, what = 'start of this turn'): string => `Cannot save the ${what}, so no message was submitted: ${errorMessage(error)}`;
 

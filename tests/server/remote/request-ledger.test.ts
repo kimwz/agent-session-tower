@@ -7,7 +7,7 @@ import { until } from '../../helpers/until.ts';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RunError } from '../../../server/runs/manager.js';
+import { RunError } from '../../../server/runs/run-records.js';
 import { remoteRows } from '../../../server/remote/storage-codec.js';
 import { RemoteRequestLedger, REMOTE_REQUEST_RETENTION_MS, requestFingerprint, type RemoteResult } from '../../../server/remote/request-ledger.js';
 import { remoteRequestTime } from '../../../server/remote/request-id.js';

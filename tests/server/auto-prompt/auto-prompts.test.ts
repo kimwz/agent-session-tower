@@ -13,7 +13,7 @@ import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { AutoPromptManager } from '../../../server/auto-prompt/manager.js';
 import { validEntry } from '../../../server/auto-prompt/storage-codec.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import type { AttachmentInput, AutoPromptRequest, CreateSessionRequest, MessageAttachments, Run, Session, Snapshot } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';
 

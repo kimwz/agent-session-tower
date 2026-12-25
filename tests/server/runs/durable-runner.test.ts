@@ -18,7 +18,7 @@ import { TowerError } from '../../../shared/errors.js';
 import { RunManager, fixtureDocuments, importFixtureRetention, importFixtureTriggers, stopFixtureWriter, fixtureCommandError } from './sql-fixture.js';
 import { SessionService, type SessionSearch } from '../../../server/sessions/service.js';
 import { PAGE_SEARCH_BUDGET, PageSearch } from '../../../server/sessions/page-search.js';
-import { startRunnerHost as startWorker, type RunnerHostOptions } from '../../../server/runs/worker.js';
+import { startRunnerHost as startWorker, type RunnerHostOptions } from '../../../server/runs/worker-host.js';
 import type { SlackService } from '../../../server/slack/service.js';
 import { MIN_WORKER_VERSION, RUNNER_PROTOCOL, runnerPaths } from '../../../server/runs/runner-protocol.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
@@ -625,7 +625,7 @@ test('Slack monitoring keeps execution worker alive without web clients until ex
   let active = true;
   let idle = false;
   let checks = 0;
-  const slack = { on: () => undefined, hasActive: () => { checks++; return active; } } as unknown as SlackService;
+  const slack = { on: () => undefined, off: () => undefined, hasActive: () => { checks++; return active; } } as unknown as SlackService;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, slack, idleMs: 0, onIdle: () => { idle = true; } });
   t.after(() => host.close());
   await until(() => checks >= 1);
@@ -663,7 +663,7 @@ test('a page follows Slack through summaries and single conversations, during a 
     projection: () => undefined,
     mutate: async (action: string) => { asked.push(['mutate', action]); return slackStatus; },
     change: async (action: string) => { asked.push(['change', action]); },
-    on: events.on.bind(events),
+    on: events.on.bind(events), off: events.off.bind(events),
     coordinatorSessionIds: () => [], sessionMcp: () => undefined, sessionThread: () => undefined, hasActive: () => true,
   } as unknown as SlackService;
   let release!: () => void;
@@ -746,7 +746,7 @@ test('only the owner’s own message can approve a Slack send; agent work and co
   await f.host.close();
   const ownerMessages: string[] = [];
   const slack = {
-    on: () => undefined,
+    on: () => undefined, off: () => undefined,
     withOwnerTurnAdmission: <T>(admit: () => Promise<T>) => admit(),
     sessionWorkflow: () => undefined, sessionThread: () => undefined,
     ownerChat: async (_id: string, message: string) => { ownerMessages.push(message); return { prompt: message, instructions: '[owner receipt]' }; },
@@ -759,7 +759,7 @@ test('only the owner’s own message can approve a Slack send; agent work and co
   // The conversation shows the owner's words; the receipt reaches the agent as instructions it cannot go without.
   assert.equal(owner.prompt, '1번 보내주세요');
   assert.equal(owner.instructions, undefined, 'the page never sees the receipt');
-  assert.deepEqual(f.runs.list().find(run => run.id === owner.id) && (f.runs as unknown as { runs: Map<string, { instructions?: unknown }> }).runs.get(owner.id)?.instructions, { text: '[owner receipt]', required: true });
+  assert.deepEqual(f.runs.list().find(run => run.id === owner.id) && f.runs.table.runs.get(owner.id)?.instructions, { text: '[owner receipt]', required: true });
   assert.deepEqual(owner.origin, { kind: 'owner' });
   const agent = await client.enqueue(f.session.id, '승인합니다', {}, { origin: { kind: 'agent', runId: owner.id } });
   assert.equal(agent.prompt, '승인합니다');
@@ -852,7 +852,7 @@ test('a web Auto Prompt is admitted as the owner’s request but never read as S
   await f.host.close();
   const ownerMessages: string[] = [];
   const submitted: unknown[] = [];
-  const slack = { on: () => undefined, withOwnerTurnAdmission: <T>(admit: () => Promise<T>) => admit(), sessionWorkflow: () => undefined, sessionThread: () => undefined, coordinatorSessionIds: () => [], ownerChat: async (_id: string, message: string) => { ownerMessages.push(message); return message; } } as unknown as SlackService;
+  const slack = { on: () => undefined, off: () => undefined, withOwnerTurnAdmission: <T>(admit: () => Promise<T>) => admit(), sessionWorkflow: () => undefined, sessionThread: () => undefined, coordinatorSessionIds: () => [], ownerChat: async (_id: string, message: string) => { ownerMessages.push(message); return message; } } as unknown as SlackService;
   const { EventEmitter } = await import('node:events');
   const autoPrompts = Object.assign(new EventEmitter(), {
     list: () => [], updateContext: () => {}, pauseAttachmentCleanup: async () => {}, resumeAttachmentCleanup: () => {}, cancel: async () => { throw new Error('unused'); },
@@ -880,7 +880,7 @@ test('Auto Prompt snapshots read coordinator IDs once and use a fresh set on eac
   let coordinator = listed[0]!.id;
   const slack = {
     automation: { workflows: () => [] }, sessionWorkflow: () => undefined, sessionThread: () => undefined,
-    on: () => undefined,
+    on: () => undefined, off: () => undefined,
     coordinatorSessionIds: () => { calls++; return [coordinator]; },
   } as unknown as SlackService;
   let context!: Parameters<import('../../../server/auto-prompt/manager.js').AutoPromptManager['updateContext']>[0];
@@ -1643,7 +1643,7 @@ test('worker records a verified calling turn without treating its message as own
   await f.host.close();
   const capabilities = new CapabilityRegistry();
   const ownerMessages: string[] = [];
-  const slack = { on: () => undefined, withOwnerTurnAdmission: <T>(admit: () => Promise<T>) => admit(), sessionWorkflow: () => undefined, sessionThread: () => undefined, coordinatorSessionIds: () => [],
+  const slack = { on: () => undefined, off: () => undefined, withOwnerTurnAdmission: <T>(admit: () => Promise<T>) => admit(), sessionWorkflow: () => undefined, sessionThread: () => undefined, coordinatorSessionIds: () => [],
     ownerChat: async (_id: string, prompt: string) => { ownerMessages.push(prompt); return { prompt };  } } as unknown as SlackService;
   const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, capabilities, slack });
   t.after(() => host.close());

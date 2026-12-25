@@ -1,4 +1,4 @@
-import { admissionUncertain } from '../runs/run-records.js';
+import { admissionUncertain, RunError } from '../runs/run-records.js';
 import { TowerError } from '../../shared/errors.js';
 import { subscriptionOnly } from '../runs/subscription.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
@@ -7,12 +7,14 @@ import { stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import type { AutoPromptDecision, AutoPromptJob, AutoPromptInput, AutoPromptRequest, Run, RunOrigin, Session, SessionDetail, Snapshot } from '../../shared/types.js';
+import { AttachmentSweep } from '../stores/attachment-sweep.js';
 import { AttachmentStore, imagePaths, type StoredAttachment } from '../stores/attachments.js';
 import { AutoPromptRepository } from './storage-repository.js';
 import { requireDomainAuthority } from '../storage/domain-authority.js';
 import { canonical, type ExternalChange } from '../remote/storage-rows.js';
 import { validEntry, type Entry } from './storage-codec.js';
-import { RunError, type RunAdmission, type RunManager } from '../runs/manager.js';
+import type { RunAdmission } from '../runs/admission.js';
+import type { RunManager } from '../runs/manager.js';
 import { isSavedDelegation } from '../runs/saved-state.js';
 import { ownerOrigin, parseRunOrigin } from '../runs/origin.js';
 import { runAutoPromptModel } from './native.js';
@@ -153,9 +155,7 @@ export class AutoPromptManager extends EventEmitter {
       throw STORAGE_PAUSED;
     }
   }
-  private attachmentCleanupPaused = true;
-  private attachmentCleanupTimer?: ReturnType<typeof setInterval>;
-  private attachmentCleanup?: Promise<void>;
+  private readonly attachmentSweep = new AttachmentSweep('Auto Prompt', () => this.sweepAttachments());
 
 
   constructor(private readonly options: AutoPromptOptions) {
@@ -320,30 +320,8 @@ export class AutoPromptManager extends EventEmitter {
     return copy(entry.job);
   }
 
-
-  /** The state lock cannot be released while this store still deletes published originals. */
-  async pauseAttachmentCleanup(): Promise<void> {
-    this.attachmentCleanupPaused = true;
-    if (this.attachmentCleanupTimer) clearInterval(this.attachmentCleanupTimer);
-    this.attachmentCleanupTimer = undefined;
-    await this.attachmentCleanup;
-  }
-
-  resumeAttachmentCleanup(): void {
-    if (!this.effectsStarted || this.stopping || this.attachmentCleanupTimer) return;
-    this.attachmentCleanupPaused = false;
-    this.attachmentCleanupTimer = setInterval(() => { void this.cleanupAttachments(); }, 60_000);
-    this.attachmentCleanupTimer.unref();
-  }
-
-  private cleanupAttachments(): Promise<void> {
-    if (this.attachmentCleanupPaused) return Promise.resolve();
-    if (this.attachmentCleanup) return this.attachmentCleanup;
-    const pending = this.sweepAttachments().catch(error => console.error('Auto Prompt attachment cleanup failed:', error));
-    this.attachmentCleanup = pending;
-    void pending.then(() => { if (this.attachmentCleanup === pending) this.attachmentCleanup = undefined; });
-    return pending;
-  }
+  pauseAttachmentCleanup(): Promise<void> { return this.attachmentSweep.pause(); }
+  resumeAttachmentCleanup(): void { if (this.effectsStarted && !this.stopping) this.attachmentSweep.resume(); }
 
   private async sweepAttachments(): Promise<void> {
     if (!this.options.effectGate) throw new Error('Missing Auto Prompt effect gate.'); await this.options.effectGate(); await this.options.repository!.gate();

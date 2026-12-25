@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { AutoPromptManager } from '../../../server/auto-prompt/manager.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import type { CreateSessionRequest, Run, RunOrigin, Session, Snapshot } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';

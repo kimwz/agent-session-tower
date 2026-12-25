@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { evaluate, performHttp } from '../../../server/triggers/http.js';
 import { TriggerService, type TriggerExecutor } from '../../../server/triggers/service.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import type { CreateSessionRequest, Run } from '../../../shared/types.js';
 import type { HttpCondition, TriggerActor, TriggerInput } from '../../../shared/triggers.js';
 

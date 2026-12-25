@@ -1,6 +1,6 @@
 import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
-import type { CodexBridgeRun } from './codex-bridge.js';
+import { codexTurn } from './codex-turn.js';
 import { recordDenial } from './denials.js';
 import { ownerOrigin } from './origin.js';
 import { addAsked } from './questions.js';
@@ -14,10 +14,10 @@ import type { Prepared, TurnExit, TurnHost } from './turn-host.js';
  *
  * `start` resolves once the submission settled: the queue waits for it, as one run occupies the loop until then.
  * The turn's end is reported once, through `host.exited`. A submission that fails before the app reported its end is
- * reported as `bridge-start-failed` and is never retried by another writer; one that fails after only closes the app's
+ * reported as `not started` and is never retried by another writer; one that fails after only closes the app's
  * handle.
  */
-export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Session): Promise<Prepared<CodexBridgeRun, { heldForUpdate: boolean }>> {
+export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Session): Promise<Prepared> {
   // The desktop app owns its tools; only turns that can do without Tower's tools are forwarded.
   const tools = host.runTools(run, session);
   if (tools.required || run.instructions?.required) return { kind: 'unsupported' };
@@ -44,13 +44,15 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
     onOutput: text => { if (!FINISHED.has(run.status)) host.append(run, text); },
     onDenied: denial => { if (!FINISHED.has(run.status) && recordDenial(run, denial)) host.changed(run); },
     onQuestions: (id, questions) => { if (!FINISHED.has(run.status) && addAsked(run, id, questions)) host.changed(run); },
-    onFinished: result => end({ kind: 'bridge', run, session, result, started, heldForUpdate }),
+    // A lost shared connection does not prove the native turn stopped.
+    onFinished: result => end({ kind: 'codex', run, result, started, settled: started && result.status === 'completed', withdrawn: !started && (result.withdrawn || heldForUpdate) }),
   });
   if (!bridge) return { kind: 'unsupported' };
   try { await host.prepareLaunch(run); } catch (error) { bridge.close(); throw error; }
   return {
-    kind: 'ready', handle: bridge,
-    dispose: detail => { heldForUpdate = detail.heldForUpdate; bridge.close(); },
+    kind: 'ready', open: () => ({ ...codexTurn(bridge, session.id), provider: 'codex-app', withdraw: async () => bridge.withdraw?.(),
+      end: async () => { try { await bridge.cancel(); } finally { bridge.close(); } } }),
+    dispose: held => { heldForUpdate = held; bridge.close(); },
     start: async () => {
       // The desktop app runs the turn with its own tools; Tower's cannot be attached there.
       if (tools.towerTools) run.towerTools = tools.servers ? 'desktop-app' : tools.towerTools;
@@ -66,8 +68,10 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
         await bridge.start();
       }
       catch (error) {
-        if (!reported) { reported = true; host.exited({ kind: 'bridge-start-failed', run, session, handle: bridge, error }); }
-        else bridge.close();
+        const unreported = !reported;
+        reported = true;
+        bridge.close();
+        if (unreported) host.exited({ kind: 'not started', run, error });
       }
     },
   };

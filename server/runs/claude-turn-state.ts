@@ -54,7 +54,7 @@ type Phase =
 
 export interface TurnState {
   readonly phase: Phase;
-  /** The run served now or last: the manager holds the process under it, and the process's end is reported for it. */
+  /** The run served now or last: the process is held under it, and the process's end is reported for it. */
   readonly last: Run;
   /** Why the run's turn failed. A turn Claude then begins by itself does not undo it; another message it takes for the run does. */
   readonly failure?: TurnError;

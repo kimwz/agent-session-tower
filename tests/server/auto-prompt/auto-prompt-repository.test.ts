@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { AutoPromptManager, type AutoPromptOptions } from '../../../server/auto-prompt/manager.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import { cloneRepository, folderRepository, workspaceClones } from '../../../server/repositories/clone.js';
 import type { GitRunner } from '../../../server/repositories/git.js';
 import { remoteUrlOf } from '../../../server/repositories/remote-url.js';

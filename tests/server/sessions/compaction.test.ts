@@ -11,7 +11,7 @@ import { SUMMARY_CHARS, SUMMARY_SCHEMA, carriedSummary, parseSummary, renderSumm
 import { TOWER_INSTRUCTIONS } from '../../../server/sessions/parser.js';
 import { outcomeMark } from '../../../server/sessions/outcomes.js';
 import type { AutoPromptModelRequest } from '../../../server/auto-prompt/native.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import { saveModelSettings } from '../../../server/models/settings.js';
 import { initialModelSettings } from '../../../shared/models.js';
 import { TowerError } from '../../../shared/errors.js';

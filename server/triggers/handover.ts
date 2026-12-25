@@ -3,7 +3,7 @@ import type { RunOrigin } from '../../shared/types.js';
 import type { TriggerEvent } from '../../shared/triggers.js';
 import { failure } from './errors.js';
 import type { AutoPromptJob, AutoPromptRequest, CreateSessionRequest, MessageAttachments, Run, Session } from '../../shared/types.js';
-import type { RunAdmission } from '../runs/manager.js';
+import type { RunAdmission } from '../runs/admission.js';
 import { excerpt, KEEP_OPEN } from './text.js';
 import type { TriggerAdmissionLink } from './storage-commands.js';
 

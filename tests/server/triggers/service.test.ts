@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { TriggerService, triggerRequestId, type TriggerExecutor } from '../../../server/triggers/service.js';
-import type { RunAdmission } from '../../../server/runs/manager.js';
+import type { RunAdmission } from '../../../server/runs/admission.js';
 import type { AutoPromptJob, CreateSessionRequest, Run, Session } from '../../../shared/types.js';
 import type { TriggerActor, TriggerInput } from '../../../shared/triggers.js';
 import { captureErrors } from '../../helpers/quarantine.js';

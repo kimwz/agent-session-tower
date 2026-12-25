@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { MASTER_FOLDER } from '../../../shared/master.js';
@@ -379,7 +379,7 @@ for (const decision of ['allow', 'deny'] as const) test(`owned Codex exposes a l
   assert.equal(JSON.parse(await readFile(join(f.directory, 'received.json'), 'utf8')).approvalResponse, undefined);
   approval.input.command = 'browser cannot change the requested command';
   assert.equal(f.manager.list().find(run => run.id === accepted.id)?.approvals?.[0].input.command, 'gh pr view 1');
-  await (f.manager as unknown as { flush(): Promise<void> }).flush();
+  await f.manager.table.flush();
   assert.equal(JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs))[0].approvals, undefined);
   await f.manager.respondToApproval(accepted.id, approval.id, decision);
   await assert.rejects(f.manager.respondToApproval(accepted.id, approval.id, decision), { kind: 'conflict' });
@@ -484,13 +484,13 @@ test('failed admission and full queues roll back only newly saved attachment fil
 
 test('shutdown during attachment preparation rejects admission and cleans fresh files before any provider launch', async () => {
   const f = await fixture();
-  const store = (f.manager as any).attachments;
+  const store = f.manager.table.attachments;
   const prepare = store.prepare.bind(store);
   let prepared!: () => void;
   const preparedSignal = new Promise<void>(resolve => { prepared = resolve; });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  store.prepare = async (...args: unknown[]) => { const result = await prepare(...args); prepared(); await gate; return result; };
+  store.prepare = async (...args: Parameters<typeof prepare>) => { const result = await prepare(...args); prepared(); await gate; return result; };
   try {
     const pending = f.manager.enqueue(f.session.id, '', { attachments: [{ name: 'notes.txt', mimeType: 'text/plain', data: 'aGVsbG8=' }] });
     const rejected = assert.rejects(pending, /not accepting/);
@@ -1515,6 +1515,42 @@ test('a session that disappears before the last look fails the run, removes the 
   await f.removed(written);
 });
 
+for (const kind of ['codex', 'bridge'] as const) {
+  test(`a session that disappears before a ${kind} turn's last look fails the run, closes the prepared adapter and starts nothing`, async t => {
+    const log: string[] = [];
+    const bridge: OpenCodexBridge = async () => { log.push('open'); return { done: Promise.resolve(), start: async () => { log.push('start'); }, cancel: async () => {}, close: () => { log.push('close'); } }; };
+    const f = await adapters(t, kind === 'codex' ? { stdio: stdioAdapter(log) } : { bridge, held: true });
+    let looks = 0;
+    // The pump's look passes; the one after the adapter was opened is the last that waits.
+    f.manager.setLaunchGate(() => undefined, async () => { if (++looks === 2) { assert.deepEqual(log, ['open']); f.sessions.delete(f.first); } });
+    const run = await f.manager.enqueue(f.first, 'Never sent', {}, { origin: { kind: 'owner' } });
+    const result = await finished(f.manager, run.id);
+    assert.deepEqual([result.status, result.error], ['error', 'Session no longer exists. Refresh and select another session.']);
+    assert.deepEqual(log, ['open', 'close']);
+  });
+}
+
+test('a private MCP config that cannot be removed does not hide why the turn did not start', async t => {
+  t.mock.method(console, 'error', () => {});
+  for (const [why, act] of [
+    ['The launch look failed.', () => { throw new Error('The launch look failed.'); }],
+    ['Session no longer exists. Refresh and select another session.', f => { f.sessions.delete(f.id); }],
+  ] as [string, (f: Awaited<ReturnType<typeof claudeWithPrivateConfig>>) => void][]) await t.test(why, async t => {
+    const f = await claudeWithPrivateConfig(t);
+    let looks = 0;
+    f.manager.setLaunchGate(() => undefined, (() => {
+      if (++looks !== 3) return Promise.resolve();
+      // Another folder stands in its place, which the removal refuses to touch.
+      const folder = dirname(f.writtenConfigs()[0]!); renameSync(folder, `${folder}-moved`); mkdirSync(folder, { mode: 0o700 });
+      act(f);
+      return Promise.resolve();
+    }) as (run: Run) => Promise<void>);
+    const run = await f.manager.enqueue(f.id, 'Use the tools');
+    assert.equal((await finished(f.manager, run.id)).error, why);
+    assert.equal((await f.configs()).length, 2, 'the removal failed');
+  });
+});
+
 test('a bridge whose start reports the end and then rejects ends once: the reported error stays and is not written again', async t => {
   let closes = 0;
   const f = await adapters(t, { held: true, bridge: async options => ({ done: Promise.resolve(), cancel: async () => {}, close: () => { closes++; },
@@ -1550,8 +1586,7 @@ for (const kind of ['codex', 'bridge'] as const) {
     assert.match(failed.error!, /The gate failed/);
     await until(() => log.filter(entry => entry === 'start').length === 1);
     assert.deepEqual(log.slice(0, 3), ['open', 'close', 'open'], 'the prepared adapter is closed once and never started');
-    const live = f.manager as unknown as { stdio: Map<string, unknown>; bridged: Map<string, unknown> };
-    assert.equal(live.stdio.has(first.id) || live.bridged.has(first.id), false, 'nothing is registered for it');
+    assert.equal(f.manager.live.get(first.id), undefined, 'nothing is registered for it');
     if (kind === 'codex') await until(() => f.read(second.id)?.status === 'running');
     else assert.equal((await finished(f.manager, second.id)).status, 'completed');
   });

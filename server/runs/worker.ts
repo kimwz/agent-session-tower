@@ -3,85 +3,65 @@ import type { WorkerSqlSettings } from '../backup/payload.js';
 import { RemoteRepository } from '../remote/storage-repository.js';
 import { AutoPromptRepository } from '../auto-prompt/storage-repository.js';
 import { WorkflowRepository } from '../coordinator/storage-repository.js';
-import { privateFile } from '../storage/paths.js';
 import { PermissionsRepository } from '../permissions/storage-repository.js';
-import { OPERATIONS, type OperationName } from '../../shared/api/operations.js';
-import type { WorkerStorageStatus } from '../../shared/storage.js';
-import { captureStorageBundle, storageBuildContext, preflightStorage, adoptSnapshot, reconcileRecovery, readRecoveryBarrier, StorageCommandError, type StorageClient } from '../storage/index.js';
-import { openWorkerStorage, type StorageRefusal } from '../storage/initialize.js';
+import { captureStorageBundle, storageBuildContext, StorageCommandError } from '../storage/index.js';
 import { ReceiptCleanup } from '../storage/receipt-cleanup.js';
 import { settleRunsRetirements, unsettledRunsRetirements } from '../storage/stranded-stages.js';
-import type { HeartbeatAdmission } from '../../shared/master.js';
-import { newWorkerSession } from '../models/worker.js';
 import { latestNativeUserMessage } from './native-user-message.js';
-import { heartbeatRunProtected, noticeAdmission, noticeTiming } from './continuations.js';
-import { isSavedHostTodo } from './saved-state.js';
+import { noticeAdmission, noticeTiming } from './continuations.js';
 import { installLaunchShims, launchMarksDir } from '../sessions/launch-marks.js';
 import { finishedAutomationSessionIds } from '../../shared/automation-sessions.js';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { homedir, hostname } from 'node:os';
-import type { AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, RunDelegation, Session, Snapshot } from '../../shared/types.js';
-import { APP_VERSION } from '../../shared/app-identity.js';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import type { Session } from '../../shared/types.js';
 import { AutoPromptManager } from '../auto-prompt/manager.js';
 import { SlackService } from '../slack/service.js';
 import { takeWorkerRestore } from '../backup/restore-files.js';
-import { processIdentity } from '../instance/process-start.js';
-import { acquireStateLock, lockedPorts } from '../instance/state-lock.js';
-import { localHost, readJson, sendReply } from '../ipc/host.js';
+import { lockedPorts } from '../instance/state-lock.js';
 import { hostLock, outliveWeb, thisBuild } from '../ipc/launch.js';
-import { getProviderHealth } from '../providers/discovery.js';
 import { trustWorkspace } from '../providers/workspace-trust.js';
 import { SessionService } from '../sessions/service.js';
-import { projectSessionStates } from '../sessions/snapshot.js';
 import { ClosedSessionStore } from '../stores/closed-sessions.js';
 import { ProjectGroupStore } from '../stores/project-groups.js';
 import { cloneRepository, folderRepository, workspaceClones } from '../repositories/clone.js';
 import { gitRunner } from '../repositories/git.js';
-import { SessionTitleStore } from '../stores/session-titles.js';
 import { WorktreeJanitor } from '../worktrees/janitor.js';
 import { openCodexBridgeRun } from './codex-bridge.js';
-import { RunManager, type RunAdmission } from './manager.js';
-import { OwnRequests } from './own-requests.js';
-import { shown } from './run-records.js';
-import { inMasterFolder, withoutMasterFolder } from './subscription.js';
-import { parseRunOrigin, parseRunSenderMaster, PUBLIC_TRIGGER_PREFIX } from './origin.js';
+import { RunManager } from './manager.js';
+import { inMasterFolder } from './subscription.js';
+import { PUBLIC_TRIGGER_PREFIX } from './origin.js';
 import { autoUpdateEnabled, ToolUpdates } from '../updates/tools.js';
 import { isDefaultStateDir } from '../state-dir.js';
 import { join } from 'node:path';
-import { parseSuccessor, readHandoffCarry, spawnSuccessor, writeHandoff, type SuccessorCommand } from './handoff.js';
+import { readHandoffCarry } from './handoff.js';
 import { REMOTE_FOLDER_REFUSED, TriggerService } from '../triggers/service.js';
 import { GitHubCoordinator } from '../triggers/github-coordinator.js';
 import { PublicAgentService } from '../public-agents/service.js';
 import { TowerApi } from '../api/tower-api.js';
-import { callerDelegation, CapabilityRegistry, handleMcpRequest } from '../api/mcp.js';
+import { CapabilityRegistry } from '../api/mcp.js';
 import { sessionToolsKey } from '../api/session-tools.js';
 import { DecisionService } from '../decisions/service.js';
 import { relatedSessionNotes } from '../sessions/related.js';
-import { runToolResolver, sessionBrowsers } from '../api/run-tools.js';
-import { heldByTurn, turnTools } from '../api/turn-tools.js';
-import { HostTodoRequests } from '../todo/host-tools.js';
-import { openToolEndpoint, type ToolEndpoint } from '../mcp/endpoint.js';
+import { sessionBrowsers } from '../api/run-tools.js';
+import { heldByTurn } from '../api/turn-tools.js';
 import { browserNote } from '../browser/tools.js';
 import { RemoteExclusionStore } from '../remote/exclusions.js';
 import { FollowedHostStore } from '../link/follow.js';
 import type { ManagedSection } from '../../shared/managed.js';
 import { remoteSessionIds, remoteTriggerLaunch } from '../remote/visibility.js';
-import { RemoteRequestLedger, type RemoteResult } from '../remote/request-ledger.js';
+import { RemoteRequestLedger } from '../remote/request-ledger.js';
 import { SkillService } from '../skills/service.js';
 import { SessionTasks } from '../sessions/tasks.js';
 import { SessionCompactions } from '../sessions/compaction/service.js';
 import { PageSearch } from '../sessions/page-search.js';
 import type { SearchConversation } from '../sessions/search.js';
 import { SecretService } from '../secrets/service.js';
-import { SecretRuntime, SECRET_TOOLS } from '../secrets/runtime.js';
+import { SecretRuntime } from '../secrets/runtime.js';
 import { SecretUseReviewer } from '../secrets/reviewer.js';
 import { SECRET_CONNECTION_INSTRUCTIONS } from '../secrets/notices.js';
 import { SecretStore } from '../triggers/secrets.js';
 import { listPendingSecretImports, importPendingSecret } from '../secrets/imports.js';
 import { openLegacyImport } from '../backup/secrets.js';
-import type { Capability } from '../api/mcp.js';
-import type { RemoteSecretRequest, RemoteSecretResponse } from '../secrets/remote.js';
-import type { SecretShareNotice } from '../../shared/secrets.js';
 import { installAgentGuidance } from '../agent-guidance/install.js';
 import { PermissionService } from '../permissions/service.js';
 import { PermissionReviewer } from '../permissions/reviewer.js';
@@ -92,7 +72,11 @@ import { MAX_RUN_SECONDS, ruleGuards, type PermissionRequest } from '../../share
 import { skillHomes } from '../skills/files.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { modelRoleNotes } from '../models/notes.js';
-import { FORCE_UPDATE_DEADLINE_MS, FORCE_UPDATE_GIVE_UP_MS, MAX_RPC_BYTES, RUNNER_CAPABILITIES, RUNNER_PROTOCOL, runnerPaths, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage } from './runner-protocol.js';
+import { runnerContext } from './runner-context.js';
+import { runnerPaths } from './runner-protocol.js';
+import { startRunnerHost, type RunnerHostOptions, type WorkerManagedSection } from './worker-host.js';
+import { leaving, WorkerServices } from './worker-services.js';
+import { WorkerStorage } from './worker-storage.js';
 import { TowerError } from '../../shared/errors.js';
 import { RetentionService } from '../sessions/retention/service.js';
 import { RetentionCycleLog } from '../sessions/retention/cycle-log.js';
@@ -102,766 +86,10 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'hostTodoCall', 'compactionGet', 'taskOutput']);
-/** Whether a request is a Tower operation that only reads. */
-const typedRead = (method: string, args: readonly unknown[]): boolean =>
-  method === 'api' && typeof args[0] === 'string' && Object.hasOwn(OPERATIONS, args[0]) && !OPERATIONS[args[0] as OperationName].write;
 /**
- * Whether a reply goes without a snapshot, which holds every session: the caller gets its answer, and what else changed
- * reaches the web with its next poll. The check of a joined computer's conversation (server/remote/router.ts) reads the
- * permission requests and then the runs, which must be as they are now.
- */
-const withoutSnapshot = (method: string, args: readonly unknown[]): boolean =>
-  SNAPSHOT_FREE_OPERATIONS.has(method) || typedRead(method, args) && args[0] !== 'permissions.overview';
-
-export interface RunnerHostOptions {
-  storage?: () => WorkerStorageStatus;
-  /** A host started before the runs and Auto Prompt jobs are restored; `activate` ends it. */
-  restoring?: true;
-  retryStorage?: () => Promise<WorkerStorageStatus>;
-  storageRecovery?: (action: string, input: Record<string, unknown>) => Promise<unknown>;
-  /** Must finish the thread close/exit before any path releases the runtime lock. */
-  closeStorage?: () => Promise<void>;
-  onCloseFailure?: (error: unknown) => void;
-  stateDir: string;
-  runs: RunManager;
-  sessions: SessionService;
-  closedSessions?: ClosedSessionStore;
-  retention?: { service: RetentionService; archive: RetentionArchive; temporary?: TemporaryCollector };
-  retentionUnavailable?: string;
-  autoPrompts?: AutoPromptManager;
-  slack?: SlackService;
-  /** Coordinator conversations for GitHub issue events. */
-  github?: GitHubCoordinator;
-  triggers?: TriggerService;
-  settingsBackup?: () => Promise<WorkerSqlSettings>;
-  /** Pages the owner published for outside visitors. */
-  publicAgents?: PublicAgentService;
-  /** The owner's skills and the advisor that proposes new ones. */
-  skills?: SkillService;
-  /** Task summaries put on the listed sessions; a new summary is a new snapshot. */
-  sessionTasks?: SessionTasks;
-  /** Compactions the owner asked for: a conversation summarized into a new session. */
-  compactions?: SessionCompactions;
-  /** Searches what conversations say for the owner's page; the agents' own search is `api`'s. */
-  pageSearch?: PageSearch;
-  api?: TowerApi;
-  secrets?: SecretRuntime;
-  idleMs?: number;
-  onIdle?: () => void | Promise<void>;
-  /** Startup owns this lock before loading any engine state. */
-  releaseStateLock?: () => Promise<void>;
-  /** Work accepted outside runs, such as a Slack mention being processed, that must finish before a handoff. */
-  inFlight?: () => boolean;
-  /** Stops automatic intake from starting new work when a handoff has waited too long for a quiet moment. */
-  holdIntake?: () => void;
-  /** Undoes `holdIntake` when a forced update gives up and this worker stays in service. */
-  releaseIntake?: () => void;
-  /** Only work underway this instant; a forced update waits for this instead of `inFlight`. */
-  transient?: () => boolean;
-  /** Storage patient handoffs also wait for helpers already accepted before the hold. */
-  storageBusy?: () => boolean;
-  /** Delegated work of a Slack or GitHub workflow: a forced update neither wraps it up nor resumes it. */
-  delegated?: (run: Run) => boolean;
-  /** Pauses automatic intake and saves pending writes at a quiet moment. Nothing is cancelled or closed. */
-  quiesce?: () => Promise<void>;
-  /** Undoes quiesce when the handoff cannot be recorded, so the worker stays fully in service. */
-  resume?: () => void;
-  startSuccessor?: (command: SuccessorCommand, nonce: string, carry?: Buffer) => void;
-  /** State only the successor may receive (the open vault key), taken right before it is started. */
-  handoffCarry?: () => Buffer | undefined;
-  /** Secret uses refused lately, reported to the web for the owner's notifications. */
-  secretBlocks?: () => SecretBlockNotice[];
-  /** Secret requests of computers that follow this Tower, for the owner's share notifications. */
-  secretShares?: () => SecretShareNotice[];
-  onHandedOff?: () => void;
-  handoffHoldMs?: number;
-  /** The proof a predecessor gave this worker when it started it. */
-  handoffNonce?: string;
-  capabilities?: CapabilityRegistry;
-  /** Makes a remote controller's retried request run once. */
-  ledger?: RemoteRequestLedger;
-  /** The remote-sharing exclusion list the web process saves; reloaded with every refresh. */
-  exclusions?: RemoteExclusionStore;
-  /**
-   * Tests only: runs the worker's periodic handoff and idle checks in place of `everySecond`, returning how to stop
-   * them, so a test can count completed rounds instead of waiting seconds. No production caller sets it.
-   */
-  scheduleChecks?: (checks: WorkerChecks) => () => void;
-  /**
-   * Settings sections kept in step with the followed Tower ("호스트 설정 따르기", see link/managed-settings.ts): each
-   * owning module exports its section on the controlling Tower and applies it on a computer that follows one.
-   */
-  managed?: ReadonlyMap<ManagedSection, WorkerManagedSection>;
-}
-
-/** The worker's periodic checks: hand off to a newer worker at a quiet moment, and close when idle long enough. */
-export interface WorkerChecks {
-  /** Settles once this attempt has handed off, been held back or failed (a failure is logged, never thrown). */
-  handoff(): Promise<void>;
-  idle(): void;
-}
-
-/** How often the worker checks for a handoff and for idleness. */
-export const WORKER_CHECK_MS = 1000;
-
-/** The production schedule: each check on its own once-a-second timer, neither keeping the process alive. */
-export function everySecond(checks: WorkerChecks): () => void {
-  const handoffTimer = setInterval(() => { void checks.handoff(); }, WORKER_CHECK_MS);
-  handoffTimer.unref();
-  const idleTimer = setInterval(() => checks.idle(), WORKER_CHECK_MS);
-  idleTimer.unref();
-  return () => { clearInterval(handoffTimer); clearInterval(idleTimer); };
-}
-
-/** One settings section the web relays between Towers; it lives in this worker's stores. */
-export interface WorkerManagedSection {
-  export(): Promise<unknown>;
-  apply(value: unknown, context: { hostId: string }): Promise<void>;
-}
-
-const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-
-/** Only these read state; every other request is refused while the worker hands off, never half-accepted. */
-const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'sessionSearch', 'cancel', 'respondToApproval', 'compactionGet', 'stopTask', 'taskOutput']);
-const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
-
-/** Hosts an already-started engine, including one adopted during an in-place upgrade. */
-export async function startRunnerHost(options: RunnerHostOptions) {
-  let capabilities = options.capabilities ?? new CapabilityRegistry(heldByTurn(options.runs));
-  const [paths, self] = await Promise.all([runnerPaths(options.stateDir), processIdentity(process.pid)]);
-  const release = options.releaseStateLock ?? await acquireStateLock(paths.runtime, 0);
-  let context: Awaited<ReturnType<typeof runnerContext>> | undefined;
-  try {
-    if (options.autoPrompts) { context = await runnerContext(options); options.autoPrompts.updateContext(context); }
-  } catch (error) { await Promise.all([options.runs.pauseAttachmentCleanup(), options.autoPrompts?.pauseAttachmentCleanup()]); await options.closeStorage?.(); await release(); throw error; }
-  const instance = randomUUID();
-  let revision = 1;
-  let lastRequest = Date.now();
-  let toolCalls = 0;
-  const pending = () => host.pending() + toolCalls;
-  let closing = false;
-  /** `patient`: only asked so a new worker reads its settings again (a restore); it never holds new work back to force a quiet moment. */
-  let handoff: { successor: SuccessorCommand; requestedAt: number; held?: boolean; retryAt?: number; patient?: boolean } | undefined;
-  let draining = false;
-  /** The owner asked to switch now: running turns wrap up until this time, then stop. */
-  let forced: { deadline: number } | undefined;
-  const changed = () => { revision++; };
-  const snapshot = (): RunnerSnapshot => {
-    const sessions = options.runs.sessionList(options.sessions.list());
-    const secretBlocks = options.secretBlocks?.() ?? [];
-    const secretShares = options.secretShares?.() ?? [];
-    return { instance, process: self, revision: ++revision, runs: options.runs.list(), sessions,
-      nativeIds: Object.fromEntries(sessions.map(session => [session.id, options.runs.nativeSessionId(session.id)]).filter(([id, native]) => id !== native)),
-      settled: [...options.runs.settledRunIds()], autoPrompts: options.autoPrompts?.list() ?? [], version: APP_VERSION,
-      capabilities: RUNNER_CAPABILITIES.filter(capability => capability !== 'workerClosed' || !!options.closedSessions).filter(capability => capability !== 'retention' || !!options.retention)
-        .filter(capability => capability !== 'sessionSearch' || !!options.pageSearch),
-      ...(options.storage ? { storage: options.storage() } : {}),
-      ...(options.restoring ? { restoring: true as const } : {}),
-      ...(options.closedSessions ? { closedIds: [...options.closedSessions.closedIds()] } : {}),
-      ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds(), restoreProblems: options.retention.service.restoreProblems() } : {}),
-      ...(options.handoffNonce ? { handoff: options.handoffNonce } : {}),
-      ...(options.triggers ? { triggers: options.triggers.overview() } : {}),
-      coordinators: [...new Set([...(options.slack?.coordinatorSessionIds() ?? []), ...(options.github?.coordinatorSessionIds() ?? [])])],
-      ...(forced ? { updateDrain: options.runs.updateDrainStatus() } : {}),
-      ...(secretBlocks.length ? { secretBlocks } : {}),
-      ...(secretShares.length ? { secretShares } : {}) };
-  };
-  const coordinator = (sessionId: string) => Boolean(options.slack?.coordinatorSessionIds().includes(sessionId) || options.github?.sessionWorkflow(sessionId));
-  /** A paired controller's request: refused for coordinator conversations, and run once per request ID. */
-  const remote = <T>(admitted: RunAdmission, operation: string, content: unknown, sessionId: string | undefined, execute: () => Promise<T>,
-    record: (value: T) => RemoteResult, replay: (result: RemoteResult) => T | undefined): Promise<T> => {
-    const controllerId = admitted.origin?.controllerId;
-    if (!controllerId) return execute();
-    if (sessionId && coordinator(options.runs.getSession(sessionId)?.id ?? sessionId)) throw new TowerError('not-found', 'Not found.');
-    if (!options.ledger || !admitted.requestId) throw new TowerError('invalid', '원격 요청에는 요청 ID가 필요합니다.');
-    return options.ledger.once(controllerId, operation, admitted.requestId, content, execute, record, replay);
-  };
-  const ownRequests = new OwnRequests(id => options.runs.requested(id));
-  const findRun = (id: string) => options.runs.get(id);
-  /** The run a calling-turn credential serves now: the one its Claude process serves (see RunManager.servingRun). */
-  const callerRun = (id: string) => options.runs.servingRun(id);
-  // Kept on each delegated turn when it is admitted, so its later turns keep their secret tools after its callers leave history.
-  // Read at each use: a worker that started on its diagnostic host gets its secrets only when it is activated.
-  const publicChain = (delegation: RunDelegation) => options.secrets?.publicChain(delegation);
-  /** What turns here ask of a controlling Tower's todo; a file is sent only from a folder that is shared as it is asked. */
-  const hostTodo = new HostTodoRequests({ run: callerRun, excluded: async path => { await options.exclusions?.reload(); return !options.exclusions || options.exclusions.excludesNow(path); } });
-  let temporaryFailure: string | undefined;
-  const temporaryOverview = () => {
-    const overview = options.retention?.temporary?.overview();
-    return overview && temporaryFailure ? { ...overview, failed: Math.max(overview.failed, 1), issues: [...overview.issues, temporaryFailure] } : overview;
-  };
-  let closureReady: Promise<void> | undefined;
-  const admit = (value: unknown, targetSessionId?: string): RunAdmission => {
-    const admitted = admission(value);
-    const token = record(value).callerCapability;
-    const heartbeatValidate = () => {
-      if (admitted.heartbeat && (!options.api || options.api.heartbeatBlocked(admitted.heartbeat.sessionIds))) throw new TowerError('conflict', 'Heartbeat permission preconditions changed.', { disposition: 'not-admitted' });
-    };
-    if (token === undefined) return { ...admitted, ...(admitted.heartbeat ? { validate: heartbeatValidate } : {}) };
-    if (typeof token !== 'string' || admitted.origin?.controllerId) throw new TowerError('forbidden', 'Invalid local calling-turn credential.');
-    const caller = capabilities.resolve(token);
-    const callingRun = caller?.kind === 'caller-run' ? callerRun(caller.runId) : undefined;
-    const corrective = callingRun?.heartbeat;
-    const validate = () => {
-      heartbeatValidate(); callerDelegation(capabilities, callerRun, token);
-      if (corrective) {
-        const current = findRun(callingRun!.id);
-        const target = targetSessionId && options.runs.getSession(targetSessionId);
-        const turns = target ? options.runs.list(target.id) : [];
-        const latest = [...turns].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
-        const selected = corrective.targets?.find(item => !item.node && item.sessionId === targetSessionId);
-        if (!target || !current || current.origin?.kind !== 'agent' || current.origin.controllerId || current.ownerStopped || current.approvals?.length
-          || !selected || latest?.id !== selected.latestRunId || target.lastRequestAt !== selected.lastRequestAt
-          || heartbeatRunProtected(turns, latest) || turns.some(run => (run.status === 'running' || run.status === 'queued') && run.approvals?.length)
-          || !options.api || options.api.heartbeatBlocked([current.sessionId, target.id])) {
-          throw new TowerError('forbidden', 'Heartbeat corrective target is unavailable or protected.', { disposition: 'not-admitted' });
-        }
-      }
-    };
-    validate();
-    return { ...admitted, ...(corrective ? { origin: { kind: 'agent' as const } } : {}), delegation: callerDelegation(capabilities, callerRun, token, publicChain), validate };
-  };
-  // Explicit dispatch prevents access to prototype methods or lifecycle controls.
-  const dispatch = async (method: string, args: unknown[]) => {
-    if (method === 'storageRecovery') {
-      if (draining) throw new TowerError('unavailable', 'Worker handoff is underway.');
-      if (typeof args[0] !== 'string' || !options.storageRecovery) throw new TowerError('invalid', 'Unknown storage recovery action.');
-      return options.storageRecovery(args[0], record(args[1]));
-    }
-    if (method === 'storageRetry') { if (draining) throw new TowerError('unavailable', 'Worker handoff is underway.'); return options.retryStorage?.(); }
-    const storage = options.storage?.();
-    const reads = typedRead(method, args);
-    if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !reads || reads && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
-      throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
-    }
-    if (storage && !storage.sessionsAvailable && (method === 'sessionHistory' || method === 'sessionSearch')) throw new TowerError('unavailable', storage.reason);
-    if (options.closedSessions) {
-      // The predecessor's web may have completed a legacy closure write during startup.
-      closureReady ??= options.closedSessions.start().then(() => { changed(); }).catch(error => {
-        closureReady = undefined;
-        console.error(`Session closure reload failed; execution controls remain available and the next request will retry: ${error instanceof Error ? error.message : String(error)}`);
-      });
-      await closureReady;
-    }
-    if (draining && !READS_DURING_HANDOFF.has(method)) {
-      throw new TowerError('unavailable', 'Tower is replacing its execution worker right now. Nothing was submitted; retry in a few seconds.', { disposition: 'handoff' });
-    }
-    switch (method) {
-      case 'snapshot': return undefined;
-      case 'retention': {
-        if (!options.retention) throw new TowerError('unavailable', options.retentionUnavailable || '세션 보관 정책은 실행 워커 업데이트 후 사용할 수 있습니다.');
-        const [action, value, extra] = args;
-        const service = options.retention.service;
-        if (action === 'overview') return { ...service.overview(), temporary: temporaryOverview(), targets: options.runs.sessionList(options.sessions.list()).filter(session => !session.master && (session.isSubagent || session.launchedByAgent && session.parentId)).map(session => ({ id: session.id, title: session.customTitle || session.title })) };
-        if (action === 'check') {
-          try { await options.retention.temporary?.cycle(); temporaryFailure = undefined; }
-          catch (error) {
-            const code = (error as NodeJS.ErrnoException)?.code;
-            temporaryFailure = `Temporary cleanup failed: ${typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/.test(code) ? code : 'unknown error'}`;
-          }
-          return { ...await service.cycle('check'), temporary: temporaryOverview() };
-        }
-        if (action === 'requestArchive' || action === 'withdrawRequest') {
-          if (!Array.isArray(value) || !value.length || value.length > 500 || value.some(id => typeof id !== 'string' || !id || id.length > 4096)) throw new TowerError('invalid', 'Invalid retention archive request.');
-          const ids = (value as string[]).map(id => options.runs.getSession(id)?.id ?? id);
-          // Pages hide requested sessions (archiveRequestedIds) as soon as the service notes the intent, before a running
-          // cycle lets it be written: the next snapshot shows it, and the one after the write too.
-          const written = action === 'requestArchive' ? service.requestArchive(ids) : service.withdrawArchiveRequests(ids);
-          changed();
-          try { return await written; } finally { changed(); }
-        }
-        if (typeof value !== 'string' || !value || value.length > 4096) throw new TowerError('invalid', 'Invalid retention target.');
-        if (action === 'archive') return service.archiveSession(value);
-        if (action === 'backup') return service.backup(value);
-        if (action === 'manifest') return options.retention.archive.manifest(value);
-        if (action === 'read' && typeof extra === 'string') return options.retention.archive.read(value, extra);
-        if (action === 'restore') { await service.restore(value); return service.overview(); }
-        if (action === 'export' && typeof extra === 'string') { await service.exportBundle(value, extra); return { exported: true }; }
-        if (action === 'import') { await service.importBundle(value); return service.overview(); }
-        throw new TowerError('invalid', 'Unknown retention operation.');
-      }
-      case 'setClosed': {
-        if (!options.closedSessions) throw new TowerError('unavailable', 'Session closure is unavailable.');
-        if (typeof args[0] !== 'string' || typeof args[1] !== 'boolean') throw new TowerError('invalid', 'Invalid session closure request.');
-        // One still listed needs nothing brought back, whatever retention holds of it.
-        if (!args[1] && options.retention && !(options.runs.getSession(args[0]) && options.sessions.get(options.runs.nativeSessionId(args[0])))) {
-          try { await options.retention.service.restoreSession(args[0]); }
-          finally { changed(); }
-        }
-        const session = options.runs.getSession(args[0]);
-        if (!session) return undefined;
-        if (!args[1]) {
-          if (options.retention) await options.retention.service.cancelArchiveRequest(session.id);
-          else if (options.retentionUnavailable) throw new TowerError('unavailable', options.retentionUnavailable);
-        }
-        const updated = await options.closedSessions.set(session, args[1]);
-        if (!args[1]) await options.secrets?.reopenSession(session.id);
-        changed();
-        return updated;
-      }
-      case 'requestHandoff': {
-        // The latest web build wins; the worker leaves only at a moment when nothing is running.
-        const patient = record(args[1]).patient === true && (!handoff || handoff.patient === true);
-        // An ordinary handoff waits its own long hold from when it is asked, not from an earlier patient one.
-        const since = handoff && !handoff.patient ? handoff.requestedAt : Date.now();
-        handoff = { successor: parseSuccessor(args[0], paths.stateDir), requestedAt: patient && handoff ? handoff.requestedAt : since, held: handoff?.held, retryAt: handoff?.retryAt, ...(patient ? { patient } : {}) };
-        return { accepted: true };
-      }
-      case 'forceHandoff': {
-        // The owner's explicit request: no new turn starts, running turns wrap up, and at the deadline the rest stop.
-        const successor = parseSuccessor(args[0], paths.stateDir);
-        const input = record(args[1]);
-        const deadlineMs = input.deadlineMs === undefined ? FORCE_UPDATE_DEADLINE_MS : input.deadlineMs;
-        if (typeof deadlineMs !== 'number' || !Number.isInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 60 * 60 * 1000) throw new TowerError('invalid', 'Invalid wrap-up time.');
-        handoff = { successor, requestedAt: handoff?.requestedAt ?? Date.now(), held: true, retryAt: undefined };
-        if (!forced) {
-          forced = { deadline: Date.now() + deadlineMs };
-          options.holdIntake?.();
-          options.runs.beginUpdateDrain(forced.deadline, options.delegated ?? (() => false));
-          changed();
-        }
-        return { accepted: true, deadline: new Date(forced.deadline).toISOString() };
-      }
-      case 'create': {
-        const admitted = admit(args[1]);
-        const create = async (once: RunAdmission) => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), once);
-        if (!admitted.origin?.controllerId) return ownRequests.once(admitted, ['create', args[0]], create, run => {
-          const session = options.runs.getSession(run.sessionId);
-          return session && { session, run: shown(run) };
-        });
-        return remote(admitted, 'create', args[0], undefined, () => create(admitted),
-          value => ({ kind: 'session', sessionId: value.session.id, runId: value.run.id }),
-          result => {
-            if (result.kind !== 'session') return undefined;
-            const session = options.runs.getSession(result.sessionId), run = findRun(result.runId);
-            return session && run ? { session, run } : undefined;
-          });
-      }
-      case 'enqueue': {
-        const admitted = admit(args[3], String(args[0]));
-        if (admitted.origin?.controllerId) {
-          return remote(admitted, 'enqueue', [args[0], args[1], args[2]], args[0] as string, () => options.runs.enqueue(args[0] as string, args[1] as string, args[2] as MessageAttachments, admitted),
-            value => ({ kind: 'run', runId: value.id }), result => result.kind === 'run' ? findRun(result.runId) : undefined);
-        }
-        // Only the owner's own message may carry Slack send approval; the origin decides, never a correlation ID.
-        const owner = admitted.origin?.kind === 'owner' && !admitted.delegation;
-        const enqueueOwner = async (once: RunAdmission) => {
-        const slackTurn = options.slack && owner ? await options.slack.ownerChat(args[0] as string, args[1] as string) : { prompt: args[1] as string };
-        // The same holds in a GitHub coordinator conversation: only the owner's message can approve a comment.
-        const turn = options.github && owner ? await options.github.ownerChat(args[0] as string, slackTurn.prompt) : slackTurn;
-        // The receipts Tower adds reach the agent as instructions the conversation does not show, and never without them.
-        const instructions = [slackTurn.instructions, turn === slackTurn ? undefined : turn.instructions].filter(Boolean).join('\n\n');
-        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...once, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
-        };
-        // Asked before the approval is read: once its run is saved, a message sent again approves nothing a second time.
-        return ownRequests.once(admitted, ['enqueue', args[0], args[1], args[2]], once => options.slack && owner ? options.slack.withOwnerTurnAdmission(() => enqueueOwner(once)) : enqueueOwner(once), shown);
-      }
-      case 'steer': {
-        const target = (args[1] as { targetRunId?: unknown } | undefined)?.targetRunId;
-        if (target !== undefined && (typeof target !== 'string' || !target || target.length > 200)) throw new TowerError('invalid', 'Invalid target turn.');
-        return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
-      }
-      case 'cancel': return options.runs.cancel(args[0] as string);
-      case 'takeBack': return options.runs.takeBack(args[0] as string);
-      case 'resumeLimited': {
-        const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
-        if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);
-        if (provider !== 'claude' && provider !== 'codex') throw new TowerError('invalid', 'Invalid task.');
-        return options.runs.resumeProviderLimits(provider);
-      }
-      case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
-      case 'approveDenied': return options.runs.approveDenied(args[0] as string, args[1] as string);
-      case 'stopTask': return options.runs.stopTask(args[0] as string, args[1] as string);
-      case 'taskOutput': return options.runs.taskOutput(args[0] as string, args[1] as string);
-      case 'sessionHistory': return sessionHistory(options.sessions, args);
-      case 'sessionSearch':
-        if (!options.pageSearch) break;
-        return options.pageSearch.run(args[0]);
-      case 'compactionStart': case 'compactionGet': case 'compactionCancel': {
-        const compactions = options.compactions;
-        if (!compactions) break;
-        if (typeof args[0] !== 'string' || !args[0] || args[0].length > 512) throw new TowerError('invalid', 'Invalid session.');
-        if (method === 'compactionGet') return compactions.get(args[0]) ?? null;
-        if (method === 'compactionCancel') return compactions.cancel(args[0]);
-        const admitted = admit(args[2]);
-        // The owner's button only: never work an agent's turn asks for.
-        if (admitted.delegation) throw new TowerError('forbidden', '세션 압축은 소유자만 할 수 있습니다.');
-        const id = args[0];
-        const input = record(args[1]);
-        const title = typeof input.title === 'string' && input.title.length <= 200 ? input.title : undefined;
-        // A controller's request runs once per request ID, however late it is sent again (and never for a coordinator
-        // conversation); a retry answers with that compaction while it is still the conversation's latest.
-        return remote(admitted, 'compaction', { sessionId: id }, id, async () => compactions.start(id, title ? { title } : {}, admitted),
-          value => ({ kind: 'compaction', sessionId: value.sessionId, jobId: value.id }),
-          result => { if (result.kind !== 'compaction') return undefined; const job = compactions.get(result.sessionId); return job?.id === result.jobId ? job : undefined; });
-      }
-      case 'submitAutoPrompt': if (options.autoPrompts) {
-        const admitted = admit(args[1]);
-        const autoPrompts = options.autoPrompts;
-        const request = args[0] as AutoPromptInput;
-        return remote(admitted, 'autoPrompt', request, undefined, async () => { context ??= await runnerContext(options); await context.refresh(); return autoPrompts.submit(request, { origin: admitted.origin, ...(admitted.delegation ? { delegation: admitted.delegation } : {}), ...(admitted.sender ? { sender: admitted.sender } : {}), ...(admitted.senderMaster ? { senderMaster: admitted.senderMaster } : {}), ...(admitted.hostTodo ? { hostTodo: admitted.hostTodo } : {}), ...(admitted.validate ? { validate: admitted.validate } : {}) }); },
-          value => ({ kind: 'autoPrompt', jobId: value.id }), result => result.kind === 'autoPrompt' ? autoPrompts.get(result.jobId) : undefined);
-      } break;
-      case 'cancelAutoPrompt': if (options.autoPrompts) return options.autoPrompts.cancel(args[0] as string); break;
-      case 'hostTodoCall': return hostTodo.relay(args[0], args[1], args[2], args[3], args[4]);
-      case 'secretCall': {
-        const secrets = options.secrets; if (!secrets) break;
-        const operation = args[0];
-        if (operation === 'control') return secrets.control(String(args[1]), record(args[2]), args[3] ?? undefined);
-        if (operation === 'peers') return secrets.peers();
-        if (operation === 'device') return secrets.device();
-        if (operation === 'poll') return secrets.poll(String(args[1]), args[2]);
-        // "호스트 설정 따르기": this computer's vault opening by itself, trust with the host, and clones' folders.
-        if (operation === 'status') return secrets.status();
-        if (operation === 'machine-vault') return { vault: await secrets.machineVault() };
-        if (operation === 'align') return secrets.align(args[1]);
-        if (operation === 'shared-folders') return secrets.sharedFolders();
-        if (operation === 'auto-share') return secrets.autoShare(args[1]);
-        if (operation === 'peer-offline') { secrets.peerOffline(String(args[1])); return { forgotten: true }; }
-        if (operation === 'answer') return secrets.answer(String(args[1]), args[2] as RemoteSecretRequest, record(args[3]).following === true);
-        if (operation === 'deliver') { secrets.deliver(String(args[1]), args[2] as RemoteSecretResponse); return { delivered: true }; }
-        if (operation === 'target' || operation === 'connection-notice' || operation === 'session-subject') {
-          const session = options.runs.getSession(String(args[1]));
-          if (!session || coordinator(session.id)) throw new TowerError('not-found', 'Not found.');
-          await options.exclusions?.reload();
-          if (options.exclusions && await options.exclusions.excludesNow(session.cwd)) throw new TowerError('not-found', 'Not found.');
-          if (operation === 'session-subject') return secrets.sessionSubject(session.id, args[2] === true);
-          if (operation === 'connection-notice') {
-            const target = await secrets.peekTarget(session.id);
-            if (!target || target.taskId !== args[2]) throw new TowerError('forbidden', 'Secret task no longer matches.');
-            // The controller connected these keys: this session's own stop on them ends with that explicit choice.
-            const secretIds = Array.isArray(args[3]) ? args[3].filter((id): id is string => typeof id === 'string') : [];
-            try { if (secretIds.length) await secrets.reallowFromController(target, secretIds); }
-            catch { console.warn('Tower could not lift this session\'s stop on the keys its controller connected; the controller\'s view still offers them.'); }
-            secrets.notifyConnection(target);
-            return { notified: true };
-          }
-          return secrets.remoteTarget(session.id, args[2] !== false);
-        }
-        if (operation === 'close-session') { await secrets.endSession(String(args[1])); return { closed: true }; }
-        break;
-      }
-      case 'slackOverview': if (options.slack) {
-        const { summary, etag } = record(args[0]);
-        return summary === true ? options.slack.summary(typeof etag === 'string' ? etag : undefined) : options.slack.overview();
-      } break;
-      case 'slackWorkflow': if (options.slack) return options.slack.workflow(String(args[0]), typeof args[1] === 'string' ? args[1] : undefined); break;
-      case 'slackMutate': if (options.slack) {
-        // Read before the change so a disconnect is still recorded under the account it removed.
-        const before = options.slack.projection();
-        const change = [args[0] as string, args[1] as Record<string, unknown>] as const;
-        const result = record(args[2]).answer === false ? await options.slack.change(...change) : await options.slack.mutate(...change);
-        const projection = options.slack.projection() ?? before;
-        if (projection && ['settings', 'rules', 'connect', 'disconnect'].includes(args[0] as string)) await options.triggers?.recordSlack({ kind: 'owner', via: 'ui' }, projection.id, `Slack ${args[0] as string} changed`);
-        return result;
-      } break;
-      case 'api': if (options.api) {
-        // The owner here, or the owner at a controlling computer: then it sees and changes only what is shared.
-        const admitted = args[2] === undefined ? undefined : admit(args[2]);
-        const controllerId = admitted?.origin?.controllerId;
-        const operation = args[0] as OperationName;
-        if (!Object.hasOwn(OPERATIONS, operation)) throw new TowerError('not-found', 'Unknown API operation.');
-        const validate = () => { admitted?.validate?.(); const storage = options.storage?.(); if (OPERATIONS[operation].write && storage && !storage.admissionOpen) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' }); };
-        validate();
-        return options.api.call(args[0], args[1], controllerId ? { kind: 'owner', via: 'remote', controllerId } : { kind: 'owner', via: 'ui' }, admitted?.requestId, { delegation: admitted?.delegation, ...(admitted?.sender ? { sender: admitted.sender } : {}), ...(admitted?.senderMaster ? { senderMaster: admitted.senderMaster } : {}), validate });
-      } break;
-      case 'skillsOverview': if (options.skills) return options.skills.overview(record(args[0])); break;
-      case 'skillsDetail': if (options.skills) return options.skills.detail(record(args[0])); break;
-      case 'skillsSummary': if (options.skills) return options.skills.summary(); break;
-      case 'skillsMutate': if (options.skills) return options.skills.mutate(String(args[0]), record(args[1])); break;
-      case 'skillsExport': if (options.skills) return options.skills.exportBundle(record(args[0])); break;
-      case 'skillsImportPlan': if (options.skills) return options.skills.importPlan(args[0]); break;
-      case 'settingsBackup': if (options.settingsBackup) return options.settingsBackup(); break;
-      case 'triggersBackup': if (options.triggers) return options.triggers.backup(); break;
-      case 'skillsBackup': if (options.skills) return options.skills.backup(); break;
-      case 'managed': {
-        const section = options.managed?.get(args[0] as ManagedSection);
-        if (!section) throw new TowerError('not-found', 'Unknown managed settings section.');
-        if (args[1] === 'export') return section.export();
-        const hostId = record(args[3]).hostId;
-        if (args[1] === 'apply' && typeof hostId === 'string') { await section.apply(args[2], { hostId }); changed(); return { applied: true }; }
-        throw new TowerError('invalid', 'Invalid managed settings request.');
-      }
-      case 'publicAgentsOverview': if (options.publicAgents) return options.publicAgents.overview(); break;
-      case 'publicAgentsConversation': if (options.publicAgents) return options.publicAgents.conversation(args[0] as string, args[1] as string); break;
-      case 'publicAgentsMutate': if (options.publicAgents) return options.publicAgents.mutate(args[0] as string, args[1] as Record<string, unknown>); break;
-      // A visitor's request, passed on by the public listener: the slug, the visitor's cookie token and address.
-      case 'publicVisit': if (options.publicAgents) {
-        const action = args[0];
-        if (action !== 'state' && action !== 'login' && action !== 'message' && action !== 'reset') break;
-        const input = args[2] && typeof args[2] === 'object' ? args[2] as Record<string, unknown> : {};
-        return options.publicAgents.visit(action, String(args[1]), { ip: typeof input.ip === 'string' ? input.ip : 'unknown', token: typeof input.token === 'string' ? input.token : undefined, password: input.password, text: input.text });
-      } break;
-    }
-    throw new TowerError('invalid', 'Unknown runner operation.');
-  };
-  const mcpApi = () => options.api && new Proxy(options.api, { get(target, property, receiver) {
-    if (property !== 'call') return Reflect.get(target, property, receiver);
-    return (...args: Parameters<TowerApi['call']>) => {
-      const operation = args[0] as OperationName;
-      if (typeof operation !== 'string' || !Object.hasOwn(OPERATIONS, operation)) throw new TowerError('invalid', 'Unknown API operation.');
-      const previous = args[4];
-      const validate = () => { previous?.validate?.(); const storage = options.storage?.(); if (OPERATIONS[operation].write && storage && !storage.admissionOpen) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' }); };
-      validate();
-      return target.call(args[0], args[1], args[2], args[3], { ...previous, validate });
-    };
-  } });
-  const mcp = { api: mcpApi(), capabilities, publicChain, secretTools: options.secrets ? SECRET_TOOLS : undefined, secretAuthorize: options.secrets ? (capability: Extract<Capability, { kind: 'secret-run' }>) => options.secrets!.authorizeCapability(capability) : undefined, secretTool: options.secrets ? (capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>) => options.secrets!.tool(capability, name, args) : undefined, slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
-    githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined,
-    heartbeatAllowed: (run: Run) => { const origin = options.runs.sessionOrigin(run.sessionId); return !origin?.untrustedInput && (!origin || origin.kind === 'owner'); },
-    run: (runId: string) => options.runs.servingRun(runId) };
-  /** One tool request answered with a credential: a turn's own (over the endpoint) or a tool server process's (over the socket). */
-  const answerTool = async (credential: string, body: { method?: unknown; name?: unknown; arguments?: unknown }): Promise<unknown> => {
-    toolCalls++; lastRequest = Date.now();
-    try {
-      const storage = options.storage?.();
-      if (storage && !storage.admissionOpen && body.method !== 'tools/list') {
-        const operation = typeof body.name === 'string' ? (Object.keys(OPERATIONS) as OperationName[]).find(name => name.replace('.', '_') === body.name) : undefined;
-        if (!operation || OPERATIONS[operation].write || !storage.sessionsAvailable && operation.startsWith('sessions.')) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
-      }
-      return await handleMcpRequest(mcp, credential, body) ?? null;
-    } finally { toolCalls--; }
-  };
-  const tools = turnTools({ stateDir: options.stateDir, context: mcp, hostTodo, ask: answerTool });
-  let toolEndpoint: ToolEndpoint | undefined;
-  const giveTools = (endpoint: ToolEndpoint) => options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, endpoint, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
-  const host = localHost<RunnerReply>({
-    label: 'Runner', files: paths, identity: { protocol: RUNNER_PROTOCOL, stateDir: paths.stateDir, instance }, maxBytes: MAX_RPC_BYTES, requestTimeoutMs: 65_000, refusing: () => closing,
-    // A tool server process holds a capability, not the worker credential; it opens only /mcp.
-    guest: async (req, res) => {
-      const capability = req.headers.authorization?.match(/^Capability ([a-f\d]{64})$/)?.[1];
-      if (!capability) return false;
-      if (closing || draining || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(closing || draining ? 503 : 404); res.end(); return true; }
-      sendReply(res, await readJson(req, 1_000_000, 'Tool request too large.').then(body => answerTool(capability, body as Parameters<typeof answerTool>[1]))
-        .then(result => ({ result }), error => ({ error: { message: error instanceof Error ? error.message : 'Tool failed.' } })));
-      return true;
-    },
-    accepts: request => Array.isArray(request.args) && (!request.instance || request.instance === instance),
-    run: ({ method, args }) => { lastRequest = Date.now(); return dispatch(method, args as unknown[]); },
-    complete: (reply, request, failure) => {
-      if (reply.error) {
-        const value = failure as { disposition?: string; code?: unknown; commitDisposition?: 'committed' | 'not-committed' | 'unknown'; identity?: { commandId: string; sha256: string } };
-        // Only Tower's own named refusals travel; a system error's code (ENOENT) stays here.
-        const code = failure instanceof TowerError && typeof value.code === 'string' && /^[a-z][a-z-]{0,63}$/.test(value.code) ? value.code : undefined;
-        Object.assign(reply.error, { ...(value.disposition ? { disposition: value.disposition } : {}), ...(code ? { code } : {}), ...(value.identity ? { admission: value.identity } : {}), ...(value.commitDisposition ? { commitDisposition: value.commitDisposition } : {}) });
-      }
-      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !withoutSnapshot(request.method, request.args as unknown[]))) reply.snapshot = snapshot();
-    },
-  });
-  options.runs.on('change', changed);
-  options.sessions.on('change', changed);
-  options.autoPrompts?.on('change', changed);
-  options.triggers?.on('change', changed);
-  options.publicAgents?.on('change', changed);
-  options.sessionTasks?.on('change', changed);
-  options.slack?.on('change', changed);
-  let stopChecks: (() => void) | undefined;
-  // Status alone is not enough: a cancelled turn may still be closing its provider process.
-  const quiet = () => pending() === 0 && !options.runs.busy() && !options.autoPrompts?.busy()
-    && (options.storage && !options.storage().admissionOpen || !options.autoPrompts?.list().some(job => !['completed', 'error', 'cancelled'].includes(job.status)))
-    // A forced update hands queued turns and the workflows waiting on them to the successor; otherwise a continuation
-    // scheduled for later is saved and delivered by the successor, but nothing due soon or underway may be left behind.
-    && (options.storage && !options.storage().admissionOpen ? !(options.storageBusy ?? options.transient ?? options.inFlight)?.() && !options.runs.list().some(run => run.status === 'running' || run.approvals?.length) : forced ? !(options.transient ?? options.inFlight)?.() : !options.runs.hasWorkWithin(5 * 60 * 1000) && !options.inFlight?.());
-  const handOff = async () => {
-    if (forced && !closing && !draining) {
-      options.runs.driveUpdateDrain();
-      // A switch that still cannot happen well after the deadline must not keep new work waiting for good.
-      if (Date.now() > forced.deadline + FORCE_UPDATE_GIVE_UP_MS) {
-        console.error('The forced update could not hand off; new turns start again on this worker.');
-        forced = undefined;
-        options.runs.endUpdateDrain();
-        options.releaseIntake?.();
-        // The ordinary handoff goes on waiting for a quiet moment, its long hold counted from now.
-        if (handoff) { handoff.held = false; handoff.requestedAt = Date.now(); }
-        changed();
-      }
-    }
-    if (!handoff || closing || draining || (handoff.retryAt && Date.now() < handoff.retryAt)) return;
-    if (!handoff.held && !handoff.patient && Date.now() - handoff.requestedAt >= (options.handoffHoldMs ?? 6 * 60 * 60 * 1000)) { handoff.held = true; options.holdIntake?.(); }
-    if (!quiet()) return;
-    // Refuse new admissions first, then confirm nothing slipped in before this synchronous point.
-    draining = true;
-    if (!quiet()) { draining = false; return; }
-    const successor = handoff.successor;
-    const nonce = randomBytes(16).toString('hex');
-    let quiesced = false;
-    try {
-      // Mark first: a quiesce that fails halfway has still paused something and must be undone.
-      quiesced = true;
-      await options.quiesce?.();
-      // Work that slipped in while writes were saved keeps this worker in service.
-      if (!quiet()) throw new Error('Work started while the worker was pausing.');
-      const handoffRecord = { previous: instance, successor: nonce, version: APP_VERSION, clean: true as const, at: new Date().toISOString(), ...(options.storage && !options.storage().admissionOpen ? { storageTransition: true } : {}) };
-      await writeHandoff(paths.runtime, handoffRecord);
-      await options.closeStorage?.();
-    } catch (error) {
-      if (quiesced) options.resume?.();
-      draining = false;
-      if (!(error instanceof Error && error.message.startsWith('Work started'))) {
-        // A handoff that cannot be recorded is retried later, not every second, so intake is not paused repeatedly.
-        handoff.retryAt = Date.now() + 60_000;
-        console.error('Execution worker handoff failed; staying in service:', error);
-      }
-      return;
-    }
-    // Socket and credential are removed while this worker still holds the lock, so a successor's are never touched.
-    await close();
-    let carry: Buffer | undefined;
-    // State the successor may do without never stands in the way of starting it.
-    try { carry = options.handoffCarry?.(); } catch { console.error('The open vault could not be handed to the successor; it starts locked.'); }
-    (options.startSuccessor ?? spawnSuccessor)(successor, nonce, carry);
-    options.onHandedOff?.();
-  };
-  const close = async (idle = false) => {
-    if (closing) return;
-    closing = true;
-    try {
-      await Promise.all([options.runs.pauseAttachmentCleanup(), options.autoPrompts?.pauseAttachmentCleanup()]);
-      if (idle) await options.onIdle?.();
-      // Keep the authenticated diagnosis and lock until the database has acknowledged close or actually exited.
-      await options.closeStorage?.();
-      stopChecks?.();
-      options.runs.off('change', changed); options.sessions.off('change', changed); options.autoPrompts?.off('change', changed); options.triggers?.off('change', changed); options.publicAgents?.off('change', changed);
-      await host.close();
-      await toolEndpoint?.close();
-      tools.close();
-      await release();
-    } catch (error) {
-      closing = false;
-      options.onCloseFailure?.(error);
-      options.resume?.();
-      throw error;
-    }
-  };
-  try {
-    // Before this worker takes any run. One that cannot open it does not start, as without its socket: its turns would miss
-    // their tools without a word, while every page shows that there is no worker.
-    const endpoint = toolEndpoint = await openToolEndpoint(tools.open);
-    giveTools(endpoint);
-    await host.open();
-    stopChecks = (options.scheduleChecks ?? everySecond)({
-      handoff: () => handOff().catch(error => console.error('Worker handoff remains held:', error)),
-      idle: () => {
-        // A handoff past its quiet check owns shutdown until it hands off or resumes: the state stays locked meanwhile.
-        if (!options.onIdle || closing || draining || pending() || Date.now() - lastRequest < (options.idleMs ?? 30_000)) return;
-        if (options.runs.list().some(run => run.status === 'running' || run.status === 'queued')) return;
-        // A Claude process kept for background work (a dev server) after its run ended lives in this worker too.
-        if (options.runs.keepsProcess()) return;
-        if (options.autoPrompts?.list().some(job => !['completed', 'error', 'cancelled'].includes(job.status))) return;
-        if (options.slack?.hasActive()) return;
-        if (options.github?.hasPending() || options.github?.inFlight()) return;
-        if (options.triggers?.hasActive() || options.triggers?.inFlight()) return;
-        if (options.publicAgents?.hasActive() || options.publicAgents?.inFlight()) return;
-        // A Claude Code or Codex update keeps the worker: closing would hold its lock until npm ends, keeping a new web out.
-        if (options.inFlight?.()) return;
-        // Stop accepting requests and finish writes before releasing the worker lock.
-        void close(true).catch(error => { console.error('Runner idle cleanup failed:', error); });
-      },
-    });
-    // An adopted engine keeps running after its previous host closes, which paused these timers.
-    if (!options.storage || options.storage().admissionOpen) {
-      options.runs.resumeAttachmentCleanup();
-      options.autoPrompts?.resumeAttachmentCleanup();
-    }
-    return { instance, socketPath: paths.socket, close, changed, activate: (next: RunnerHostOptions) => {
-      Object.assign(options, { restoring: undefined }, next);
-      capabilities = options.capabilities ?? capabilities;
-      Object.assign(mcp, { api: mcpApi(), capabilities, secretTools: options.secrets ? SECRET_TOOLS : undefined,
-        secretAuthorize: options.secrets ? (capability: Extract<Capability, { kind: 'secret-run' }>) => options.secrets!.authorizeCapability(capability) : undefined,
-        secretTool: options.secrets ? (capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>) => options.secrets!.tool(capability, name, args) : undefined,
-        slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
-        githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined });
-      giveTools(endpoint);
-      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed); options.slack?.on('change', changed); options.sessionTasks?.on('change', changed);
-      changed();
-    } };
-  } catch (error) { await close(); throw error; }
-}
-
-/** Only the page fields leave the worker; the native file path stays private. */
-async function sessionHistory(sessions: SessionService, [nativeId, before, limit, after]: unknown[]): Promise<SessionHistoryPage | undefined> {
-  if (typeof nativeId !== 'string' || !nativeId || nativeId.length > 512) throw new TowerError('invalid', 'Invalid session history request.');
-  const page = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const from = page(after);
-  const history = from === undefined ? await sessions.detail(nativeId, page(before), page(limit)) : await sessions.following(nativeId, from, page(limit));
-  if (!history) return undefined;
-  return { messages: history.messages, hasMore: history.hasMore, ...(history.nextBefore !== undefined ? { nextBefore: history.nextBefore } : {}), ...(history.nextAfter !== undefined ? { nextAfter: history.nextAfter } : {}), ...(history.previousUser ? { previousUser: history.previousUser } : {}), ...(history.skipped !== undefined ? { skipped: history.skipped } : {}) };
-}
-
-/**
- * The web connection is the only RPC caller. It admits the owner's own requests, or work an owner
- * turn's agent asked for. Trigger and Slack origins are assigned inside the worker, never over RPC.
- */
-function admission(value: unknown): RunAdmission {
-  const input = value && typeof value === 'object' ? value as { autoPromptId?: string; origin?: unknown; requestId?: unknown; heartbeat?: unknown; sender?: unknown; senderMaster?: unknown; hostTodo?: unknown } : {};
-  const origin = input.origin === undefined ? { kind: 'owner' as const } : parseRunOrigin(input.origin);
-  if (!origin || (origin.kind !== 'owner' && origin.kind !== 'agent')) throw new TowerError('invalid', 'The web connection can only admit owner or agent work.');
-  if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !/^[a-f\d-]{36}$/i.test(input.requestId))) throw new TowerError('invalid', 'Invalid request ID.');
-  // Only the verified master's requests are marked, and only for display.
-  if (input.sender !== undefined && (input.sender !== 'master' || origin.controllerId)) throw new TowerError('invalid', 'Invalid sender.');
-  // Which master's own tool call it was; only with the master's mark.
-  const senderMaster = parseRunSenderMaster(input.senderMaster);
-  if (input.senderMaster !== undefined && (!senderMaster || input.sender !== 'master')) throw new TowerError('invalid', 'Invalid sender master.');
-  const hostTodo = input.hostTodo;
-  if (hostTodo !== undefined && (!origin.controllerId || !isSavedHostTodo(hostTodo))) throw new TowerError('invalid', 'Only a controlling computer names its todo.');
-  let heartbeat: HeartbeatAdmission | undefined;
-  if (input.heartbeat !== undefined) {
-    const value = record(input.heartbeat);
-    if (origin.kind !== 'agent' || origin.controllerId || Object.keys(value).some(key => !['targets', 'checkId', 'sessionIds', 'latestRunId', 'updatedAt', 'lastRequestAt'].includes(key))
-      || (value.targets !== undefined && (!Array.isArray(value.targets) || !value.targets.length || value.targets.length > 6 || value.targets.some(entry => {
-        const target = record(entry);
-        return Object.keys(target).some(key => !['taskId', 'sessionId', 'node', 'nativeRequestId', 'latestRunId', 'lastRequestAt'].includes(key)) || typeof target.taskId !== 'string' || !target.taskId || target.taskId.length > 200
-          || (target.nativeRequestId !== undefined && (typeof target.nativeRequestId !== 'string' || !target.nativeRequestId || target.nativeRequestId.length > 200))
-          || (target.latestRunId !== undefined && (typeof target.latestRunId !== 'string' || !target.latestRunId || target.latestRunId.length > 200))
-          || (target.lastRequestAt !== undefined && (typeof target.lastRequestAt !== 'string' || !Number.isFinite(Date.parse(target.lastRequestAt))))
-          || typeof target.sessionId !== 'string' || !target.sessionId || target.sessionId.length > 200 || (target.node !== undefined && (typeof target.node !== 'string' || !/^[a-f\d]{32}$/i.test(target.node)));
-      })))
-      || !Array.isArray(value.sessionIds) || !value.sessionIds.length || value.sessionIds.length > 7 || value.sessionIds.some(id => typeof id !== 'string' || id.length > 200)
-      || typeof value.checkId !== 'string' || !/^[a-f\d-]{36}$/i.test(value.checkId)
-      || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))
-      || (value.latestRunId !== undefined && (typeof value.latestRunId !== 'string' || value.latestRunId.length > 200))
-      || (value.lastRequestAt !== undefined && (typeof value.lastRequestAt !== 'string' || !Number.isFinite(Date.parse(value.lastRequestAt))))) throw new TowerError('invalid', 'Invalid heartbeat admission.');
-    heartbeat = value as unknown as HeartbeatAdmission;
-  }
-  return { ...(heartbeat ? { heartbeat } : {}), ...(input.autoPromptId !== undefined ? { autoPromptId: input.autoPromptId } : {}), origin,
-    ...(typeof input.requestId === 'string' ? { requestId: input.requestId.toLowerCase() } : {}), ...(input.sender === 'master' ? { sender: 'master' as const } : {}), ...(senderMaster ? { senderMaster } : {}),
-    ...(hostTodo ? { hostTodo: { assignment: hostTodo.assignment, todo: hostTodo.todo } } : {}) };
-}
-
-
-
-async function runnerContext({ stateDir, runs, sessions, slack, exclusions }: Pick<RunnerHostOptions, 'stateDir' | 'runs' | 'sessions' | 'slack' | 'exclusions'>) {
-  let titles = new SessionTitleStore(stateDir);
-  let closed = new ClosedSessionStore(stateDir);
-  let groups = new ProjectGroupStore(stateDir);
-  const metadata = async () => {
-    const nextTitles = new SessionTitleStore(stateDir), nextClosed = new ClosedSessionStore(stateDir), nextGroups = new ProjectGroupStore(stateDir);
-    await Promise.all([nextTitles.start(), nextClosed.start(), nextGroups.start()]);
-    titles = nextTitles; closed = nextClosed; groups = nextGroups;
-  };
-  await metadata();
-  const providers = await getProviderHealth();
-  const projectedSessions = () => projectSessionStates(runs.sessionList(sessions.list()), runs.list(), runs.settledRunIds());
-  const visibleSessions = () => {
-    const projected = projectedSessions();
-    const finished = finishedAutomationSessionIds(slack?.automation.workflows() ?? [], projected, runs.list());
-    const coordinators = new Set(slack?.coordinatorSessionIds() ?? []);
-    return projected.filter(session => !finished.has(session.id) && !coordinators.has(session.id)).map(session => closed.apply(titles.apply(session)));
-  };
-  /** Every conversation, also those the canvas leaves out once their work is done (Slack coordinators and the work they delegated). */
-  const allSessions = () => projectedSessions().map(session => closed.apply(titles.apply(session)));
-  const snapshot = (): Snapshot => ({ sessions: visibleSessions(),
-    runs: runs.list(), groups: withoutMasterFolder(groups.list(), stateDir), providers, scanning: false, hostname: hostname(), version: APP_VERSION, updatedAt: new Date().toISOString() });
-  return { snapshot, allSessions,
-    refresh: async () => { await Promise.all([sessions.refresh(true), metadata(), exclusions?.reload()]); },
-    detail: async (id: string) => { const session = runs.getSession(id); if (!session) return undefined; const history = await sessions.detail(runs.nativeSessionId(id)); return { ...(history ?? { messages: [], hasMore: false }), session: closed.apply(titles.apply(session)) }; },
-  };
-}
-
-/**
- * The execution worker. `testing` is for tests only (no production caller passes it): its `scheduleChecks` drives every
- * host this worker starts, so a test can count completed handoff checks instead of waiting seconds.
+ * The execution worker: starts every service in order behind the storage gate, then serves the web until a newer worker
+ * takes over or nothing needs it. `testing` is for tests only (no production caller passes it): its `scheduleChecks`
+ * drives every host this worker starts, so a test can count completed handoff checks instead of waiting seconds.
  */
 export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHostOptions, 'scheduleChecks'> = {}): Promise<void> {
   const paths = await runnerPaths(stateDir);
@@ -872,225 +100,51 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const release = await hostLock(paths.runtime).catch(error => { carry?.fill(0); throw error; });
   if (!release) { carry?.fill(0); return; }
   const bundle = await captureStorageBundle();
-  const build = storageBuildContext(bundle);
-  let database: StorageClient | undefined;
-  let storageStatus: WorkerStorageStatus = { state: 'starting', code: 'starting', reason: 'Storage is starting.', admissionOpen: false, sessionsAvailable: false, healthStatus: 200,
-    ...(build.ok ? { identity: build.identity } : {}) };
-  let storageEffects: (() => Promise<void>) | undefined;
-  let maintenanceHeld: Promise<void> = Promise.resolve();
-  let storageHoldGeneration = 0;
   const sessions = new SessionService({ launchProofs: join(stateDir, 'agent-launches.json'), launchMarks: launchMarksDir(stateDir) });
   await sessions.quiesce();
   const runOptions: ConstructorParameters<typeof RunManager>[0] = { stateDir, getSession: id => sessions.get(id), refreshSessions: () => sessions.refresh(true),
     latestUserMessage: id => latestNativeUserMessage(runs, id, nativeId => sessions.detail(nativeId, undefined, 200)),
     openCodexBridge: options => openCodexBridgeRun({ ...options, codexHome: sessions.codexHome }), trustWorkspace, holdUntilReady: true };
   const runs: RunManager = new RunManager(runOptions);
-  runs.holdStorage();
-  const startupHolds: Array<() => void | Promise<void>> = [];
-  const startupBusy: Array<() => boolean> = [];
-  let republishCold: (() => void) | undefined;
-  let bindPermissionsBeforeResume: (() => Promise<void>) | undefined;
-  const startupResumes: Array<() => void> = [];
-  const registerStorageHold = (hold: () => void | Promise<void>, resume: () => void, busy?: () => boolean) => { if (busy) startupBusy.push(busy); startupHolds.push(hold); startupResumes.push(resume); if (storageStatus.state !== 'ready') { const held = hold(); maintenanceHeld = Promise.all([maintenanceHeld, held]).then(() => undefined); } };
-  let diagnosticHost: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
-  const unavailable = (reported?: ReturnType<StorageClient['status']>) => {
-    storageHoldGeneration += 1;
-    const status = reported ?? database?.status();
-    storageStatus = { ...storageStatus, state: 'unavailable', code: status?.failure?.code ?? 'not-ready',
-      reason: status?.failure?.message ?? 'Storage is unavailable.', admissionOpen: false, healthStatus: 503,
-      ...(status?.failure ? { failure: { ...status.failure, ...(['thread-exited', 'deadline-exceeded'].includes(status.failure.code) ? { disposition: 'unknown' as const } : {}) } } : {}) };
-    runs.holdStorage();
-    const held = startupHolds.map(hold => hold());
-    maintenanceHeld = Promise.all([maintenanceHeld, ...held, storageEffects?.()]).then(() => undefined);
-    void maintenanceHeld.catch(error => console.error('Storage hold has unfinished maintenance:', error));
-    diagnosticHost?.changed();
-  };
-  /** A refusal of openWorkerStorage, as the worker reports it: admission stays closed and nothing was changed to get past it. */
-  const refused = (refusal: StorageRefusal) => {
-    const { failure: _failure, ...held } = storageStatus;
-    storageStatus = { ...held, state: refusal.state, code: refusal.code, reason: refusal.reason, healthStatus: refusal.healthStatus, admissionOpen: false,
-      ...(refusal.failure ? { failure: refusal.failure } : {}) };
-  };
-  /**
-   * One start of the storage (and every explicit retry): a fresh runtime preflight, then openWorkerStorage, which opens
-   * an existing storage unchanged or refuses it, and creates the schema and empty domain authorities only where there
-   * is nothing yet. A newer hold (its generation) wins over an attempt underway.
-   */
-  const attempt = async (reopen = false): Promise<boolean> => {
-    const generation = storageHoldGeneration;
-    const current = () => generation === storageHoldGeneration;
-    const preflight = await preflightStorage({ bundle, stateDir });
-    if (!current()) return false;
-    let opened: Awaited<ReturnType<typeof openWorkerStorage>>;
-    try {
-      opened = await openWorkerStorage({ stateDir, bundle, preflight, database, reopen, limits: { maxPayloadBytes: 16 * 1024 * 1024 }, onUnavailable: unavailable, proceed: current });
-    } catch (error) {
-      if (!current()) return false;
-      unavailable();
-      if (error instanceof StorageCommandError) storageStatus = { ...storageStatus, code: error.code, reason: error.message, failure: { phase: error.phase, code: error.code, message: error.message, retryable: error.retryable, sourcePreserved: database?.status().failure?.sourcePreserved ?? storageStatus.failure?.sourcePreserved ?? false, at: new Date().toISOString(), disposition: error.disposition } };
-      console.error('Storage preparation remains held:', error); return false;
-    }
-    // Kept for a retry, which reopens the same client.
-    database = opened.database ?? database;
-    // A failed open (a behind store refused at open included) arrives here through unavailable(), which moved the hold
-    // generation on: it answers `aborted`, and its status is already set.
-    if (opened.aborted || !current()) return false;
-    if (opened.refusal) { refused(opened.refusal); return false; }
-    if (await privateFile(join(stateDir, 'storage-permissions-pending.json'))) {
-      storageStatus = { ...storageStatus, state: 'recovery-required', code: 'permissions-receipt-held', reason: 'Permission receipt/effect reconciliation requires its explicit owner.', admissionOpen: false };
-      return false;
-    }
-    if (!current()) return false;
-    storageStatus = { ...storageStatus, state: 'ready', code: 'ready', reason: 'Storage is ready.', healthStatus: 200 };
-    delete storageStatus.failure;
-    return true;
-  };
-  const closeStorage = async () => { try { await database?.close(); } catch (error) { unavailable(); throw error; } };
-  let recoveryBusy = false;
-  const storageRecovery: NonNullable<RunnerHostOptions['storageRecovery']> = async (action, input) => {
-    if (!build.ok) throw new TowerError('unavailable', build.failure.message);
-    if (action === 'barrier') return readRecoveryBarrier(stateDir);
-    if (action === 'runs-receipt') {
-      if (typeof input.commandId !== 'string') throw new TowerError('invalid', 'Run receipt resolution needs its fixed command ID.');
-      if (recoveryBusy) throw new TowerError('conflict', 'A storage recovery command is underway.');
-      recoveryBusy = true;
-      try { return await runs.resolveAdmission(input.commandId); } finally { recoveryBusy = false; }
-    }
-    if (recoveryBusy) throw new TowerError('conflict', 'A storage recovery command is underway.');
-    if (!['snapshot', 'adopt', 'reconcile'].includes(action)) throw new TowerError('invalid', 'Unknown storage recovery action.');
-    recoveryBusy = true;
-    try {
-      if (action === 'snapshot') {
-        if (!database || !storageStatus.admissionOpen) throw new TowerError('unavailable', 'Storage is held.');
-        return await database.snapshot();
-      }
-      if (action === 'adopt' && (typeof input.snapshotId !== 'string' || typeof input.reason !== 'string')) throw new TowerError('invalid', 'Snapshot adoption needs an ID and reason.');
-      if (action === 'reconcile' && (typeof input.barrierId !== 'string' || !Array.isArray(input.scopes) || !input.scopes.every(scope => typeof scope === 'string') || typeof input.by !== 'string' || typeof input.evidence !== 'string')) throw new TowerError('invalid', 'Recovery reconciliation needs named scopes, owner and evidence.');
-      storageHoldGeneration += 1;
-      runs.holdStorage(); storageStatus.admissionOpen = false;
-      storageStatus = { ...storageStatus, state: 'recovery-required', code: 'owner-recovery', reason: 'Owner recovery holds durable effects.' };
-      maintenanceHeld = Promise.all([maintenanceHeld, ...startupHolds.map(hold => hold()), storageEffects?.()]).then(() => undefined);
-      await maintenanceHeld;
-      if (action === 'adopt') {
-        await closeStorage();
-        return await adoptSnapshot(stateDir, { snapshotId: input.snapshotId as string, reason: input.reason as string, context: build });
-      }
-      return await reconcileRecovery(stateDir, { barrierId: input.barrierId as string, scopes: input.scopes as string[], by: input.by as string, evidence: input.evidence as string, context: build });
-    } finally { recoveryBusy = false; }
-  };
-  // Every host has it, the diagnostic ones too: pages know what the owner closed only from the worker.
+  const services = new WorkerServices();
+  services.add('runs', runs);
+  let host: Awaited<ReturnType<typeof startRunnerHost>> | undefined;
+  const storage = new WorkerStorage({ stateDir, bundle, build: storageBuildContext(bundle), runs, sessions, services, serve: () => serveHeld(), changed: () => host?.changed() });
+  const { requireEffects } = storage;
+  // Every host has it, the diagnostic one too: pages know what the owner closed only from the worker.
   const closedSessions = new ClosedSessionStore(stateDir);
-  let ready = await attempt();
-  let retryNormal: (() => Promise<WorkerStorageStatus>) | undefined;
-  let retryRuntime: (() => Promise<WorkerStorageStatus>) | undefined;
-  if (!ready) {
-    let wake: (() => void) | undefined;
-    let trying = false;
-    const retry = async () => {
-      if (retryNormal) return retryNormal();
-      if (trying || recoveryBusy) return storageStatus;
-      trying = true;
-      try { ready = await attempt(Boolean(database)); if (ready) wake?.(); return storageStatus; }
-      finally { trying = false; }
-    };
-    diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
-      storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: retry, storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(),
+  const everyHost: RunnerHostOptions = { ...testing, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
+    storage: () => storage.status, retryStorage: storage.retry, storageRecovery: storage.recover, closeStorage: storage.close, onCloseFailure: () => storage.fail(),
+    inFlight: () => services.busy('ordinary'), transient: () => services.busy('forced'), storageBusy: () => storage.busy() || services.busy('storage'),
+    holdIntake: () => { void services.hold('intake'); }, releaseIntake: () => services.release('intake') };
+  /** The diagnostic host: pages see why the start waits or failed, and the owner can retry, recover or hand over. */
+  const serveHeld = async () => {
+    host ??= await startRunnerHost({ ...everyHost, restoring: true,
+      quiesce: async () => { await storage.settled(); await sessions.quiesce(); await runs.flushState(); }, resume: () => storage.show(),
       onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
-    // Only the owner's explicit retry starts the storage again: a refused or failed storage never retries itself.
-    await new Promise<void>(resolve => { wake = resolve; if (ready) resolve(); });
-  }
-  const permissionIntentHeld=async()=>Boolean(await privateFile(join(stateDir,'storage-permissions-pending.json')));
-  let externalIntentHeld=()=>false;
-  let domainsReady = false;
-  const requireEffects = async () => {
-    if (!domainsReady) throw new TowerError('unavailable', 'All seven SQL authorities must be ready before effects.');
-    if(externalIntentHeld()) throw new TowerError('unavailable','External SQL receipt reconciliation remains held.',{disposition:'not-admitted'});
-    if(await permissionIntentHeld()) throw new TowerError('unavailable','Permission SQL receipt/effect reconciliation remains held.',{disposition:'not-admitted'});
-    if (storageStatus.state !== 'ready' || !database || !(await database.gate('core')).open || storageStatus.state !== 'ready') throw new TowerError('unavailable', storageStatus.reason, { disposition: 'not-admitted' });
   };
-  /** What `requireEffects` knows without waiting (no file or database probe): false while storage is held. */
-  const effectsReady = () => domainsReady && !externalIntentHeld() && storageStatus.state === 'ready' && Boolean(database);
-  const startupGate = async () => {
-    const generation = storageHoldGeneration;
-    // Park at this await, before the next startup effect. Retrying the whole startup would replay restores
-    // and services already running; only this continuation may resume after the owner's successful retry.
-    try {
-      if (storageStatus.state === 'ready' && database) {
-        const gate = await database.gate('core');
-        const pendingAdmission = runs.pendingAdmission();
-        const permissionPending=await permissionIntentHeld() || externalIntentHeld();
-        if (gate.open && !permissionPending && !pendingAdmission && storageStatus.state === 'ready' && generation === storageHoldGeneration) return;
-        if (storageStatus.state === 'ready') storageStatus = { ...storageStatus, state: 'recovery-required', code: 'storage-gate-held', reason: permissionPending ? 'Permission SQL receipt/effect reconciliation remains held.' : pendingAdmission ? `Run admission receipt ${pendingAdmission.commandId} remains unresolved.` : gate.reasons.join(', '), admissionOpen: false };
-      }
-    } catch (error) {
-      // This catch covers only the actual storage await, never unrelated service initialization.
-      unavailable(); storageStatus.reason = error instanceof Error ? error.message : String(error);
-      if (error instanceof StorageCommandError) storageStatus = { ...storageStatus, code: error.code, failure: { phase: error.phase, code: error.code, message: error.message, retryable: error.retryable, sourcePreserved: database?.status().failure?.sourcePreserved ?? false, at: new Date().toISOString(), disposition: error.disposition } };
-      console.error('Startup storage gate remains held:', error);
-    }
-    runs.holdStorage();
-    maintenanceHeld = Promise.all([maintenanceHeld, ...startupHolds.map(hold => hold())]).then(() => undefined);
-    const previousRetry = retryNormal;
-    const resumed = new Promise<void>(resolve => {
-      let retrying = false;
-      retryNormal = async () => {
-        if (retrying || recoveryBusy) return storageStatus;
-        retrying = true;
-        try {
-          if (previousRetry && previousRetry === retryRuntime) {
-            const status = await previousRetry();
-            if (status.admissionOpen) resolve();
-            return status;
-          }
-          const generation = storageHoldGeneration;
-          if (await attempt(Boolean(database))) {
-            await maintenanceHeld;
-            if (generation !== storageHoldGeneration) return storageStatus;
-            await bindPermissionsBeforeResume?.();
-            if (generation !== storageHoldGeneration) return storageStatus;
-            for (const resume of startupResumes) resume();
-            resolve();
-          }
-          return storageStatus;
-        }
-        finally { retrying = false; }
-      };
-    });
-    if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
-      storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()),
-      quiesce: async () => { await maintenanceHeld; await sessions.quiesce(); await runs.flushState(); }, resume: () => { if (storageStatus.sessionsAvailable) sessions.resume(); }, onHandedOff: () => { sessions.stop(); setTimeout(() => process.exit(0), 100); } });
-    republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume();
-    await resumed;
-    // The last startup gates run after the full runtime retry handler has been installed.
-    if (previousRetry) retryNormal = previousRetry;
-  };
+  await storage.attempt();
   // Gate(core), not prepare's claim, precedes every restore and startup effect.
-  await startupGate();
+  await storage.startupGate();
   // A retired runs write (this start or an earlier one whose restore was not saved) may have started a queued run.
   const runsRetirements = await unsettledRunsRetirements(stateDir).catch((error: unknown) => {
     console.error(`Stranded stage evidence could not be listed; runs restore starts no queued run: ${error instanceof Error ? error.message : String(error)}`);
     return ['(unlisted)'];
   });
-  runs.useStorage(database!, { afterRetiredStage: runsRetirements.length > 0 });
-  await startupGate();
-  const externalRemote = new RemoteRepository(database!);
-  const externalPrompts = new AutoPromptRepository(database!);
-  const externalWorkflows = new WorkflowRepository(database!);
-  const permissionRepository = new PermissionsRepository(database!, stateDir, error => { unavailable(); storageStatus = { ...storageStatus, code: 'permissions-receipt-held', reason: String(error), admissionOpen: false }; });
-  externalIntentHeld = () => [externalRemote, externalPrompts, externalWorkflows].some(repository => Boolean(repository.pending()));
-  // openWorkerStorage made every domain authority present; a held load parks here and resumes on the owner's retry.
-  while (true) {
-    try {
-      await permissionRepository.load();
-      await startupGate();
-      domainsReady = true;
-      break;
-    } catch (error) {
-      unavailable(); storageStatus.reason = String(error); storageStatus.code = 'all-domains-bootstrap-held';
-      storageStatus.sessionsAvailable = false;
-      await startupGate();
-    }
-  }
+  const database = storage.database!;
+  runs.useStorage(database, { afterRetiredStage: runsRetirements.length > 0 });
+  await storage.startupGate();
+  const externalRemote = new RemoteRepository(database);
+  const externalPrompts = new AutoPromptRepository(database);
+  const externalWorkflows = new WorkflowRepository(database);
+  const externals = [externalRemote, externalPrompts, externalWorkflows];
+  const permissionRepository = new PermissionsRepository(database, stateDir, error => storage.fail({ code: 'permissions-receipt-held', reason: String(error) }));
+  storage.externalPending = () => externals.some(repository => Boolean(repository.pending()));
+  // openWorkerStorage made every domain authority present.
+  await storage.step(() => permissionRepository.load(), error => ({ code: 'all-domains-bootstrap-held', reason: String(error), sessionsAvailable: false }));
+  storage.permissionsHeld = async () => permissionRepository.held();
+  await storage.startupGate();
+  storage.domainsReady = true;
   const settingsOwner = {
     restore: async (name: import('../backup/payload.js').WorkerSqlFile, incoming: unknown) => {
       await requireEffects();
@@ -1113,19 +167,16 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const tools = isDefaultStateDir(stateDir) ? new ToolUpdates({ stateDir, env: process.env,
     // npm replaces files as it goes: then no session of that CLI may be working anywhere, in Tower's terminals included.
     hold: (provider, quiet) => quiet && sessions.list().some(session => session.provider === provider && session.status === 'working') ? undefined : runs.holdProvider(provider) }) : undefined;
-  let initializedAutoPrompts: AutoPromptManager | undefined;
   let initializedRetention: RetentionService | undefined;
-  let retentionBootstrapError: unknown;
-  let retentionBootstrapIssues: string[] = [];
+  let coldIssues: string[] = [];
   const nativeRoots = { claude: [join(sessions.claudeHome, 'projects')], codex: [join(sessions.codexHome, 'sessions'), join(sessions.codexHome, 'archived_sessions')] };
   const retentionStore = new RetentionStore(join(stateDir, 'retention'), { storage: database });
-  const startRetention = () => retentionStore.start();
   const retentionArchive = new RetentionArchive(join(stateDir, 'retention-cold'), [...nativeRoots.claude, ...nativeRoots.codex], [join(stateDir, 'retention-originals')]);
   const nativeRetention = createNativeRetentionAdapter(nativeRoots, { coldRoot: join(stateDir, 'retention-originals'), codexHome: sessions.codexHome, claudeHome: sessions.claudeHome });
   let publishedMembers: ReturnType<RetentionStore['list']>[number]['members'] = [];
   const publishCold = () => {
     let allMembers = retentionStore.list().flatMap(entry => entry.members || []);
-    if (storageStatus.state !== 'ready') {
+    if (storage.status.state !== 'ready') {
       const retained = new Map((publishedMembers || []).map(member => [`${member.operationId}:${member.sessionId}`, member]));
       for (const member of allMembers) if (member.state === 'cold' || !retained.has(`${member.operationId}:${member.sessionId}`)) retained.set(`${member.operationId}:${member.sessionId}`, member);
       allMembers = [...retained.values()];
@@ -1133,12 +184,11 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     publishedMembers = allMembers;
     runs.setRetentionLineage(allMembers,sessions.retentionRecords().launchers);
     const members = allMembers.filter(member => member.state === 'cold');
-    sessions.setColdRegistry(members.flatMap(member => [member.originalPath, ...(member.coldPath ? [member.coldPath] : [])]), allMembers.filter(member => member.state !== 'restored').map(member => `${member.provider}:${member.nativeId}`), async () => { if (storageStatus.state !== 'ready') return { complete: false, issues: ['storage-held'] }; await initializedRetention?.reconcileCold(); const issues = initializedRetention?.coldInspectionIssues() || (retentionBootstrapError ? ['cold-registry-bootstrap-failed'] : retentionBootstrapIssues); return { complete: !issues.length, issues }; });
+    sessions.setColdRegistry(members.flatMap(member => [member.originalPath, ...(member.coldPath ? [member.coldPath] : [])]), allMembers.filter(member => member.state !== 'restored').map(member => `${member.provider}:${member.nativeId}`), async () => { if (storage.status.state !== 'ready') return { complete: false, issues: ['storage-held'] }; await initializedRetention?.reconcileCold(); const issues = initializedRetention?.coldInspectionIssues() || coldIssues; return { complete: !issues.length, issues }; });
     // One in conflict whose record is not read here either is as far away: a message brings it back, or says why it cannot.
     const away = allMembers.filter(member => member.state === 'cold' || member.state === 'conflict' && !sessions.get(`${member.provider}:${member.nativeId}`));
     runs.setColdSessions(away.map(member => member.sessionId), id => initializedRetention ? initializedRetention.restoreSession(id) : Promise.reject(new Error('Retention is not ready.')));
   };
-  republishCold = publishCold;
   let temporaryReferences = (): string[] => [];
   const temporary = new TemporaryCollector({ protection: async () => {
     const inspected = await inspectTemporaryProtection();
@@ -1148,59 +198,34 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       ...runs.sessionList(sessions.list()).filter(session => session.activeProcess || session.status === 'working' || session.scheduledAt || session.creationPending || underway.has(session.id)).map(session => session.cwd)] }; } });
   try {
     await closedSessions.start();
+    // Physical failures of the storage say so themselves; a cold journal that cannot be read holds a healthy one.
+    await storage.step(() => retentionStore.start(), error => database.status().state === 'unavailable' ? {} : { code: 'cold-journal-unavailable', reason: String(error) });
+    storage.publishCold = publishCold;
     try {
-      await startRetention();
-    } catch (error) {
-      retentionBootstrapError = error;
-      // The SDK routes physical SQLite failures through onUnavailable. Only a
-      // healthy shared core may quarantine malformed retention metadata alone.
-      if (database?.status().state === 'unavailable') unavailable(database.status());
-      console.error(`Cold journal unavailable: ${String(error)}`);
-    }
-    if (!retentionBootstrapError) try {
       const entries = retentionStore.list();
       const members = entries.flatMap(entry => entry.members || []).filter(member => member.state !== 'restored');
       if (members.length) {
         const inspected = await nativeRetention.inspectCold(members);
-        retentionBootstrapIssues = inspected.complete ? [] : inspected.issues;
+        coldIssues = inspected.complete ? [] : inspected.issues;
         const updates = new Map(inspected.members.map(member => [`${member.operationId}:${member.sessionId}`, member]));
         const changed = entries.map(entry => ({ ...entry, members: entry.members?.map(member => updates.get(`${member.operationId}:${member.sessionId}`) || member) })).filter((entry, index) => JSON.stringify(entry) !== JSON.stringify(entries[index]));
-        if (changed.length) { await startupGate(); await retentionStore.putMany(changed); }
+        if (changed.length) { await storage.startupGate(); await retentionStore.putMany(changed); }
       }
-    } catch (error) { retentionBootstrapIssues = ['cold-inspection-failed']; console.error(`Cold inspection unavailable: ${String(error)}`); }
-    if (retentionBootstrapError) {
-      const holdColdJournal = (error: unknown) => {
-        retentionBootstrapError = error;
-        if (database?.status().state === 'unavailable') { unavailable(database.status()); return; }
-        storageStatus = { ...storageStatus, state: 'unavailable', code: 'cold-journal-unavailable', reason: String(error), healthStatus: 503, admissionOpen: false, sessionsAvailable: false };
-      };
-      holdColdJournal(retentionBootstrapError);
-      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce, storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()), storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), quiesce: () => sessions.quiesce(), onHandedOff: () => { carry?.fill(0); sessions.stop(); setTimeout(() => process.exit(0), 100); } });
-      await new Promise<void>(resolve => {
-        retryNormal = async () => {
-          try {
-            if (!await attempt(Boolean(database))) return storageStatus;
-            await startRetention(); retentionBootstrapError = undefined; resolve();
-          }
-          catch (error) { holdColdJournal(error); }
-          return storageStatus;
-        };
-      });
-    }
-    await startupGate();
+    } catch (error) { coldIssues = ['cold-inspection-failed']; console.error(`Cold inspection unavailable: ${String(error)}`); }
+    await storage.startupGate();
     publishCold();
     sessions.resume();
     await sessions.start();
     publishCold();
-    storageStatus.sessionsAvailable = true;
-    await startupGate();
+    storage.status.sessionsAvailable = true;
+    await storage.startupGate();
     const shims = await installLaunchShims(stateDir, thisBuild()).catch(error => { console.error(`Launch shims were not installed: ${error instanceof Error ? error.message : String(error)}`); return undefined; });
     if (shims) runOptions.launchMarks = { shims, marks: launchMarksDir(stateDir) };
 
     // Before any turn can start: a CLI still being replaced by an installer from before is held first.
-    await startupGate();
+    await storage.startupGate();
     await tools?.start(autoUpdateEnabled());
-    await startupGate();
+    await storage.startupGate();
     await runs.start();
     // runs.start() saved the restore (its flush throws otherwise): the queued runs it cancelled stay cancelled.
     if (runsRetirements.length) await settleRunsRetirements(runsRetirements.filter(path => path !== '(unlisted)')).catch(error => console.error(`Retired runs stage evidence stays unsettled: ${error instanceof Error ? error.message : String(error)}`));
@@ -1212,20 +237,18 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     await followedHost.start();
     /** Each section's owning module registers its export and apply here (see WorkerManagedSection). */
     const managed = new Map<ManagedSection, WorkerManagedSection>();
-    externalIntentHeld=()=>[externalRemote,externalPrompts,externalWorkflows].some(repository=>Boolean(repository.pending()));
-    const externalGate=async()=>{ await requireEffects(); for(const repository of [externalRemote,externalPrompts,externalWorkflows]) await repository.gate(); };
+    const externalGate = async () => { await requireEffects(); for (const repository of externals) await repository.gate(); };
     const ledger = new RemoteRequestLedger(stateDir,Date.now,undefined,externalRemote,externalGate);
     await ledger.start();
+    services.add('ledger', ledger);
     const context = await runnerContext({ stateDir, runs, sessions, exclusions });
     // Remote requests route without excluded folders and without any coordinator conversation, Slack or GitHub.
     let coordinators = (): ReadonlySet<string> => new Set();
     const git = gitRunner();
     const autoPrompts = new AutoPromptManager({ stateDir, runs, repository:externalPrompts, effectGate:externalGate, remote: { prepare: (paths, options) => exclusions.prepare(paths, options), matcher: () => exclusions.matcher(), coordinators: () => coordinators() },
       workspace: { clones: () => workspaceClones(), repositoryOf: cwd => folderRepository(cwd, git), clone: (url, signal) => cloneRepository(url, { git, signal }) }, ...context });
-    initializedAutoPrompts = autoPrompts;
-    autoPrompts.holdStorage();
-    registerStorageHold(() => autoPrompts.holdStorage(), () => { if (storageStatus.admissionOpen) autoPrompts.releaseStorage(); });
-    await startupGate();
+    services.add('autoPrompts', autoPrompts);
+    await storage.startupGate();
     await autoPrompts.start();
     // The owner's fast-judgment settings are read again each time, so a change on the settings page applies at once.
     const decisions = new DecisionService(stateDir,undefined,undefined,externalGate);
@@ -1235,7 +258,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     let triggerEngine: TriggerService | undefined;
     const github = new GitHubCoordinator({ stateDir, runs, autoPrompts, repository:externalWorkflows,effectGate:externalGate, currentSource:id=>triggerEngine?.githubSource(id), refresh: context.refresh, language: () => slack.language(),
       github: (triggerId, fresh, beforeSend) => { if (!triggerEngine) throw new Error('Triggers are still starting.'); return triggerEngine.githubClient(triggerId, fresh, beforeSend); } });
-    registerStorageHold(() => { github.hold(); }, () => { github.release(); }, () => github.inFlight());
+    services.add('github', github);
     coordinators = () => new Set([...slack.coordinatorSessionIds(), ...github.coordinatorSessionIds()]);
     // A delegated task's run stays until its coordinator has finished with it, across pruning and restarts.
     runs.setRetained(() => [...slack.automation.retainedRuns(), ...github.automation.retainedRuns()]);
@@ -1255,12 +278,13 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         // One page from the end: the review reads only the last few messages.
         conversation: async sessionId => (await sessions.detail(runs.nativeSessionId(sessionId), undefined, 40, { previousUser: false }))?.messages ?? [],
       } });
-    const secrets = new SecretRuntime({ stateDir, service: secretService, runs, reviewer: secretReviewer, effects: requireEffects, effectsReady, followed: () => followedHost.reload(),
+    const secrets = new SecretRuntime({ stateDir, service: secretService, runs, reviewer: secretReviewer, effects: requireEffects, effectsReady: storage.effectsReady, followed: () => followedHost.reload(),
       onConnect: sessionId => runs.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, sessionId),
-      onShareNotice: () => diagnosticHost?.changed(),
+      onShareNotice: () => host?.changed(),
       isClosed: async id => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds().has(id); },
       migrate: () => secretStore.migrate(), pendingImports: () => listPendingSecretImports(stateDir),
       importPending: (id, password) => importPendingSecret(stateDir, id, password, secretService, { openLegacy: openLegacyImport, restoreTriggers: async backup => { if (!triggerEngine) throw new Error('Triggers are still starting.'); await triggerEngine.restoreBackup(backup); } }) });
+    services.add('secrets', secrets);
     // The previous worker's open vault: turns restored below find it as the owner left it.
     if (carry) await secrets.adopt(carry).catch(() => { console.error('The vault handed over by the previous worker did not open; it stays locked until unlocked.'); }).finally(() => { carry?.fill(0); carry = undefined; });
     // A computer that follows a host opens its vault by itself (made first when it has none).
@@ -1272,8 +296,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       await decisions.start();
       return relatedSessionNotes(decisions.engine('relatedSessions'), run, session, visible.allSessions(), id => sessions.recentRequests(runs.nativeSessionId(id)));
     });
-    await startupGate();
-    registerStorageHold(() => { slack.holdNewWork(); }, () => { slack.releaseNewWork(); }, () => slack.hasTransient());
+    await storage.startupGate();
+    services.add('slack', slack);
     await slack.start();
     // Sessions created before provenance existed are classified once from surviving ledger links.
     runs.setExternalLinkResolver(ids => { const linked = slack.linkedSessions().sessionIds; return ids.some(id => linked.has(id)); });
@@ -1282,8 +306,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     const towerPorts = new Set<number>();
     const ownPorts = async () => { for (const port of await lockedPorts(stateDir)) towerPorts.add(port); return [...towerPorts]; };
     const publicAgents = new PublicAgentService({ stateDir, runs });
-    await startupGate();
-    registerStorageHold(() => { publicAgents.hold(); }, () => { publicAgents.release(); }, () => publicAgents.inFlight());
+    await storage.startupGate();
+    services.add('publicAgents', publicAgents);
     await publicAgents.start();
     // Skill files live in the account's home; only the Tower on its own state folder proposes new ones.
     const skills = new SkillService({ stateDir, homes: skillHomes(stateDir), sessions: () => visible.allSessions(), runs: () => runs.list(), origin: id => runs.sessionOrigin(id),
@@ -1294,16 +318,16 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // Only the Tower on the account's own state folder points the agents' global instructions at itself.
       ...(isDefaultStateDir(stateDir) ? { installGuidance: async () => { await installAgentGuidance({ stateDir, claudeHome: process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), codexHome: process.env.CODEX_HOME || join(homedir(), '.codex') }); } } : {}) });
     // Skills never keep the worker from starting.
-    await startupGate();
-    registerStorageHold(() => { skills.pause(); }, () => { skills.resume(); }, () => skills.inFlight());
+    await storage.startupGate();
+    services.add('skills', skills);
     await skills.start().catch(error => console.error(`Skills did not start: ${error instanceof Error ? error.message : String(error)}`));
     managed.set('skills', { export: () => skills.exportManaged(), apply: value => skills.applyManaged(value) });
     // What each conversation works on, summarized after its turns.
     const tasks = new SessionTasks({ stateDir, sessions: () => visible.allSessions(),
       history: (session, limit, before) => sessions.detail(runs.nativeSessionId(session.id), before, limit),
       model: async (request, options) => { await requireEffects(); return runAutoPromptModel(request, { stateDir, timeoutMs: options.timeoutMs, beforeSpawn:requireEffects }); } });
-    await startupGate();
-    registerStorageHold(() => { tasks.pause(); }, () => { tasks.resume(); }, () => tasks.inFlight());
+    await storage.startupGate();
+    services.add('tasks', tasks);
     await tasks.start().catch(error => console.error(`Session tasks did not start: ${error instanceof Error ? error.message : String(error)}`));
     runs.setSessionOverlay(session => tasks.apply(session));
     runs.on('change', () => tasks.changed());
@@ -1329,11 +353,12 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         visible: session => remoteSessionIds(visible.allSessions(), { matcher: exclusions.matcher(), coordinators: coordinators() }).has(session.id),
       } });
     await compactions.load();
+    services.add('compactions', compactions);
     // Made just below; the permission service only calls it once requests arrive.
     let reviewer!: PermissionReviewer;
     // One-shot runs: the command runs in this worker; the conversation hears its end unless it already read the result.
     // A claude or codex a run starts counts as the requesting conversation's own run, never as one the owner started.
-    const runner: PermissionRunner = new PermissionRunner({ stateDir, update: (id, run): Promise<void> => permissions.updateRun(id, run), env: (sessionId, env) => { if (storageStatus.state !== 'ready') throw new TowerError('unavailable', storageStatus.reason); return runs.launchEnv(sessionId, env); },
+    const runner: PermissionRunner = new PermissionRunner({ stateDir, update: (id, run): Promise<void> => permissions.updateRun(id, run), env: (sessionId, env) => { if (storage.status.state !== 'ready') throw new TowerError('unavailable', storage.status.reason); return runs.launchEnv(sessionId, env); },
       beforeStart: async id => {
         const approved = () => permissions.overview().requests.some(request => request.id === id && request.status === 'approved' && request.run?.status === 'waiting');
         const gate = async () => {
@@ -1351,7 +376,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         if (!await gate()) return approved() ? 'defer' : false;
         return approved();
       }, beforeLaunch: (id, command, cwd, timeout, launch) => permissions.launchReviewed(id, command, cwd, timeout, launch) });
-    registerStorageHold(() => runner.holdStorage(), () => runner.releaseStorage(), () => runner.active());
+    services.add('runner', runner);
     let stopping = false;
     let paused = false;
     // Read from the web's saved file each time: the owner may close a conversation at any moment.
@@ -1408,8 +433,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       timer.unref();
       runWaits.add(timer);
     };
-    const stopTelling = () => { stopping = true; for (const timer of runWaits) clearTimeout(timer); runWaits.clear(); };
-    if(!database) throw new TowerError('unavailable','Permission SDK owner is unavailable.');
+    services.add('notices', { pause: () => { paused = true; }, resume: () => { paused = false; }, inFlight: () => runNotices.size > 0,
+      close: () => { stopping = true; for (const timer of runWaits) clearTimeout(timer); runWaits.clear(); } });
     const permissions: PermissionService = new PermissionService({ stateDir, repository: permissionRepository, effectGate: requireEffects,
       requestGate: async request => { await closedSessions.start(); permissionAdmission(request); }, requestAdmission: permissionAdmission, session: id => runs.getSession(id), globalCodex: isDefaultStateDir(stateDir),
       decision: async (request, prompt, options) => runs.permissionDecision(request, prompt, { ...options, closed: await closedNow(request.sessionId) }),
@@ -1431,12 +456,12 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       followedHost: () => followedHost.reload() });
     // "호스트 설정 따르기": the host's rules for every project, reviewer setting and precedents (permissions/managed.ts).
     managed.set('permissions', { export: () => permissions.exportManaged(), apply: (value, context) => permissions.applyManaged(value, context.hostId) });
-    await startupGate();
-    bindPermissionsBeforeResume = () => permissions.bindAfterStorageRetry();
-    registerStorageHold(() => { permissions.pauseForStorage(); }, () => { permissions.resume(); });
+    await storage.startupGate();
+    storage.bindPermissions = () => permissions.bindAfterStorageRetry();
+    services.add('permissions', permissions);
     await permissions.start();
     await closedSessions.start();
-    await startupGate();
+    await storage.startupGate();
     await permissions.bootstrapEffects(closedSessions.closedIds());
     // Runs a previous worker left: allowed ones start now; ones it left running are stopped only when provably its own.
     // Nothing new runs, and the worker is not handed off, until that is done.
@@ -1483,10 +508,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // The decision reaches the conversation as the work it already was: the requesting turn's origin and approvals.
       reachable: request => Boolean(request.runId && runs.get(request.runId)?.origin),
       notify: (request, message, options) => runs.permissionDecision(request, `${TOWER_NOTICE} ${message}`, options).then(() => undefined) });
-    let startupComplete = false;
-    registerStorageHold(() => { reviewer.hold(); }, () => { if (startupComplete) reviewer.release(); }, () => reviewer.inFlight());
-    // Review writes create pending receipts, so they must wait until every startup admission gate has passed.
-    reviewer.hold();
+    services.add('reviewer', reviewer);
 
     runs.setClaudeSettings((cwd, sessionId) => permissions.claudeSettings(cwd, sessionId));
     // Turns the followed host starts here get the notes for every turn as well.
@@ -1507,10 +529,10 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
         // A trigger that continues a conversation works where that conversation does.
         const continued = sessionTargets(triggers).flatMap(id => { const cwd = runs.getSession(id)?.cwd; return cwd ? [cwd] : []; });
         return [...folderSettings(triggers), ...continued, ...groups.list().filter(group => group.pinned).map(group => group.cwd)]; } });
-    await startupGate();
-    registerStorageHold(() => { worktrees.pause(); }, () => { worktrees.resume(); }, () => worktrees.inFlight());
+    await storage.startupGate();
+    services.add('worktrees', worktrees);
     await worktrees.start().catch(error => console.error(`Worktree cleanup did not start: ${error instanceof Error ? error.message : String(error)}`));
-    const triggers = new TriggerService({ stateDir, storage: database!, secretStore, slack: () => slack.projection(), publicAgents: () => publicAgents.projection(), ownPorts,
+    const triggers = new TriggerService({ stateDir, storage: database, secretStore, slack: () => slack.projection(), publicAgents: () => publicAgents.projection(), ownPorts,
       // A trigger set up from a controlling computer checks the sharing list as it is when it runs.
       sharing: { check: async path => { await exclusions.reload(); return exclusions.excludesNow(path); }, now: path => exclusions.matcher().excludes(path) }, executor: {
       submitAutoPrompt: async (request, internal) => { await context.refresh(); return autoPrompts.submit(request, internal); },
@@ -1522,17 +544,13 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       coordinate: event => github.coordinate(event),
       coordination: id => github.coordination(id),
     } });
-    registerStorageHold(() => { triggers.hold(); }, () => { triggers.release(); }, () => triggers.inFlight());
+    services.add('triggers', triggers);
     triggerEngine = triggers;
-    await startupGate();
-    let restoredTriggers: { errors: string[] };
-    while (true) {
-      try { restoredTriggers = await triggers.start(restoring?.restore.triggers ? { restore: restoring.restore.triggers } : {}); break; }
-      catch (error) { unavailable(); storageStatus.reason = String(error); storageStatus.code = 'triggers-bootstrap-held'; await startupGate(); }
-    }
+    const restoredTriggers = await storage.step(() => triggers.start(restoring?.restore.triggers ? { restore: restoring.restore.triggers } : {}),
+      error => ({ code: 'triggers-bootstrap-held', reason: String(error) }));
     await restoring?.applied({ parts: restoring.restore.triggers ? ['triggers'] : [], errors: restoredTriggers.errors })
       .catch(error => console.error(`The restore's progress was not recorded: ${error instanceof Error ? error.message : String(error)}`));
-    await startupGate();
+    await storage.startupGate();
     await github.start();
     // Slack and triggers share one limit on provider turns running at once.
     runs.setAutomationLimit(triggers.settings().maxConcurrentRuns);
@@ -1607,59 +625,22 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     let retention: RunnerHostOptions['retention'];
     let retentionUnavailable: string | undefined;
     try {
-      if (retentionBootstrapError) throw retentionBootstrapError;
-      await startupGate();
-    await observer.start();
-      await startupGate();
-    await retentionService.start();
+      await storage.startupGate();
+      await observer.start();
+      await storage.startupGate();
+      await retentionService.start();
       initializedRetention = retentionService;
-      registerStorageHold(async () => { await retentionService.quiesce(); await temporary.quiesce(); }, () => { retentionService.resume(); temporary.resume(); });
-      await startupGate(); publishCold(); temporary.start();
+      services.add('retention', retentionService); services.add('temporary', temporary);
+      await storage.startupGate(); publishCold(); temporary.start();
       retention = { service: retentionService, archive: retentionArchive, temporary };
     } catch (error) {
       retentionService.stop();
       retentionUnavailable = `세션 보관 정책 초기화가 보류되었습니다. 기존 세션은 유지됩니다: ${error instanceof Error ? error.message : String(error)}`;
       console.error(retentionUnavailable);
     }
-    // A restore's skills are still being written (below): the worker hands over only after them.
-    let restoringSkills = Boolean(restoring);
-    storageEffects = () => {
-      paused = true;
-      autoPrompts.holdStorage(); runner.holdStorage();
-      slack.holdNewWork(); triggers.hold(); github.hold(); publicAgents.hold(); skills.pause(); tasks.pause(); worktrees.pause(); reviewer.hold(); permissions.pauseForStorage();
-      return (async () => {
-        try {
-          await initializedRetention?.quiesce(); await temporary.quiesce();
-          await Promise.all([runs.pauseAttachmentCleanup(), autoPrompts.pauseAttachmentCleanup()]);
-        } finally { publishCold(); sessions.resume(); }
-      })();
-    };
-    let retrying: Promise<WorkerStorageStatus> | undefined;
-    retryNormal = retryRuntime = () => recoveryBusy ? Promise.reject(new TowerError('conflict', 'A recovery command is underway.')) : retrying ??= (async () => {
-      const generation = storageHoldGeneration;
-      runs.holdStorage(); storageStatus.admissionOpen = false; if (storageEffects) maintenanceHeld = storageEffects();
-      sessions.resume();
-      try {
-        await maintenanceHeld;
-        if (!await attempt(true)) return storageStatus;
-        await requireEffects();
-        const pendingAdmission = runs.pendingAdmission();
-        if (pendingAdmission) await runs.resolveAdmission(pendingAdmission.commandId);
-        if (runs.pendingAdmission()) return storageStatus;
-        await permissions.bindAfterStorageRetry();
-        if (generation !== storageHoldGeneration) return storageStatus;
-        storageStatus.admissionOpen = true; runs.releaseStorage(); autoPrompts.releaseStorage();
-        paused = false; initializedRetention?.resume(); temporary.resume(); runs.resumeAttachmentCleanup(); autoPrompts.resumeAttachmentCleanup();
-        slack.releaseNewWork(); triggers.release(); github.release(); publicAgents.release(); skills.resume(); tasks.resume(); compactions.release(); worktrees.resume(); permissions.resume(); if (startupComplete) reviewer.release(); runner.releaseStorage();
-        // A runs stage this retry retired was this worker's own: its runs are live here, so once they are saved again
-        // the marks known now must not cancel the queued runs of the next start. Marks a later retry makes are its own.
-        try {
-          const marks = await unsettledRunsRetirements(stateDir);
-          if (marks.length) { await runs.flushState(); await settleRunsRetirements(marks); }
-        } catch (error) { console.error(`Retired runs stage evidence stays unsettled after a storage retry: ${error instanceof Error ? error.message : String(error)}`); }
-        return storageStatus;
-      } finally { retrying = undefined; }
-    })();
+    // A restore's skills are being written (below).
+    let restoringSkills = false;
+    services.add('restoredSkills', { inFlight: () => restoringSkills });
     const settingsBackup = async (): Promise<WorkerSqlSettings> => {
       await requireEffects();
       await permissionRepository.gate();
@@ -1667,67 +648,64 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       await requireEffects();
       return settings;
     };
-    const receiptCleanup = new ReceiptCleanup({ storage: database!,
+    const receiptCleanup = new ReceiptCleanup({ storage: database,
       // The gate also refuses while a permission commit kept on disk is unresolved. Writes lost since the start are the cleaner's own check.
       ready: async () => { if (paused) return false; await requireEffects(); return !paused; },
       onError: error => console.error(`Old storage receipts were not removed: ${error instanceof Error ? error.message : String(error)}`) });
-    const hostOptions: RunnerHostOptions = { ...testing, settingsBackup, stateDir, sessions, runs, closedSessions, retention, retentionUnavailable, autoPrompts, slack, github, triggers, publicAgents, skills, sessionTasks: tasks, compactions, pageSearch, api, secrets, capabilities, ledger, exclusions, managed, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
-      onIdle: async () => { receiptCleanup.stop(); await retention?.service.quiesce(); await temporary.quiesce(); await Promise.all([runs.pauseAttachmentCleanup(), autoPrompts.pauseAttachmentCleanup()]); clearInterval(secretExpiry); secrets.close(); stopTelling(); await tools?.stop(); triggers.close(); await triggers.settle(); github.close(); slack.close(); publicAgents.close(); await publicAgents.flush(); skills.close(); await skills.flush(); await tasks.close(); await compactions.close(); worktrees.close(); await worktrees.flush(); reviewer.close(); await reviewer.flush(); await runner.flush(); clearInterval(expiryTimer); permissions.close(); await permissions.flush(); await sessions.quiesce().catch(() => {}); sessions.stop(); await autoPrompts.close(); await runs.close(); },
-      inFlight: () => secrets.inFlight() || restoringSkills || slack.hasInFlight() || triggers.inFlight() || github.inFlight() || publicAgents.inFlight() || skills.inFlight() || tasks.inFlight() || compactions.inFlight() || worktrees.inFlight() || reviewer.inFlight() || runner.inFlight() || runNotices.size > 0 || Boolean(tools?.busy()),
-      // A forced update waits only for a compaction creating its session; one still reading or summarizing stops with the worker.
-      storageBusy: () => recoveryBusy || secrets.inFlight() || restoringSkills || slack.hasTransient() || triggers.inFlight() || github.automation.transient() || publicAgents.inFlight() || skills.inFlight() || tasks.inFlight() || compactions.inFlight() || worktrees.inFlight() || reviewer.inFlight() || runner.active() || runNotices.size > 0 || Boolean(tools?.busy()),
-      transient: () => secrets.inFlight() || restoringSkills || slack.hasTransient() || triggers.inFlight() || github.automation.transient() || publicAgents.inFlight() || skills.inFlight() || tasks.inFlight() || compactions.creating() || worktrees.inFlight() || reviewer.inFlight() || runner.inFlight() || runNotices.size > 0 || Boolean(tools?.busy()),
+    services.add('receipts', receiptCleanup);
+    const stopTimers = () => { clearInterval(secretExpiry); clearInterval(expiryTimer); };
+    const hostOptions: RunnerHostOptions = { ...everyHost, settingsBackup, retention, retentionUnavailable, autoPrompts, slack, github, triggers, publicAgents, skills, sessionTasks: tasks, compactions, pageSearch, api, secrets, capabilities, ledger, exclusions, managed,
+      handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
       // Work a Slack or GitHub coordinator delegated: its coordinator hears how it ended and decides what follows.
       delegated: run => Boolean(run.origin?.workflowId) && !coordinators().has(run.sessionId),
-      releaseIntake: () => { runs.holdGoalFollowing(false); slack.releaseNewWork(); triggers.release(); github.release(); publicAgents.release(); skills.resume(); tasks.resume(); compactions.release(); worktrees.resume(); if (startupComplete) reviewer.release(); },
-      holdIntake: () => { runs.holdGoalFollowing(true); slack.holdNewWork(); triggers.hold(); github.hold(); publicAgents.hold(); skills.pause(); tasks.pause(); compactions.hold(); worktrees.pause(); reviewer.hold(); },
-      quiesce: async () => { compactions.pause(); await receiptCleanup.hold(); await retention?.service.quiesce(); await temporary.quiesce(); await Promise.all([runs.pauseAttachmentCleanup(), autoPrompts.pauseAttachmentCleanup()]); paused = true; secrets.pause(); tools?.pause(); slack.pause(); triggers.pause(); github.pause(); publicAgents.pause(); skills.pause(); tasks.pause(); worktrees.pause(); reviewer.hold(); await reviewer.flush(); permissions.pause(); await Promise.all([secrets.flush(), worktrees.flush(), tasks.flush(), compactions.flush(), permissions.flush(), slack.flush(), triggers.flush(), github.flush(), publicAgents.flush(), skills.flush(), runs.flushState(), autoPrompts.flush(), ledger.flush(), sessions.quiesce()]); },
-      resume: () => { receiptCleanup.release(); publishCold(); sessions.resume(); if (!storageStatus.admissionOpen) return; compactions.resume(); retention?.service.resume(); temporary.resume(); runs.resumeAttachmentCleanup(); autoPrompts.resumeAttachmentCleanup(); paused = false; secrets.resume(); tools?.resume(); slack.resume(); triggers.resume(); github.resume(); publicAgents.resume(); skills.resume(); tasks.resume(); worktrees.resume(); permissions.resume(); if (startupComplete) reviewer.release(); sessions.resume(); },
+      ...leaving({ services, sessions, runs, autoPrompts, stopTimers, show: () => storage.show() }),
       // Nothing is running, so nothing is cancelled; the successor owns the state from here.
-      onHandedOff: () => { receiptCleanup.stop(); retention?.service.stop(); void temporary.close(); clearInterval(secretExpiry); secrets.close(); stopTelling(); void tools?.stop(); triggers.close(); github.close(); slack.close(); publicAgents.close(); skills.close(); void tasks.close(); void compactions.close(); worktrees.close(); reviewer.close(); clearInterval(expiryTimer); permissions.close(); sessions.stop(); setTimeout(() => process.exit(0), 2000); } };
-    if (diagnosticHost) diagnosticHost.activate(hostOptions); else diagnosticHost = await startRunnerHost(hostOptions);
-    await startupGate();
+      onHandedOff: () => {
+        stopTimers();
+        void services.close().catch(error => console.error('A service did not close after the handoff:', error));
+        sessions.stop();
+        setTimeout(() => process.exit(0), 2000);
+      } };
+    storage.wired = true;
+    if (host) host.activate(hostOptions); else host = await startRunnerHost(hostOptions);
+    await storage.startupGate();
     await permissions.reconcileNotifications().catch(error => console.error(`Permission decisions did not recover: ${error instanceof Error ? error.message : String(error)}`));
-    let admissionGeneration: number;
-    do { admissionGeneration = storageHoldGeneration; await startupGate(); }
-    while (admissionGeneration !== storageHoldGeneration || storageStatus.state !== 'ready');
-    await autoPrompts.startRuntimeEffects();
-    await slack.startRuntimeEffects();
-    await github.startRuntimeEffects();
-    storageStatus.admissionOpen = true;
-    runs.releaseStorage();
-    autoPrompts.releaseStorage();
-    runner.releaseStorage();
+    await storage.startupGate();
+    // Each may begin again after a storage failure halfway: what it had done is done, and it goes on from there.
+    await storage.step(() => autoPrompts.startRuntimeEffects());
+    await storage.step(() => slack.startRuntimeEffects());
+    await storage.step(() => github.startRuntimeEffects());
+    // Only now, though it runs since the start: an update under way does not keep a start that fails from ending.
+    if (tools) services.add('tools', tools);
+    storage.admit();
+    services.release('startup');
     runs.markReady();
-    startupComplete = true;
-    diagnosticHost?.changed();
-    reviewer.release();
+    host.changed();
     receiptCleanup.start();
     void retention?.service.cycle('scheduled', 'startup').catch(error => console.error(`Session retention: ${error instanceof Error ? error.message : String(error)}`));
     // A restore's skills are written once the worker serves: linking into project folders (on a slow volume, say) never
     // keeps it from starting. The restore is recorded as done after them; a worker that stops first leaves it to the next.
-    if (restoring) void (async () => {
-      const restoredSkills = restoring.restore.skills ? await skills.restore(restoring.restore.skills).catch(error => ({ restored: [], skipped: [{ name: '스킬', reason: error instanceof Error ? error.message : String(error) }] })) : undefined;
-      await restoring.finish({ parts: restoredSkills ? ['skills'] : [], errors: [], ...(restoredSkills ? { skills: restoredSkills } : {}) });
-    })().catch(error => console.error(`The restore's outcome was not recorded: ${error instanceof Error ? error.message : String(error)}`)).finally(() => { restoringSkills = false; });
+    if (restoring) {
+      // From here on a handoff waits for them; one that came before, and a start that failed, leave them to the next worker.
+      restoringSkills = true;
+      void (async () => {
+        const restoredSkills = restoring.restore.skills ? await skills.restore(restoring.restore.skills).catch(error => ({ restored: [], skipped: [{ name: '스킬', reason: error instanceof Error ? error.message : String(error) }] })) : undefined;
+        await restoring.finish({ parts: restoredSkills ? ['skills'] : [], errors: [], ...(restoredSkills ? { skills: restoredSkills } : {}) });
+      })().catch(error => console.error(`The restore's outcome was not recorded: ${error instanceof Error ? error.message : String(error)}`)).finally(() => { restoringSkills = false; });
+    }
     outliveWeb();
   } catch (error) {
-    if (error instanceof StorageCommandError || database?.status().state === 'unavailable' || runs.busy() || startupBusy.some(busy => busy())) {
-      // A startup failure is not permission to terminate accepted work or hand its lock to a second writer.
-      unavailable(); storageStatus.reason = error instanceof Error ? error.message : String(error);
-      republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume();
-      if (!diagnosticHost) diagnosticHost = await startRunnerHost({ ...testing, restoring: true, stateDir, sessions, runs, closedSessions, releaseStateLock: release, handoffNonce,
-        storage: () => storageStatus, storageRecovery, closeStorage, onCloseFailure: () => unavailable(),
-        storageBusy: () => recoveryBusy || startupBusy.some(busy => busy()),
-        retryStorage: async () => storageStatus,
-        quiesce: async () => { await maintenanceHeld; await sessions.quiesce(); await runs.flushState(); },
-        resume: () => { republishCold?.(); if (storageStatus.sessionsAvailable) sessions.resume(); },
-        onHandedOff: () => { sessions.stop(); setTimeout(() => process.exit(0), 100); } });
+    if (error instanceof StorageCommandError || database.status().state === 'unavailable' || runs.busy() || services.busy('storage')) {
+      // A startup failure is not permission to terminate accepted work or hand its lock to a second writer. Nothing of
+      // this start is left for a retry to go on with: the worker serves its diagnosis until a newer one takes over.
+      storage.fail({ reason: error instanceof Error ? error.message : String(error) });
+      storage.show();
+      await serveHeld();
       console.error('Startup continuation remains diagnostic; accepted work is preserved:', error);
       return;
     }
-    try { await initializedRetention?.quiesce(); await temporary.quiesce(); await Promise.all([runs.pauseAttachmentCleanup(), initializedAutoPrompts?.pauseAttachmentCleanup()]); carry?.fill(0); void tools?.stop(); sessions.stop(); }
-    finally { await closeStorage(); await release(); }
+    try { await services.pause(); carry?.fill(0); void tools?.stop(); sessions.stop(); }
+    finally { await storage.close(); await release(); }
     throw error;
   }
 }
