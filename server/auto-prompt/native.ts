@@ -52,8 +52,9 @@ const MAX_PROMPT = 512_000;
 const CODE_MODE_OFF_NOTICE = 'Code Mode is unavailable because ';
 /**
  * Code Mode's own two tools, through which a model reaches every other one. Codex (0.178) reports a call of them as a
- * `tool_call` item before the tools it reaches, and each of those as an item of its own (`mcp_tool_call`,
- * `command_execution`, `file_change`), which is judged by itself. Models try them also where routing turned it off.
+ * `tool_call` item before the tools it reaches; what those run is an item of its own (`mcp_tool_call`,
+ * `command_execution`, `file_change`), which is judged by itself, while a patch the read-only sandbox refused leaves
+ * none. Models try them also where routing turned it off.
  */
 const CODE_MODE_TOOLS = ['exec', 'wait'];
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
