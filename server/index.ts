@@ -578,6 +578,8 @@ async function main() {
       },
       'runs.answerApproval': ([id, approvalId], response) => runs.respondToApproval(id, approvalId, response),
       'runs.retryDenied': ([id, denialId]) => runs.approveDenied(id, denialId),
+      'runs.stopTask': ([id, taskId]) => runs.stopTask(id, taskId),
+      'runs.taskOutput': ([id, taskId]) => runs.taskOutput(id, taskId),
     },
     createSession: async (input, context) => {
       await repositories.prepareRun(input.cwd);

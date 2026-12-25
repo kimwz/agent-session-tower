@@ -190,7 +190,7 @@ export function RemoteChanges({ initial }: { initial?: RemoteChange[] }) {
   const changes = initial ?? value?.changes;
   const [shown, setShown] = useState(20);
   const actions: Record<RemoteAction, string> = { joined: t('제어를 시작함'), update: t('업데이트 요청'), session: t('새 세션'), message: t('메시지 보냄'), title: t('제목 변경'), close: t('세션 닫음'),
-    reopen: t('세션 다시 엶'), acknowledge: t('확인했음으로 표시'), approval: t('승인 요청에 답함'), steer: t('요청 끼워넣음'), 'take-back': t('대기 메시지 되돌림'), resume: t('한도 대기 작업을 바로 이어감'), cancel: t('작업 중지'), dismiss: t('실패 기록 지움'), 'auto-prompt': t('Auto Prompt'),
+    reopen: t('세션 다시 엶'), acknowledge: t('확인했음으로 표시'), approval: t('승인 요청에 답함'), steer: t('요청 끼워넣음'), 'take-back': t('대기 메시지 되돌림'), resume: t('한도 대기 작업을 바로 이어감'), cancel: t('작업 중지'), 'task-stop': t('백그라운드 작업 하나 중지'), dismiss: t('실패 기록 지움'), 'auto-prompt': t('Auto Prompt'),
     'auto-prompt-cancel': t('Auto Prompt 취소'), compact: t('세션 압축'), 'compact-cancel': t('세션 압축 취소'), repository: t('저장소 동기화'), 'folder-name': t('폴더 이름 변경'), file: t('파일 저장'), directory: t('폴더 만듦'),
     'terminal-open': t('터미널 엶'), 'terminal-close': t('터미널 끝냄'), trigger: t('트리거 변경'), 'claude-account': t('Claude 계정') };
   const accountChanges: Record<string, string> = { switch: t('전환함'), remove: t('목록에서 지움'), add: t('추가 시작') };

@@ -95,9 +95,8 @@ export async function insertIfItBelongs(dependencies: InsertDependencies, queued
   // The worker says whether this message could join the running turn at all (same origin, model and effort).
   if (runs.find(run => run.id === queued.id)?.canSteer === false) return 'skipped';
   const target = runs.find(run => run.sessionId === queued.sessionId && run.status === 'running' && !run.steering);
-  // A turn that only waits for background work takes owner messages by itself. While one asks the owner, nothing goes in
-  // but what the owner inserts: Claude may take no message before the answer.
-  if (!target || target.backgroundWait || target.approvals?.length) return 'skipped';
+  // A turn that only waits for background work takes owner messages by itself.
+  if (!target || target.backgroundWait) return 'skipped';
   const started = performance.now();
   const subject = queued.prompt.trim() || queued.attachments?.map(file => file.name).join(', ') || '';
   const record = (result: DecisionRecord['result'], probabilities: Record<string, number>, detail?: string) =>
@@ -111,7 +110,6 @@ export async function insertIfItBelongs(dependencies: InsertDependencies, queued
   }
   const probabilities = { now: judged.now, after: judged.after };
   if (!judged.insert) { record('waiting', probabilities); return 'waiting'; }
-  if (dependencies.runs().find(run => run.id === target.id)?.approvals?.length) { record('waiting', probabilities, 'The turn asks for a permission now.'); return 'waiting'; }
   let inserted: Run;
   try {
     inserted = await dependencies.steer(queued.id, target.id);

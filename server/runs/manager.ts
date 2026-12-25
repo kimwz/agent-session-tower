@@ -10,13 +10,14 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock } from '../../shared/types.js';
+import type { CreateSessionRequest, MessageAttachments, Provider, Run, RunApprovalResponse, RunDenial, RunInstructions, RunOrigin, Session, SteerBlock, TaskOutput } from '../../shared/types.js';
 import { attachmentPrompt, AttachmentStore, claudeImageBlocks, imagePaths } from '../stores/attachments.js';
 import { normalizeSessionTitle } from '../../shared/session-title.js';
 import type { CodexBridgeRun, CodexBridgeOptions } from './codex-bridge.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
-import { movesForegroundAside, SteeringError } from './steering.js';
+import { insertedAs, SteeringError } from './steering.js';
 import { ClaudeControl } from './claude-control.js';
+import { taskGone, type ClaudeTasks } from './claude-tasks.js';
 import type { CodexStdioOptions, CodexStdioRun } from './codex-stdio.js';
 import { retryClosed } from './denials.js';
 import { withNativeContext } from '../sessions/context.js';
@@ -531,7 +532,7 @@ export class RunManager extends EventEmitter {
   get(id: string): Run | undefined { const run = this.runs.get(id); return run && this.copy(run); }
   /** `followedRun` among all runs. The coordinators ask it every second for every task they ever gave away, so only the answer is copied. */
   followed(id: string): Run | undefined { return followedRun([...this.runs.values()], id, run => this.copy(run)); }
-  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
+  private copy(run: Run): Run { return { ...shown(run), ...steerable(this.steering(run)), ...this.owned.get(run.id)?.tasks?.shown(), ...(this.takeable(run) ? { editable: true as const } : {}), ...(run.steering ? { steering: { ...run.steering } } : {}), ...(run.attachments ? { attachments: run.attachments.map(item => ({ ...item })) } : {}),
     ...(run.contextUsage ? { contextUsage: { ...run.contextUsage } } : {}),
     ...(run.approvals ? { approvals: structuredClone(run.approvals) } : {}), ...(run.denied ? { denied: this.denials(run) } : {}) }; }
 
@@ -812,20 +813,17 @@ export class RunManager extends EventEmitter {
     return adapter?.canSteer?.() && adapter.steer ? { target, adapter } : { blocked: 'starting' };
   }
 
-  /**
-   * Whether a Claude process Tower started still lives for this conversation: never start a second one beside it. Only one
-   * that broke is passed over (`setAside`): it takes no run any more, and what it still runs may never end (a server).
-   */
+  /** Whether a Claude process Tower started still lives for this conversation: never start a second one beside it. */
   private liveProcess(sessionId: string): boolean {
-    for (const [id, owned] of this.owned) if (!owned.setAside && this.runs.get(id)?.sessionId === sessionId) return true;
+    for (const id of this.owned.keys()) if (this.runs.get(id)?.sessionId === sessionId) return true;
     return false;
   }
 
   /** The Claude process kept for background work after its last run ended (see claudeProcess), as that run. */
   private keptRun(sessionId: string): Run | undefined {
-    for (const [id, owned] of this.owned) {
+    for (const id of this.owned.keys()) {
       const run = this.runs.get(id);
-      if (!owned.setAside && run?.sessionId === sessionId && FINISHED.has(run.status)) return run;
+      if (run?.sessionId === sessionId && FINISHED.has(run.status)) return run;
     }
     return undefined;
   }
@@ -909,12 +907,15 @@ export class RunManager extends EventEmitter {
       if (this.stopping || selected.target.status !== 'running' || !selected.adapter.canSteer?.()) throw new SteeringError('The active turn finished before delivery.', 'rejected');
       // Saving yielded; an automatic insert goes only while the turn is still just waiting.
       if (options.whileWaiting && !onlyWaits(selected.target)) throw new SteeringError('The waiting turn resumed before delivery.', 'rejected');
+      // After its turn Claude may take nothing before the owner's answer, and a message not taken within 15 s is given up.
+      // So what Tower decided to insert into that turn stays queued; the owner's own click names no turn and goes in.
+      if (options.targetRunId !== undefined && this.owned.get(selected.target.id)?.awaitsAnswer?.()) throw new SteeringError('The turn has answered and waits for the owner to answer a request; the message waits as well.', 'rejected');
       const prompt = attachmentPrompt(run.prompt, attachments);
       submitted = true;
       this.drain.noteHandedOver(run);
       if (selected.adapter instanceof ClaudeControl) {
         const delivery = selected.adapter.steer({ type: 'user', uuid: run.id, session_id: this.getSession(run.sessionId)!.nativeId, parent_tool_use_id: null,
-          message: { role: 'user', content: [{ type: 'text', text: prompt }, ...claudeImageBlocks(attachments)] } }, { background: movesForegroundAside(run) });
+          message: { role: 'user', content: [{ type: 'text', text: prompt }, ...claudeImageBlocks(attachments)] } }, insertedAs(run));
         // Claude confirms only when it takes the instruction at its next step, which can be minutes away, so the
         // answer is that it was handed over and the run records how it ends.
         this.admissions.delete(run.id);
@@ -1106,6 +1107,16 @@ export class RunManager extends EventEmitter {
     if (run.denied) run.denied = run.denied.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
     this.changed(run);
     return this.get(runId)!;
+  }
+
+  /** The owner stops one background task of the run's Claude process, also once another run took the process over. Whose request this is, the web decides (`ownerPage`). */
+  async stopTask(runId: string, taskId: string): Promise<void> { await this.tasksOf(runId).stop(taskId); }
+  /** The end of such a task's log, for the owner's page alone: it is kept nowhere. */
+  async taskOutput(runId: string, taskId: string): Promise<TaskOutput> { return this.tasksOf(runId).output(taskId); }
+  private tasksOf(runId: string): ClaudeTasks {
+    const tasks = this.owned.get(this.servedBy(runId))?.tasks;
+    if (!tasks) throw taskGone();
+    return tasks;
   }
 
   /** The state lock cannot be released while this store still deletes published originals. */
@@ -1408,8 +1419,7 @@ export class RunManager extends EventEmitter {
       const { owned, summary } = exit;
       if (owned.killTimer) clearTimeout(owned.killTimer);
       this.owned.delete(run.id);
-      // One set aside gave the conversation free then: what holds it now is a run that started beside it.
-      if (!owned.setAside) this.reservedSessions.delete(session.id);
+      this.reservedSessions.delete(session.id);
       this.settledRuns.add(run.id);
       this.locallySettled.delete(session.id);
       this.locallySettled.set(session.id, Date.now());

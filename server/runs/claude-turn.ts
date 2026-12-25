@@ -11,7 +11,8 @@ import { BackgroundTaskTracker, messageText, type FinishedTask } from './backgro
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
 import { ClaudeOutput } from './claude-output.js';
-import { dueTimes, reduceClaudeTurn, servedRun, setAside, startedTurn, takesNextRun, turnError, turnUnderWay, TURN_TIMERS, type Facts, type TurnEffect, type TurnError, type TurnEvent, type TurnTimer } from './claude-turn-state.js';
+import { ClaudeTasks } from './claude-tasks.js';
+import { awaitsAnswer, dueTimes, reduceClaudeTurn, servedRun, startedTurn, takesEarlierNotices, takesNextRun, turnError, turnUnderWay, TURN_TIMERS, type Facts, type TurnEffect, type TurnError, type TurnEvent, type TurnTimer } from './claude-turn-state.js';
 import { ClaudeDenials } from './denials.js';
 import { ClaudeLimitWatch } from './limit-resume.js';
 import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
@@ -148,7 +149,6 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     state = next.state;
     setTimers();
     for (const effect of next.effects) perform(effect);
-    if (!owned.setAside && !owned.killTimer && setAside(state)) { owned.setAside = true; host.release(session.id); }
   };
   const broken = (text: string, stop = true): void => dispatch({ type: 'broken', text, stop });
   const setTimers = (): void => {
@@ -248,20 +248,22 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       dispatch({ type: 'notice taken', id: event.uuid });
       tasks.observeReplay(event); wakeups.observeReplay(replayed);
     }
-    if (own && tasks.observe(event)) dispatch({ type: 'work changed' });
+    // The page lists the tasks, which are not among what the turn's own effects report.
+    if (own && tasks.observe(event)) { dispatch({ type: 'work changed' }); host.changed(state.last); }
     if (own && event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded === false) owned.claude?.foregroundStarted();
     if (main) wakeups.observe(event);
     const served = servedRun(state);
     if (served && own && denials.observe(served, event)) host.changed(served);
     limits.observe(event);
     if (main && event.type === 'stream_event' && event.event?.type === 'message_start') tasks.observeReply(event.event.message?.id);
-    if (main && event.type === 'assistant' && !event.isMeta && !event.is_meta && !String(event.message?.model || '').includes('synthetic')) tasks.observeReply(event.message?.id);
+    // What the main conversation's model wrote, not what Claude Code wrote in its name.
+    if (main && event.type === 'assistant' && !event.isMeta && !event.is_meta && !String(event.message?.model || '').includes('synthetic')) { tasks.observeReply(event.message?.id); output.measure(event.message); }
     output.observe(event, main);
     if (main && event.type === 'result') turnOver(event, served);
   };
   const turnOver = (event: Record<string, any>, served: Run | undefined): void => {
     // The run's own turn, if this one only took an earlier process's notices, begins now.
-    if (state.phase.at === 'working' && state.phase.prompt === 'after notices') { limits.begin(); dispatch({ type: 'result' }); return; }
+    if (takesEarlierNotices(state)) { limits.begin(); dispatch({ type: 'result' }); return; }
     const usage = sawSessionId && !turnError(state) ? output.usage(event.modelUsage) : undefined;
     if (served && usage) { served.contextUsage = usage; host.changed(served); }
     const error = event.is_error && served ? failure(event) : undefined;
@@ -300,10 +302,12 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     return owned;
   };
   const start = (): void => {
+    const open = (): boolean => child.exitCode === null && !child.stdin.destroyed && !child.stdin.writableEnded;
     owned.claude = new ClaudeControl({
+      open,
       write: message => new Promise<void>((resolve, reject) => {
         const served = servedRun(state);
-        if ((served && served.status !== 'running') || child.exitCode !== null || child.stdin.destroyed || child.stdin.writableEnded) { reject(new Error('Provider input is closed.')); return; }
+        if ((served && served.status !== 'running') || !open()) { reject(new Error('Provider input is closed.')); return; }
         child.stdin.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve());
       }),
       onApproval: approval => {
@@ -325,7 +329,9 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       // Instructions queued behind this turn can be inserted now; the page is told without waiting for output.
       onReady: () => host.changed(state.last),
     });
+    owned.tasks = new ClaudeTasks(tasks, owned.claude, () => state.ended === true);
     owned.finishInput = () => dispatch({ type: 'settled' });
+    owned.awaitsAnswer = () => awaitsAnswer(state);
     /**
      * The conversation's next run goes into a kept process as a turn of its own, while no turn is under way here. A run
      * still waiting for its background work keeps it: what arrives meanwhile is inserted into that run, as before.

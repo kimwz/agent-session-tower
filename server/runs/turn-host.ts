@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'n
 import type { Provider, Run, Session } from '../../shared/types.js';
 import type { AttachmentStore } from '../stores/attachments.js';
 import type { ClaudeControl } from './claude-control.js';
+import type { ClaudeTasks } from './claude-tasks.js';
 import type { LimitPassed } from './claude-turn-state.js';
 import type { CodexBridgeOptions, CodexBridgeRun } from './codex-bridge.js';
 import type { CodexStdioOptions, CodexStdioResult, CodexStdioRun } from './codex-stdio.js';
@@ -19,9 +20,11 @@ export interface OwnedProcess {
   done: Promise<void>;
   killTimer?: ReturnType<typeof setTimeout>;
   claude?: ClaudeControl;
+  /** What runs in its background, for the owner's page. */
+  tasks?: ClaudeTasks;
   finishInput?: () => void;
-  /** It broke, takes no further run and runs on only for its background work: the conversation's next run starts beside it. */
-  setAside?: true;
+  /** Whether its run's turn is over while the owner is still asked something (see claude-turn-state.ts). */
+  awaitsAnswer?: () => boolean;
   /** Whether `adopt` would take a run now. */
   canAdopt?: () => boolean;
   /**
