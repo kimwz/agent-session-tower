@@ -13,7 +13,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWebAsset } from './web-assets.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
-import { CLAUDE_ACCOUNTS_CHECKED, DENIED_RETRY_PATH, OWNER_PAGE_CHECKED } from '../../shared/link.js';
+import { CLAUDE_ACCOUNTS_CHECKED, DENIED_RETRY_PATH, HOST_TODO_HEADER, OWNER_PAGE_CHECKED } from '../../shared/link.js';
 import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, DENIED_RETRY_OWNER_ONLY, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
 import { MAX_SKILL_BUNDLE_BYTES } from '../../shared/skills.js';
@@ -966,6 +966,10 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         // Only this server says a request passed the owner check; whatever the browser sent under that name is dropped first.
         delete req.headers[CLAUDE_ACCOUNTS_CHECKED];
         delete req.headers[OWNER_PAGE_CHECKED];
+        delete req.headers[HOST_TODO_HEADER];
+        if (req.method === 'POST' && /^(?:sessions|sessions\/[^/]+\/messages|auto-prompts)$/.test(nodeRoute[2])) {
+          issueOf(taskId => { const handed = backend.todos?.handOver?.(nodeRoute[1], req.headers['x-tower-request-id'], taskId); if (handed) req.headers[HOST_TODO_HEADER] = handed; });
+        }
         if (DENIED_RETRY_PATH.test(`/api/${nodeRoute[2]}`)) {
           if (!ownerPage) return json(res, 403, { error: DENIED_RETRY_OWNER_ONLY });
           req.headers[OWNER_PAGE_CHECKED] = '1';

@@ -112,6 +112,24 @@ test('an instruction from the same calling turn joins the delegated turn it star
   assert.equal(f.read(typed.id).steerBlocked, 'delegation', 'the owner’s own message does not join delegated work either');
 });
 
+test('work for a controlling Tower’s todo joins only a turn for that todo; that Tower’s other messages join as before', async t => {
+  const f = await fixture(t, { resolveRunTools: () => ({ required: true }) });
+  const origin = { kind: 'owner' as const, controllerId: 'c'.repeat(32) };
+  const work = (todo?: string) => f.manager.enqueue(f.session.id, `For ${todo}`, {}, { origin, ...(todo ? { hostTodo: { assignment: randomUUID(), todo } } : {}) });
+  const first = await work('issue');
+  await until(() => f.controls.length === 1 && Boolean(f.read(first.id).startedAt));
+  const other = await work('other'), same = await work('issue'), typed = await work();
+  await until(() => Boolean(f.read(same.id).canSteer));
+  assert.deepEqual([f.read(other.id).canSteer, f.read(other.id).steerBlocked], [false, 'delegation'], 'its comments would go to the running turn’s todo');
+  assert.equal(f.read(typed.id).canSteer, true);
+  for (const run of [other, same, typed]) await f.manager.cancel(run.id);
+  f.controls[0].finish(); await until(() => f.read(first.id).status === 'completed');
+  const plain = await work();
+  await until(() => f.controls.length === 2 && Boolean(f.read(plain.id).startedAt));
+  const later = await work('issue');
+  assert.equal(await until(() => f.read(later.id).steerBlocked), 'delegation', 'a turn without a todo has no tools for one');
+});
+
 test('private tool changes reach only the active owner turn, with no new run or visible history', async t => {
   const f = await fixture(t, { resolveRunTools: secretTools });
   f.manager.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, f.session.id);

@@ -1,6 +1,7 @@
 import { toolTimeoutSeconds, type SessionMcpServers, type StdioMcpServer } from './session-mcp.js';
 import { MASTER_APPROVED_TOOLS } from './subscription.js';
 import { TODO_TOOL_NAMES, TODO_TOOLS_SERVER } from '../todo/agent-tools.js';
+import { HOST_TODO_SERVER, HOST_TODO_TOOL_NAMES } from '../todo/host-tools.js';
 
 /** A tool server as Codex's `mcp_servers` config takes it, with the settings Tower adds for its own servers. */
 export type CodexMcpServer = (StdioMcpServer | { url: string; http_headers: Record<string, string> }) & {
@@ -21,6 +22,7 @@ export const CODEX_APPROVED_TOWER_TOOLS: Readonly<Record<string, readonly string
   tower_secrets: ['secrets_list'],
   // The owner opened the todos to every agent (2026-10-17): reading and changing them needs no review.
   [TODO_TOOLS_SERVER]: TODO_TOOL_NAMES,
+  [HOST_TODO_SERVER]: HOST_TODO_TOOL_NAMES,
 };
 
 /**

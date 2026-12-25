@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { MASTER_PANELS, type MasterDirectiveResult, type MasterFilter, type MasterPanel, type MasterScreenCommand, type MasterStreamEvent } from '../../shared/master.js';
+import { MASTER_PANELS, TODO_MASTER_ISSUE_HEADER, type MasterDirectiveResult, type MasterFilter, type MasterPanel, type MasterScreenCommand, type MasterStreamEvent } from '../../shared/master.js';
 import { NODE_ID, TOWER_TOOLS, TowerTools, truncate, type TowerToolsOptions } from '../tower-tools/tools.js';
 import { apiTarget } from '../tower-tools/api-target.js';
 import { masterWorkerModel, parseModelSettings } from '../../shared/models.js';
@@ -109,7 +109,8 @@ export class MasterTools extends TowerTools {
   readonly screen: MasterScreen;
 
   constructor(private readonly master: MasterToolsOptions) {
-    super(master);
+    // Work an issue master hands to a joined computer is for its todo too, which the web tells that computer.
+    super({ ...master, nodeHeaders: [TODO_MASTER_ISSUE_HEADER] });
     this.screen = 'screen' in master ? master.screen : new MasterScreen(master);
   }
 

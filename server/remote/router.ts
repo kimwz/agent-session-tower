@@ -24,7 +24,7 @@ import type { RemoteExclusionStore } from './exclusions.js';
 import { remoteJob, remoteJobVisible, remotePage, remoteRepository, remoteRun, remoteSession, remoteSessionIds, remoteSnapshot, type RemoteScope } from './visibility.js';
 import type { RepositoryAction } from '../../shared/repositories.js';
 import { FOLLOWED_OPERATIONS, isOperationName, OPERATIONS, REMOTE_PAGE_OPERATIONS } from '../../shared/api/operations.js';
-import { DENIED_RETRY_PATH, OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
+import { DENIED_RETRY_PATH, HOST_TODO_HEADER, OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
 import { followedHostOrigin } from '../runs/origin.js';
 import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from '../http/sinks.js';
@@ -174,6 +174,11 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     if (!view.sessions.some(item => item.cwd === cwd) && !view.groups?.some(item => item.cwd === cwd)) throw httpError(404, FOLDER_NOT_FOUND);
   };
   const context = (principal: RemotePrincipal, requestId?: string): RequestContext => ({ origin: { kind: 'owner', controllerId: principal.controllerId } satisfies RunOrigin, ...(requestId ? { requestId } : {}) });
+  /** The controller's todo the work is for, when its issue master sent it (HOST_TODO_HEADER); the worker checks it. */
+  const working = (principal: RemotePrincipal, req: Request, id: string): RequestContext => {
+    const [assignment, todo] = String(req.headers[HOST_TODO_HEADER] ?? '').split(' ');
+    return { ...context(principal, id), ...(assignment && todo ? { hostTodo: { assignment, todo } } : {}) };
+  };
   const requestId = (req: Request) => {
     const value = req.headers[REQUEST_ID_HEADER];
     if (typeof value !== 'string' || !UUID.test(value)) throw httpError(400, '원격 요청에는 요청 ID가 필요합니다.');
@@ -509,7 +514,7 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       const id = requestId(req);
       await folderAllowed(input.cwd);
       if (!backend.createSession) throw httpError(503, '새 세션을 생성할 수 없습니다.');
-      const result = await backend.createSession(input, context(principal, id));
+      const result = await backend.createSession(input, working(principal, req, id));
       note('session', about(result.session));
       // A retry answers with what the first request made; that must still be shared.
       if (await exclusions.excludesNow(result.session.cwd)) throw notFound();
@@ -519,7 +524,7 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     if (message) {
       const found = await confirm(message[1]);
       const body = parseMessage(await readJson(req, ATTACHMENT_BODY_BYTES));
-      const admitted = context(principal, requestId(req));
+      const admitted = working(principal, req, requestId(req));
       // This marker only reduces authority: an automated correction is never an owner instruction.
       if (req.headers['x-tower-heartbeat-corrective'] === '1') admitted.origin = { kind: 'agent', controllerId: principal.controllerId };
       const created = await backend.enqueue(found.id, body.prompt, body.attachments, admitted);
@@ -630,7 +635,7 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       const request = parseAutoPrompt(await readJson(req, ATTACHMENT_BODY_BYTES));
       if (request.cwd) await listedFolder(request.cwd);
       if (!backend.startAutoPrompt) throw httpError(503, 'Auto Prompt를 현재 사용할 수 없습니다.');
-      const job = await backend.startAutoPrompt(request, context(principal, request.requestId.toLowerCase()));
+      const job = await backend.startAutoPrompt(request, working(principal, req, request.requestId.toLowerCase()));
       note('auto-prompt', { target: job.cwd ?? job.decision?.cwd }, request.requestId.toLowerCase());
       // A retry of a finished request answers with that job; it is shown only while everything it touched is shared.
       const current = await jobVisible(job, principal);

@@ -258,6 +258,12 @@ export interface RunDelegation {
    */
   publicChain?: boolean;
 }
+/**
+ * The controlling Tower's todo that work was handed over for: its agent reads that todo and comments on it
+ * (server/todo/host-tools.ts). `assignment` is what that Tower saved before it sent the work, and all it goes by; `todo`
+ * only tells work for one todo from work for another here. `runId`: the run it was given to, on one that carries that on.
+ */
+export interface RunHostTodo { assignment: string; todo: string; runId?: string }
 export interface Run {
   id: string;
   sessionId: string;
@@ -265,6 +271,7 @@ export interface Run {
   node?: string;
   origin?: RunOrigin;
   delegation?: RunDelegation;
+  hostTodo?: RunHostTodo;
   sender?: RunSender;
   senderMaster?: RunSenderMaster;
   /** Authenticated internal heartbeat admission, never selectable in a public message body. */
@@ -370,8 +377,9 @@ export interface RunReply {
  * `instructions`: it carries instructions Tower must not drop; `model`/`effort`: it asks for another one than the
  * running turn; `origin`: the running turn was started elsewhere (a trigger, Slack, another computer); `delegation`: the
  * same origin, but it or the running turn is work another turn handed over (`Run.delegation`) and the other is not, or comes
- * from another calling turn; `starting`: the running turn cannot take input right now (it is starting or ending, or a Codex
- * turn is taking another insert). Clients of an earlier version read an unknown reason as `starting`.
+ * from another calling turn, or this one is for a todo of a controlling Tower that the running turn is not for; `starting`:
+ * the running turn cannot take input right now (it is starting or ending, or a Codex turn is taking another insert).
+ * Clients of an earlier version read an unknown reason as `starting`.
  */
 export type SteerBlock = 'instructions' | 'model' | 'effort' | 'origin' | 'delegation' | 'starting';
 export interface RunInstructions { text: string; required?: boolean }
@@ -475,6 +483,8 @@ export interface AutoPromptJob {
   node?: string;
   origin?: RunOrigin;
   delegation?: RunDelegation;
+  /** Goes to the run it starts. */
+  hostTodo?: RunHostTodo;
   sender?: RunSender;
   /** The master whose call submitted it (see MASTER_SENDER_HEADER); its run is marked when it lands in another master's conversation. */
   senderMaster?: RunSenderMaster;

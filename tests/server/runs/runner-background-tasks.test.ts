@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,6 +19,7 @@ import { runToolResolver } from '../../../server/api/run-tools.js';
 import type { TowerApi } from '../../../server/api/tower-api.js';
 import { heldByTurn, turnTools } from '../../../server/api/turn-tools.js';
 import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
+import { HOST_TODO_READ, HostTodoRequests } from '../../../server/todo/host-tools.js';
 import type { HttpMcpServer, RunTools } from '../../../server/runs/session-mcp.js';
 import { SECRET_CONNECTION_INSTRUCTIONS, SECRET_USE_INSTRUCTIONS } from '../../../server/secrets/notices.js';
 
@@ -498,7 +500,7 @@ test("a kept process's tool credentials serve the run it serves now, and open no
   const api = { call: async (...args: unknown[]) => { actors.push(args[2]); return {}; }, toolOperations: async () => undefined } as unknown as TowerApi;
   const runs = { servingRun: (id: string) => manager.servingRun(id), holdsProcess: (id: string) => manager.holdsProcess(id) };
   const capabilities = new CapabilityRegistry(heldByTurn(runs)), context = { api, capabilities, run: runs.servingRun };
-  const served = turnTools({ stateDir: '/unused', context, ask: (credential, body) => handleMcpRequest(context, credential, body) });
+  const served = turnTools({ stateDir: '/unused', context, hostTodo: new HostTodoRequests({ run: runs.servingRun, excluded: async () => false }), ask: (credential, body) => handleMcpRequest(context, credential, body) });
   const endpoint = await openToolEndpoint(served.open);
   t.after(async () => { await endpoint.close(); served.close(); });
   const resolver = runToolResolver({ stateDir: '/unused', runs: { sessionOrigin: () => undefined }, endpoint, capabilities, browsers: () => ({ playwright: false, claudeInChrome: false }) });
@@ -599,6 +601,23 @@ test('a run that cannot go into a kept process waits for it instead of starting 
   await until(() => /still runs background work/.test(find(manager, other.id).output));
   assert.equal(find(manager, other.id).status, 'queued');
   assert.deepEqual((await entries()).map(entry => entry.user ?? 'end'), ['Start the sample server']);
+});
+
+test("a kept process takes a controlling Tower's work only for the todo its tools were given for", async t => {
+  const { manager, entries, cleanup } = await fixture({ first: [...service('server-1'), says('Server up.')], reply: [says('Here is the answer.')] });
+  t.after(cleanup);
+  const origin = { kind: 'owner' as const, controllerId: 'c'.repeat(32) };
+  const work = (prompt: string, todo?: string) => manager.enqueue(SESSION, prompt, {}, { origin, ...(todo ? { hostTodo: { assignment: randomUUID(), todo } } : {}) });
+  assert.equal((await settled(manager, (await work('Start the sample server', 'issue')).id)).status, 'completed');
+  assert.equal((await settled(manager, (await work('Go on', 'issue')).id)).status, 'completed', 'the same todo');
+  const plain = await work('What is the port?');
+  assert.equal((await settled(manager, plain.id)).status, 'completed', 'a message for no todo');
+  const requests = new HostTodoRequests({ run: id => manager.servingRun(id), excluded: async () => false });
+  await assert.rejects(requests.bridge(plain.id, () => true).callTool(HOST_TODO_READ, {}) as Promise<unknown>, /not given to you for a todo/, 'its turn has no todo, though the process was given one');
+  const other = await work('Fix the other one', 'other');
+  assert.equal(await until(() => find(manager, other.id).steerBlocked), 'delegation');
+  assert.equal(find(manager, other.id).status, 'queued');
+  assert.deepEqual((await entries()).map(entry => entry.user ?? 'end'), ['Start the sample server', 'Go on', 'What is the port?']);
 });
 
 test("the owner's next message goes straight into a turn that only waits for background work", async t => {

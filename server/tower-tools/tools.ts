@@ -43,6 +43,8 @@ export interface TowerToolsOptions {
   toolMs?: number;
   /** Who asks, when several share one lookup database (the main master, an issue master): their tables differ. */
   scope?: string;
+  /** Which of a call's headers also go with a joined computer's changes, for this Tower's web to act on. */
+  nodeHeaders?: readonly string[];
   /** Routes tower_api may not call (the master's own list unless given). */
   refused?: readonly RegExp[];
   /** Says why a route is not called through tower_api, if it is not. */
@@ -56,7 +58,8 @@ export class TowerTools {
   constructor(private readonly options: TowerToolsOptions) {}
 
   /**
-   * `headers` go with tower_api's changes on this computer (a calling turn's reporting credential), never to a joined one.
+   * `headers` go with tower_api's changes on this computer (a calling turn's reporting credential); with a joined one's,
+   * only `nodeHeaders`.
    * `live` says whether the caller still goes on: a change that had to wait is not sent for one that has ended.
    */
   async call(name: string, args: Record<string, unknown>, headers?: Record<string, string>, live?: () => boolean): Promise<unknown> {
@@ -82,7 +85,7 @@ export class TowerTools {
     // Out of time before anything went out: nothing was sent.
     if (signal.aborted) return { error: '시간이 오래 걸려 보내지 않았습니다. 다시 시도하세요.' };
     // A joined computer runs a new request at most once by its ID; an Auto Prompt needs its own.
-    const headers: Record<string, string> = target.node ? { 'X-Tower-Request-Id': remoteRequestId() } : { ...local };
+    const headers: Record<string, string> = target.node ? { 'X-Tower-Request-Id': remoteRequestId(), ...Object.fromEntries(Object.entries(local).filter(([name]) => this.options.nodeHeaders?.includes(name))) } : { ...local };
     if (target.local === '/api/auto-prompts' && body && !body.requestId) body.requestId = randomUUID();
     // Past the deadline a change still waiting for the web does not go; one on its way is not cut off.
     const response = await this.options.tower.call('POST', target.path, body, { write: true, headers, beforeSend: signal, ...(live ? { gate: async () => live() } : {}) })

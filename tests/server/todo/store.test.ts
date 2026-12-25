@@ -238,6 +238,38 @@ test('deleted things come back together and are removed for good after 30 days',
   assert.throws(() => apply({ op: 'task.restore', id: 't' }), error => kind(error) === 'not-found');
 });
 
+test('work handed to a joined computer belongs to its request, that computer and the first run that asks, while its todo is open', async t => {
+  const { dir, store, make, apply } = await fixture(t);
+  const [b, c] = ['b'.repeat(32), 'c'.repeat(32)], [first, second] = [randomUUID(), randomUUID()], run = randomUUID();
+  apply({ op: 'task.create', id: 't', content: 'Task' }, { op: 'task.create', id: 'u', content: 'Other' });
+  assert.equal(store.handOver(first, 't', b), true);
+  assert.equal(store.handOver(first, 't', b), true, 'the same request again is the same work');
+  assert.equal(store.handOver(first, 'u', b), false, 'a request gives work for one todo');
+  assert.equal(store.handOver(first, 't', c), false);
+  assert.equal(store.handOver(second, 'gone', b), false);
+  assert.equal(store.handOver(second, 'u', c), true);
+  assert.deepEqual(store.handedNodes().sort(), [b, c]);
+  for (const [id, node] of [[first, c], [second, b], [randomUUID(), b]] as const) assert.throws(() => store.handedTask(id, node, run), error => kind(error) === 'forbidden');
+  assert.equal(store.handedTask(first, b, run), 't');
+  assert.throws(() => store.handedTask(first, b, randomUUID()), error => kind(error) === 'forbidden', 'another run');
+  store.close();
+  const again = make();
+  again.start();
+  t.after(() => again.close());
+  assert.throws(() => again.handedTask(first, b, randomUUID()), error => kind(error) === 'forbidden', 'also after a restart');
+  assert.equal(again.handedTask(first, b, run), 't');
+  const finish = (completionId: string) => again.apply(TodoRequestSchema.parse({ requestId: randomUUID(), ops: [{ op: 'task.complete', id: 't', completionId, occurrence: null, today: '2026-10-17' }] }), 'owner');
+  finish('one');
+  assert.throws(() => again.handedTask(first, b, run), error => kind(error) === 'conflict');
+  assert.equal(again.handOver(randomUUID(), 't', b), false);
+  assert.deepEqual(again.handedNodes(), [c], 'a computer whose todos are all closed is not asked');
+  const rows = () => { const db = new DatabaseSync(join(dir, 'todos.sqlite'), { readOnly: true }); try { return (db.prepare('SELECT task_id FROM todo_handovers').all() as { task_id: string }[]).map(row => row.task_id); } finally { db.close(); } };
+  again.purge();
+  assert.deepEqual(rows(), ['u'], 'what a closed todo left is cleared away');
+  again.forgetHandedNode(c);
+  assert.deepEqual(rows(), []);
+});
+
 test('dates, times and repeating rules stay consistent', async t => {
   const { apply, task } = await fixture(t);
   assert.throws(() => apply({ op: 'task.create', id: 'x', content: 'Time only', dueTime: '10:00' }), error => kind(error) === 'invalid');
@@ -512,13 +544,13 @@ test('every column a delete cascades through is indexed, so removing old rows ne
   }
 });
 
-test('a backup holds every table but the file’s own bookkeeping and this computer\'s issue masters', async t => {
+test('a backup holds every table but the file’s own bookkeeping, this computer\'s issue masters and what they handed to others', async t => {
   const { dir, store } = await fixture(t);
   store.close();
   const db = new DatabaseSync(join(dir, 'todos.sqlite'), { readOnly: true });
   t.after(() => db.close());
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(row => row.name).sort();
-  assert.deepEqual(tables, [...TODO_DATA_TABLES, 'todo_meta', 'todo_requests', 'todo_agents', 'todo_agent_sessions', 'todo_agent_jobs'].sort());
+  assert.deepEqual(tables, [...TODO_DATA_TABLES, 'todo_meta', 'todo_requests', 'todo_agents', 'todo_agent_sessions', 'todo_agent_jobs', 'todo_handovers'].sort());
 });
 
 test('restoring below a task closed with its parent ties the restored task to the top completion', async t => {

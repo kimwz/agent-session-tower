@@ -274,5 +274,6 @@ test('an attachment link opened from another site opens again from Tower; embeds
 
 test('a controlling computer has no route to the todos', async () => {
   const router = await readFile(new URL('../../../server/remote/router.ts', import.meta.url), 'utf8');
-  assert.doesNotMatch(router, /todo/i);
+  // It passes on which of the controller's own todos work is for (HOST_TODO_HEADER); this computer's are not in it.
+  assert.doesNotMatch(router, /todos/i);
 });

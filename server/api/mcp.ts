@@ -18,6 +18,8 @@ export type Capability = { kind: 'owner-run'; runId: string; sessionId: string }
   /** One of a turn's tool servers that needs no authority of its own (see turn-tools.ts), with what the turn is bound to there. */
   | { kind: 'session-tools'; runId: string; sessionId: string }
   | { kind: 'todo-tools'; runId: string; sessionId: string; slackThread?: TodoSlackThread }
+  /** The todo of the controlling Tower the turn's work is for (todo/host-tools.ts); which one, the run says (Run.hostTodo). */
+  | { kind: 'host-todo'; runId: string; sessionId: string }
   | { kind: 'master-tools'; runId: string; sessionId: string; instance?: string }
   /** The standing key of the session lookup tools every agent here gets (see session-tools.ts). */
   | { kind: 'session-reader' };
@@ -115,8 +117,8 @@ export async function handleMcpRequest(context: McpContext, token: string, body:
     }
     return { runId: run.id, rootRunId: run.heartbeatRootRunId ?? run.id, sessionId: run.sessionId, heartbeat: structuredClone(run.heartbeat) };
   }
-  // The web and the master host answer these two themselves (see turn-tools.ts).
-  if (capability.kind === 'todo-tools' || capability.kind === 'master-tools') throw new TowerError('forbidden', 'This credential opens its own tools only.');
+  // The web, the master host and a controlling Tower answer these themselves (see turn-tools.ts).
+  if (capability.kind === 'todo-tools' || capability.kind === 'master-tools' || capability.kind === 'host-todo') throw new TowerError('forbidden', 'This credential opens its own tools only.');
   if (capability.kind === 'session-reader' || capability.kind === 'session-tools') {
     if (body.method === 'tools/list') return { tools: towerTools(SESSION_TOOL_OPERATIONS) };
     const operation = typeof body.name === 'string' ? operationOf(body.name) : undefined;

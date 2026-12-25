@@ -111,6 +111,8 @@ export interface RunAdmission {
   origin?: RunOrigin;
   /** Validated reporting links; never supplied by a public request body. */
   delegation?: Run['delegation'];
+  /** Only a paired controller names one (HOST_TODO_HEADER). */
+  hostTodo?: Run['hostTodo'];
   /** Display only (see RunSender); saved on the run. */
   sender?: Run['sender'];
   /** Which master's own tool call sent it (verified by the web); marks a message into another master's conversation. */
@@ -604,7 +606,7 @@ export class RunManager extends EventEmitter {
       } catch (error) { await this.attachments.rollback(prepared.createdIds); throw error; }
       const createdAt = new Date().toISOString();
       const origin = internal.origin ?? { kind: 'unknown' as const };
-      const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+      const run: Run = { id: runId, sessionId: id, origin, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...(internal.hostTodo ? { hostTodo: { ...internal.hostTodo } } : {}), ...marked.fields, prompt: marked.prompt, status: 'queued', createdAt, output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(approvalsReviewer ? { codexApprovalsReviewer: approvalsReviewer } : {}),
         ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}), ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}) };
@@ -725,7 +727,7 @@ export class RunManager extends EventEmitter {
         // Recorded before the run exists: once external content is queued, the session stays marked.
         this.registry.markUntrusted(sessionId);
       }
-      const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
+      const run: Run = { id: runId, sessionId, origin: internal.origin ?? { kind: 'unknown' }, ...(internal.delegation ? { delegation: { ...internal.delegation } } : {}), ...(internal.hostTodo ? { hostTodo: { ...internal.hostTodo } } : {}), ...marked.fields, ...(internal.heartbeat ? { heartbeat: structuredClone(internal.heartbeat) } : {}), prompt: marked.prompt, status: 'queued', createdAt: new Date().toISOString(), output: this.waitReason(session),
         ...(internal.unattended ? { unattended: true } : {}), ...(internal.instructions ? { instructions: checkedInstructions(internal.instructions) } : {}),
         ...(model ? { model } : {}), ...(effort ? { effort } : {}),
         ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}),
@@ -783,6 +785,8 @@ export class RunManager extends EventEmitter {
     // calling turn in the same session carries exactly the same authority.
     if (!sameOrigin(run.origin, target.origin)) return { blocked: 'origin' };
     if (!sameDelegation(run.delegation, target.delegation)) return { blocked: 'delegation' };
+    // Work for a controlling Tower's todo reports there with its turn's own tools: another todo's, or none, would not do.
+    if (run.hostTodo && run.hostTodo.todo !== target.hostTodo?.todo) return { blocked: 'delegation' };
     const adapter = this.stdio.get(target.id) ?? this.bridged.get(target.id) ?? this.owned.get(target.id)?.claude;
     // A kept process takes a run only as a turn of its own, between the turns Claude starts there by itself.
     if (FINISHED.has(target.status) && !this.adoptable(target)) return { blocked: 'starting' };
