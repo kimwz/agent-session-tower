@@ -21,7 +21,7 @@ import { SessionTasks } from './SessionTasks';
 import { TerminalWaitNote } from './TerminalWaitNote';
 import { WorktreeCleanupNote } from './WorktreeCleanupNote';
 import { DeniedActions, refusedTurn } from './DeniedActions';
-import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl } from './RunControl';
+import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from './RunControl';
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
@@ -77,6 +77,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const [cancelling, setCancelling] = useState('');
   const [dismissing, setDismissing] = useState('');
   const [steering, setSteering] = useState('');
+  const [resuming, setResuming] = useState('');
   const [copied, setCopied] = useState(false);
   const [following, setFollowing] = useState(true);
   const [showMetadata, setShowMetadata] = useState(false);
@@ -199,14 +200,14 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const currentRuns = useMemo(() => runs.filter(run => run.sessionId === sessionId), [runs, sessionId]);
   useEffect(() => { restoreComposerEffort(sessionId, currentRuns, effort => supportedEffort(provider, current?.model || provider?.defaultModel, effort)); }, [sessionId, currentRuns, provider, current?.model]);
   useEffect(() => { if (unconfirmed && !stage) confirmSend(sessionId, currentRuns); }, [sessionId, currentRuns, unconfirmed, stage]);
-  const controlRuns = useMemo(() => currentRuns.filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
+  const controlRuns = useMemo(() => withoutResumed(currentRuns).filter(run => run.status === 'running' || run.status === 'queued' || run.status === 'error' || (run.status === 'completed' && run.backgroundWait)).sort((a, b) => Number(!!b.approvals?.length) - Number(!!a.approvals?.length)), [currentRuns]);
   const approvalKey = controlRuns.flatMap(run => run.status === 'error' ? [] : run.approvals?.map(approval => `${run.id}:${approval.id}`) || []).join('|');
   useLayoutEffect(() => { if (approvalKey && runControls.current) runControls.current.scrollTop = 0; }, [approvalKey]);
   const refused = useMemo(() => refusedTurn(currentRuns), [currentRuns]);
   const runProjection = useMemo(() => matchChatRuns(detail?.messages || emptyMessages, currentRuns, sessionId), [detail?.messages, currentRuns, sessionId]);
   // A page held in the middle of the conversation ends before what was asked since.
   const atEnd = detail?.nextAfter === undefined;
-  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, atEnd ? currentRuns : [], runProjection.matchedRunIds), [detail?.messages, atEnd, currentRuns, runProjection]);
+  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, atEnd ? currentRuns : [], runProjection.matchedRunIds, place?.messageId), [detail?.messages, atEnd, currentRuns, runProjection, place?.messageId]);
   const contextDescription = useId();
   const compactionSupported = host ? !!host.compaction : compactionReady;
   const compaction = useSessionCompaction(sessionId, token, attached, onNavigate);
@@ -300,6 +301,14 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       onSnapshotRefresh();
     } finally { setSteering(''); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
+  const resumeRun = useCallback(async (id: string) => {
+    if (!token || !reachable) return;
+    const requestedSession = sessionRef.current;
+    setResuming(id); setSendError('');
+    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/resume`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); }
+    catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("작업을 이어가지 못했습니다.")); }
+    finally { setResuming(''); onSnapshotRefresh(); }
+  }, [reachable, onSnapshotRefresh, setSendError, token]);
   const dismissRun = useCallback(async (id: string) => {
     if (!token || !reachable) return;
     const requestedSession = sessionRef.current;
@@ -359,8 +368,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
         {detail?.hasMore && <button className="load-older" onClick={() => { void loadOlder(); }} disabled={loadingOlder}>{loadingOlder ? <LoaderCircle className="spin" size={13} /> : <ArrowUp size={13} />}{loadingOlder ? t("불러오는 중…") : t("이전 대화 불러오기")}</button>}
         {detail?.resetToLatest && <p className="muted" role="status">{t("대화가 갱신되어 최근 내용부터 표시합니다.")}{detail.hasMore && t(" 앞선 내용은 ‘이전 대화 불러오기’에서 확인할 수 있습니다.")}</p>}
         {detail && !detail.hasMore && detail.messages.length > 0 && <div className="conversation-start"><span>{t("세션 시작")}</span><time>{absoluteTime(detail.session.createdAt)}</time></div>}
-        {detail && <div className="chat-transcript"><QuestionAnswers key={sessionId} sessionId={sessionId} token={token} disabled={disabled} messages={transcript} runs={currentRuns} delivered={runProjection.matchedRunIds} onError={setSendError} onSent={onSnapshotRefresh}>
-          <ChatTranscript messages={transcript} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} />
+        {detail && <div className="chat-transcript"><QuestionAnswers key={sessionId} sessionId={sessionId} token={token} disabled={disabled} messages={transcript.asked} runs={currentRuns} delivered={runProjection.matchedRunIds} onError={setSendError} onSent={onSnapshotRefresh}>
+          <ChatTranscript messages={transcript.shown} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} />
         </QuestionAnswers></div>}
         {detail?.nextAfter !== undefined && <button className="load-older" onClick={() => { void loadNewer(); }} disabled={loadingNewer}>{loadingNewer ? <LoaderCircle className="spin" size={13} /> : <ArrowDown size={13} />}{loadingNewer ? t("불러오는 중…") : t("이후 대화 불러오기")}</button>}
         {refused && atEnd && <DeniedActions key={refused.id} runId={refused.id} denied={refused.denied!} token={token} disabled={!reachable} onSnapshotRefresh={onSnapshotRefresh} />}
@@ -376,7 +385,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       {current?.resumable === false && current.parentId && <button className="parent-session-link" onClick={() => onNavigate(current.parentId!)}><GitBranch size={14} /><span>{t("부모 세션에서 이어가기")}</span><ArrowUp size={13} /></button>}
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
-      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} onResume={resumeRun} resuming={resuming === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering || !!resuming} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
       {current?.waiting && <TerminalWaitNote waiting={current.waiting} machine={host?.name} />}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}
       <form className={`composer ${disabled ? 'disabled' : ''} ${dragging ? 'composer-dragging' : ''}`} onSubmit={event => { event.preventDefault(); void sendPrompt(); }}

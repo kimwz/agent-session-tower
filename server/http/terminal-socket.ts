@@ -25,9 +25,10 @@ export interface TerminalRelay {
 
 /** What the page sends: first `hello` with its request token, then keys and sizes. */
 type Incoming = { type: 'hello'; token: string; cursor?: string } | { type: 'input'; data: string } | { type: 'resize'; cols: number; rows: number };
-/** What the page receives: `ready` once listening, the shell's events, and refusals of what it sent. */
+/** What the page receives: `ready` once listening, `taken` for each key the shell got, the shell's events, and refusals of what it sent. */
 export type TerminalSocketMessage =
   | { type: 'ready' }
+  | { type: 'taken' }
   | { type: 'output'; data: string; id?: string }
   | { type: 'exit'; exitCode: number }
   | { type: 'error'; status: number; message: string };
@@ -154,11 +155,13 @@ const failure = (error: unknown): { status: number; message: string } => ({ stat
 
 /**
  * Serves one terminal tab's socket. The first message must carry the page's request token, as every change over HTTP
- * does; keys and sizes are then passed on in the order they came, one at a time.
+ * does; keys and sizes are then passed on in the order they came, one at a time. A key that did not reach the shell, or
+ * may not have, ends the connection: whatever the page sent behind it would run as another command than the one typed.
  */
 export function serveTerminalSocket(ws: WebSocket, id: string, relay: TerminalRelay, tokenValid: (token: string) => boolean): void {
   let greeted = false;
   let closed = false;
+  let undelivered = false;
   let queue = Promise.resolve();
   const send = (message: TerminalSocketMessage) => {
     if (closed || ws.readyState !== ws.OPEN) return;
@@ -220,11 +223,14 @@ export function serveTerminalSocket(ws: WebSocket, id: string, relay: TerminalRe
     }
     if (!message || message.type === 'hello') { send({ type: 'error', status: 400, message: '터미널 요청 형식이 올바르지 않습니다.' }); return; }
     queue = queue.then(async () => {
-      if (closed) return;
+      if (closed || undelivered) return;
       try {
-        if (message.type === 'input') await relay.input(id, message.data);
+        if (message.type === 'input') { await relay.input(id, message.data); send({ type: 'taken' }); }
         else await relay.resize(id, message.cols, message.rows);
-      } catch (error) { send({ type: 'error', ...failure(error) }); }
+      } catch (error) {
+        send({ type: 'error', ...failure(error) });
+        if (message.type === 'input') { undelivered = true; ws.close(1011, 'Input not delivered'); }
+      }
     });
   });
 }

@@ -33,8 +33,8 @@ export function shards(files, costs, count, concurrency = 4) {
 
 // The former residual-probe files, also run on the Node 26 macOS compatibility lane.
 const residual = [
-  'decisions/service', 'http/storage-health', 'permissions/permissions', 'runs/run-instructions', 'runs/run-manager', 'runs/runner-steering',
-  'runs/runner-update-drain', 'runs/endpoint-keeper', 'slack/backup', 'triggers/engine-format',
+  'decisions/service', 'http/storage-health', 'ipc/endpoint', 'permissions/permissions', 'runs/run-instructions', 'runs/run-manager', 'runs/runner-steering',
+  'runs/runner-update-drain', 'slack/backup', 'triggers/engine-format',
   'triggers/github-issue-watch', 'triggers/http', 'triggers/layering',
 ].map(path => `tests/server/${path}.test.ts`);
 // The storage consumers each macOS compatibility lane runs beside tests/server/storage/.

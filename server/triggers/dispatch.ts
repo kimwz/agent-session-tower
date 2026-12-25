@@ -1,5 +1,6 @@
 import { admissionUncertain } from '../runs/run-records.js';
-import { continuedRun, continuedRunById } from '../runs/continuations.js';
+import { carriesOn, continuedRun, continuedRunById } from '../runs/continuations.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
 import type { TriggerEvent } from '../../shared/triggers.js';
 import { refused, GitHubError, type GitHubFetch } from './github.js';
 import { handEvent, type HandoverContext, type TriggerExecutor } from './handover.js';
@@ -81,8 +82,10 @@ export class TriggerDispatch {
 
   async dispatch(): Promise<void> {
     for (;;) {
-      const active = this.store.state.events.filter(event => ACTIVE.has(event.status)).length;
-      if (active >= this.store.state.settings.maxConcurrentRuns) return;
+      const active = this.store.state.events.filter(event => ACTIVE.has(event.status));
+      // Work that waits for a usage limit takes no place meanwhile: it may wait days, and other providers' triggers go on.
+      const places = this.store.state.settings.maxConcurrentRuns;
+      if (active.length >= places && active.length - this.atLimit(active) >= places) return;
       const next = this.store.state.events.find(event => event.status === 'queued' && this.ready(event));
       if (!next) return;
       // The claim is saved before anything is submitted; if the result is lost it is never submitted again.
@@ -105,6 +108,13 @@ export class TriggerDispatch {
         }, 'settle').catch(() => {});
       } finally { this.submitting.delete(claimed.id); }
     }
+  }
+
+  /** How many of these only wait for a usage limit; asked when every place is taken, as it reads the runs. */
+  private atLimit(events: readonly TriggerEvent[]): number {
+    const runs = this.executor.runs();
+    return events.filter(({ dispatch }) => dispatch?.workflowId ? this.executor.coordination?.(dispatch.workflowId)?.atLimit
+      : dispatch?.runId && waitsForLimit(continuedRunById(runs, dispatch.runId))).length;
   }
 
   /** Overlap `queue` waits for the previous run; `parallel` does not. */
@@ -226,8 +236,8 @@ export class TriggerDispatch {
       // A turn a forced worker update ended goes on in Tower's continuation; the event follows it.
       const run = continuedRunById(runs, event.dispatch?.runId ?? job?.runId) ?? continuedRun(runs, runs.find(item => item.autoPromptId === event.requestId));
       const patch: Partial<TriggerEvent> = {};
-      // A queued continuation is not recorded yet: it is removed again when the turn turns out to have finished itself.
-      if (run && !(run.status === 'queued' && run.scheduled?.resume === 'update') && event.dispatch?.runId !== run.id) patch.dispatch = { ...event.dispatch, runId: run.id, sessionId: run.sessionId };
+      // A queued continuation is not recorded yet: it may be taken back, and the turn before it is the outcome then.
+      if (run && !(run.status === 'queued' && carriesOn(run.scheduled)) && event.dispatch?.runId !== run.id) patch.dispatch = { ...event.dispatch, runId: run.id, sessionId: run.sessionId };
       if (job?.decision?.action === 'create' && job.sessionId && !event.dispatch?.createdSessionId) patch.dispatch = { ...event.dispatch, ...patch.dispatch, createdSessionId: job.sessionId };
       if (job && (job.status === 'error' || job.status === 'cancelled') && !run) Object.assign(patch, { status: job.status === 'error' ? 'error' : 'cancelled', error: job.error });
       else if (run?.status === 'completed') patch.status = 'completed';

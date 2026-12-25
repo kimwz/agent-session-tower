@@ -19,6 +19,7 @@ Sessions and work
 - GET /api/sessions/{id}/compaction — the conversation's latest compaction (state, progress, newSessionId, the new session's model/effort) or null. POST /api/sessions/{id}/compaction {} and POST /api/sessions/{id}/compaction/cancel {} are the owner's compact button only; master, local agents and run-capability callers are refused.
 - POST /api/runs/{runId}/cancel {} — stop a running request. Only when the owner asked to stop it.
 - POST /api/runs/{runId}/steer {} — insert a queued message into the running turn now.
+- POST /api/runs/{runId}/resume {} — a queued run with scheduled.resume "limit" waits for the provider's usage limit to reset (scheduled.at); start it now, only when the owner asked. Cancel takes it back.
 - POST /api/runs/{runId}/dismiss {} — hide a failed run.
 - POST /api/runs/{runId}/approvals/{approvalId} {decision:"allow"|"deny"} or {answers:{[question]:{answers:[...]}}} or {action:"accept"|"decline"|"cancel", content} — the approval id as the run gives it, URL-encoded.
 - POST /api/auto-prompts {requestId(uuid), provider, prompt, cwd?, sessionMode?:"new", targetSessionId?, model?, effort?, modelRole?:"master.worker"} — with modelRole, provider may be omitted; role model defaults apply only to new sessions. Let Tower route a task to the right project/session. GET /api/auto-prompts/{id} · POST /api/auto-prompts/{id}/cancel {}

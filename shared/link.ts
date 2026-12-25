@@ -107,7 +107,7 @@ export interface LinkOverview {
   errors?: string[];
 }
 /** A change a controlling computer made on this one, as this computer's owner reads it. */
-export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title' | 'close' | 'reopen' | 'acknowledge' | 'approval' | 'steer' | 'cancel' | 'dismiss' | 'auto-prompt'
+export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title' | 'close' | 'reopen' | 'acknowledge' | 'approval' | 'steer' | 'resume' | 'cancel' | 'dismiss' | 'auto-prompt'
   | 'auto-prompt-cancel' | 'compact' | 'compact-cancel' | 'repository' | 'folder-name' | 'file' | 'directory' | 'terminal-open' | 'terminal-close' | 'trigger'
   /** Its saved Claude accounts: `switch`, `remove` or `add` (a sign-in started) in `detail`. */
   | 'claude-account';

@@ -63,7 +63,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
     ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}),
     prompt: attachmentPrompt(resumption ?? run.prompt, attachments),
     ...(!master ? { continueGoal: () => host.goalMayContinue(run) } : {}),
-    ...(resumption !== undefined ? { resumeGoal: true } : {}),
+    ...(resumption !== undefined ? { resumeGoal: true } : {}), ...(run.scheduled?.resume === 'limit' && !master ? { afterLimit: true } : {}),
     ...(run.instructions?.text ? { instructions: run.instructions.text } : {}),
     imagePaths: imagePaths(attachments),
     onSession: async id => {

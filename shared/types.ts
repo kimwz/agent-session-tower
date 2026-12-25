@@ -333,8 +333,13 @@ export interface Run {
   /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
   handedToApp?: true;
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;
-    /** Tower's own continuation for a turn a forced worker update ended; watchers of `afterRunId` follow it. */
-    resume?: 'update' | 'permission' };
+    /**
+     * Tower's own continuation for a turn a forced worker update ended, a permission waited for, or the provider's usage
+     * limit ended (`limit`: it starts once the limit resets); watchers of `afterRunId` follow it.
+     */
+    resume?: 'update' | 'permission' | 'limit';
+    /** `limit` only: how many turns in a row, up to this one, the limit ended before they got anywhere. */
+    limits?: number };
   /**
    * A running turn: it has answered, but background work it waits for (a background agent; a command or monitor too
    * when others read its result) still runs inside the provider process, and the turn stays open so the agent can

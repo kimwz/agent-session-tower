@@ -3,11 +3,8 @@ import type { ResolvedModel } from '../../../shared/models';
 import { createContext } from 'react';
 import { POLL_INTERVAL_DEFAULT_SECONDS, type IssueWatch, type Trigger, type TriggerAuditEntry, type TriggerEvent, type TriggerInput, type TriggerOverview } from '../../../shared/triggers';
 import { isOperationName, OPERATIONS } from '../../../shared/api/operations';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { authPost } from '../auth/AuthGate';
+import { sendChange } from '../common/change';
 import { translateMessage } from '../i18n/i18n';
-import { api } from '../common/lib';
-import { forgetRequest, nodeHeaders, nodePath, outcomeUnknownThere, settleRequest } from '../remote/scope';
 
 export type Source = TriggerInput['source'];
 export type SourceKind = Source['kind'];
@@ -23,26 +20,10 @@ type Translate = (key: string, values?: Record<string, string | number>) => stri
  */
 export const TriggerMachine = createContext<{ node?: string; name?: string }>({});
 
-/**
- * Calls a Tower operation (shared/api/operations.ts) as the owner, on this computer or on joined computer `node`.
- * A change on another computer carries a request ID, so sending it again after a lost answer makes it once. Once that
- * computer answers that it cannot tell whether an earlier send was carried out, the owner has been told to check
- * first, and the next send is a new request.
- */
-export async function towerOperation<T>(token: string, operation: string, input: unknown = {}, node?: string): Promise<T> {
-  if (!node) return authPost<{ result: T }>(`/api/v1/${operation}`, token, input).then(response => response.result);
-  const body = JSON.stringify(input);
+/** Calls a Tower operation (shared/api/operations.ts) as the owner, on this computer or on joined computer `node`; a change there runs once. */
+export async function towerOperation<T>(token: string, operation: string, input: unknown = {}, node?: string, signal?: AbortSignal): Promise<T> {
   const write = isOperationName(operation) && OPERATIONS[operation].write;
-  const key = `v1:${operation}`;
-  const headers = { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token };
-  try {
-    const { result } = await api<{ result: T }>(nodePath(node, `/api/v1/${operation}`), { method: 'POST', headers: write ? nodeHeaders(node, headers, key, body) : headers, body });
-    if (write) settleRequest(node, key);
-    return result;
-  } catch (error) {
-    if (write) { if (outcomeUnknownThere(error)) forgetRequest(node, key); else settleRequest(node, key, error); }
-    throw error;
-  }
+  return (await sendChange<{ result: T }>(`/api/v1/${operation}`, token, input, { node, signal, ...(write ? { once: `v1:${operation}` } : {}) })).result;
 }
 
 /**

@@ -3,6 +3,7 @@ import type { AskedQuestions, Run, RunDelegation, Session } from '../../shared/t
 import { attachmentMetadata } from '../stores/attachments.js';
 import { validEffort, validModelId } from '../providers/models.js';
 import { PROVIDERS } from '../providers/discovery.js';
+import { MAX_LIMITS } from './run-records.js';
 import type { SessionOrigin } from './origin.js';
 import { isSavedDenials } from './denials.js';
 
@@ -52,7 +53,7 @@ export function isSavedRun(value: unknown): value is Run {
     && (run.permissionNotice === undefined || (typeof run.permissionNotice === 'object' && run.permissionNotice !== null && typeof run.permissionNotice.targetRunId === 'string' && UUID.test(run.permissionNotice.targetRunId)))
     && (run.scheduled === undefined || isSavedSchedule(run.scheduled, run))
     && (run.asked === undefined || isSavedAsked(run.asked))
-    && (run.attachments === undefined || (Array.isArray(run.attachments) && run.attachments.length <= 10 && run.attachments.every(item => attachmentMetadata(item))))
+    && isSavedAttachments(run.attachments)
     && ['queued', 'running', 'completed', 'error', 'cancelled'].includes(run.status ?? '');
 }
 
@@ -67,13 +68,44 @@ export function isSavedSteering(value: unknown, run: Partial<Run>): boolean {
     && run.status !== 'queued';
 }
 
+/**
+ * A continuation after a usage limit as its row keeps it. A version from before it refuses to load any run when one has a
+ * `resume` or files it does not expect; after an undone update it reads this as an agent's own wakeup instead. With files
+ * it would send the request without them: their row says a time long past, which that version ends as missed and says so.
+ */
+type SavedSchedule = Omit<NonNullable<Run['scheduled']>, 'limits'> & { usageLimit?: { limits?: number; files?: { at: string; attachments: NonNullable<Run['attachments']> } } };
+
+export function savedLimit<T extends Pick<Run, 'scheduled' | 'attachments'>>(run: T): T {
+  if (run.scheduled?.resume !== 'limit') return run;
+  const { attachments, ...rest } = run, { resume: _resume, limits, ...scheduled } = run.scheduled;
+  const files = attachments?.length ? { at: scheduled.at, attachments } : undefined;
+  return { ...rest, scheduled: { ...scheduled, ...(files ? { at: new Date(0).toISOString() } : {}), usageLimit: { ...(limits ? { limits } : {}), ...(files ? { files } : {}) } } as SavedSchedule } as T;
+}
+
+export function unsavedLimit(run: Run): Run {
+  const { usageLimit, ...scheduled } = (run.scheduled ?? {}) as SavedSchedule;
+  if (!usageLimit) return run;
+  const { limits, files } = usageLimit;
+  return { ...run, ...(files ? { attachments: files.attachments } : {}), scheduled: { ...scheduled, ...(files ? { at: files.at } : {}), resume: 'limit', ...(limits ? { limits } : {}) } };
+}
+
+function isSavedLimit(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { limits, files } = value as NonNullable<SavedSchedule['usageLimit']>;
+  return (limits === undefined || (Number.isInteger(limits) && limits >= 1 && limits < MAX_LIMITS))
+    && (files === undefined || (!!files && Number.isFinite(Date.parse(files.at)) && Array.isArray(files.attachments) && isSavedAttachments(files.attachments)));
+}
+
+const isSavedAttachments = (value: unknown): boolean => value === undefined || (Array.isArray(value) && value.length <= 10 && value.every(item => attachmentMetadata(item)));
+
 export function isSavedSchedule(value: unknown, run: Partial<Run>): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const scheduled = value as Partial<NonNullable<Run['scheduled']>>;
+  const scheduled = value as Partial<SavedSchedule>;
   return typeof scheduled.at === 'string' && Number.isFinite(Date.parse(scheduled.at))
     && typeof scheduled.afterRunId === 'string' && UUID.test(scheduled.afterRunId) && scheduled.afterRunId !== run.id
     && (scheduled.backgroundRecoveryAttempt === undefined || (Number.isInteger(scheduled.backgroundRecoveryAttempt) && scheduled.backgroundRecoveryAttempt >= 1 && scheduled.backgroundRecoveryAttempt <= 3))
     && (scheduled.resume === undefined || scheduled.resume === 'update' || scheduled.resume === 'permission')
+    && (scheduled.usageLimit === undefined || (scheduled.resume === undefined && isSavedLimit(scheduled.usageLimit)))
     && run.steering === undefined && !run.attachments?.length;
 }
 

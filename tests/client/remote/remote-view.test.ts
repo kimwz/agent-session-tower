@@ -6,6 +6,7 @@ import { localPart, nodeHeaders, nodeOf, nodePath, pathFor, refusedBeforeRunning
 import { claudeAccountsPath, combinedView, hostProblem, hostState, workspaceNote } from '../../../client/src/remote/hosts.js';
 import { localOnlyAddress, RemoteContent } from '../../../client/src/remote/remote-content.js';
 import { Markdown } from '../../../client/src/chat/Markdown.js';
+import { withoutResumed } from '../../../client/src/chat/RunControl.js';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { graphProjectId, graphProjectKey } from '../../../client/src/graph/graph-layout.js';
@@ -102,6 +103,16 @@ test('hand-placed folders of a computer not heard from yet keep their places, an
   assert.deepEqual(moved.hosts, { [B]: { x: 900, y: -40 } });
   const saved = parseGraphPreferences(JSON.stringify({ version: 1, mode: 'manual', layout: moved }));
   assert.deepEqual(saved.layout.hosts, { [B]: { x: 900, y: -40 } });
+});
+
+test('a joined computer’s runs name each other by the IDs this page gives them', () => {
+  const base = { sessionId: 'codex:a', prompt: 'fix it', createdAt: '', output: '' };
+  const named = scopeSnapshot(B, snapshot([], { runs: [
+    { ...base, id: 'limited', status: 'error', error: 'limit' },
+    { ...base, id: 'inserted', status: 'error', error: 'limit', steering: { targetRunId: 'limited', state: 'delivered', requestedAt: '', deliveredAt: '' } },
+    { ...base, id: 'next', status: 'queued', scheduled: { at: '', afterRunId: 'limited', resume: 'limit' } }] }));
+  assert.deepEqual([named.runs[1].steering?.targetRunId, named.runs[2].scheduled?.afterRunId], [named.runs[0].id, named.runs[0].id]);
+  assert.deepEqual(withoutResumed(named.runs).map(run => run.id), [named.runs[2].id], 'the failure whose work goes on is not shown there either');
 });
 
 test('links from another computer to its own local addresses are recognized so they are not opened here', () => {

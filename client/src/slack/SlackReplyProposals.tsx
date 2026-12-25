@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { slackCompletionRevision, type SlackWorkflow, type SlackWorkflowSummary } from '../../../shared/slack';
 import { useI18n, translateMessage } from '../i18n/i18n';
 import { SlackConversationAlert } from './SlackConversationAlert';
-import { slackPost } from './slack-reads';
-import { SLACK_CHANGED_EVENT, useSlackWorkflow } from './use-slack-monitor';
+import { slackChanged, slackPost } from './slack-reads';
+import { useSlackWorkflow } from './use-slack-monitor';
 
 /**
  * Above a coordinator conversation's chat: what went wrong in it, and the replies the owner can send from here.
@@ -54,9 +54,7 @@ export function SlackReplyProposals({ workflow, token = '' }: { workflow?: Pick<
     } catch (cause) {
       setLocal(previous => ({ ...previous, [requestKey]: 'uncertain' }));
       setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      window.dispatchEvent(new Event(SLACK_CHANGED_EVENT));
-    }
+    } finally { slackChanged(); }
   }
   return <details className="slack-reply-proposals" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>{t('Slack 답변 제안')} <span className="slack-reply-count">({workflow.replies.length})</span></summary>

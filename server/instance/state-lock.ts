@@ -121,6 +121,17 @@ export async function lockedPorts(stateDir: string): Promise<number[]> {
   return ports;
 }
 
+/** Whether the process that took this lock still runs, whatever it is. A record that cannot be read says neither, so it is an error. */
+export async function lockHeld(stateDir: string): Promise<boolean> {
+  const lock = join(stateDir, '.instance-lock');
+  const released = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; return undefined; };
+  for (const name of await readdir(lock).catch(released) ?? []) {
+    const record = /^owner-[\da-f-]{36}\.json$/.test(name) && await readFile(join(lock, name), 'utf8').catch(released);
+    if (record && await stillRuns(JSON.parse(record) as Owner)) return true;
+  }
+  return false;
+}
+
 /** The live Tower web servers that hold this state directory: their process, port, and how it was started if known. */
 export async function lockOwners(stateDir: string): Promise<Array<{ pid: number; port: number; command?: OwnerCommand }>> {
   const lock = join(stateDir, '.instance-lock');

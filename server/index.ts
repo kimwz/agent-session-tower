@@ -26,6 +26,7 @@ import { ghTodoGitHub } from './todo/github/client.js';
 import { TodoGitHubSync } from './todo/github/sync.js';
 import { removeTodoMasterGuide, writeTodoMasterGuide } from './master/guide.js';
 import { DurableRunManager } from './runs/durable-runner.js';
+import { limitedBefore } from './runs/limit-resume.js';
 import { runRunnerWorker } from './runs/worker.js';
 import { runTerminalHost } from './terminals/host.js';
 import { TerminalHostClient } from './terminals/client.js';
@@ -377,7 +378,8 @@ async function main() {
   // own touches only that). An environment sign-in has nothing to switch.
   const claudeAccountsOff = claudeEnvironmentSignIn(process.env) ? '이 컴퓨터의 Claude는 환경 변수의 로그인을 써서 계정을 전환할 수 없습니다.'
     : !isDefaultStateDir(stateDir) && !process.env.CLAUDE_CONFIG_DIR ? '기본 상태 폴더의 Tower에서만 Claude 계정을 전환할 수 있습니다.' : undefined;
-  const claudeAccounts = new ClaudeAccounts({ stateDir, onChange: changed, refreshMeter: () => { void capabilities.refresh(); } });
+  const claudeAccounts = new ClaudeAccounts({ stateDir, onChange: changed, refreshMeter: () => { void capabilities.refresh(); },
+    onSwitched: () => { void runs.resumeProviderLimits('claude').catch(error => console.warn('What waited for the earlier Claude account\'s limit still waits:', error instanceof Error ? error.message : error)); } });
   const claudeLogin = new ClaudeLogin({ directory: claudeAccounts.directory, adopt: directory => claudeAccounts.adopt(directory), onChange: changed });
   const claudeAccountRoutes: ClaudeAccountRoutes = { accounts: claudeAccounts, login: claudeLogin, unavailable: () => claudeAccountsOff };
   // The probes start the CLIs, so they never run while this account's CLI is being updated.
@@ -633,11 +635,14 @@ async function main() {
       return run;
     },
     repositoryAction: (cwd, action) => repositories.act(cwd, action),
-    cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options),
+    cancel: id => runs.cancel(id), steerRun: (id, options) => runs.steer(id, options), resumeRun: id => runs.resumeLimited(id),
     respondToApproval: (runId, approvalId, decision) => runs.respondToApproval(runId, approvalId, decision),
     approveDenied: (runId, denialId) => runs.approveDenied(runId, denialId),
     dismiss: async id => {
-      await dismissedRuns.dismiss(id, runs.list().find(run => run.id === id));
+      const list = runs.list(), run = list.find(item => item.id === id);
+      await dismissedRuns.dismiss(id, run);
+      // The page showed this one in place of the turns the usage limit ended before it; they do not come back for it.
+      for (const before of limitedBefore(list, run)) await dismissedRuns.dismiss(before.id, before);
       changed();
     },
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },

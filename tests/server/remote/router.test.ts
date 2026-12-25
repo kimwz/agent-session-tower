@@ -76,6 +76,7 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
       return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
     },
     approveDenied: async (id, denialId) => { calls.push({ method: 'approveDenied', args: [id, denialId] }); return { ...runs.find(run => run.id === id)!, denied: [{ id: denialId, tool: 'Codex command', at: now, retry: 'approved' }] }; },
+    resumeRun: async id => { calls.push({ method: 'resumeRun', args: [id] }); return { ...runs.find(run => run.id === id)!, scheduled: { at: now, afterRunId: 'before', resume: 'limit' } }; },
     steerRun: async (id, steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     api: async (operation, input, context) => {
       calls.push({ method: 'api', args: [operation, input, context] });
@@ -187,6 +188,16 @@ test('a retry of a refused action crosses the link only as a controller’s owne
   const answer = await approve('run-open');
   assert.equal(answer.status, 200); assert.equal(answer.json.run.denied[0].retry, 'approved');
   assert.deepEqual(f.changes(), [{ controllerId: CONTROLLER, action: 'approval', session: 'codex:open', target: f.open, detail: 'retry' }]);
+});
+
+test('a controller starts work that waits for a usage limit here now, only in what it may see, and it is recorded', async t => {
+  const f = await fixture(t);
+  const answer = await f.call('/api/runs/run-open/resume', { body: {} });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json.run.scheduled, { at: answer.json.run.scheduled.at, afterRunId: 'before', resume: 'limit' }, 'the other page sees what it waits for');
+  assert.equal((await f.call('/api/runs/run-secret/resume', { body: {} })).status, 404);
+  assert.deepEqual(f.calls.map(call => [call.method, call.args]), [['resumeRun', ['run-open']]]);
+  assert.deepEqual(f.changes().map(change => change.action), ['resume']);
 });
 
 test('a controlling computer uses this computer’s trigger operations as itself, and each change once', async t => {

@@ -434,6 +434,19 @@ async function rpc(socketPath: string, token: string, body: unknown): Promise<{ 
   });
 }
 
+test('a message sent to a worker that is closing was not taken, so it may be sent again', async t => {
+  let ended!: () => void;
+  const storageClosed = new Promise<void>(resolve => { ended = resolve; });
+  const f = await fixture(false, false, undefined, undefined, async () => ({ closeStorage: () => storageClosed }));
+  t.after(async () => { ended(); await f.cleanup(); });
+  const client = await f.connect();
+  const closing = f.host.close();
+  await assert.rejects(client.enqueue(f.session.id, 'Sent while it closes'), { statusCode: 503, disposition: 'not-admitted' });
+  assert.equal(f.starts(), 0);
+  assert.deepEqual(f.runs.list(), []);
+  ended(); await closing;
+});
+
 test('runner rejects unauthenticated cancellation and lifecycle method dispatch', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const client = await f.connect();
@@ -2188,4 +2201,30 @@ test('the owner’s approval of one retry reaches the worker as asked', async t 
   assert.equal(client.supports('deniedRetry'), true);
   await assert.rejects(client.approveDenied('run', 'review'), { kind: 'conflict', message: 'Already used.' });
   assert.deepEqual(asked, [['run', 'review']]);
+});
+
+test('a waiting limit continuation starts now through the worker, by run or by provider', async t => {
+  const calls: string[] = [];
+  const f = await fixture(false, false, undefined, undefined, async ({ runs }) => {
+    runs.resumeLimited = async id => { calls.push(`run ${id}`); return { id, sessionId: 's', prompt: '', status: 'queued', createdAt: '', output: '' }; };
+    runs.resumeProviderLimits = async provider => { calls.push(`provider ${provider}`); return 2; };
+    return {};
+  });
+  t.after(f.cleanup);
+  const client = await f.connect();
+  assert.equal(client.supports('limitResume'), true);
+  assert.equal((await client.resumeLimited('waiting')).id, 'waiting');
+  assert.equal(await client.resumeProviderLimits('claude'), 2);
+  assert.deepEqual(calls, ['run waiting', 'provider claude']);
+});
+
+test('behind a worker from before limit continuations there is nothing to bring forward, and it is never asked', async t => {
+  const directory = await temporaryFixture('tower-legacy-limit-');
+  const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir: join(directory, 'state'), pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  assert.equal(await client.resumeProviderLimits('claude'), 0, 'switching the account goes on as before');
+  await assert.rejects(client.resumeLimited('run'), { kind: 'unavailable' });
+  assert.equal(legacy.methods.includes('resumeLimited'), false);
 });

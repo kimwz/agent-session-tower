@@ -11,7 +11,7 @@ import { until } from '../../helpers/until.ts';
 
 const ID = '10000000-0000-4000-8000-000000000001';
 /** One native turn: whether it did work, the goal Codex reports before it ends, how it ends, and whether Codex starts the next. */
-interface Turn { work?: boolean; goal?: string | null; status?: string; next?: boolean; hold?: boolean }
+interface Turn { work?: boolean; silent?: boolean; goal?: string | null; status?: string; error?: string; next?: boolean; hold?: boolean }
 
 /** Plays turns as Codex does (measured on 0.167): goal update, `turn/completed`, then at once the next `turn/started`. */
 const PROVIDER = `
@@ -25,10 +25,10 @@ const play = () => {
   index++;
   const turn = turns[Math.min(index, turns.length - 1)]; const turnId = 't' + index;
   if (turn.work) notice('item/started', { turnId, item: { id: 'c' + index, type: 'commandExecution', command: 'x' } });
-  notice('item/completed', { turnId, item: { id: 'm' + index, type: 'agentMessage', text: 'reply ' + index } });
+  if (!turn.silent) notice('item/completed', { turnId, item: { id: 'm' + index, type: 'agentMessage', text: 'reply ' + index } });
   if (turn.hold) return;
   if (turn.goal !== undefined) { if (turn.goal) notice('thread/goal/updated', { turnId, goal: { status: turn.goal } }); else notice('thread/goal/cleared', {}); }
-  notice('turn/completed', { turn: { id: turnId, status: turn.status || 'completed', completedAt: 1789516801 + index, items: [] } });
+  notice('turn/completed', { turn: { id: turnId, status: turn.status || 'completed', completedAt: 1789516801 + index, items: [], ...(turn.error ? { error: { message: 'fixture failure', codexErrorInfo: turn.error } } : {}) } });
   // Past the run's own turn cap nothing more can be needed; each turn gets its own tick so output is never lost to the stack.
   if (turn.next && index < 150) { notice('turn/started', { turn: { id: 't' + (index + 1), status: 'inProgress', startedAt: 1789516900, items: [] } }); setImmediate(play); }
 };
@@ -37,6 +37,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'initialize') return reply({});
   if (request.method === 'thread/resume') { reply({ thread: { id: threadId, status: { type: 'idle' } }, approvalPolicy: 'on-request' }); if (goal) notice('thread/goal/updated', { turnId: null, goal: { status: goal } }); return; }
   if (request.method === 'turn/start') { reply({ turn: { id: 't0', status: 'inProgress', startedAt: 1789516800, items: [] } }); index = -1; setTimeout(play, Number(process.env.START_DELAY || 0)); return; }
+  if (request.method === 'account/rateLimits/read') { if (process.env.LIMITS === 'exit') process.exit(1); return reply(JSON.parse(process.env.LIMITS)); }
   if (request.method === 'thread/goal/get') return reply({ goal: goal ? { status: goal } : null });
   if (request.method === 'thread/goal/set') { goal = request.params.status; setTimeout(() => { reply({ goal: { status: goal } }); notice('thread/goal/updated', { turnId: null, goal: { status: goal } }); }, Number(process.env.SET_DELAY || 0)); return; }
   if (request.method === 'turn/steer') return reply({ turnId: request.params.expectedTurnId });
@@ -44,15 +45,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 `;
 
-async function fixture(t: TestContext, turns: Turn[], overrides: Partial<CodexStdioOptions> & { resumedGoal?: string; startDelay?: number; setDelay?: number } = {}) {
+async function fixture(t: TestContext, turns: Turn[], overrides: Partial<CodexStdioOptions> & { resumedGoal?: string; startDelay?: number; setDelay?: number; limits?: unknown } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'tower-codex-goal-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const script = join(directory, 'provider.mjs');
   await writeFile(script, PROVIDER);
   const sent: Array<{ method?: string; params?: Record<string, unknown> }> = [], output: string[] = [], finished: CodexStdioResult[] = [];
-  const { resumedGoal, startDelay, setDelay, ...options } = overrides;
+  const { resumedGoal, startDelay, setDelay, limits, ...options } = overrides;
   const run = await openCodexStdioRun({ executable: '/fixture/codex', cwd: directory, threadId: ID, prompt: 'go', continueGoal: () => true, goalFollowMs: 60_000,
-    env: { ...process.env, TURNS: JSON.stringify(turns), RESUMED_GOAL: resumedGoal ?? 'none', START_DELAY: String(startDelay ?? 0), SET_DELAY: String(setDelay ?? 0) },
+    env: { ...process.env, TURNS: JSON.stringify(turns), RESUMED_GOAL: resumedGoal ?? 'none', START_DELAY: String(startDelay ?? 0), SET_DELAY: String(setDelay ?? 0), LIMITS: limits === 'exit' ? 'exit' : JSON.stringify(limits ?? {}) },
     spawnProcess(_executable, args, spawned) {
       const child = spawn(process.execPath, [script, ...args], spawned);
       const write = child.stdin.write.bind(child.stdin);
@@ -161,6 +162,38 @@ test('/goal resume lifts a blocked or paused goal inside the submitted turn and 
   }
   const plain = await fixture(t, [{ work: true }], { resumedGoal: 'blocked' });
   await ended(plain); assert.equal(plain.sent.some(frame => String(frame.method).startsWith('thread/goal')), false);
+});
+test('a turn the usage limit ended asks once, before the process closes, when the limit resets', async t => {
+  const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1789520000 }, secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 1789900000 } } };
+  const asked = (f: Awaited<ReturnType<typeof fixture>>) => f.sent.filter(frame => frame.method === 'account/rateLimits/read').length;
+  const untouched = await fixture(t, [{ silent: true, status: 'failed', error: 'usageLimitExceeded' }], { limits });
+  assert.deepEqual(await ended(untouched), { status: 'error', error: 'fixture failure', finishedAt: '2026-09-16T00:00:01.000Z', limit: { resetsAt: 1789900000_000, progressed: false } });
+  assert.equal(asked(untouched), 1);
+  const working = await fixture(t, [{ work: true, status: 'failed', error: 'usageLimitExceeded' }], { limits });
+  assert.equal((await ended(working)).limit?.progressed, true);
+  // Later turns of a goal that did nothing are still the same work under way.
+  const goal = await fixture(t, [{ work: true, goal: 'active', next: true }, { silent: true, goal: 'usageLimited', status: 'failed', error: 'usageLimitExceeded' }], { limits });
+  assert.equal((await ended(goal)).limit?.progressed, true);
+  for (const error of ['organizationSpendLimitExceeded', 'rateLimitExceeded', 'serverOverloaded']) {
+    const other = await fixture(t, [{ status: 'failed', error }], { limits });
+    assert.equal((await ended(other)).limit, undefined, error); assert.equal(asked(other), 0, error);
+  }
+  const lost = await fixture(t, [{ status: 'failed', error: 'usageLimitExceeded' }], { limits: 'exit' });
+  const result = await ended(lost);
+  assert.equal(result.error, 'fixture failure', 'the turn\'s own error, not the lost question'); assert.equal(result.limit?.resetsAt, undefined);
+});
+test('a goal the usage limit stopped goes on with the turn that continues after it, and with no other', async t => {
+  const f = await fixture(t, [{ work: true, goal: 'active', next: true }, { work: true, goal: 'complete' }], { resumedGoal: 'usageLimited', afterLimit: true, startDelay: 30 });
+  await ended(f); assert.match(f.text(), /reply 1/);
+  for (const [goal, options] of [['paused', { afterLimit: true }], ['none', { afterLimit: true }], ['usageLimited', {}]] as const) {
+    const plain = await fixture(t, [{ work: true }], { resumedGoal: goal, ...options });
+    assert.equal((await ended(plain)).status, 'completed');
+    assert.equal(plain.sent.some(frame => frame.method === 'thread/goal/set'), false, goal); assert.equal(plain.sent.some(frame => frame.method === 'turn/start'), true, goal);
+  }
+});
+test('/goal resume that met the limit itself lifts the goal the limit stopped when it is sent again', async t => {
+  const f = await fixture(t, [{ work: true, goal: 'active', next: true }, { work: true, goal: 'complete' }], { resumedGoal: 'usageLimited', resumeGoal: true, afterLimit: true, startDelay: 30 });
+  await ended(f); assert.match(f.text(), /reply 1/);
 });
 test('only a first line of exactly /goal resume asks for it', () => {
   assert.equal(goalResumption('/goal resume'), 'Continue the goal.');

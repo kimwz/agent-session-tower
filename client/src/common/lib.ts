@@ -18,8 +18,9 @@ export function sessionState(session: Pick<Session, 'status' | 'scheduledAt' | '
   return { key: session.status, label: statusLabels[session.status] };
 }
 /** Past its time, a continuation is waiting for the conversation to be free. */
-export function scheduledLabel(at: string, now = Date.now()) {
-  return Date.parse(at) <= now ? t('이어서 진행 대기 중') : t('{0}에 이어서 진행', { 0: clockTime(at) });
+export function scheduledLabel(at: string, now = Date.now(), limit = false) {
+  if (Date.parse(at) <= now) return t('이어서 진행 대기 중');
+  return limit ? t('한도가 풀리면 이어감 · {0}', { 0: clockTime(at) }) : t('{0}에 이어서 진행', { 0: clockTime(at) });
 }
 export function clockTime(value: string) {
   const date = new Date(value);

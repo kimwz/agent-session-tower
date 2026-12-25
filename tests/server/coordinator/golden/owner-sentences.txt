@@ -1,0 +1,45 @@
+=== sentence | Slack | GitHub
+아직 보내지 마세요 | held | nothing
+슬랙에 보내지 마세요 | held | asked the judge
+Slack에도 답변을 보내지 마 | held | asked the judge
+slack에 댓글 달지 말아주세요 | held | asked the judge
+깃허브에 댓글 달지 마세요 | asked the judge | nothing
+깃헙에도 보내지 마세요 | asked the judge | nothing
+GitHub에 답변 전송하지 마세요 | asked the judge | nothing
+don't send it | held | nothing
+do not send | held | nothing
+예약 답변 취소해줘 | held | nothing
+1번 보내주세요 | sent, chose First | sent, chose First
+1번 슬랙에 보내줘 | sent, chose First | asked the judge
+1 Slack에 전송 | sent, chose First | asked the judge
+1번 깃허브에 보내줘 | asked the judge | sent, chose First
+1 GitHub에 전송 | asked the judge | sent, chose First
+답변 1 승인 | sent, chose First | sent, chose First
+2번 | chose Second | chose Second
+send reply 1 | sent, chose First | sent, chose First
+send reply 1 to Slack | sent, chose First | asked the judge
+send reply 1 to GitHub | asked the judge | sent, chose First
+send option 1 to 깃허브 | asked the judge | sent, chose First
+send reply 1 to 슬랙 | asked the judge | asked the judge
+1번으로 이대로 슬랙에 답변 달아주세요 | sent, chose First | asked the judge
+First | chose First | chose First
+보내주세요 | asked the judge | asked the judge
+슬랙에 보내주세요 | composed immediate pending | asked the judge
+Slack에 보내줘 | composed immediate pending | asked the judge
+깃허브에 보내주세요 | asked the judge | composed immediate pending
+깃헙에 보내줘 | asked the judge | composed immediate pending
+GitHub에 보내주세요 | asked the judge | composed immediate pending
+답변 보내주세요 | composed immediate pending | composed immediate pending
+이 문구로 슬랙에 보내주시겠어요? | composed immediate pending | asked the judge
+수정한 내용으로 깃허브에 보내도 됩니다 | asked the judge | composed immediate pending
+슬랙에 보내도 됩니다 | composed immediate pending | asked the judge
+끝나면 알려주세요 | composed next-task pending | composed next-task pending
+작업이 끝나면 그냥 슬랙에 알려주세요 | composed next-task pending | asked the judge
+완료되면 Slack에 알려줘 | asked the judge | asked the judge
+완료되면 깃허브에 알려주시면 됩니다 | asked the judge | composed next-task pending
+끝나면 GitHub에 알려줘 | asked the judge | composed next-task pending
+작업이 완료되면 LGTM이라고 댓글 달아주세요 | nothing | nothing
+LGTM을 달아주세요 | asked the judge | asked the judge
+LGTM 달아주세요 | asked the judge | asked the judge
+슬랙 내용을 요약해서 여기 알려주세요 | asked the judge | asked the judge
+슬랙에 보낼 수 있나요? | asked the judge | asked the judge
