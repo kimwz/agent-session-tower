@@ -168,6 +168,19 @@ test('an ordinary request within the master\'s reach: reported, allowed, and the
   assert.equal(h.notices.length, 0);
 });
 
+test('why the provider asks is in the report as untrusted data, and decides nothing about who may allow it', async t => {
+  const h = await harness(t);
+  const asked: RunApproval = { ...PLAIN, reason: { text: 'The classifier could not tell whether this deletes production data', type: 'classifier' } };
+  assert.deepEqual(approvalFlags(asked), approvalFlags(PLAIN), 'the provider\'s wording neither closes nor opens the gate');
+  const turn = await h.handOut();
+  turn.approvals = [asked];
+  await h.session.follow(); h.advance(APPROVAL_REPORT_DELAY_MS); await h.session.follow();
+  assert.match(h.reports()[0]!.prompt, /Untrusted request data: \{[^\n]*"reason":"The classifier could not tell/);
+  // The master leaves it to the owner, who is told why it was asked as well.
+  h.advance(APPROVAL_OWNER_DEADLINE_MS); await h.session.follow();
+  assert.deepEqual(h.notices, [{ key: `:${turn.id}:${PLAIN.id}`, sessionId: WORKER, title: `work ${turn.id}`, detail: PLAIN.description ?? PLAIN.toolName, reason: asked.reason!.text }]);
+});
+
 test('a wait that ends within the short delay reaches no one', async t => {
   const h = await harness(t);
   const run = await h.handOut();

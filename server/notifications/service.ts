@@ -1,19 +1,21 @@
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
+import type { AskedQuestions, Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
+import { takeAnswered, answersNothing } from '../../shared/questions.js';
 import { DEFAULT_NOTIFICATION_EVENTS, type NotificationDevice, type NotificationEvents, type NotificationLanguage, type NotificationOverview, type NotificationPayload } from '../../shared/notifications.js';
 import { TowerError } from '../../shared/errors.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { generateVapidKeys, sendPush, type PushResult, type PushTarget, type VapidKeys } from './web-push.js';
 import type { TurnAttention, TurnAttentionInput } from './attention.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
 
 export type NotificationKind = keyof NotificationEvents;
-export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval }
+export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval; asked?: AskedQuestions }
 /** What a notification says happened; the page's words for it depend on the device language. */
-export type NotificationVariant = 'done' | 'failed' | 'needsOwner' | 'blocked' | 'question' | 'approval' | 'started';
+export type NotificationVariant = 'done' | 'failed' | 'limit' | 'needsOwner' | 'blocked' | 'question' | 'asked' | 'approval' | 'started';
 /** How the web process describes the work a notification is about. */
 export interface NotificationContext {
   runs(): readonly Run[];
@@ -71,6 +73,7 @@ const merged = (run: Run) => run.steering?.state === 'delivered';
  * What to announce: turns you started that finished, each trigger event's first run as it starts, and every
  * approval or question a conversation waits on. Agent-started, Slack and trigger turns finishing are not announced;
  * cancelled turns were stopped by someone. A message inserted into a running turn is announced with that turn.
+ * A question an agent asked while it goes on is announced by its message, so once however many runs report it.
  */
 export function pendingEvents(runs: readonly Run[], cutoff: number, handled: ReadonlySet<string>, now = Date.now()): NotificationEvent[] {
   const events: NotificationEvent[] = [];
@@ -82,6 +85,8 @@ export function pendingEvents(runs: readonly Run[], cutoff: number, handled: Rea
     }
     // Whoever started it, only the owner can answer; approvals carry no time of their own, so they count as new now.
     if (run.status === 'running') for (const approval of run.approvals ?? []) events.push({ key: `wait:${run.id}:${approval.id}`, kind: 'runWaiting', at: now, run, approval });
+    // Runs keep their questions for as long as they are listed, which can outlast the marks of what was announced.
+    for (const asked of run.asked ?? []) if (Date.parse(asked.askedAt) > now - CATCH_UP_MS) events.push({ key: `asked:${run.sessionId}:${asked.id}`, kind: 'runWaiting', at: Date.parse(asked.askedAt), run, asked });
   }
   const seen = new Set(handled);
   return events.filter(event => event.at > cutoff).sort((a, b) => a.at - b.at)
@@ -102,6 +107,9 @@ export function followedUp(run: Run, runs: readonly Run[]): boolean {
   return runs.some(other => other.id !== run.id && other.sessionId === run.sessionId && !merged(other) && other.origin?.kind === 'owner'
     && (other.scheduled?.afterRunId === run.id || later(other)));
 }
+
+/** The continuation of a turn a usage limit ended, however it stands now. */
+const limitContinuation = (run: Run, runs: readonly Run[]) => runs.find(other => other.scheduled?.resume === 'limit' && other.scheduled.afterRunId === run.id);
 
 /** The request a turn works on: a scheduled continuation goes back to the turn that scheduled it, with messages inserted along the way. */
 export function turnRequest(run: Run, runs: readonly Run[]): string {
@@ -166,18 +174,36 @@ export function announced(run: Run, context: Pick<NotificationContext, 'followin
 }
 
 const clip = (value: string, length: number) => {
-  const text = value.replace(/<[^>]*>/g, ' ').replace(/[#*`>_\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const text = value.replace(/<[^>]*>/g, ' ').replace(/\[([^\]]+)\]\([^)\s]*\)/g, '$1').replace(/[#*`>_\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 };
 
 const TITLES: Record<NotificationVariant, [string, string]> = {
-  done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], needsOwner: ['확인 필요', 'Needs you'],
-  blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
+  done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], limit: ['사용 한도', 'Usage limit'], needsOwner: ['확인 필요', 'Needs you'],
+  blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], asked: ['답을 기다리는 질문', 'Question waiting for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
 };
+/** The line under the conversation's name. */
+const DETAIL_CHARS = 160;
+/** Of that line, what the reason keeps however long the description is. */
+const REASON_CHARS = 80;
+/** What an approval is about, then why it is asked. */
+function withReason(about: string, reason: string | undefined): string {
+  const what = clip(about, DETAIL_CHARS), link = ' — ';
+  const why = clip(reason ?? '', Math.max(REASON_CHARS, DETAIL_CHARS - link.length - what.length));
+  return why ? `${clip(what, DETAIL_CHARS - link.length - why.length)}${link}${why}` : what;
+}
+/** When a limited turn goes on, on this computer's clock; the day too when it is not the day the turn ended. */
+function resumesAt(run: Run, ended: number, runs: readonly Run[], ko: boolean): string {
+  const at = new Date(limitContinuation(run, runs)?.scheduled?.at ?? NaN);
+  if (Number.isNaN(at.getTime())) return ko ? '사용 한도로 멈췄습니다' : 'Stopped at the usage limit';
+  const day = at.toDateString() === new Date(ended).toDateString() ? {} : { month: 'short', day: 'numeric' } as const;
+  const time = at.toLocaleString(ko ? 'ko-KR' : 'en-US', { ...day, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return ko ? `사용 한도로 멈췄고 ${time}에 이어갑니다` : `Stopped at the usage limit; continues at ${time}`;
+}
 function waitingDetail(approval: RunApproval): string {
   const interaction = approval.interaction;
-  if (interaction?.type === 'questions') return interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / ');
-  return approval.description || approval.toolName;
+  if (interaction?.type === 'questions') return clip(interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / '), DETAIL_CHARS);
+  return withReason(approval.description || approval.toolName, approval.reason?.text);
 }
 
 export function notificationMessage(event: NotificationEvent, context: NotificationContext, language: NotificationLanguage, variant: NotificationVariant = defaultVariant(event)): NotificationPayload {
@@ -192,19 +218,19 @@ export function notificationMessage(event: NotificationEvent, context: Notificat
     const name = context.trigger(run.origin!.triggerId!) || (ko ? '트리거' : 'Trigger');
     return { title: `${status} · ${name}`, body: [project, clip(run.prompt, 140)].filter(Boolean).join(' — '), url, tag: event.key };
   }
-  const detail = clip(event.approval ? waitingDetail(event.approval) : run.status === 'error' ? run.error || '' : run.output, 160);
+  const detail = event.approval ? waitingDetail(event.approval) : variant === 'limit' ? resumesAt(run, event.at, context.runs(), ko) : clip(event.asked ? event.asked.questions.map(question => question.title).join(' / ') : run.status === 'error' ? run.error || '' : run.output, DETAIL_CHARS);
   // A push with a tag already showing replaces it silently: what waits on the owner keeps a tag of its own, so it is heard.
-  return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval ? event.key : `session:${session?.id ?? run.sessionId}` };
+  return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval || event.asked ? event.key : `session:${session?.id ?? run.sessionId}` };
 }
 /** A master did not settle an approval, or could not be told of it; the owner is told it still waits. */
-export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; question?: boolean }
+export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; reason?: string; question?: boolean }
 export function approvalNoticeMessage(notice: ApprovalNotice, context: NotificationContext, language: NotificationLanguage): NotificationPayload {
   const session = context.session(notice.sessionId);
   const project = session ? context.project(session) : '';
   const ko = language === 'ko';
   const status = notice.question ? (ko ? '답변을 기다립니다' : 'Waiting for your answer') : (ko ? '승인을 기다립니다' : 'Waiting for your approval');
   return { title: project ? `${project} · ${status}` : status,
-    body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), clip(notice.detail, 160)].filter(Boolean).join('\n'),
+    body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), withReason(notice.detail, notice.reason)].filter(Boolean).join('\n'),
     url: `/?session=${encodeURIComponent(session?.id ?? notice.sessionId)}`, tag: `approval-notice:${notice.key}` };
 }
 /** A refused secret use: the conversation, why, and which secrets; it opens the conversation. */
@@ -236,6 +262,7 @@ export function secretShareMessage(notice: SecretShareNotice, language: Notifica
 }
 function defaultVariant(event: NotificationEvent): NotificationVariant {
   if (event.kind === 'triggerStarted') return 'started';
+  if (event.asked) return 'asked';
   if (event.approval) return event.approval.interaction?.type === 'questions' ? 'question' : 'approval';
   return event.run.status === 'error' ? 'failed' : 'done';
 }
@@ -368,7 +395,7 @@ export class NotificationService {
   approvalNotice(body: Record<string, unknown>): { ok: true } {
     this.ready();
     const text = (value: unknown, max: number) => typeof value === 'string' && value && value.length <= max;
-    if (!text(body.key, 800) || !text(body.sessionId, 500) || !text(body.title, 500) || !text(body.detail, 4000) || (body.question !== undefined && body.question !== true)) throw new TowerError('invalid', '승인 알림 형식이 올바르지 않습니다.');
+    if (!text(body.key, 800) || !text(body.sessionId, 500) || !text(body.title, 500) || !text(body.detail, 4000) || (body.reason !== undefined && !text(body.reason, 4000)) || (body.question !== undefined && body.question !== true)) throw new TowerError('invalid', '승인 알림 형식이 올바르지 않습니다.');
     const notice = body as unknown as ApprovalNotice;
     const key = `approval-notice:${notice.key}`;
     if (this.closed || this.delivered.has(key) || this.judging.has(key)) return { ok: true };
@@ -386,8 +413,8 @@ export class NotificationService {
 
   /** Decides whether an event still deserves a push, then sends it to the devices that chose its kind. */
   private async handle(event: NotificationEvent): Promise<void> {
-    // The master's answers come in its own chat and voice: its turns ending are not announced.
-    if (event.kind === 'runCompleted' && this.context.session(event.run.sessionId)?.master) return;
+    // The master's words come in its own chat and voice: neither its turns ending nor its questions are announced.
+    if ((event.kind === 'runCompleted' || event.asked) && this.context.session(event.run.sessionId)?.master) return;
     const variant = await this.variant(event);
     if (variant && !this.stopped) await this.deliver(event, variant);
   }
@@ -401,6 +428,19 @@ export class NotificationService {
       return now?.status === 'running' && now.approvals?.some(item => item.id === approval.id) ? defaultVariant(event) : undefined;
     }
     const { run } = event;
+    if (event.asked) {
+      const runs = this.context.runs().filter(other => other.sessionId === run.sessionId);
+      const asked = new Map([event.asked, ...runs.flatMap(other => other.asked ?? [])].map(item => [item.id, item]));
+      let open = [...asked.values()].sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt)).flatMap(({ id, askedAt, questions }) => questions.map(question => ({ id, askedAt, question })));
+      for (const answer of runs.filter(other => !answersNothing(other)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
+        const taken = new Set(takeAnswered(open.filter(item => item.askedAt <= answer.createdAt), answer.prompt).map(({ item }) => item));
+        open = open.filter(item => !taken.has(item));
+      }
+      return current()?.status !== 'cancelled' && open.some(item => item.id === event.asked!.id) ? 'asked' : undefined;
+    }
+    // Tower goes on with it by itself: the owner is told when, or nothing once it did, as that turn is announced in turn.
+    const next = run.status === 'error' ? limitContinuation(run, this.context.runs()) : undefined;
+    if (next) return waitsForLimit(next, this.now()) ? 'limit' : undefined;
     // A failure is always news, even when another message already waits.
     if (run.status === 'error') return 'failed';
     if (followedUp(run, this.context.runs())) return undefined;

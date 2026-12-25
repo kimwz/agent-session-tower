@@ -120,6 +120,8 @@ export function scopeSession(node: string, session: Session): Session {
 }
 export function scopeRun(node: string, run: Run): Run {
   return { ...run, id: scopedId(node, run.id), sessionId: scopedId(node, run.sessionId), node,
+    ...(run.scheduled ? { scheduled: { ...run.scheduled, afterRunId: scopedId(node, run.scheduled.afterRunId) } } : {}),
+    ...(run.steering ? { steering: { ...run.steering, targetRunId: scopedId(node, run.steering.targetRunId) } } : {}),
     ...(run.attachments ? { attachments: run.attachments.map(attachment => ({ ...attachment, id: scopedId(node, attachment.id) })) } : {}) };
 }
 export function scopeJob(node: string, job: AutoPromptJob): AutoPromptJob {

@@ -18,7 +18,8 @@ test('workspace controls use overlay buttons without new browser tabs', () => {
     setLanguage('en');
     const markup = renderToStaticMarkup(createElement(WorkspaceContext.Provider, { value: () => {} }, createElement(WorkspaceActions, { cwd: '/work/a project', token: 'fixture-token' })));
     assert.match(markup, /aria-label="Open folder \/work\/a project in a code editor"/);
-    assert.equal((markup.match(/<button/g) || []).length, 2);
+    assert.match(markup, /aria-label="View changes in folder \/work\/a project"/);
+    assert.equal((markup.match(/<button/g) || []).length, 3);
     assert.doesNotMatch(markup, /href=|target=|disabled=""/);
     assert.doesNotMatch(markup, /aria-disabled="true"/);
   } finally { setLanguage(language); }
@@ -27,7 +28,7 @@ test('workspace controls use overlay buttons without new browser tabs', () => {
 test('workspace controls require a connected authenticated workspace with an absolute path', () => {
   for (const patch of [{ token: '' }, { disabled: true }, { cwd: 'unknown' }]) {
     const markup = renderToStaticMarkup(createElement(WorkspaceActions, { cwd: '/work/project', token: 'fixture-token', ...patch }));
-    assert.equal((markup.match(/aria-disabled="true"/g) || []).length, 2);
+    assert.equal((markup.match(/aria-disabled="true"/g) || []).length, 3);
     assert.doesNotMatch(markup, /href=/);
   }
 });

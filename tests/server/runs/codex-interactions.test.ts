@@ -4,8 +4,9 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { setImmediate as tick } from 'node:timers/promises';
-import type { RunApproval } from '../../../shared/types.js';
+import type { RunApproval, RunDenial } from '../../../shared/types.js';
 import { openCodexStdioRun, type CodexStdioResult } from '../../../server/runs/codex-stdio.js';
+import { MAX_RUN_DENIALS } from '../../../shared/run-denials.js';
 
 const ROOT = '10000000-0000-4000-8000-000000000001';
 const CHILD = '10000000-0000-4000-8000-000000000002';
@@ -20,9 +21,9 @@ const metadata = (id: string, parentThreadId: string | null) => ({ id, parentThr
 
 async function fixture(t: TestContext, settings: { beforeStart?: (f: Harness) => void; onRequest?: (frame: Frame, f: Harness) => boolean } = {}) {
   const child = new EventEmitter() as ChildProcessWithoutNullStreams;
-  const sent: Frame[] = [], approvals: RunApproval[] = [], cleared: string[] = [], finished: CodexStdioResult[] = [];
+  const sent: Frame[] = [], approvals: RunApproval[] = [], cleared: string[] = [], finished: CodexStdioResult[] = [], denied: RunDenial[] = [];
   Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), kill: () => { setImmediate(() => child.emit('close', 0, null)); return true; } });
-  const f = { sent, approvals, cleared, finished,
+  const f = { sent, approvals, cleared, finished, denied,
     send(frame: Frame) { child.stdout.emit('data', JSON.stringify(frame) + '\n'); },
     notice(method: string, params: any) { f.send({ method, params }); },
     request(id: string, threadId = ROOT, turnId: string | null = ROOT_TURN, overrides: any = {}, method = 'item/commandExecution/requestApproval') { f.send({ id, method, params: { threadId, turnId, itemId: 'same-item', command: 'printf exact-command', availableDecisions: ['accept', 'cancel'], ...overrides } }); },
@@ -43,12 +44,12 @@ async function fixture(t: TestContext, settings: { beforeStart?: (f: Harness) =>
     callback();
   } }) });
   const run = await openCodexStdioRun({ executable: '/fixture/codex', cwd: '/tmp', threadId: ROOT, prompt: 'task', spawnProcess: () => child,
-    onSession() {}, onOutput() {}, onApproval(approval) { approvals.push(approval); }, onApprovalCancelled(id) { cleared.push(id); }, onFinished(result) { finished.push(result); } });
+    onSession() {}, onOutput() {}, onApproval(approval) { approvals.push(approval); }, onApprovalCancelled(id) { cleared.push(id); }, onDenied(denial) { denied.push(denial); }, onFinished(result) { finished.push(result); } });
   t.after(async () => { run.close(); await run.done; });
   await run.start(); await tick();
   return { ...f, run };
 }
-type Harness = { sent: Frame[]; approvals: RunApproval[]; cleared: string[]; finished: CodexStdioResult[]; send(frame: Frame): void; notice(method: string, params: any): void; request(id: string, threadId?: string, turnId?: string | null, overrides?: any, method?: string): void; thread(id: string, parent: string): void; turn(threadId: string, turnId: string): void; complete(threadId?: string, turnId?: string): void };
+type Harness = { sent: Frame[]; approvals: RunApproval[]; cleared: string[]; finished: CodexStdioResult[]; denied: RunDenial[]; send(frame: Frame): void; notice(method: string, params: any): void; request(id: string, threadId?: string, turnId?: string | null, overrides?: any, method?: string): void; thread(id: string, parent: string): void; turn(threadId: string, turnId: string): void; complete(threadId?: string, turnId?: string): void };
 
 async function flush() { for (let i = 0; i < 5; i++) await tick(); }
 
@@ -246,4 +247,77 @@ test('an explicitly observed old child turn cannot be refreshed by contradictory
   f.notice('turn/started', { threadId: CHILD, turn: active(CHILD_TURN, START - 1) });
   f.request('known-old', CHILD, CHILD_TURN); await flush();
   assert.equal(f.approvals.length, 0); assert.ok(f.sent.find(frame => frame.id === 'known-old')?.error);
+});
+
+const reviewed = (reviewId: string, fields: Record<string, unknown> = {}) => ({ threadId: ROOT, turnId: ROOT_TURN, reviewId, targetItemId: 'item', startedAtMs: 1, completedAtMs: 2, decisionSource: 'agent',
+  review: { status: 'denied', riskLevel: 'high', userAuthorization: 'low', rationale: 'Not asked for.' }, action: { type: 'command', source: 'unifiedExec', command: `touch /${reviewId}`, cwd: '/w' }, ...fields });
+const REVIEW = 'item/autoApprovalReview/completed', RETRY = 'thread/approveGuardianDeniedAction';
+const retries = (f: Harness) => f.sent.filter(frame => frame.method === RETRY);
+
+test('a refusal by Codex\'s reviewer is reported, and one retry of it can be approved while its turn runs', async t => {
+  const f = await fixture(t, { onRequest: (frame, harness) => { if (frame.method !== RETRY) return false; harness.send({ id: frame.id, result: {} }); return true; } });
+  f.notice(REVIEW, reviewed('r1')); f.notice(REVIEW, reviewed('ok', { review: { status: 'approved' } })); f.notice(REVIEW, reviewed('old', { turnId: 'an-earlier-turn' }));
+  assert.deepEqual(f.denied.map(({ at, ...denial }) => denial), [{ id: 'r1', tool: 'Codex command', detail: 'touch /r1', cwd: '/w', reason: 'Not asked for.', auto: true }]);
+  assert.equal(f.run.canApproveDenied!('r1'), true); assert.equal(f.run.canApproveDenied!('ok'), false);
+  const first = f.run.approveDenied!('r1');
+  assert.equal(f.run.canApproveDenied!('r1'), false, 'claimed before it is sent');
+  await assert.rejects(f.run.approveDenied!('r1'), { kind: 'conflict' });
+  await first;
+  await assert.rejects(f.run.approveDenied!('r1'), { kind: 'conflict' });
+  assert.equal(retries(f).length, 1);
+  const { threadId, event } = retries(f)[0].params;
+  assert.equal(threadId, ROOT); assert.equal(event.id, 'r1'); assert.equal(event.turn_id, ROOT_TURN); assert.equal(event.action.source, 'unified_exec');
+});
+
+test('a refusal reported once more is not offered again: neither a used one nor one pushed out by later ones', async t => {
+  const f = await fixture(t, { onRequest: (frame, harness) => { if (frame.method !== RETRY) return false; harness.send({ id: frame.id, result: {} }); return true; } });
+  f.notice(REVIEW, reviewed('r1')); await f.run.approveDenied!('r1');
+  f.notice(REVIEW, reviewed('r1'));
+  assert.equal(f.run.canApproveDenied!('r1'), false); await assert.rejects(f.run.approveDenied!('r1'), { kind: 'conflict' });
+  for (let index = 0; index <= MAX_RUN_DENIALS; index++) f.notice(REVIEW, reviewed(`later-${index}`));
+  assert.equal(f.run.canApproveDenied!('later-0'), false, 'the run lists no more than the latest'); assert.equal(f.run.canApproveDenied!('later-1'), true);
+  for (const id of ['r1', 'later-0']) { f.notice(REVIEW, reviewed(id)); assert.equal(f.run.canApproveDenied!(id), false, id); }
+  assert.equal(retries(f).length, 1);
+});
+
+test('a refusal carries the folder it was for when that is not the turn\'s own', async t => {
+  const f = await fixture(t);
+  const command = (cwd: string) => ({ action: { type: 'command', source: 'shell', command: 'make clean', cwd } });
+  f.notice(REVIEW, reviewed('own', command('/tmp'))); f.notice(REVIEW, reviewed('other', command('/srv/shop')));
+  assert.deepEqual(f.denied.map(denial => denial.cwd), [undefined, '/srv/shop']);
+});
+
+test('a refused command is offered for a retry only when it is listed exactly as it is', async t => {
+  const f = await fixture(t), end = ' && rm -rf /srv/shop';
+  const cases: [string, string, boolean][] = [['whole', 'x'.repeat(500 - end.length) + end, true], ['cut', 'x'.repeat(501 - end.length) + end, false],
+    ['lines', 'echo "start"\n./deploy.sh  --now\n', true], ['hidden', 'echo start\r./deploy.sh', false], ['ending', 'cp .env.staging .env\r\n', false], ['reordered', 'rm \u202egpj.a', false], ['long gap', `ls${' '.repeat(3000)}&& ./deploy.sh`, false]];
+  for (const [id, command] of cases) f.notice(REVIEW, reviewed(id, { action: { type: 'command', source: 'shell', command, cwd: '/tmp' } }));
+  assert.deepEqual(cases.map(([id]) => [id, f.run.canApproveDenied!(id)]), cases.map(([id, , offered]) => [id, offered]));
+  assert.equal(f.denied[2].detail, 'echo "start"\n./deploy.sh  --now\n');
+});
+
+test('a retry is offered only for the turn that was refused: not once it ended, was stopped, or lost its connection', async t => {
+  const f = await fixture(t);
+  f.thread(CHILD, ROOT); f.turn(CHILD, CHILD_TURN);
+  f.notice(REVIEW, reviewed('child', { threadId: CHILD, turnId: CHILD_TURN })); f.notice(REVIEW, reviewed('root'));
+  assert.equal(f.run.canApproveDenied!('child'), true);
+  f.complete(CHILD, CHILD_TURN);
+  assert.equal(f.run.canApproveDenied!('child'), false); await assert.rejects(f.run.approveDenied!('child'), { kind: 'conflict' });
+  assert.equal(f.run.canApproveDenied!('root'), true, 'the other turn still runs');
+  void f.run.cancel().catch(() => {});
+  assert.equal(f.run.canApproveDenied!('root'), false); await assert.rejects(f.run.approveDenied!('root'), { kind: 'conflict' });
+  const closed = await fixture(t);
+  closed.notice(REVIEW, reviewed('root')); closed.run.close();
+  assert.equal(closed.run.canApproveDenied!('root'), false); await assert.rejects(closed.run.approveDenied!('root'), { kind: 'conflict' });
+  assert.equal(retries(f).length + retries(closed).length, 0);
+});
+
+test('a retry Codex refuses says so and is not offered again, and an action it could not name back is only listed', async t => {
+  const f = await fixture(t, { onRequest: (frame, harness) => { if (frame.method !== RETRY) return false; harness.send({ id: frame.id, error: { message: 'invalid Guardian denial event' } }); return true; } });
+  f.notice(REVIEW, reviewed('r1')); f.notice(REVIEW, reviewed('grant', { action: { type: 'requestPermissions', reason: 'Read /etc', permissions: {} } }));
+  assert.equal(f.denied.length, 2); assert.equal(f.run.canApproveDenied!('grant'), false);
+  await assert.rejects(f.run.approveDenied!('r1'), /invalid Guardian denial event/);
+  assert.equal(f.run.canApproveDenied!('r1'), false);
+  f.request('still-works'); await flush();
+  assert.equal(f.approvals.length, 1, 'the turn goes on');
 });

@@ -5,7 +5,7 @@ import { MASTER_HEARTBEAT_HEADER, MASTER_HEARTBEAT_MARK, type HeartbeatAdmission
 import type { ResolvedModel } from '../../shared/models.js';
 import type { ChatMessage, Run, Session, SessionDetail, Snapshot } from '../../shared/types.js';
 import { runAutoPromptModel, type AutoPromptModelRequest } from '../auto-prompt/native.js';
-import { continuedRunById, heartbeatRunProtected } from '../runs/continuations.js';
+import { continuedRunById, heartbeatRunProtected, partOf } from '../runs/continuations.js';
 import type { PermissionRequest } from '../../shared/permissions.js';
 import { resolveModel } from '../models/settings.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
@@ -212,7 +212,7 @@ export class MasterHeartbeat {
       const latest = latestRun(state, item.sessionId!);
       if (!run) { this.unavailableCandidates++; continue; }
       // A newer turn outside this tracked continuation owns the conversation now.
-      if (latest && (!run || (latest.id !== trackedRun?.id && latest.id !== run.id && latest.steering?.targetRunId !== run.id))) continue;
+      if (latest && latest.id !== trackedRun?.id && !partOf(latest, run)) continue;
       let nativeRequestId: string | undefined;
       let requestRunId: string | undefined;
       if (detail && run) {

@@ -1,14 +1,20 @@
 import type { ReactNode } from 'react';
 
+/** Where the test says elements are, by selector; nothing is laid out here. */
+let tops: Record<string, number> = {};
+
 /** As much of the DOM as React needs to mount, update and remove elements, for behaviour a static render cannot show. */
 class MiniNode {
   childNodes: MiniNode[] = [];
   parentNode: MiniNode | null = null;
   attributes = new Map<string, string>();
-  style: Record<string, unknown> = { setProperty() {} };
+  style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
   namespaceURI = 'http://www.w3.org/1999/xhtml';
   ownerDocument: unknown;
   nodeValue: string | null = null;
+  scrollTop = 0;
+  scrollHeight = 0;
+  clientHeight = 0;
   constructor(readonly nodeType: number, readonly nodeName: string) {}
   get tagName() { return this.nodeName; }
   get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
@@ -33,6 +39,14 @@ class MiniNode {
   removeEventListener() {}
   /** Of a select, as React chooses its value. */
   get options(): MiniNode[] { return this.childNodes.flatMap(child => child.nodeName === 'OPTION' ? [child] : child.options); }
+  getBoundingClientRect() { const top = Object.entries(tops).find(([selector]) => this.matches(selector))?.[1] ?? 0; return { top, bottom: top, left: 0, right: 0, width: 0, height: 0 }; }
+  /** Classes alone (`.a.b`); any other selector finds nothing. */
+  matches(selector: string): boolean { return /^(\.[\w-]+)+$/.test(selector) && selector.slice(1).split('.').every(name => this.attributes.get('class')?.split(' ').includes(name)); }
+  querySelector(selector: string): MiniNode | null {
+    for (const child of this.childNodes) { const found = child.matches(selector) ? child : child.querySelector(selector); if (found) return found; }
+    return null;
+  }
+  querySelectorAll() { return []; }
   focus() {}
   showModal() {}
   close() {}
@@ -68,6 +82,10 @@ export async function mountRoot() {
     text: () => body.textContent,
     /** The shown elements of one kind. */
     find: (name: string): ElementProps[] => all(body).filter(node => node.nodeName === name.toUpperCase()).flatMap(node => propsOf(node) ?? []),
+    /** An element by its classes (`.a.b`), to read or set where it is scrolled. */
+    element: (selector: string) => { const found = body.querySelector(selector); if (!found) throw new Error(`No ${selector}`); return found; },
+    /** Says how far from the top of the window elements are, by the same selectors. */
+    lay: (positions: Record<string, number>) => { tops = positions; },
     /** Calls a handler of an element, as the browser would on the owner's action. */
     fire: (element: ElementProps, handler: string, event: object = {}) => act(async () => { element[handler](event); }),
     /** Presses the button that shows `label`. */

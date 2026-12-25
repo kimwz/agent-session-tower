@@ -11,7 +11,7 @@ import { settle, until } from '../../helpers/until.ts';
 
 type Request = { id: number; method: string; params: any };
 type QueueItem = { id: string; clientUserMessageId: string; input: unknown[] };
-type FakeTurn = { id: string; status: string; items: any[]; error?: { message: string } };
+type FakeTurn = { id: string; status: string; items: any[]; error?: { message: string; codexErrorInfo?: string } };
 
 async function fixture(t: TestContext, hook?: (request: Request, fake: Fake) => boolean | void) {
   // macOS Unix socket paths are limited to 104 bytes; its usual TMPDIR is long.
@@ -107,11 +107,23 @@ async function open(fake: Fake, runId = 'monitor-run', imagePaths?: string[], mo
   const started: string[] = [];
   const output: string[] = [];
   const finished: Parameters<CodexBridgeOptions['onFinished']>[0][] = [];
-  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', runId, prompt: 'Exact prompt: $(never execute)\n새 요청', imagePaths, model, effort, ...extra, onStarted: id => { started.push(id); }, onOutput: text => { output.push(text); }, onFinished: result => { finished.push(result); } });
+  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', cwd: '/conversation', runId, prompt: 'Exact prompt: $(never execute)\n새 요청', imagePaths, model, effort, ...extra, onStarted: id => { started.push(id); }, onOutput: text => { output.push(text); }, onFinished: result => { finished.push(result); } });
   assert.ok(bridge);
   return { bridge, started, output, finished };
 }
 
+
+test('a question the app\'s turn asks is reported once, under its message\'s ID', async t => {
+  const fake = await fixture(t);
+  const asked: [string, unknown][] = [];
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { onQuestions: (id, questions) => { asked.push([id, questions]); } });
+  t.after(() => run.bridge.close());
+  await run.bridge.start();
+  const item = { type: 'agentMessage', id: 'call_question', text: 'Which colour?', questions: [{ title: 'Which colour?', options: null }] };
+  for (let time = 0; time < 2; time++) fake.notice('item/completed', { threadId: 'thread', turnId: fake.turns[0].id, item });
+  fake.complete(fake.turns[0], 'Done.'); await run.bridge.done;
+  assert.deepEqual(asked, [['call_question', [{ title: 'Which colour?', options: null }]]]);
+});
 
 test('explicit model is acknowledged before queue admission and omission preserves native settings', async t => {
   const fake = await fixture(t, (request, fake) => {
@@ -203,7 +215,7 @@ test('native queue input preserves image paths as localImage blocks in the same 
 test('opening is read-only and never resumes or creates an unloaded thread', async t => {
   const fake = await fixture(t);
   fake.loaded = [];
-  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', runId: 'monitor-run', prompt: 'unused', onStarted() {}, onOutput() {}, onFinished() {} });
+  const bridge = await openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', cwd: '/conversation', runId: 'monitor-run', prompt: 'unused', onStarted() {}, onOutput() {}, onFinished() {} });
   assert.equal(bridge, undefined);
   assert.deepEqual(fake.requests.map(request => request.method), ['initialize', 'initialized', 'thread/loaded/list']);
 });
@@ -387,6 +399,38 @@ test('missing notifications recover a desktop-started completed turn and its ful
   assert.equal(output.join(''), 'Complete answer from persisted history\n\n');
   assert.deepEqual(finished, [{ status: 'completed' }]);
   assert.equal(fake.requests.some(request => request.method === 'thread/queue/start'), false);
+});
+
+test('a turn the usage limit ended asks the app once when it resets, however often the end is reported', async t => {
+  let asked: Request | undefined;
+  const fake = await fixture(t, (request, _fake) => { if (request.method === 'account/rateLimits/read') { asked = request; return true; } });
+  const { bridge, finished } = await open(fake);
+  t.after(() => bridge.close());
+  await bridge.start();
+  const turn = fake.turns[0];
+  Object.assign(turn, { status: 'failed', error: { message: 'fixture limit', codexErrorInfo: 'usageLimitExceeded' } }); fake.active = false;
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  await until(() => asked);
+  assert.equal(bridge.canSteer!(), false, 'the turn is over');
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  fake.reply(asked!, { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1789520000 }, secondary: null } });
+  await bridge.done;
+  assert.deepEqual(finished, [{ status: 'error', error: 'fixture limit', limit: { resetsAt: 1789520000_000, progressed: false } }]);
+  assert.equal(fake.requests.filter(request => request.method === 'account/rateLimits/read').length, 1);
+});
+
+test('a turn stopped while the app is asked when the limit resets ends as the limit ended it', async t => {
+  let asked = false;
+  const fake = await fixture(t, request => { if (request.method === 'account/rateLimits/read') return asked = true; });
+  const { bridge, finished } = await open(fake);
+  await bridge.start();
+  const turn = fake.turns[0];
+  Object.assign(turn, { status: 'failed', error: { message: 'fixture limit', codexErrorInfo: 'usageLimitExceeded' } }); fake.active = false;
+  fake.notice('turn/completed', { threadId: 'thread', turn });
+  await until(() => asked);
+  await bridge.cancel();
+  assert.deepEqual(finished, [{ status: 'error', error: 'fixture limit' }]);
+  assert.equal(fake.requests.some(request => request.method === 'turn/interrupt'), false, 'there is no turn left to stop');
 });
 
 test('a thread unloaded after opening is not resumed by start and no prompt is submitted', async t => {
@@ -653,3 +697,16 @@ for (const mode of ['ok', 'rejected', 'mismatch', 'lost', 'timeout']) {
     assert.equal(fake.requests.filter(request => request.method === 'turn/steer').length, 1);
   });
 }
+
+test('a refusal by the reviewer in the Codex app is reported for the owner\'s own turn', async t => {
+  const fake = await fixture(t);
+  const denied: string[] = [];
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { onDenied: denial => { denied.push(`${denial.id} ${denial.detail} ${denial.cwd}`); } });
+  await run.bridge!.start();
+  const review = (reviewId: string, turnId: string, status = 'denied') => fake.notice('item/autoApprovalReview/completed', { threadId: 'thread', turnId, reviewId, review: { status, rationale: 'No.' }, action: { type: 'command', source: 'shell', command: `touch ${reviewId}`, cwd: '/w' } });
+  review('other', 'another-turn'); review('fine', fake.turns[0]!.id, 'approved'); review('mine', fake.turns[0]!.id);
+  await until(() => denied.length > 0);
+  assert.deepEqual(denied, ['mine touch mine /w']);
+  fake.complete(fake.turns[0]!, 'Done');
+  await run.bridge!.done;
+});

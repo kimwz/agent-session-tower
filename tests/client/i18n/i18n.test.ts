@@ -33,6 +33,7 @@ test('language changes refresh labels, interpolation, time formats and only know
   setLanguage('ko');
   assert.equal(statusLabels.working, '작업 중');
   assert.equal(translateMessage('The last task finished'), '마지막 작업을 완료했습니다');
+  assert.equal(translateMessage('Codex did not accept the retry: thread is closed'), 'Codex가 재시도를 받아들이지 않았습니다: thread is closed');
   assert.equal(relativeTime('2026-09-15T00:00:00Z', Date.parse('2026-09-15T00:03:00Z')), '3분 전');
 });
 

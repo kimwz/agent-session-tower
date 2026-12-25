@@ -724,3 +724,14 @@ test('two agents cannot keep mentioning each other in one thread without limit',
   await send({ type: 'message', channel: 'C1', user: 'U2', ts: '500.9001', thread_ts: '500.000', text: '<@U1> a person, typing' });
   assert.equal(service.overview().events.length, MAX_AGENT_MENTIONS_PER_THREAD + 2, 'people are not limited');
 });
+
+test('a delegated run is read as its continuation left it', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tower-slack-followed-'));
+  const storage = await externalStorageFixture(t, stateDir);
+  const base = { sessionId: 'work', prompt: 'Review', createdAt: '' };
+  const runs: Run[] = [{ ...base, id: 'delegated', status: 'error', error: 'limit', output: '' }, { ...base, id: 'next', status: 'completed', output: 'Reviewed', scheduled: { at: '', afterRunId: 'delegated', resume: 'limit' } }];
+  const service = new SlackService({ repository: storage.workflows, effectGate: storage.effectGate, stateDir, runs: { list: () => runs } as never, autoPrompts: { get: () => undefined, submit: async () => { throw new Error('unused'); } }, refresh: async () => {} });
+  t.after(async () => { service.close(); await rm(stateDir, { recursive: true, force: true }); });
+  const { getRun } = (service.automation as unknown as { options: { getRun(id: string): Run | undefined } }).options;
+  assert.deepEqual([getRun('delegated')?.id, getRun('delegated')?.status, getRun('delegated')?.output, getRun('delegated')?.error], ['delegated', 'completed', 'Reviewed', undefined]);
+});

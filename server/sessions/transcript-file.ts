@@ -21,7 +21,8 @@ export interface TranscriptFile {
 
 /** A decompressed transcript larger than this is used once and not kept. */
 const CACHE_BYTES = 256 * 1024 * 1024;
-const MAX_CONTENT = 1024 * 1024 * 1024;
+/** One with more content than this cannot be opened. */
+export const MAX_CONTENT = 1024 * 1024 * 1024;
 const decompress = promisify(zstdDecompress);
 
 /** Decompressed transcripts by file identity, least recently used first, within CACHE_BYTES in total. */
@@ -43,12 +44,12 @@ const CHUNK = 128 * 1024;
 /**
  * The content from `from` to `end` (or to the end), in chunks of at most 128 KiB, for one pass from start to end: a
  * compressed transcript is decompressed as it is read and never held whole, so a pass over hundreds of them, or one of
- * any size, stays small.
+ * any size, stays small. Its `from` is found by decompressing all that is before it.
  */
 export async function* transcriptChunks(path: string, from = 0, end?: number): AsyncGenerator<Buffer> {
   if (compressedTranscript(path)) {
     let position = 0;
-    const input = createReadStream(path), output = input.pipe(createZstdDecompress());
+    const input = createReadStream(path), output = input.pipe(createZstdDecompress({ chunkSize: CHUNK }));
     input.on('error', error => output.destroy(error));
     try {
       for await (const chunk of output as AsyncIterable<Buffer>) {
@@ -73,7 +74,7 @@ export async function* transcriptChunks(path: string, from = 0, end?: number): A
   } finally { await file.close(); }
 }
 
-/** For reads by position (a page from the end, a search going on): a compressed transcript is held whole, and kept. */
+/** For reads by position (a page from the end): a compressed transcript is held whole, and kept. */
 export async function openTranscript(path: string): Promise<TranscriptFile> {
   const handle = await open(path, 'r');
   if (!compressedTranscript(path)) {

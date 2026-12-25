@@ -92,7 +92,7 @@ async function harness(t: test.TestContext, options: { bound?: boolean; createSt
   const session = await open();
   // Reports Tower took: each became a turn of the master session.
   const reports = () => runs.filter(run => run.sessionId === MASTER && run.prompt.startsWith('[Tower report]')).map(run => ({ body: { prompt: run.prompt } }));
-  return { dir, session, settings, tower, runs, jobs, posted, finish, reports, open, tick, history, outcomes, setScanning: (value: boolean) => { scanning = value; }, setMessageStatus: (status: number) => { messageStatus = status; }, setPageSize: (size: number) => { pageSize = size; } };
+  return { dir, session, settings, room, tower, runs, jobs, posted, finish, reports, open, tick, history, outcomes, setScanning: (value: boolean) => { scanning = value; }, setMessageStatus: (status: number) => { messageStatus = status; }, setPageSize: (size: number) => { pageSize = size; } };
 }
 
 test('the first message starts the master session in its own folder, with its guide; a second start needs "replace"', async t => {
@@ -193,6 +193,24 @@ test('work the master handed out through Tower\'s tools is followed and reported
   assert.equal(h.reports().length, 1, 'reported once');
   assert.equal(h.session.activeTasks(), 0);
   assert.deepEqual(h.session.delegatedTable().rows.map(row => [row[1], row[2]]), [['fix the login bug', 'completed']]);
+});
+
+test('a question asked on the way is never reported as the answer of handed-out work', async t => {
+  const h = await harness(t, { bound: true });
+  h.runs.push({ id: 'r1', sessionId: MASTER, prompt: 'x', status: 'running', createdAt: h.tick(), output: '' });
+  await h.session.follow();
+  const work = (id: string, prompt: string): Run => ({ id, sessionId: `codex:${id}`, prompt, status: 'running', createdAt: h.tick(), output: '', origin: { kind: 'agent', runId: 'r1' } });
+  const said = work('w1', 'paint the shop'), silent = work('w2', 'paint the door');
+  h.runs.push(said, silent);
+  await h.session.follow();
+  const ask = (run: Run) => h.history(run.sessionId).messages.push({ id: `call_${run.id}`, role: 'assistant', text: 'Which colour?\n- Red', timestamp: h.tick(), questions: [{ title: 'Which colour?', options: ['Red'] }] });
+  h.finish(said, 'The walls are done.', 'error'); ask(said);
+  h.finish(silent, '', 'error'); ask(silent); silent.error = 'The usage limit was reached.';
+  await h.session.follow();
+  const reports = h.reports().map(report => String(report.body.prompt)).join('\n');
+  assert.match(reports, /"paint the shop" — error \(session codex:w1\)\n  Its answer:\n    The walls are done\./);
+  assert.match(reports, /"paint the door" — error \(session codex:w2\)\n  Its answer:\n    Error: The usage limit was reached\./);
+  assert.doesNotMatch(reports, /Which colour/);
 });
 
 test('an Auto Prompt that fails before any run is reported as such, and a report Tower refused is sent again later', async t => {
@@ -590,4 +608,58 @@ test('start and send failures keep the remote status: uncertain is 503, none is 
   assert.deepEqual(await failed(bound.session.spoken({ text: 'b', voiceSession: 'v', key: 'k3' })), { status: 503, message: '마스터 세션에 보내지 못했습니다.' });
   answers.push({ state: 'failed', status: 599, body: { error: 'odd' } });
   assert.deepEqual(await failed(bound.session.spoken({ text: 'b', voiceSession: 'v', key: 'k4' })), { status: 599, message: 'odd' });
+});
+
+test('work a usage limit ended is one task until its continuation ends, whatever that continuation starts', async t => {
+  const h = await harness(t, { bound: true });
+  h.runs.push({ id: 'r1', sessionId: MASTER, prompt: 'x', status: 'running', createdAt: h.tick(), output: '' });
+  await h.session.follow();
+  const origin = { kind: 'agent' as const, runId: 'r1' };
+  const work: Run = { id: 'w1', sessionId: 'codex:work', prompt: 'fix the login bug', status: 'running', createdAt: h.tick(), output: '', origin };
+  h.runs.push(work);
+  await h.session.follow();
+  h.finish(work, '', 'error');
+  const next: Run = { id: 'w2', sessionId: 'codex:work', prompt: 'fix the login bug', status: 'queued', createdAt: h.tick(), output: '', origin, scheduled: { at: h.tick(), afterRunId: 'w1', resume: 'limit' } };
+  h.runs.push(next);
+  await h.session.follow();
+  assert.equal(h.session.activeTasks(), 1, 'the continuation is no work of its own');
+  assert.equal(h.reports().length, 0, 'nothing ended yet');
+  next.status = 'running';
+  const child: Run = { id: 'c1', sessionId: 'codex:child', prompt: 'check it', status: 'running', createdAt: h.tick(), output: '', origin: { kind: 'agent', runId: 'w1' }, delegation: { parentRunId: 'w2', rootRunId: 'r1' } as Run['delegation'] };
+  h.runs.push(child);
+  await h.session.follow();
+  assert.equal(h.session.activeTasks(), 2, 'what the continuation hands out is still the master\'s');
+  h.finish(child, 'Checked.'); h.finish(next, 'Fixed the login bug.');
+  await h.session.follow();
+  assert.match(h.reports().map(report => report.body.prompt).join('\n'), /"fix the login bug" — completed/);
+});
+
+test('a spoken request the usage limit stopped says so once; then its answer, or nothing when the owner spoke on', async t => {
+  const h = await harness(t, { bound: true });
+  h.session.setVoice({ speaks: () => 'pending', deliver: () => {} });
+  const said = () => h.room.recent(200).map(entry => entry.data).filter(data => data.kind !== 'owner').map(data => [data.kind, data.text]);
+  const limited = async (key: string) => {
+    await h.session.spoken({ text: `request ${key}`, voiceSession: 'v', key });
+    const run = h.runs.at(-1)!;
+    h.finish(run, '', 'error');
+    const next: Run = { id: `${run.id}-next`, sessionId: MASTER, prompt: run.prompt, status: 'queued', createdAt: h.tick(), output: '', origin: { kind: 'owner' },
+      scheduled: { at: new Date(Date.now() + 3_600_000).toISOString(), afterRunId: run.id, resume: 'limit' } };
+    h.runs.push(next);
+    await h.session.follow(); await h.session.follow();
+    return next;
+  };
+  const first = await limited('k1');
+  const waits = ['event', '사용 한도에 도달해 멈췄습니다. 한도가 풀리면 이어서 답하겠습니다.'];
+  assert.deepEqual(said(), [waits]);
+  first.status = 'running'; await h.session.follow();
+  h.finish(first, 'Fixed it.'); await h.session.follow();
+  assert.deepEqual(said(), [waits, ['master', 'Fixed it.']]);
+  const second = await limited('k2');
+  // The owner's next words took its place: the limit was told, and is no news again.
+  second.status = 'cancelled'; await h.session.follow();
+  assert.deepEqual(said().slice(2), [waits]);
+  const third = await limited('k3');
+  third.status = 'running'; await h.session.follow();
+  h.finish(third, '', 'error'); await h.session.follow();
+  assert.deepEqual(said().slice(3).map(([kind]) => kind), ['event', 'error'], 'a failure of its own is');
 });

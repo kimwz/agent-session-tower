@@ -30,9 +30,9 @@ async function copyTree(from: string, to: string): Promise<void> {
 // Include runtime imports of the runs codec when copying or compiling modules without bundling.
 const runsStorageSources = [
   'server/runs/storage-schema.ts', 'server/runs/storage-codec.ts', 'server/runs/storage-commands.ts',
-  'server/runs/saved-state.ts', 'server/runs/turn-notes.ts', 'server/runs/run-records.ts',
+  'server/runs/saved-state.ts', 'server/runs/turn-notes.ts', 'server/runs/run-records.ts', 'server/runs/denials.ts',
   'server/stores/attachments.ts', 'server/providers/models.ts', 'server/providers/discovery.ts',
-  'shared/attachments.ts', 'shared/errors.ts',
+  'shared/attachments.ts', 'shared/errors.ts', 'shared/run-denials.ts', 'shared/task-notification.ts',
 ];
 
 // Actual transitive runtime sources of trigger preparation, copied without bundling.

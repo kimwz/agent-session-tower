@@ -1,9 +1,10 @@
 import { basename, isAbsolute, join, normalize, resolve } from 'node:path';
 
 /**
- * Which worktrees a command an agent ran asked git to create. The shell text is read literally and never evaluated:
- * anything whose meaning depends on the shell at run time (`$`, backticks, globs) is not evidence, and a path that cannot
- * be resolved to one absolute folder is left out. Leaving a path out only means Tower keeps that worktree.
+ * What a command an agent ran did, and in which folder: the worktrees it asked git to create, and where a program in it
+ * ran. The shell text is read literally and never evaluated: anything whose meaning depends on the shell at run time (`$`,
+ * backticks, globs) is not evidence, and a path that cannot be resolved to one absolute folder is left out. Leaving a path
+ * out only means Tower keeps that worktree.
  */
 
 interface Word { text: string; dynamic: boolean; quoted: boolean; /** Its first character was quoted or escaped. */ lead?: boolean }
@@ -118,17 +119,16 @@ const CONTROL = new Set(['if', 'then', 'elif', 'else', 'fi', 'while', 'until', '
   'eval', 'source', '.']);
 
 /**
- * The absolute paths of `git worktree add` commands in `command`, which starts in `cwd` (undefined when unknown).
- * `git -C` is resolved. A `cd` counts only as the first command of an `&&` chain, for the rest of that chain (each next
- * command runs only if it succeeded), and only to an absolute, `./` or `../` folder; after the chain the folder is unknown.
- * After a condition, loop, function or negation it stays unknown. `echo …`, quoted text and heredoc bodies are never
- * commands. Unknown folders leave relative paths out; absolute paths still count.
+ * Visits each command in shell text that starts in `cwd` (undefined when unknown): its words from the program's name on,
+ * and the folder it runs in, or undefined when that is unknown. A `cd` counts only as the first command of an `&&` chain,
+ * for the rest of that chain (each next command runs only if it succeeded), and only to an absolute, `./` or `../` folder;
+ * after the chain the folder is unknown. After a condition, loop, function or negation it stays unknown. `echo …`, quoted
+ * text and heredoc bodies are never commands.
  */
-export function worktreeAddPaths(command: string, cwd: string | undefined, home: string): string[] {
-  if (command.length > 200_000) return [];
+function eachCommand(command: string, cwd: string | undefined, home: string, visit: (words: readonly Word[], directory: string | undefined) => void): void {
+  if (command.length > 200_000) return;
   const tokens = tokenize(command);
-  if (!tokens) return [];
-  const paths: string[] = [];
+  if (!tokens) return;
   let directory = cwd && isAbsolute(cwd) ? normalize(cwd) : undefined;
   let lost = false;
   let words: Word[] = [];
@@ -161,9 +161,40 @@ export function worktreeAddPaths(command: string, cwd: string | undefined, home:
       moved = true;
       return;
     }
-    if (basename(name.text) !== 'git') return;
-    let gitDirectory = lost ? undefined : directory;
-    let i = index + 1;
+    visit(all.slice(index), lost ? undefined : directory);
+  };
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (isWord(token)) { words.push(token); continue; }
+    // A redirection's target is a file, not an argument; a heredoc's delimiter was consumed with its body.
+    if (REDIRECTS.has(token.op)) { if (isWord(tokens[index + 1])) index++; continue; }
+    if (!SEPARATORS.has(token.op)) continue;
+    simple();
+    // `a || b && c` and pipelines are one list, whose later commands may run whether or not an earlier cd did (or run in
+    // subshells): a cd there is never the list's first command, and the list's end forgets where it went.
+    if (token.op === '&&' || token.op === '||' || token.op === '|' || token.op === '|&') {
+      if (token.op !== '&&' && moved) directory = undefined;
+      continue;
+    }
+    // The chain ended: where a cd in it left the shell is unknown from here (it may have failed, run in a subshell or in
+    // the background). Anything in parentheses may be a subshell, a substitution or a case pattern: the folder is lost.
+    if (moved) directory = undefined;
+    if (token.op === '(' || token.op === ')') lost = true;
+    position = 0; moved = false;
+  }
+  simple();
+}
+
+/**
+ * The absolute paths of `git worktree add` commands in `command`, which starts in `cwd` (undefined when unknown).
+ * `git -C` is resolved. Unknown folders leave relative paths out; absolute paths still count.
+ */
+export function worktreeAddPaths(command: string, cwd: string | undefined, home: string): string[] {
+  const paths: string[] = [];
+  eachCommand(command, cwd, home, (all, directory) => {
+    if (basename(all[0]!.text) !== 'git') return;
+    let gitDirectory = directory;
+    let i = 1;
     for (; i < all.length; i++) {
       const word = all[i]!;
       if (word.text === '-C') {
@@ -187,28 +218,15 @@ export function worktreeAddPaths(command: string, cwd: string | undefined, home:
     const target = all[i];
     const path = target && pathOf(target, gitDirectory, home);
     if (path) paths.push(path);
-  };
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index]!;
-    if (isWord(token)) { words.push(token); continue; }
-    // A redirection's target is a file, not an argument; a heredoc's delimiter was consumed with its body.
-    if (REDIRECTS.has(token.op)) { if (isWord(tokens[index + 1])) index++; continue; }
-    if (!SEPARATORS.has(token.op)) continue;
-    simple();
-    // `a || b && c` and pipelines are one list, whose later commands may run whether or not an earlier cd did (or run in
-    // subshells): a cd there is never the list's first command, and the list's end forgets where it went.
-    if (token.op === '&&' || token.op === '||' || token.op === '|' || token.op === '|&') {
-      if (token.op !== '&&' && moved) directory = undefined;
-      continue;
-    }
-    // The chain ended: where a cd in it left the shell is unknown from here (it may have failed, run in a subshell or in
-    // the background). Anything in parentheses may be a subshell, a substitution or a case pattern: the folder is lost.
-    if (moved) directory = undefined;
-    if (token.op === '(' || token.op === ')') lost = true;
-    position = 0; moved = false;
-  }
-  simple();
+  });
   return paths;
+}
+
+/** The folder of each command in `command` that runs one of `programs`; undefined for one whose folder is unknown. */
+export function commandFolders(command: string, cwd: string | undefined, home: string, programs: readonly string[]): (string | undefined)[] {
+  const folders: (string | undefined)[] = [];
+  eachCommand(command, cwd, home, ([program], directory) => { if (programs.includes(basename(program!.text))) folders.push(directory); });
+  return folders;
 }
 
 export interface ShellCall { command: string; cwd?: string }

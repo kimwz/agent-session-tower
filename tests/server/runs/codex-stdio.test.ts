@@ -38,6 +38,8 @@ const notice = (method, params) => send({ method, params: { threadId, turnId, ..
 const finish = (status='completed') => {
   notice('item/agentMessage/delta', { itemId: 'message', delta: 'Hello ' });
   notice('item/completed', { item: { id: 'message', type: 'agentMessage', text: 'Hello Codex' } });
+  const question = { id: 'call_question', type: 'agentMessage', text: 'Which colour?\\n- Red', questions: [{ title: 'Which colour?', options: ['Red'] }] };
+  if (mode === 'question') { notice('item/completed', { item: question }); notice('item/completed', { item: question }); }
   notice('turn/completed', { turn: { id: turnId, status, completedAt: 1789516801, items: [{ id: 'message', type: 'agentMessage', text: 'Hello Codex' }] } });
 };
 const approval = () => {
@@ -95,7 +97,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     if (mode === 'orphan') { spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', process.stdout, process.stderr] }); process.exit(0); return; }
     if (mode === 'premature-exit') { process.exit(0); return; }
     if (mode === 'image') notice('item/completed', { item: { id: 'image', type: 'imageGeneration', result: 'A'.repeat(3_000_000) } });
-    if (mode === 'complete' || mode === 'image') finish(); else approval();
+    if (mode === 'complete' || mode === 'image' || mode === 'question') finish(); else approval();
     return;
   }
   if (request.method === 'turn/steer') {
@@ -160,6 +162,14 @@ test('stdio resumes the exact conversation with native settings, streams once, a
   assert.equal(f.finished[0].status, 'completed');
   assert.equal(f.finished.length, 1);
   assert.ok(f.child().exitCode !== null || f.child().signalCode !== null);
+});
+
+test('a message that asks something reports its questions once, under the message\'s ID', async t => {
+  const asked: [string, unknown][] = [];
+  const f = await fixture(t, 'question', { onQuestions: (id, questions) => { asked.push([id, questions]); } });
+  await f.run.start(); await f.run.done;
+  assert.deepEqual(asked, [['call_question', [{ title: 'Which colour?', options: ['Red'] }]]]);
+  assert.equal(f.finished[0].status, 'completed');
 });
 
 test('new native identity is durable before prompt admission, with only an explicit model override', async t => {

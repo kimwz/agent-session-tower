@@ -7,11 +7,13 @@ import type { AutoPromptManager } from '../auto-prompt/manager.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { resolveModel } from '../models/settings.js';
 import type { RunManager } from '../runs/manager.js';
+import { followedRun } from '../runs/continuations.js';
 import type { WorkflowRepository } from '../slack/storage-repository.js';
 import { SlackAutomationManager, type CoordinatorChannel } from '../slack/automation.js';
 import { SLACK_SESSION_TOOLS } from '../slack/mcp-bridge.js';
 import { OWNER_REPLY_INTENT_PROMPT, OWNER_REPLY_INTENT_SCHEMA } from '../slack/owner-consent.js';
 import { GitHubError, type GitHubFetch, type GitHubIssue } from './github.js';
+import type { Coordination } from './handover.js';
 
 /** The reactions GitHub accepts on an issue. */
 export const GITHUB_REACTIONS = ['+1', '-1', 'laugh', 'confused', 'heart', 'hooray', 'rocket', 'eyes'];
@@ -186,7 +188,7 @@ export class GitHubCoordinator extends EventEmitter {
         return options.autoPrompts.submit(request, { origin: origin(workflow), untrustedInput: true, unattended: workflow.approvals === 'auto' });
       },
       getAutoPrompt: id => options.autoPrompts.get(id),
-      getRun: id => options.runs.list().find(run => run.id === id),
+      getRun: id => followedRun(options.runs.list(), id),
       // Posting is the only write; a failure after it may have arrived is uncertain and never retried.
       sendReply: async (mention, text) => {
         const notSent = (error: unknown, known = true) => Object.assign(error instanceof Error ? error : new Error(String(error)), { notSent: known });
@@ -249,11 +251,12 @@ export class GitHubCoordinator extends EventEmitter {
     void this.automation.tick().catch(() => {});
     return { workflowId: workflow.id };
   }
-  coordination(workflowId: string): { status: 'running' | 'completed' | 'error' | 'uncertain'; sessionId?: string; runId?: string; error?: string } | undefined {
+  coordination(workflowId: string): Coordination | undefined {
     const workflow = this.automation.list().find(item => item.id === workflowId);
     if (!workflow) return undefined;
     const status = workflow.status === 'admission-uncertain' ? 'uncertain' : workflow.status === 'completed' || workflow.status === 'ignored' ? 'completed' : workflow.status === 'error' || workflow.status === 'reply-uncertain' ? 'error' : 'running';
-    return { status, ...(workflow.sessionId ? { sessionId: workflow.sessionId } : {}), ...(workflow.runId ? { runId: workflow.runId } : {}), ...(workflow.error ? { error: workflow.error } : {}) };
+    return { status, ...(workflow.sessionId ? { sessionId: workflow.sessionId } : {}), ...(workflow.runId ? { runId: workflow.runId } : {}), ...(workflow.error ? { error: workflow.error } : {}),
+      ...(this.automation.atLimit(workflow) ? { atLimit: true } : {}) };
   }
   /** Every coordinator conversation, including those still waiting for their first session. */
   coordinatorSessionIds(): string[] {

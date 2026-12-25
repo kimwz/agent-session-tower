@@ -115,12 +115,18 @@ export interface ChatMessage {
   isError?: boolean;
   /** Claude's narration: the server's summary of what the agent said between tool calls (server/sessions/claude-narration.ts). */
   summary?: true;
+  /** What the message asks while the agent goes on working (shared/questions.ts); `text` says the same in words. */
+  questions?: AgentQuestion[];
 }
+/** `options` is absent when the answer is free text. */
+export interface AgentQuestion { title: string; options?: string[] }
 export interface SessionDetail {
   session: Session;
   messages: ChatMessage[];
   hasMore: boolean;
   nextBefore?: number;
+  /** Where the page after this one starts, on a page read onward from a place in the conversation; absent at its end. */
+  nextAfter?: number;
   /** Your last message before this page, which the page's first messages answer; only when there is earlier history. */
   previousUser?: ChatMessage;
   /** Records on this page that could not be read (too large or malformed) and are left out. */
@@ -293,6 +299,8 @@ export interface Run {
   autoPromptId?: string;
   contextUsage?: SessionContextUsage & { model: string; updatedAt: string };
   approvals?: RunApproval[];
+  /** Actions refused in this run without the owner being asked, oldest first; only the latest are kept. */
+  denied?: RunDenial[];
   canSteer?: boolean;
   /** Why a queued instruction cannot go into the turn running in its session now. Live, like `canSteer`. */
   steerBlocked?: SteerBlock;
@@ -318,8 +326,13 @@ export interface Run {
   /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
   handedToApp?: true;
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;
-    /** Tower's own continuation for a turn a forced worker update ended; watchers of `afterRunId` follow it. */
-    resume?: 'update' | 'permission' };
+    /**
+     * Tower's own continuation for a turn a forced worker update ended, a permission waited for, or the provider's usage
+     * limit ended (`limit`: it starts once the limit resets); watchers of `afterRunId` follow it.
+     */
+    resume?: 'update' | 'permission' | 'limit';
+    /** `limit` only: how many turns in a row, up to this one, the limit ended before they got anywhere. */
+    limits?: number };
   /**
    * A running turn: it has answered, but background work it waits for (a background agent; a command or monitor too
    * when others read its result) still runs inside the provider process, and the turn stays open so the agent can
@@ -337,7 +350,10 @@ export interface Run {
   replies?: RunReply[];
   /** Replies were dropped or cut to stay small: they no longer hold every word of the turn. */
   repliesTrimmed?: true;
+  /** The latest questions the turn asked while it went on, by the ID of the message the history records them in. */
+  asked?: AskedQuestions[];
 }
+export interface AskedQuestions { id: string; askedAt: string; questions: AgentQuestion[] }
 /**
  * One text block the agent wrote, in order. `id` is the message's id and the block's place in it (`message:block`), so
  * blocks of one message share the part before the colon. Its text only grows; `done` once the block is complete, `cut`
@@ -364,12 +380,34 @@ export interface RunApproval {
   toolName: string;
   input: Record<string, unknown>;
   description?: string;
+  /** Why the provider asks. Absent when it did not say, and from an older worker. */
+  reason?: RunApprovalReason;
   scope?: 'turn';
   origin?: { threadId: string; turnId?: string; agentName?: string };
   interaction?:
     | { type: 'questions'; requireAnswers?: boolean; questions: Array<{ id: string; header: string; question: string; isOther: boolean; isSecret: boolean; multiSelect?: boolean; options: Array<{ label: string; description: string }> | null }> }
     | { type: 'mcp-form'; schema: Record<string, unknown>; serverName: string }
     | { type: 'mcp-url'; url: string; serverName: string };
+}
+/** The provider's own words, which it does not promise in any form: kept short, and shown only as plain text. */
+export interface RunApprovalReason { text?: string; type?: string; path?: string }
+/** One action a run did not get to do. `tool`, `detail` and `reason` are the provider's words, like `RunApprovalReason`. */
+export interface RunDenial {
+  /** What the provider calls it: Claude's tool call, Codex's review. */
+  id: string;
+  tool: string;
+  detail?: string;
+  /** Where it would have run, when that is not the conversation's own folder (Codex). */
+  cwd?: string;
+  reason?: string;
+  /** Refused by the provider's own rules or reviewer, or by Tower itself. Absent when the source is not known. */
+  auto?: true;
+  at: string;
+  /**
+   * `open`: the owner may approve one retry of it now (Codex); live, only while the turn that was refused still runs.
+   * `approved`: they did.
+   */
+  retry?: 'open' | 'approved';
 }
 export type RunApprovalResponse = 'allow' | 'deny'
   | { answers: Record<string, { answers: string[] }> }
@@ -529,6 +567,8 @@ export interface Snapshot {
   triggers?: TriggerOverview;
   /** This computer's execution worker compacts conversations (absent while an older one awaits replacement). */
   compaction?: true;
+  /** This computer's execution worker searches what conversations say, for the page (absent while an older one awaits replacement). */
+  sessionSearch?: true;
   /**
    * This computer's execution worker serves per-secret sharing and the secret settings and session views (absent while
    * an older one awaits replacement; their routes then answer 503 with `code: 'worker-update-pending'`).

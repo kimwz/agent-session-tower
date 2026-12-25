@@ -1,6 +1,6 @@
 import { memo, useEffect, useState, useSyncExternalStore } from 'react';
 import { Check, ExternalLink, GitBranch, LoaderCircle, ShieldQuestion, X } from 'lucide-react';
-import type { RunApproval, RunApprovalResponse } from '../../../shared/types';
+import type { RunApproval, RunApprovalReason, RunApprovalResponse } from '../../../shared/types';
 import { mcpFormUnsupportedReason, validateApprovalResponse } from '../../../shared/approval-interactions';
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { approvalDecisionState, formApprovalContent, safeApprovalUrl, submitApprovalDecision, subscribeApprovalDecisions } from './chat-approvals';
@@ -36,6 +36,20 @@ function FormField({ name, schema, required, value, update, disabled }: { name: 
       placeholder={schema.format === 'date-time' ? '2026-09-17T12:00:00Z' : schema.format === 'uri' ? 'https://…' : undefined}
       onChange={event => update(numeric ? event.target.value === '' ? undefined : Number(event.target.value) : event.target.value)} />}
   </label>;
+}
+
+/** Claude's kinds of reason, in words; one it adds later is shown by its text alone. */
+function reasonKind(type: string | undefined): string | undefined {
+  return type === 'rule' ? t('권한 규칙') : type === 'classifier' ? t('자동 모드 분류기') : type === 'workingDir' ? t('작업 폴더 밖') : type === 'safetyCheck' ? t('안전 확인')
+    : type === 'hook' ? t('훅') : type === 'mode' ? t('권한 모드') : type === 'sandboxOverride' ? t('샌드박스 밖에서 실행') : type === 'subcommandResults' ? t('명령의 일부에 승인이 필요') : undefined;
+}
+
+function ApprovalReason({ reason, input }: { reason: RunApprovalReason; input: Record<string, unknown> }) {
+  const kind = reasonKind(reason.type);
+  // The details below already show a path the action itself names.
+  const path = reason.path && !Object.values(input).includes(reason.path) ? reason.path : undefined;
+  if (!kind && !reason.text && !path) return null;
+  return <p className="run-approval-reason"><strong>{t('묻는 이유')}</strong> {[kind, reason.text].filter(Boolean).join(' · ')}{path && <> <code>{path}</code></>}</p>;
 }
 
 export const RunApprovalCard = memo(function RunApprovalCard({ runId, approval, token, disabled = false, onSnapshotRefresh }: {
@@ -89,6 +103,7 @@ export const RunApprovalCard = memo(function RunApprovalCard({ runId, approval, 
     <form onSubmit={event => { event.preventDefault(); accept(); }} autoComplete="off">
       <div className="run-approval-heading"><ShieldQuestion size={14} aria-hidden="true" /><strong>{approval.toolName}</strong><span>{interaction ? t('응답 필요') : t('승인 필요')}</span></div>
       {approval.origin && <div className="run-approval-origin" title={approval.origin.threadId}><GitBranch size={11} aria-hidden="true" /><span>{t('하위 에이전트')}: {approval.origin.agentName || approval.origin.threadId}</span></div>}
+      {approval.reason && <ApprovalReason reason={approval.reason} input={approval.input} />}
       <div className={`run-approval-details${interaction ? ' run-approval-interaction' : ''}`}>
         {approval.description && <p className="run-approval-description">{approval.description}</p>}
         {interaction?.type === 'questions' ? interaction.questions.map(question => {

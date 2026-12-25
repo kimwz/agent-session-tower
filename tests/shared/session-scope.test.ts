@@ -198,3 +198,10 @@ test('every Auto Prompt job is listed without its routing context, and a settled
   assert.equal(jobs[1].routingContext, 'context');
   assert.equal('autoPrompts' in pageSelector({ sessions: [], runs: [] }, NOW)({ closed: false }), false);
 });
+
+test('refused actions of an ended turn go only with the opened family; a turn at work always has them', () => {
+  const denied = [{ id: 'd', tool: 'Bash', at: '2026-12-25T00:00:00.000Z' }];
+  const item = (sessionId: string, status: Run['status']): Run => ({ ...run(sessionId, status), denied });
+  const page = pageSelector({ sessions: [session('open'), session('other')], runs: [item('open', 'completed'), item('other', 'completed'), item('other', 'error'), item('other', 'running')] }, NOW)({ closed: false, focus: 'open' });
+  assert.deepEqual(page.runs.map(run => [run.sessionId, run.status, run.denied?.length]), [['open', 'completed', 1], ['other', 'completed', undefined], ['other', 'error', undefined], ['other', 'running', 1]]);
+});

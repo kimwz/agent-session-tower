@@ -149,6 +149,13 @@ test('a cancelled continuation cannot hide its stopped assignee ancestor from na
   assert.equal(h.posts.length, 0);
 });
 
+test('a continuation taken back before it started is still the tracked work, not a newer task', async t => {
+  const h = await fixture(t);
+  h.extraRuns.push({ ...h.targetRun, id: 'taken-back', status: 'cancelled', startedAt: undefined, createdAt: new Date(Date.parse(h.targetRun.createdAt) + 1000).toISOString(), scheduled: { at: h.targetRun.createdAt, afterRunId: h.targetRun.id, resume: 'limit' } });
+  await h.tools.call('heartbeat_correct', { taskId: 'task', prompt: 'Continue' }, h.capability);
+  assert.equal(h.posts.length, 1);
+});
+
 test('corrupt corrective audit exposes a diagnostic and blocks an otherwise authorized correction without resetting records', async t => {
   const h = await fixture(t); await h.tools.close();
   const path = join(h.dir, 'heartbeat-corrections.json'); await writeFile(path, '{ corrupt');

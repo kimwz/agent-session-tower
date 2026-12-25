@@ -1,11 +1,12 @@
 import { parseExecLaunch, promptDigest, type ExecLaunch } from './exec-lineage.js';
 import { isTaskNotification, taskNotice, TASK_NOTICE } from '../../shared/task-notification.js';
 import { isCommandOutput, isLocalCommand } from '../../shared/local-command.js';
+import { agentQuestions, QUESTION_TOOL, questionsText } from '../../shared/questions.js';
 import { readdir, stat } from 'node:fs/promises';
 import { compressedTranscript, transcriptChunks } from './transcript-file.js';
 import { narrationText } from './claude-narration.js';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import type { ChatMessage, Provider, Session } from '../../shared/types.js';
+import type { AgentQuestion, ChatMessage, Provider, Session } from '../../shared/types.js';
 import type { ProcessSnapshot } from './processes.js';
 import { validEffort } from '../providers/models.js';
 import { claudeContextUsage, claudeInputTokens, contextCapacity as contextWindow, contextTokens as tokenCount, modelContextWindow } from './context.js';
@@ -115,6 +116,13 @@ function printJson(value: unknown): string {
   return text(JSON.stringify(value ?? {}, null, 2));
 }
 
+/** What a recorded call asks, if it is one that asks. */
+function recordedQuestions(call: Json): AgentQuestion[] | undefined {
+  if (call.type !== 'function_call' || call.name !== QUESTION_TOOL || typeof call.call_id !== 'string' || !call.call_id) return undefined;
+  // best-effort: a call that cannot be read is shown as the tool call it is, as recorded.
+  try { return agentQuestions(JSON.parse(call.arguments)?.questions); } catch { return undefined; }
+}
+
 /**
  * Parse only messages people can see, excluding internal reasoning and prompt scaffolding. A `full` read (compaction)
  * keeps all of what the person, the agent and notices said, where pages cap it, and also returns Tower's hidden
@@ -142,6 +150,9 @@ export function parseMessages(provider: Provider, row: Json, byteOffset = 0, fal
       return [{ id, role: value.role, text: content, timestamp }, ...hidden];
     }
     if (['function_call', 'custom_tool_call', 'local_shell_call'].includes(value.type)) {
+      const questions = recordedQuestions(value);
+      // The live message of the same questions has the call's ID for its own.
+      if (questions) return [{ id: value.call_id, callId: value.call_id, role: 'assistant', text: questionsText(questions), timestamp, questions }];
       const name = value.name || (value.type === 'local_shell_call' ? 'shell' : 'tool');
       return [{ id, role: 'tool', toolName: name, text: printJson(value.arguments ?? value.input ?? value.action), timestamp, ...(value.call_id ? { callId: String(value.call_id) } : {}) }];
     }
@@ -403,7 +414,8 @@ function consume(state: RecordState, row: Json, offset: number, ordinal: number)
     if (message.role === 'user' && !state.titleSet) {
       s.title = compact(message.text, 100); state.titleSet = true;
     }
-    if (['user', 'assistant'].includes(message.role)) s.lastMessage = compact(message.text);
+    // The list keeps showing what was last said: a question asked on the way is not where the conversation stands.
+    if (['user', 'assistant'].includes(message.role) && !message.questions) s.lastMessage = compact(message.text);
     // Copied out, so a kept request never holds the whole (possibly very long) message in memory.
     if (message.role === 'user') state.recentRequests = [Buffer.from(compact(message.text, RECENT_REQUEST_CHARS)).toString(), ...(state.recentRequests ?? [])].slice(0, RECENT_REQUESTS);
   }

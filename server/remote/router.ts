@@ -8,24 +8,26 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import type { Backend } from '../http/server.js';
 import type { RequestContext } from '../http/request-context.js';
-import { attachmentUploadRoute, approvalResponse, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
+import { attachmentUploadRoute, approvalResponse, DENIED_RETRY_OWNER_ONLY, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
 import { publicSnapshot } from '../http/public-snapshot.js';
 import { SnapshotStream } from '../http/snapshot-stream.js';
 import { SseClient } from '../http/sse-client.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile, wroteNothing, type WorkspaceMediaFile } from '../workspace-files.js';
+import { editsInWorkspace, workspaceChanges, workspaceFileChange } from '../workspace-changes.js';
+import { conversationEdits, withSubagents } from '../sessions/edited-files.js';
 import type { WorkspaceTerminalBackend } from '../workspace-terminals.js';
 import { realpath, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { AutoPromptJob, RunOrigin, Session } from '../../shared/types.js';
 import type { RemoteExclusionStore } from './exclusions.js';
 import { remoteJob, remoteJobVisible, remotePage, remoteRepository, remoteRun, remoteSession, remoteSessionIds, remoteSnapshot, type RemoteScope } from './visibility.js';
 import type { RepositoryAction } from '../../shared/repositories.js';
 import { FOLLOWED_OPERATIONS, isOperationName, OPERATIONS, REMOTE_PAGE_OPERATIONS } from '../../shared/api/operations.js';
-import type { RemoteAction, RemoteChange } from '../../shared/link.js';
+import { DENIED_RETRY_PATH, OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
 import { followedHostOrigin } from '../runs/origin.js';
-import { sendStoredAttachment, sendWorkspaceMedia, sseSink } from '../http/sinks.js';
+import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from '../http/sinks.js';
 
 type Request = IncomingMessage | Http2ServerRequest;
 // The HTTP/2 compatibility response offers the same calls as an HTTP/1 response.
@@ -86,8 +88,11 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     }, 200);
   };
   const unsubscribe = backend.subscribe(publish);
+  /** Counts the changes of the sharing list, one that can no longer be read included. */
+  let listChanges = 0;
   // A frame built or queued under the old list must never go out: end every stream; controllers reconnect to a fresh view.
   const listChanged = () => {
+    listChanges++;
     for (const id of [...streams.keys()]) disconnect(id);
     for (const active of downloads.values()) for (const res of active) res.destroy();
     downloads.clear();
@@ -191,6 +196,26 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     if (typeof path === 'string' && path && await exclusions.excludesNow(join(cwd, path))) throw httpError(404, '파일을 찾을 수 없습니다.');
     return cwd;
   };
+  /**
+   * Sends an answer whose every entry was judged by the sharing list as it is when it goes out: built again when the list
+   * changed meanwhile, since an entry looked at before the change may be private now.
+   */
+  const answerUnderOneList = async (res: Reply, build: () => Promise<unknown>): Promise<void> => {
+    for (;;) {
+      const before = listChanges;
+      const answer = await build();
+      if (listChanges === before) return json(res, 200, answer);
+    }
+  };
+  /** Whether paths inside a shared folder are shared too, as the list stands now; each folder on the way is resolved once. */
+  const sharedInside = (cwd: string) => {
+    const folders = new Map<string, Promise<(name: string) => boolean>>();
+    return async (path: string) => {
+      const at = join(cwd, path), folder = dirname(at);
+      if (!folders.has(folder)) folders.set(folder, exclusions.entriesOf(folder));
+      return !(await folders.get(folder)!)(basename(at));
+    };
+  };
   const limit = (principal: RemotePrincipal) => {
     const now = Date.now();
     const rate = rates.get(principal.controllerId);
@@ -258,11 +283,11 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
     const detail = path.match(/^\/api\/sessions\/([^/]+)$/);
     if (method === 'GET' && detail) {
       const found = await confirm(detail[1]);
-      const beforeValue = url.searchParams.get('before');
-      const before = beforeValue === null ? undefined : Number(beforeValue);
+      const position = (name: string) => { const value = url.searchParams.get(name); return value === null ? undefined : Number(value); };
+      const [before, after] = [position('before'), position('after')];
       const pageSize = Number(url.searchParams.get('limit') || 100);
-      if ((before !== undefined && (!Number.isSafeInteger(before) || before < 0)) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) throw httpError(400, '올바르지 않은 페이지 요청입니다.');
-      const page = await backend.detail(found.id, before, pageSize);
+      if ([before, after].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0)) || (before !== undefined && after !== undefined) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) throw httpError(400, '올바르지 않은 페이지 요청입니다.');
+      const page = await backend.detail(found.id, before, pageSize, after);
       if (!page) throw notFound();
       await stillVisible(found.id);
       return json(res, 200, remotePage(withChatImages({ ...page, session: found })));
@@ -305,6 +330,42 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       const file = await readWorkspaceFile(cwd, url.searchParams.get('path'), backend.snapshot());
       await sharedPath(cwd, url.searchParams.get('path'));
       return json(res, 200, file);
+    }
+    if (method === 'GET' && path === '/api/workspace/changes') {
+      const signal = untilClosed(res);
+      return answerUnderOneList(res, async () => {
+        const cwd = await sharedPath(url.searchParams.get('cwd'), '');
+        // A changed file in an excluded folder is left out before the list is cut, as in a folder's listing.
+        const changes = await workspaceChanges(cwd, backend.snapshot(), { include: sharedInside(cwd), signal });
+        await sharedPath(cwd, '');
+        return changes;
+      });
+    }
+    if (method === 'GET' && path === '/api/workspace/changes/file') {
+      const at = url.searchParams.get('path'), from = url.searchParams.get('from'), signal = untilClosed(res);
+      return answerUnderOneList(res, async () => {
+        const cwd = await sharedPath(url.searchParams.get('cwd'), at);
+        await sharedPath(cwd, from);
+        const change = await workspaceFileChange(cwd, { path: at, from, base: url.searchParams.get('base') }, backend.snapshot(), { signal });
+        await sharedPath(cwd, at);
+        await sharedPath(cwd, from);
+        return change;
+      });
+    }
+    if (method === 'GET' && path === '/api/workspace/changes/edited') {
+      const signal = untilClosed(res);
+      return answerUnderOneList(res, async () => {
+        const cwd = await sharedPath(url.searchParams.get('cwd'), '');
+        const found = await confirm(url.searchParams.get('session') ?? '');
+        const visible = visibleSessions(scope());
+        const conversation = withSubagents(backend.snapshot().sessions, found.id).filter(item => visible.has(item.id));
+        const edits = await editsInWorkspace(cwd, await conversationEdits(conversation, backend.detail, { signal }), backend.snapshot());
+        const shared = sharedInside(cwd), paths: string[] = [];
+        for (const item of edits.paths) if (await shared(item)) paths.push(item);
+        await stillVisible(found.id);
+        await sharedPath(cwd, '');
+        return { ...edits, paths };
+      });
     }
     if ((method === 'GET' || method === 'HEAD') && path === '/api/workspace/media') {
       // Held from the start, so a sharing-list change or disconnect while the file is checked or opened ends it too.
@@ -526,7 +587,19 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
       await stillVisible(found.sessionId);
       return json(res, 200, { run: remoteRun(answered) });
     }
-    const runAction = path.match(/^\/api\/runs\/([^/]+)\/(steer|cancel|dismiss)$/);
+    const denied = url.pathname.match(DENIED_RETRY_PATH);
+    if (denied) {
+      // The controller marks what its owner's own page asked; without the mark it may be an agent there.
+      if (req.headers[OWNER_PAGE_CHECKED] !== '1') throw httpError(403, DENIED_RETRY_OWNER_ONLY);
+      const found = await run(decodeURIComponent(denied[1]));
+      if (Object.keys(await readJson(req)).length) throw httpError(400, '재시도 승인 요청의 본문은 비워 두세요.');
+      if (!backend.approveDenied) throw httpError(503, '이 실행기의 승인 요청을 처리할 수 없습니다.');
+      const answered = await backend.approveDenied(found.id, decodeURIComponent(denied[2]));
+      note('approval', { ...about(backend.session?.(found.sessionId)), detail: 'retry' });
+      await stillVisible(found.sessionId);
+      return json(res, 200, { run: remoteRun(answered) });
+    }
+    const runAction = path.match(/^\/api\/runs\/([^/]+)\/(steer|resume|cancel|dismiss)$/);
     if (runAction) {
       const found = await run(runAction[1]);
       const body = await readJson(req);
@@ -539,6 +612,13 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
         note('steer', about(backend.session?.(found.sessionId)));
         await stillVisible(found.sessionId);
         return json(res, 200, { run: remoteRun(steered) });
+      }
+      if (runAction[2] === 'resume') {
+        if (!backend.resumeRun) throw httpError(503, '이 실행기는 한도 대기 작업을 지원하지 않습니다.');
+        const resumed = await backend.resumeRun(found.id);
+        note('resume', about(backend.session?.(found.sessionId)));
+        await stillVisible(found.sessionId);
+        return json(res, 200, { run: remoteRun(resumed) });
       }
       if (runAction[2] === 'cancel') { await backend.cancel(found.id); note('cancel', about(backend.session?.(found.sessionId))); return json(res, 200, { ok: true }); }
       if (!backend.dismiss) throw httpError(503, '실패 기록을 지울 수 없습니다.');
