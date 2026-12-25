@@ -2,7 +2,6 @@ import { stat } from 'node:fs/promises';
 import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import { codexReviewer } from './approval-policy.js';
-import type { CodexBridgeRun } from './codex-bridge.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
 import { recordDenial } from './denials.js';
@@ -12,7 +11,8 @@ import { assertResumable, FINISHED, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers } from './session-mcp.js';
 import { turnEnv } from './turn-env.js';
-import type { LiveTurn, Prepared, TurnHost, TurnExit } from './turn-host.js';
+import type { SteeringInput } from './steering.js';
+import type { Insert, LiveTurn, Prepared, TurnHost, TurnExit } from './turn-host.js';
 
 /** A first line of exactly `/goal resume` asks to lift a blocked or paused goal; the rest is the turn's message. */
 export function goalResumption(prompt: string): string | undefined {
@@ -101,14 +101,12 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
   } };
 }
 
-/** What Tower's own Codex and the app's have in common as a live turn. */
-export function codexTurn(adapter: CodexStdioRun | CodexBridgeRun, sessionId: string): Pick<LiveTurn, 'sessionId' | 'confirms' | 'canSteer' | 'steer' | 'stop'> {
-  return { sessionId, confirms: true, canSteer: () => Boolean(adapter.canSteer?.() && adapter.steer), stop: () => adapter.cancel(),
-    steer: ({ id, prompt, attachments }) => adapter.steer!({ id, prompt, ...(attachments ? { imagePaths: imagePaths(attachments) } : {}) }) };
-}
+/** An insert as either Codex adapter takes it, Tower's own or the app's. */
+export function codexInput({ id, prompt, attachments }: Insert): SteeringInput { return { id, prompt, ...(attachments ? { imagePaths: imagePaths(attachments) } : {}) }; }
 
 function liveCodex(adapter: CodexStdioRun, sessionId: string): LiveTurn {
-  return { ...codexTurn(adapter, sessionId), provider: 'codex', answer: (id, response) => adapter.respondToApproval(id, response),
+  return { sessionId, provider: 'codex', confirms: true, canSteer: () => Boolean(adapter.canSteer?.() && adapter.steer), steer: insert => adapter.steer!(codexInput(insert)), stop: () => adapter.cancel(),
+    answer: (id, response) => adapter.respondToApproval(id, response),
     canApproveDenied: id => adapter.canApproveDenied?.(id) === true, ...(adapter.approveDenied ? { approveDenied: (id: string) => adapter.approveDenied!(id) } : {}),
     end: async () => {
       // best-effort: the adapter records an unconfirmed cancellation as the run's error.

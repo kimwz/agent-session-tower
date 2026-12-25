@@ -266,7 +266,7 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
     delete run.canSteer; delete run.steerBlocked;
     delete run.backgroundWait;
     if (restoredAs?.get(run.id) === 'going on') { runs.push(run); continue; }
-    if (again) { run.status = 'queued'; run.output = ''; delete run.startedAt; delete run.steering; delete run.towerTools; delete run.turn; }
+    if (again) { run.status = 'queued'; run.output = ''; delete run.startedAt; delete run.steering; delete run.towerTools; delete run.turn; delete run.handedToApp; delete run.app; }
     if (run.steering?.state === 'sending') run.steering.state = 'uncertain';
     const context = nativeContextObservation(run.contextUsage);
     if (context) run.contextUsage = context; else delete run.contextUsage;

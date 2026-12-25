@@ -351,8 +351,15 @@ export interface Run {
    * its end was told. Kept in the run's record only, never shown.
    */
   turn?: { id: string; pid: number; started?: string; ended?: true };
-  /** Given to the open Codex app, which may run it from then on while it is still queued here; gone once the app gave it back. */
+  /** Given to the open Codex app, which may run it from then on while it is still queued here. */
   handedToApp?: true;
+  /**
+   * What a worker needs to go on with a request it did not give to the Codex app itself (see server/runs/app-turns.ts):
+   * the conversation's last turn before it (null: there was none), noted right before it goes out, then its place in the
+   * app's queue and its turn, as they are known. Without `after` it surely never went out. `unreviewed`: the app did not
+   * take the automatic reviewer. Kept in the run's record only, never shown.
+   */
+  app?: { after?: string | null; queueId?: string; turnId?: string; unreviewed?: true };
   scheduled?: { at: string; afterRunId: string; backgroundRecoveryAttempt?: number;
     /**
      * Tower's own continuation for a turn a forced worker update ended, a permission waited for, or the provider's usage

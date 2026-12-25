@@ -156,9 +156,11 @@ for (const kind of KINDS) {
     const f = await fixture(t, kind), { id, turn } = await f.running();
     f.manager.table.finish(f.manager.table.find(id), 'cancelled', 'Ended while its turn was live.');
     f.manager.beginUpdateDrain(Date.now(), () => false); f.manager.driveUpdateDrain();
-    assert.deepEqual(turn.told, ['stop']);
+    // The Codex app goes on with its turn whatever becomes of this worker, which need not stop it to leave.
+    assert.deepEqual(turn.told, kind === 'codex-app' ? [] : ['stop']);
+    if (kind === 'codex-app') turn.ends();
     // A rejection nobody takes would end the worker, and fails this test.
-    turn.doesNotStop();
+    else turn.doesNotStop();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.manager.live.size, kind === 'claude' ? 1 : 0);
     assert.equal(f.read(id).error, 'Ended while its turn was live.');

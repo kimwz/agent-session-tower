@@ -47,8 +47,6 @@ export interface LiveTurn {
   stop(): Promise<void>;
   /** Tower shuts down: stopped, and gone. Rejects when the stop was not confirmed. */
   end(): Promise<void>;
-  /** Takes what the Codex app has not started back out of its queue. */
-  withdraw?(): Promise<unknown>;
 
   // A Claude Code process, which can outlive the run it was started for.
   /** What runs in its background, for the owner's page. */
@@ -68,9 +66,17 @@ export interface LiveTurn {
   adopt?(run: Run, attachments: readonly StoredAttachment[]): Promise<void> | undefined;
   /** An adopted run's message did not reach Claude: the process serves none again, the run before it was its last. */
   disown?(run: Run): boolean;
-  /** Whether its process is one of the turn host's, from when that is asked for: it goes on when this worker ends (see HostedTurns). */
+
+  // A turn that need not end with this worker.
+  /**
+   * Whether it goes on when this worker ends, and the next one goes on with it: its process is one of the turn host's, from
+   * when that is asked for (see HostedTurns), or the Codex app has it (see AppTurns).
+   */
   outlives?(): boolean;
-  /** Its request is on its way to Claude, or there. Until then no other worker goes on with the turn: its run is started again. */
+  /**
+   * Whether another worker can take it over now. A Claude turn: its request is on its way to Claude, or there; until then
+   * its run is started again. One the Codex app has: no stop or insert waits here for the app's answer.
+   */
   readonly prompted?: boolean;
   /** Once this has settled, the turn changes nothing any more, here or for its process, until `resume`. */
   pause?(): Promise<void>;
@@ -119,7 +125,8 @@ export interface TurnHost {
    * Waits until what was reported of the run so far is on disk, through the receipt of a write whose answer was lost;
    * false means it was stopped meanwhile. A provider gets the prompt only after this for the run's start, which is
    * `running` or, for the open Codex app, `handedToApp`: a run saved as plain `queued` may be started again by a later
-   * worker (see restoreRuns). Also used for a new conversation's identity.
+   * worker (see restoreRuns). Also used for a new conversation's identity, and for where a request to the app is to be
+   * looked for (`Run.app`).
    */
   runSaved(run: Run): Promise<boolean>;
   stopping(): boolean;
@@ -157,10 +164,10 @@ export type Prepared =
   /** A Codex app cannot take this turn (no app, or tools or instructions it must have); nothing to clean up. */
   | { kind: 'unsupported' }
   /**
-   * `dispose` frees what was prepared when `open` throws or the last look refuses, `heldForUpdate` when only because
-   * Tower is switching workers. `start` may answer when it settles; what goes wrong from there is told by the turn's end.
+   * `dispose` frees what was prepared when `open` throws or the last look refuses. `start` may answer when it settles; what
+   * goes wrong from there is told by the turn's end.
    */
-  | { kind: 'ready'; open(): LiveTurn; start(): void | Promise<void>; dispose(heldForUpdate: boolean): void | Promise<void> };
+  | { kind: 'ready'; open(): LiveTurn; start(): void | Promise<void>; dispose(): void | Promise<void> };
 
 /** How a Claude process ended, from which the run's outcome is decided. */
 export interface ClaudeExitSummary {
@@ -179,10 +186,7 @@ export type TurnExit =
   | { kind: 'claude'; run: Run; summary: ClaudeExitSummary }
   /** Its process was never there, or never got the run's request: the run may start again. */
   | { kind: 'unstarted'; run: Run }
-  /**
-   * Tower's own Codex or the open app's. `settled`: the provider is known to be done with the run; `withdrawn`: the app
-   * gave it back before it started it.
-   */
-  | { kind: 'codex'; run: Run; result: CodexStdioResult; started: boolean; settled: boolean; withdrawn?: boolean }
+  /** Tower's own Codex or the open app's. `settled`: the provider is known to be done with the run. */
+  | { kind: 'codex'; run: Run; result: CodexStdioResult; started: boolean; settled: boolean }
   /** The Codex app was asked to take it, and whether it did is not known. */
   | { kind: 'not started'; run: Run; error: unknown };

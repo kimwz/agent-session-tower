@@ -23,8 +23,6 @@ export class LiveTurns {
   get size(): number { return this.turns.size; }
   get(runId: string): LiveTurn | undefined { return this.turns.get(runId); }
   entries(): [runId: string, turn: LiveTurn][] { return [...this.turns]; }
-  /** What the Codex app was given and has not started. */
-  submitted(): [runId: string, turn: LiveTurn][] { return this.entries().filter(([id, turn]) => turn.provider === 'codex-app' && this.table.runs.get(id)?.status === 'queued'); }
 
   add(runId: string, turn: LiveTurn): void { this.turns.set(runId, turn); }
   /** A turn an earlier worker left goes on: `runIds` are the runs its process has served, the last one now. */

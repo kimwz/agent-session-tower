@@ -394,56 +394,10 @@ test('an update continuation retains the trigger event identity used by launch a
   assert.equal(f.continuation()!.scheduled!.afterRunId, f.first.id);
 });
 
-/** One Codex conversation held by the desktop app, whose submissions wait in the app until they start. */
-async function bridgeFixture() {
-  const directory = await mkdtemp(join(tmpdir(), 'tower-update-drain-bridge-'));
-  const session: Session = { id: `codex:${nativeId}`, nativeId, provider: 'codex', title: 'Bridge fixture', cwd: directory,
-    project: 'fixture', status: 'idle', statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-    lastMessage: '', messageCount: 1, isSubagent: false, resumable: true, activeProcess: true };
-  const bridges: Array<{ finish(result: { status: 'completed' | 'cancelled'; withdrawn?: boolean }): void; withdrawn: number; started: number }> = [];
-  const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined,
-    refreshSessions: async () => {}, findExecutable: async () => '/fixture/codex', pollMs: 10,
-    spawnProcess: () => { throw new Error('fixture: no provider process'); },
-    openCodexBridge: async options => {
-      const state = { withdrawn: 0, started: 0, finish: (result: { status: 'completed' | 'cancelled'; withdrawn?: boolean }) => options.onFinished(result) };
-      bridges.push(state);
-      return { done: new Promise<void>(() => {}), start: async () => { state.started++; }, cancel: async () => { options.onFinished({ status: 'cancelled' }); }, close: () => {},
-        withdraw: async () => { state.withdrawn++; options.onFinished({ status: 'cancelled', withdrawn: true }); return 'withdrawn' as const; } };
-    } });
-  await manager.start();
-  return { manager, session, bridges, cleanup: async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); } };
-}
-
-test('updateDrainStatus counts running targets and Codex app submissions not yet started', async t => {
+test('updateDrainStatus counts running targets', async t => {
   const f = await fixture(); t.after(f.cleanup);
   f.manager.beginUpdateDrain(Date.now() + 60_000, () => false);
   assert.equal(f.manager.updateDrainStatus()?.running, 1, 'the running turn');
-  const b = await bridgeFixture(); t.after(b.cleanup);
-  const submitted = await b.manager.enqueue(b.session.id, 'Sent to the desktop app', {}, { origin: owner });
-  await until(() => b.bridges.length === 1 && b.manager.busy());
-  b.manager.beginUpdateDrain(Date.now() + 60_000, () => false);
-  assert.equal(b.manager.updateDrainStatus()?.running, 1, 'the submission the app has not started');
-  assert.equal(b.manager.list().find(run => run.id === submitted.id)?.status, 'queued');
-});
-
-test('a Codex app submission withdrawn for the update waits for the new worker', async t => {
-  const b = await bridgeFixture(); t.after(b.cleanup);
-  const submitted = await b.manager.enqueue(b.session.id, 'Sent to the desktop app', {}, { origin: owner });
-  await until(() => b.bridges[0]?.started === 1);
-  // A save committed while this reads refuses the read, never the other way round.
-  const stored = async () => restoreRuns((await until(() => fixtureDocuments(b.manager).catch(() => undefined))).runs, new Map()).runs[0];
-  assert.equal((await stored()).status, 'cancelled', 'the app may run it: no later worker starts it');
-  b.manager.beginUpdateDrain(Date.now() + 60_000, () => false);
-  b.manager.driveUpdateDrain();
-  await until(() => b.bridges[0].withdrawn === 1);
-  await b.manager.flushState();
-  assert.equal((await stored()).status, 'queued', 'the app gave it back: the new worker starts it');
-  const waiting = b.manager.list().find(run => run.id === submitted.id)!;
-  assert.equal(waiting.status, 'queued');
-  assert.equal(waiting.output, 'Waiting: Tower is switching to its new version; this starts right after.');
-  assert.equal(waiting.towerTools, undefined);
-  await new Promise(resolve => setTimeout(resolve, 40));
-  assert.equal(b.bridges.length, 1, 'it is not submitted again on this worker');
 });
 
 test('a wrap-up request is never saved as keepQueued', async t => {
@@ -474,7 +428,7 @@ function twoKinds() {
   const calls: string[] = [];
   const runs = new Map((['mine', 'hosted', 'mine-ended', 'hosted-ended'] as const).map(id => [id as string, { id, sessionId: id, status: id.endsWith('ended') ? 'completed' : 'running', origin: owner } as Run]));
   const table = { runs, stopping: false, changed: () => {}, all: () => [...runs.values()], remove: (id: string) => runs.delete(id) } as unknown as RunTable;
-  const live = { submitted: () => [], entries: () => [...runs.keys()].map(id => [id, { stop: async () => { calls.push(`stop ${id}`); } }]) } as unknown as LiveTurns;
+  const live = { entries: () => [...runs.keys()].map(id => [id, { stop: async () => { calls.push(`stop ${id}`); } }]) } as unknown as LiveTurns;
   const drain = new UpdateDrain(table, live, { mergePermission: () => false, outlives: id => id.startsWith('hosted'),
     steer: async (_id, { targetRunId }) => { calls.push(`ask ${targetRunId}`); return { ...runs.get('mine')! }; }, cancel: async id => { calls.push(`cancel ${id}`); } });
   return { drain, calls };

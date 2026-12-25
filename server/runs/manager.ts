@@ -9,6 +9,7 @@ import type { TurnHostClient } from '../turns/client.js';
 import { directPipe } from '../turns/pipe.js';
 import { AttachmentSweep } from '../stores/attachment-sweep.js';
 import { Admission, type RunAdmission } from './admission.js';
+import { AppTurns } from './app-turns.js';
 import { taskGone, type ClaudeTasks } from './claude-tasks.js';
 import { retryClosed } from './denials.js';
 import { HostedTurns } from './hosted-turns.js';
@@ -90,6 +91,7 @@ export class RunManager extends EventEmitter {
   protected readonly queue: Queue;
   protected readonly retention: RetentionGate;
   private readonly hosted: HostedTurns;
+  private readonly inApp: AppTurns;
   private readonly permissions: PermissionContinuations;
   private readonly limits: LimitContinuations;
   private readonly gate: LaunchGate;
@@ -133,6 +135,7 @@ export class RunManager extends EventEmitter {
       executable, getSession: id => view.session(id), writtenElsewhere: session => live.writtenElsewhere(session), masterSession: session => view.master(session),
     };
     const hosted: HostedTurns = this.hosted = new HostedTurns({ client: options.turnHost, direct: options.openPipe ?? directPipe(options.spawnProcess), table, live, inserts, notices, host, options, tools: () => options.resolveRunTools });
+    this.inApp = new AppTurns(host, { table, live, inserts });
     this.queue = new Queue({ table, live, view, retention, permissions, drain, gate, inserts, notices, refreshSessions, maxConcurrent: options.maxConcurrent, host }, !options.holdUntilReady);
   }
 
@@ -157,7 +160,7 @@ export class RunManager extends EventEmitter {
     if (this.table.started) return;
     await this.hosted.attach(waiting);
     // Without a worker to load the automations later, the retained runs are whatever they report from now on.
-    await this.table.start(!this.queue.ready, this.hosted);
+    await this.table.start(!this.queue.ready, this.hosted, this.inApp);
     if (this.queue.ready) this.hosted.openTools();
     this.queue.start(this.options.pollMs ?? 1500);
     this.resumeAttachmentCleanup();
@@ -328,12 +331,12 @@ export class RunManager extends EventEmitter {
   endUpdateDrain(): void { this.drain.end(); }
   /** Shown while a forced update waits for running turns to wrap up. */
   updateDrainStatus(): { startedAt: string; deadline: string; running: number } | undefined { return this.drain.status(); }
-  /** Called about once a second while a forced update waits: wrap-up requests, Codex app submissions, the deadline. */
+  /** Called about once a second while a forced update waits: wrap-up requests, the deadline. */
   driveUpdateDrain(now = Date.now()): void { this.drain.drive(now); }
   holdGoalFollowing(held: boolean): void { this.queue.goalsHeld = held; }
   holdProvider(provider: Provider): (() => void) | undefined { return this.queue.holdProvider(provider); }
   hasWorkWithin(withinMs: number): boolean { return this.queue.hasWorkWithin(withinMs); }
-  /** Whether the run's process is one of the turn host's, so that it goes on whatever becomes of this worker: from its start there until it is gone, also when the run ended before it. */
+  /** Whether the run's turn goes on whatever becomes of this worker: from its start in the turn host until its process is gone, also when the run ended before it; or from when the Codex app has it (see LiveTurn.outlives). */
   outlives(runId: string): boolean { return this.live.get(runId)?.outlives?.() === true; }
   /** Whether anything here would end, or be left halfway, with this worker: all that `busy` counts but the turns that outlive it and are past their start, and decisions whose notice is under way. */
   ownsWork(): boolean {

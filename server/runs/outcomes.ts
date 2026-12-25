@@ -8,7 +8,6 @@ import { SCHEDULED_OUTPUT } from './run-history.js';
 import { FINISHED, MAX_QUEUED } from './run-records.js';
 import type { RunTable } from './run-table.js';
 import type { ClaudeExitSummary, TurnExit } from './turn-host.js';
-import { UPDATE_WAIT } from './update-drain.js';
 import type { Wakeup } from './wakeup.js';
 
 const MAX_RECOVERIES = 3;
@@ -49,15 +48,7 @@ export class Outcomes {
       return;
     }
     if (exit.kind === 'claude') this.claudeEnded(run, exit.summary);
-    else {
-      // Taken back out of the app's queue before it started: it waits in Tower's queue for the new worker.
-      if (exit.withdrawn && run.status === 'queued' && !run.ownerStopped) {
-        run.output = UPDATE_WAIT; delete run.towerTools; delete run.handedToApp;
-        this.table.changed(run);
-        return;
-      }
-      this.codexEnded(exit);
-    }
+    else this.codexEnded(exit);
     // What waits for the conversation starts once its native history says the turn is over.
     // best-effort: the queue reads it again before it starts anything.
     if (!this.table.stopping) void this.options.refreshSessions().catch(() => {}).finally(() => this.table.wake());

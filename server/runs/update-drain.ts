@@ -13,7 +13,6 @@ const WRAP_UP_NOTICE = `${TOWER_NOTICE} Tower is about to restart to apply an up
 const RESUME_NOTICE = `${TOWER_NOTICE} Tower was updated while this conversation was working, and the previous turn was ended for the update. Continue the original task. First check the conversation, files and running processes to see what was already done; do not repeat actions with outside effects (deploys, pushes, sent messages) without checking their result. If the task is already complete, say so briefly and stop.`;
 const UPDATE_STOPPED = 'Stopped for a Tower update before it finished; Tower resumes the conversation on its new version.';
 const DELEGATED_STOPPED = 'Stopped for a Tower update before it finished; it was not resumed automatically.';
-const UPDATE_NOT_STARTED = 'Stopped for a Tower update before it started in the Codex app. Send the instruction again.';
 
 /** A running turn a forced update is ending, and Tower's own continuation for it. */
 export interface UpdateTarget { delegated: boolean; retryAt: number;
@@ -26,14 +25,14 @@ export interface UpdateTarget { delegated: boolean; retryAt: number;
   /** The forced update (its sequence number) whose deadline sent the stop; a later one sends it again. */
   stopSent?: number }
 /** `active` while new turns wait; after a give-up, turns already stopped or asked to wrap up are still settled. */
-interface DrainState { sequence: number; startedAt: number; deadline: number; delegated: (run: Run) => boolean; active: boolean; targets: Map<string, UpdateTarget>; stoppingBridges: Set<string>; wrapUps: Set<string> }
+interface DrainState { sequence: number; startedAt: number; deadline: number; delegated: (run: Run) => boolean; active: boolean; targets: Map<string, UpdateTarget>; wrapUps: Set<string> }
 
 export interface DrainHost {
   steer(runId: string, options: { targetRunId?: string }): Promise<Run>;
   cancel(runId: string, reason?: string): Promise<void>;
   /** A forced update carries the turn on once: a permission continuation waiting for it becomes the update's. */
   mergePermission(run: Run, scheduled: NonNullable<Run['scheduled']>, resumeNotice: string, resumeWait: string): boolean;
-  /** Whether the run's process goes on without this worker (a turn host holds it): the switch neither asks nor stops it. */
+  /** Whether the run's turn goes on without this worker (a turn host or the Codex app has it): the switch neither asks nor stops it. */
   outlives?(runId: string): boolean;
 }
 
@@ -54,7 +53,7 @@ export class UpdateDrain {
     if (this.table.stopping) return;
     // Turns from an earlier forced update that gave up are still followed until they end. One asked for while the worker
     // already holds new turns back, about to leave, goes on from there with its own deadline.
-    this.state = { sequence: (this.state?.sequence ?? 0) + 1, startedAt: Date.now(), deadline, delegated, active: true, targets: this.state?.targets ?? new Map(), stoppingBridges: new Set(), wrapUps: this.state?.wrapUps ?? new Set() };
+    this.state = { sequence: (this.state?.sequence ?? 0) + 1, startedAt: Date.now(), deadline, delegated, active: true, targets: this.state?.targets ?? new Map(), wrapUps: this.state?.wrapUps ?? new Set() };
     this.table.changed();
   }
 
@@ -73,19 +72,14 @@ export class UpdateDrain {
   status(): { startedAt: string; deadline: string; running: number } | undefined {
     const drain = this.state;
     if (!drain?.active) return undefined;
-    const running = [...drain.targets.keys()].filter(id => this.table.runs.get(id)?.status === 'running' && !this.host.outlives?.(id)).length
-      + this.live.submitted().length;
+    const running = [...drain.targets.keys()].filter(id => this.table.runs.get(id)?.status === 'running' && !this.host.outlives?.(id)).length;
     return { startedAt: new Date(drain.startedAt).toISOString(), deadline: new Date(drain.deadline).toISOString(), running };
   }
 
-  /** Called about once a second while a forced update waits: wrap-up requests, Codex app submissions, the deadline. */
+  /** Called about once a second while a forced update waits: wrap-up requests, the deadline. */
   drive(now = Date.now()): void {
     const drain = this.state;
     if (!drain?.active || this.table.stopping) return;
-    for (const [id, turn] of this.live.submitted()) {
-      if (now < drain.deadline) void turn.withdraw?.().catch(() => {});
-      else if (!drain.stoppingBridges.has(id)) { drain.stoppingBridges.add(id); void this.host.cancel(id, UPDATE_NOT_STARTED).catch(() => {}); }
-    }
     for (const [id, target] of drain.targets) {
       const run = this.table.runs.get(id);
       if (run?.status !== 'running' || this.host.outlives?.(id)) continue;

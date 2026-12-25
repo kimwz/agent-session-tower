@@ -91,7 +91,6 @@ async function queued(t: TestContext, through: Through, start: Start | undefined
       const end = (result: Parameters<typeof config.onFinished>[0]) => { if (over) return; over = true; config.onFinished(result); };
       ready = true; interfere();
       return { done: Promise.resolve(), close: () => { end({ status: 'error', error: 'The connection was closed.' }); }, cancel: async () => { end({ status: 'cancelled' }); },
-        withdraw: async () => { end({ status: 'cancelled', withdrawn: true }); return 'withdrawn' as const; },
         start: async () => { if (over) return; await prompted(); config.onStarted('turn'); end({ status: 'completed' }); } };
     } } : {}), openCodexStdio: async config => {
       let finish!: () => void, over = false;
@@ -187,16 +186,17 @@ for (const provider of ['claude', 'codex', 'codex app'] as const) {
   });
 }
 
-test('a run taken back for an update before the Codex app got it is not given to the app, and is left for the new worker', async t => {
+test('a run on its way to the Codex app when an update begins is not taken back: the app gets it once its start is saved', async t => {
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const f = await queued(t, 'codex app', STARTS["Tower's continuation after an update"](), async write => { await held; return write(); });
   await f.waiting();
-  f.manager.beginUpdateDrain(Date.now() + 60_000, () => false); f.manager.driveUpdateDrain();
-  await until(() => !f.run().handedToApp);
-  release(); await f.manager.flushState();
-  assert.equal(f.prompts.length, 0);
-  assert.deepEqual((await f.restored()).map(run => run.status), ['queued']);
+  // At its deadline, which passes at once here.
+  f.manager.beginUpdateDrain(Date.now(), () => false); f.manager.driveUpdateDrain();
+  assert.deepEqual([f.prompts.length, f.manager.ownsWork()], [0, true]);
+  release();
+  await until(() => f.run().status === 'completed');
+  assert.equal(f.prompts.length, 1);
   await f.manager.close();
 });
 

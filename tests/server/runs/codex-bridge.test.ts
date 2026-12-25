@@ -1,107 +1,9 @@
-import test, { type TestContext } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { WebSocketServer, type WebSocket } from 'ws';
 import { openCodexBridgeRun, type CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import { settle, until } from '../../helpers/until.ts';
-
-type Request = { id: number; method: string; params: any };
-type QueueItem = { id: string; clientUserMessageId: string; input: unknown[] };
-type FakeTurn = { id: string; status: string; items: any[]; error?: { message: string; codexErrorInfo?: string } };
-
-async function fixture(t: TestContext, hook?: (request: Request, fake: Fake) => boolean | void) {
-  // macOS Unix socket paths are limited to 104 bytes; its usual TMPDIR is long.
-  const codexHome = await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'am-codex-'));
-  await mkdir(join(codexHome, 'app-server-control'));
-  const server = createServer();
-  const wss = new WebSocketServer({ server });
-  const fake = new Fake(codexHome, hook);
-  wss.on('connection', socket => {
-    fake.socket = socket;
-    socket.on('message', data => {
-      const request = JSON.parse(data.toString());
-      fake.requests.push(request);
-      if (!request.method || request.method === 'initialized') return;
-      if (hook?.(request, fake)) return;
-      fake.handle(request);
-    });
-  });
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(join(codexHome, 'app-server-control/app-server-control.sock'), resolve); });
-  t.after(async () => {
-    for (const client of wss.clients) client.terminate();
-    await new Promise<void>(resolve => wss.close(() => resolve()));
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    await rm(codexHome, { recursive: true, force: true });
-  });
-  return fake;
-}
-
-class Fake {
-  socket!: WebSocket;
-  requests: Request[] = [];
-  loaded = ['thread'];
-  active = false;
-  queue: QueueItem[] = [];
-  turns: FakeTurn[] = [];
-  constructor(readonly codexHome: string, readonly hook?: (request: Request, fake: Fake) => boolean | void) {}
-  /** Ids of the requests this fake has answered. */
-  answered = new Set<number>();
-  reply(request: Request, result: unknown) { this.answered.add(request.id); this.socket.send(JSON.stringify({ id: request.id, result })); }
-  error(request: Request, text: string) { this.answered.add(request.id); this.socket.send(JSON.stringify({ id: request.id, error: { code: -32600, message: text } })); }
-  /** Requests still waiting for an answer, apart from those of `except`. */
-  unanswered(...except: string[]) { return this.requests.filter(request => request.method && request.method !== 'initialized' && !except.includes(request.method) && !this.answered.has(request.id)); }
-  notice(method: string, params: object) { this.socket.send(JSON.stringify({ method, params })); }
-  createTurn(queueId: string, announce = true) {
-    const index = this.queue.findIndex(item => item.id === queueId);
-    assert.notEqual(index, -1);
-    const queued = this.queue.splice(index, 1)[0];
-    const turn: FakeTurn = { id: `turn-${queued.clientUserMessageId}`, status: 'inProgress', items: [{ type: 'userMessage', id: `user-${queued.id}`, clientId: queued.clientUserMessageId }] };
-    this.turns.unshift(turn); this.active = true;
-    if (announce) {
-      this.notice('turn/started', { threadId: 'thread', turn: { ...turn, items: [] } });
-      this.notice('item/started', { threadId: 'thread', turnId: turn.id, item: turn.items[0] });
-    }
-    return turn;
-  }
-  complete(turn: FakeTurn, text: string, status = 'completed') {
-    const item = { type: 'agentMessage', id: `agent-${turn.id}`, text };
-    turn.items.push(item); turn.status = status; this.active = false;
-    this.notice('item/agentMessage/delta', { threadId: 'thread', turnId: turn.id, itemId: item.id, delta: text });
-    this.notice('item/completed', { threadId: 'thread', turnId: turn.id, item });
-    this.notice('turn/completed', { threadId: 'thread', turn });
-  }
-  handle(request: Request) {
-    const p = request.params;
-    if (request.method === 'initialize') this.reply(request, {});
-    else if (request.method === 'thread/loaded/list') this.reply(request, { data: this.loaded, nextCursor: null });
-    else if (request.method === 'thread/resume') this.reply(request, { thread: { id: p.threadId } });
-    else if (request.method === 'thread/read') this.reply(request, { thread: { id: p.threadId, status: { type: this.active ? 'active' : 'idle' } } });
-    else if (request.method === 'thread/queue/add') {
-      const queued = { id: `queue-${p.clientUserMessageId}`, clientUserMessageId: p.clientUserMessageId, input: p.input };
-      this.queue.push(queued); this.reply(request, { queuedSubmission: queued });
-    } else if (request.method === 'thread/queue/list') this.reply(request, { data: this.queue, nextCursor: null });
-    else if (request.method === 'thread/queue/start') {
-      if (this.active) this.error(request, 'thread already has an active or pending turn');
-      else this.reply(request, { turn: this.createTurn(p.queuedSubmissionId) });
-    } else if (request.method === 'thread/queue/delete') {
-      const index = this.queue.findIndex(item => item.id === p.queuedSubmissionId);
-      if (index >= 0) this.queue.splice(index, 1);
-      this.reply(request, { deleted: index >= 0 });
-    } else if (request.method === 'thread/items/list') {
-      let data = this.turns.flatMap(turn => turn.items.map(item => ({ turnId: turn.id, item })));
-      if (p.turnId) data = data.filter(entry => entry.turnId === p.turnId);
-      this.reply(request, { data, nextCursor: null });
-    } else if (request.method === 'thread/turns/list') this.reply(request, { data: this.turns.map(turn => ({ ...turn, items: [] })), nextCursor: null });
-    else if (request.method === 'turn/interrupt') {
-      const turn = this.turns.find(turn => turn.id === p.turnId)!;
-      assert.ok(turn); this.reply(request, {}); this.complete(turn, '', 'interrupted');
-    } else assert.fail(`Unexpected method ${request.method}`);
-  }
-}
+import { openFakeApp as fixture, type FakeApp as Fake, type FakeTurn, type QueueItem, type Request } from './fixtures/codex-app.js';
 
 async function open(fake: Fake, runId = 'monitor-run', imagePaths?: string[], model?: string, effort?: string, extra: Partial<CodexBridgeOptions> = {}) {
   const started: string[] = [];
@@ -709,4 +611,74 @@ test('a refusal by the reviewer in the Codex app is reported for the owner\'s ow
   assert.deepEqual(denied, ['mine touch mine /w']);
   fake.complete(fake.turns[0]!, 'Done');
   await run.bridge!.done;
+});
+
+test('a turn under way is told anew from its history with what came since: nothing twice, from its middle, or before it is complete', async t => {
+  const said = (id: string, text: string) => ({ type: 'agentMessage', id, text }), command = { type: 'commandExecution', id: 'command', command: 'ls' };
+  const history = [{ item: { type: 'userMessage', id: 'user', clientId: 'monitor-run' } }, { item: said('first', 'First.'), startedAtMs: 1, completedAtMs: 2 }, { item: { ...command, status: 'inProgress' } },
+    { item: said('half', 'Ha'), startedAtMs: 3, completedAtMs: null }, { item: { type: 'userMessage', id: 'inserted', clientId: 'insert' }, startedAtMs: null, completedAtMs: null }].map(entry => ({ turnId: 'turn', ...entry }));
+  let look: (() => void) | undefined;
+  const fake = await fixture(t, (request, fake) => {
+    if (request.method === 'thread/turns/list' && !look) { look = () => fake.handle(request); return true; }
+    if (request.method !== 'thread/items/list') return;
+    const from = Number(request.params.cursor ?? 0);
+    fake.reply(request, { data: history.slice(from, from + 2), nextCursor: from + 2 < history.length ? String(from + 2) : null });
+    return true;
+  });
+  const turn: FakeTurn = { id: 'turn', status: 'inProgress', items: [] }, taken: string[] = [];
+  fake.turns = [turn]; fake.active = true;
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { from: { after: null, turnId: 'turn' }, onTaken: id => { taken.push(id); } });
+  t.after(() => run.bridge.close());
+  void run.bridge.start();
+  await until(() => look);
+  // Subscribed already, while the history is still being read.
+  fake.completeItem(turn, said('first', 'First.'));
+  fake.delta(turn, 'half', 'lf');
+  fake.begins(turn, 'since', 'Sin');
+  look!();
+  await until(() => run.output.length > 1);
+  assert.deepEqual([run.started, run.output, taken], [['turn'], ['First.\n\n', 'Sin'], ['monitor-run', 'insert']]);
+  fake.delta(turn, 'half', ' way');
+  fake.completeItem(turn, said('since', 'Since then.'));
+  fake.delta(turn, 'since', 'late');
+  fake.completeItem(turn, said('half', 'Half way.'));
+  fake.completeItem(turn, { ...command, status: 'completed', aggregatedOutput: 'README.md' });
+  fake.end(turn);
+  await run.bridge.done;
+  assert.equal(run.output.join(''), 'First.\n\nSince then.\n\nHalf way.\n\n$ ls\nREADME.md\n');
+  assert.deepEqual(run.finished, [{ status: 'completed' }]);
+  assert.deepEqual(fake.requests.filter(request => /queue|steer|interrupt/.test(request.method)), []);
+});
+
+test('a request looked for again is not taken for the turn before it, which can show its ID for a moment', async t => {
+  const fake = await fixture(t), user = { id: 'user', type: 'userMessage', clientId: 'monitor-run' };
+  fake.turns = [{ id: 'before', status: 'completed', items: [user] }];
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { from: { after: 'before' } });
+  t.after(() => run.bridge.close());
+  await run.bridge.start();
+  assert.ok(fake.asked('thread/items/list').length > 0);
+  assert.deepEqual([run.started, run.finished], [[], []]);
+  fake.turns = [{ id: 'own', status: 'completed', items: [user, { type: 'agentMessage', id: 'answer', text: 'Done.' }] }, { id: 'before', status: 'completed', items: [] }];
+  await run.bridge.done;
+  assert.deepEqual([run.started, run.output, run.finished], [['own'], ['Done.\n\n'], [{ status: 'completed' }]]);
+});
+
+test('a connection that fails while a request is looked for reports nothing: whoever looks for it tries again', async t => {
+  const fake = await fixture(t, (request, fake) => { if (request.method === 'thread/resume') { fake.drop(); return true; } });
+  const finished: unknown[] = [];
+  await assert.rejects(openCodexBridgeRun({ codexHome: fake.codexHome, threadId: 'thread', cwd: '/conversation', runId: 'monitor-run', prompt: 'unused', from: { after: null }, onStarted() {}, onOutput() {}, onFinished: result => { finished.push(result); } }), /연결이 끊겼습니다/);
+  assert.deepEqual(finished, []);
+});
+
+test('where a request can be found again is noted before it goes out, and it does not go out when that cannot be', async t => {
+  for (const [name, noted] of [['noted', async () => true], ['stopped meanwhile', async () => false], ['not noted', async () => { throw new Error('disk is full'); }]] as const) await t.test(name, async t => {
+    const fake = await fixture(t), requests: unknown[] = [], queued: string[] = [];
+    fake.turns = [{ id: 'newest', status: 'completed', items: [] }, { id: 'older', status: 'completed', items: [] }]; fake.active = true;
+    const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { onSending: async request => { requests.push(request, fake.asked('thread/queue/add').length); return noted(); }, onQueued: id => { queued.push(id); } });
+    t.after(() => run.bridge.close());
+    await run.bridge.start().catch(() => {});
+    assert.deepEqual(requests, [{ after: 'newest' }, 0]);
+    assert.deepEqual([queued, fake.asked('thread/queue/add').length], name === 'noted' ? [['queue-monitor-run'], 1] : [[], 0]);
+    assert.deepEqual(run.finished, name === 'noted' ? [] : name === 'not noted' ? [{ status: 'error', error: 'disk is full' }] : [{ status: 'cancelled' }]);
+  });
 });

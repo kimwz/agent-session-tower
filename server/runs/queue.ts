@@ -83,6 +83,12 @@ export class Queue {
   private async consider(run: Run): Promise<void> {
     const { table, live, view, retention, gate } = this.parts;
     if (run.status !== 'queued' || table.admitting.has(run.id) || !due(run) || run.permissionNotice) return;
+    if (live.get(run.id)) {
+      // The Codex app has it in its own queue, whichever worker gave it to it: whether it may start is no question here any more.
+      const session = view.session(run.sessionId);
+      if (session) table.waits(run, live.waitReason(session));
+      return;
+    }
     if (retention.delays(run) || !this.parts.permissions.launchable(run)) return;
     if (view.continuedOutside(run)) { table.supersede(run, 'The conversation continued before the scheduled time.'); return; }
     // Each run's own look, taken now: an earlier run's start may have taken a while.
@@ -127,7 +133,7 @@ export class Queue {
    */
   private async begin(run: Run, prepared: Prepared, { creating = false, inApp = false } = {}): Promise<boolean> {
     if (prepared.kind !== 'ready') return prepared.kind === 'refused';
-    const { table, live, view, gate, drain } = this.parts;
+    const { table, live, view, gate } = this.parts;
     let turn: LiveTurn | undefined;
     try {
       const session = view.session(run.sessionId);
@@ -135,8 +141,8 @@ export class Queue {
         assertResumable(session, creating);
         turn = prepared.open();
       }
-    } catch (error) { await prepared.dispose(false); throw error; }
-    if (!turn) { await prepared.dispose(run.status === 'queued' && drain.active); return true; }
+    } catch (error) { await prepared.dispose(); throw error; }
+    if (!turn) { await prepared.dispose(); return true; }
     live.add(run.id, turn);
     await prepared.start();
     return true;
