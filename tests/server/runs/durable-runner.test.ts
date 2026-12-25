@@ -692,8 +692,8 @@ test('a page follows Slack through summaries and single conversations, during a 
   }
   // The regular poll brings engine state when Slack changed, now that following Slack no longer does.
   const poll = async (revision?: number) => (JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [], instance, revision })).body) as { snapshot?: { revision: number } }).snapshot;
-  const { revision } = (await poll())!;
-  assert.equal(await poll(revision), undefined);
+  // What this worker's own start still changes comes first.
+  const revision = await until(async () => { const { revision } = (await poll())!; return await poll(revision) === undefined && revision; });
   events.emit('change');
   assert.ok((await poll(revision))!.revision > revision);
   assert.deepEqual(await client.slackOverview(), slackStatus, 'a page from before the update still gets everything');

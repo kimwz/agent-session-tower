@@ -765,10 +765,11 @@ test("a wakeup is dropped only when Claude's own timer delivered it in the kept-
 test('without a test grace a turn waits the production 250 ms for bookends in a later chunk before it ends', async t => {
   assert.equal(CLAUDE_FINISH_RECHECK_MS, 250);
   // Named but undefined: the run manager falls back to CLAUDE_FINISH_RECHECK_MS, as in production. The grace runs on a
-  // fake clock from before the turn starts; the provider process stays real.
+  // fake clock from before the turn starts, and is counted from the result's own time, so that clock tells the time too;
+  // the provider process stays real.
   const { manager, entries, cleanup } = await fixture({ first: [says('Done.')] }, { finishRecheckMs: undefined });
   t.after(cleanup);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   t.after(() => t.mock.timers.reset());
   const run = await manager.enqueue(SESSION, 'Quick', {}, { origin: { kind: 'owner' } });
   // The result has been read (the grace starts in the same step).

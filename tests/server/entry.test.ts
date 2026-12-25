@@ -21,8 +21,10 @@ const REFUSED: ReadonlyArray<readonly [args: string[], says: string]> = [
   [['--storage-contract'], 'Unknown option: --storage-contract. Run with --help for usage.'],
 ];
 
+// Node 22 warns of its own SQLite whenever that is loaded.
+const env = { ...process.env, NODE_NO_WARNINGS: '1' };
 const run = (args: string[], node: string[] = []) => new Promise<{ code: unknown; stdout: string; stderr: string }>(resolve => {
-  execFile(process.execPath, ['--import', 'tsx', ...node, join(root, 'server/index.ts'), ...args], { cwd: root }, (error, stdout, stderr) => { resolve({ code: error?.code ?? 0, stdout, stderr }); });
+  execFile(process.execPath, ['--import', 'tsx', ...node, join(root, 'server/index.ts'), ...args], { cwd: root, env }, (error, stdout, stderr) => { resolve({ code: error?.code ?? 0, stdout, stderr }); });
 });
 
 test('a process started wrong says what it needs and ends as failed', async () => {
