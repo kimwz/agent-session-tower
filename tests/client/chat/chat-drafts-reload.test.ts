@@ -175,22 +175,17 @@ test('text sent from one tab does not come back to it because another tab had it
   assert.equal(show(browser.tab().load(), HERE).draft.prompt, '', 'nor to a new tab');
 });
 
-test('the same words with other files are another request, so the draft stays', t => {
+test('a draft with files stays when the same words appear: they may have come from another tab with other files', t => {
   clock(t);
   const tab = open().tab(), page = tab.load();
-  const attached = (name: string) => [{ id: name, name, mimeType: 'application/pdf', size: 10 }];
+  const appeared = [run(HERE, 'read this', time(1), { attachments: [{ id: 'f', name: file.name, mimeType: 'application/pdf', size: 10 }] })];
   page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
   send(page, HERE, [], { status: 0 });
-  page.confirmSend(HERE, [run(HERE, 'read this', time(1), { attachments: attached('other.pdf') })]);
-  assert.equal(page.getComposerState(HERE).draft.prompt, 'read this');
-  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file, { ...file, key: 'second', name: 'second.pdf' }] });
-  page.confirmSend(HERE, [run(HERE, 'read this', time(1), { attachments: attached('plan.pdf') })]);
-  assert.deepEqual(page.getComposerState(HERE).draft.attachments.map(item => item.name), ['plan.pdf', 'second.pdf'], 'a file added since is not thrown away');
-  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
-  send(page, HERE, [], { status: 0 });
+  page.confirmSend(HERE, appeared);
+  assert.deepEqual([page.getComposerState(HERE).draft.prompt, page.getComposerState(HERE).draft.attachments.length], ['read this', 1]);
   const after = tab.load(); show(after, HERE);
-  after.confirmSend(HERE, [run(HERE, 'read this', time(1), { attachments: attached('plan.pdf') })]);
-  assert.deepEqual([after.getComposerState(HERE).draft.prompt, after.restoredNotice(after.getComposerState(HERE))], ['', undefined]);
+  after.confirmSend(HERE, appeared);
+  assert.deepEqual([after.getComposerState(HERE).draft.prompt, after.restoredNotice(after.getComposerState(HERE))], ['read this', { files: [file.name], sent: 'unknown' }]);
 });
 
 test('signing out leaves no words behind, and the page does not write them back', () => {

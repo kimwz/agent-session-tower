@@ -256,6 +256,8 @@ export class DurableRunManager extends EventEmitter {
   }
   list(): Run[] { return structuredClone(this.snapshot?.runs ?? []); }
   /** The attached worker keeps its own code until it is idle, so it can lag behind the web version. */
+  /** Whether the worker answered and could read its storage. Until then its lists are empty, which says nothing about the work. */
+  sessionsKnown(): boolean { return this.snapshot !== undefined && this.snapshot.storage?.sessionsAvailable !== false; }
   runnerVersion(): string | undefined { return this.snapshot ? this.snapshot.version ?? 'legacy' : undefined; }
   settledRunIds(): ReadonlySet<string> { return new Set(this.snapshot?.settled ?? []); }
   /** Answers for the attached worker; after a proven handoff that is its successor. */
@@ -529,9 +531,10 @@ export class DurableRunManager extends EventEmitter {
     });
   }
 
-  private async call(method: string, args: unknown[] = [], instance = this.snapshot?.instance): Promise<unknown> {
+  /** `instance` names the one worker a request is meant for; otherwise it is the attached one. */
+  private async call(method: string, args: unknown[] = [], instance?: string): Promise<unknown> {
     const token = await this.credential();
-    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance, revision: this.snapshot?.revision });
+    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance: instance ?? this.snapshot?.instance, revision: this.snapshot?.revision });
     const reply = await new Promise<RunnerReply>((resolve, reject) => {
       const req = request({ socketPath: this.paths!.socket, method: 'POST', path: '/rpc', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => {
         const chunks: Buffer[] = []; let size = 0;

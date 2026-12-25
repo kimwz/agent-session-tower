@@ -449,7 +449,7 @@ async function main() {
       todoRevision: todos.revision(),
       repositories: repositories.list(),
       providers: capabilities.list().map(provider => ({ ...provider, sessionCount: all.filter(session => session.provider === provider.provider && !session.master).length })),
-      runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: history.indexing, hostname: hostname(), version: APP_VERSION,
+      runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: history.indexing || !runs.sessionsKnown(), hostname: hostname(), version: APP_VERSION,
       ...(runs.triggerOverview() ? { triggers: runs.triggerOverview() } : {}),
       ...(runs.supports('compaction') ? { compaction: true as const } : {}),
       ...(runs.supports('secretSharing') ? { secretSharing: true as const } : {}),
@@ -641,8 +641,8 @@ async function main() {
   // Issue masters follow their todos (todo/agents.ts): their sessions are handed to retention and taken back here.
   const todoAgents = new TodoAgents({
     stateDir, store: todos,
-    // Only once the worker answered and its sessions are known: an empty list would look like masters gone missing.
-    sessions: () => runs.runnerVersion() && runs.storageStatus()?.sessionsAvailable !== false ? sessionViews() : undefined,
+    // An empty list would look like masters gone missing.
+    sessions: () => runs.sessionsKnown() ? sessionViews() : undefined,
     run: id => runs.list().find(run => run.id === id),
     jobs: () => runs.autoPromptList(),
     reopen: id => backend.setClosed!(id, false),

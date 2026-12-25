@@ -43,6 +43,8 @@ export function requestId(now = Date.now()): string {
   const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
+/** When `id` was made. */
+export const requestIssuedAt = (id: string): number => Number.parseInt(id.replace('-', '').slice(0, 12), 16);
 /** A request to another computer whose outcome is not known yet: its ID, and the fingerprint of the body it was sent with. */
 export interface PendingRequest { id: string; body: string }
 const attempts = new Map<string, PendingRequest & { uncertain?: true }>();

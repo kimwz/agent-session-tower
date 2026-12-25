@@ -1,5 +1,5 @@
 import { MAX_DRAFT_AGE_MS } from '../common/draft-storage';
-import { outcomeUnknownThere, refusedBeforeRunning, type PendingRequest } from './scope';
+import { outcomeUnknownThere, refusedBeforeRunning, requestIssuedAt, type PendingRequest } from './scope';
 
 /**
  * A request sent without its outcome being known, kept with the draft it was sent from. Only a request to a joined
@@ -15,5 +15,6 @@ export function leftUnconfirmed<Sent extends Unconfirmed>(error: unknown, sent: 
   return outcomeUnknownThere(error) ? { ...sent, request: undefined } : sent;
 }
 
-/** Ends with the joined computer's memory of request IDs, however recently the draft around it was saved. */
-export const stillUnconfirmed = <Sent extends Unconfirmed>(sent: Sent | undefined): Sent | undefined => sent && Date.now() - sent.at < MAX_DRAFT_AGE_MS ? sent : undefined;
+/** Ends with the joined computer's memory of the request ID, however recently it was sent again or the draft around it saved. */
+export const stillUnconfirmed = <Sent extends Unconfirmed>(sent: Sent | undefined): Sent | undefined =>
+  sent && Date.now() - (sent.request ? requestIssuedAt(sent.request.id) : sent.at) < MAX_DRAFT_AGE_MS ? sent : undefined;

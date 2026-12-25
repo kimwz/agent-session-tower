@@ -119,6 +119,28 @@ test('a changed start that is refused does not take the place of the one that ma
   assert.notEqual((await page.start()).id, first.id);
 });
 
+test('the same session started with another button, on the same page, is the same request', async t => {
+  const page = owner(t);
+  await page.open('/work/open'); await page.aim(THERE); await page.write('fix the shop');
+  const first = await page.start('lost');
+  await page.open(); await page.aim(THERE); await page.write('fix the shop');
+  assert.equal((await page.start('lost')).id, first.id);
+  await page.write('another thing');
+  assert.notEqual((await page.start('lost')).id, first.id);
+  await page.open('/work/open');
+  assert.equal((await page.start()).id, first.id, 'what was started in between does not take its place');
+});
+
+test('starting over on the same page makes the same words a new session', async t => {
+  const page = owner(t);
+  await page.open(); await page.aim(THERE); await page.write('fix the shop');
+  const first = await page.start('lost');
+  await page.open();
+  await screen.press('비우고 새로 쓰기');
+  await page.aim(THERE); await page.write('fix the shop');
+  assert.notEqual((await page.start()).id, first.id);
+});
+
 test('starting over leaves nothing of the earlier request, its target included', async t => {
   const page = owner(t);
   await page.open(); await page.aim(THERE); await page.write('fix the shop');
@@ -140,6 +162,7 @@ test('a start older than the joined computer remembers is not offered as the sam
   t.mock.timers.tick(MAX_DRAFT_AGE_MS - DAY);
   await page.reload(); await page.open();
   assert.match(screen.text(), /한 번만/);
+  assert.equal((await page.start('lost')).id, first.id, 'sent again, but no younger for it');
   t.mock.timers.tick(2 * DAY);
   await page.reload(); await page.open();
   assert.equal(page.shown().prompt, 'fix the shop');
