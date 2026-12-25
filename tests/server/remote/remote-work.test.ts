@@ -44,7 +44,7 @@ test('remote work is inserted only into remote work from the same controller', (
 
 test('remote turns get Tower’s tools like the owner’s own, but never a coordinator’s, whatever conversation they reach', () => {
   const session = { id: 'codex:coordinator' } as Session;
-  const slack = { sessionMcp: () => ({ tower_slack: { command: 'x', args: ['--slack-mcp', 'state', '10000000-0000-4000-8000-000000000001'], env: {} } }), sessionThread: () => undefined } as unknown as Pick<SlackService, 'sessionMcp' | 'sessionThread'>;
+  const slack = { on: () => undefined, sessionMcp: () => ({ tower_slack: { command: 'x', args: ['--slack-mcp', 'state', '10000000-0000-4000-8000-000000000001'], env: {} } }), sessionThread: () => undefined } as unknown as Pick<SlackService, 'sessionMcp' | 'sessionThread'>;
   const resolve = runToolResolver({ stateDir: '/state', runs: { sessionOrigin: () => ({ kind: 'owner', untrustedInput: false }) }, slack, capabilities: new CapabilityRegistry(() => true), browsers: () => ({ playwright: true, claudeInChrome: false }) });
   const tools = resolve({ id: 'run', sessionId: session.id, origin: remote, prompt: 'x', status: 'queued', createdAt: '', output: '' }, session);
   assert.deepEqual([tools.required, tools.towerTools, Object.keys(tools.servers ?? {}).sort()], [false, 'remote', ['browser', 'browser_light', 'tower_todos']], 'browsers and this computer\'s todo tools, never the coordinator\'s tools');
@@ -93,7 +93,7 @@ async function worker(t: TestContext, coordinators: string[] = []) {
   const ledger = new RemoteRequestLedger(stateDir, Date.now, undefined, sql.remote, sql.effectGate);
   ledgerForClose = ledger;
   await ledger.start();
-  const slack = { sessionMcp: () => undefined, coordinatorSessionIds: () => coordinators, ownerChat: async (_id: string, message: string) => message } as unknown as SlackService;
+  const slack = { on: () => undefined, sessionMcp: () => undefined, coordinatorSessionIds: () => coordinators, ownerChat: async (_id: string, message: string) => message } as unknown as SlackService;
   const compactions = new SessionCompactions({ stateDir, session: value => runs.getSession(value), runs: () => runs.list(), history: async () => undefined,
     model: async () => { throw new Error('No model runs in this fixture.'); }, create: async () => { throw new Error('Nothing is created in this fixture.'); },
     refuse: value => coordinators.includes(value.id) ? 'coordinator' : undefined });

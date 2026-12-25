@@ -116,13 +116,14 @@ export interface SlackWorkflowSummary extends Pick<SlackWorkflow, 'id' | 'mode' 
   /** The mention without Slack's markup, cut to a card's title; empty when nothing else was written. */
   title: string;
   mention: Omit<SlackMention, 'id' | 'text' | 'review'>;
-  rule?: Pick<SlackRule, 'id' | 'name'>;
+  rule?: Pick<SlackRule, 'name'>;
   /** A reply reached Slack. */
   replied?: true;
   /** How many replies the conversation has proposed or sent. */
   replyCount?: number;
-  /** The start of the latest reply; `replyCut` when there is more of it. */
+  /** The start of the latest reply; `replyCut` when there is more of it, and `replyTs` tells one sent reply from the next. */
   reply?: string;
+  replyTs?: string;
   replyCut?: true;
   /** Finished delegated work that has a session of its own; other delegated work is not listed. */
   delegatedTasks?: Array<{ createdSessionId: string; delegatedFinished: true }>;
@@ -164,11 +165,11 @@ export function summarizeSlackWorkflow(workflow: SlackWorkflow): SlackWorkflowSu
     createdAt: workflow.createdAt, activityAt: slackActivityAt(workflow),
     title: text.replace(/<@[^>]+>/g, '').replace(/<([^>|]+)\|([^>]+)>/g, '$2').replace(/\s+/g, ' ').trim().slice(0, TITLE_LENGTH),
     mention: { teamId, channel, user, ts, threadTs },
-    ...(workflow.rule ? { rule: { id: workflow.rule.id, name: workflow.rule.name } } : {}),
+    ...(workflow.rule ? { rule: { name: workflow.rule.name } } : {}),
     reason: workflow.reason, error: workflow.error,
     ...(workflow.replyTs || workflow.replies?.some(reply => reply.status === 'sent') ? { replied: true } : {}),
     ...(workflow.replies?.length ? { replyCount: workflow.replies.length } : {}),
-    ...(excerpt ? { reply: excerpt, ...(excerpt.length < workflow.reply!.length ? { replyCut: true } : {}) } : {}),
+    ...(excerpt ? { reply: excerpt, ...(workflow.replyTs ? { replyTs: workflow.replyTs } : {}), ...(excerpt.length < workflow.reply!.length ? { replyCut: true } : {}) } : {}),
     ...(finished.length ? { delegatedTasks: finished } : {}),
   };
 }

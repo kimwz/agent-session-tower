@@ -4,14 +4,20 @@ import { useI18n, translateMessage } from '../i18n/i18n';
 import { SlackConversationAlert } from './SlackConversationAlert';
 import { slackPost } from './slack-reads';
 import { SLACK_CHANGED_EVENT, useSlackWorkflow } from './use-slack-monitor';
+import { useSlackRecordRead } from './use-slack-read-state';
 
-/** Above a coordinator conversation's chat: what went wrong in it, and the replies the owner can send from here. */
-export function SlackConversationBanner({ workflow, token, connected }: { workflow?: SlackWorkflowSummary; token: string; connected: boolean }) {
+/**
+ * Above a coordinator conversation's chat: what went wrong in it, and the replies the owner can send from here. A result
+ * that proposes replies is read (`onRead`) once their text is on screen, not when the chat is.
+ */
+export function SlackConversationBanner({ workflow, token, connected, onRead }: { workflow?: SlackWorkflowSummary; token: string; connected: boolean; onRead?: () => void }) {
   const { workflow: record, error, refresh } = useSlackWorkflow(workflow?.replyCount ? workflow.id : undefined, connected);
+  useSlackRecordRead(record, workflow?.revision ?? '', onRead);
+  const retry = () => void refresh();
   return <>
     <SlackConversationAlert workflow={workflow} />
-    {record ? <SlackReplyProposals key={record.id} token={token} workflow={record} />
-      : !!workflow?.replyCount && <SlackReplyProposalsPending count={workflow.replyCount} error={error} onRetry={() => void refresh()} />}
+    {record ? <><SlackReplyProposals key={record.id} token={token} workflow={record} />{error && <SlackRecordPending error={error} onRetry={retry} />}</>
+      : !!workflow?.replyCount && <SlackReplyProposalsPending count={workflow.replyCount} error={error} onRetry={retry} />}
   </>;
 }
 

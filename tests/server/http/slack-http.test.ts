@@ -44,7 +44,7 @@ async function follower(t: import('node:test').TestContext) {
 test('a page that already holds the Slack list or an open conversation is answered without a body until it changes', async t => {
   const f = await follower(t);
   for (const [path, value, change] of [
-    ['/api/slack?view=summary', () => JSON.parse(JSON.stringify(summarizeSlackStatus(f.held()))), () => f.change({ enabled: true })],
+    ['/api/slack/summary', () => JSON.parse(JSON.stringify(summarizeSlackStatus(f.held()))), () => f.change({ enabled: true })],
     ['/api/slack/event?id=mention-1', () => f.held().events[1], () => f.change({ events: f.held().events.map(item => ({ ...item, prompt: 'changed' })) })],
   ] as const) {
     const first = await f.get(path), etag = first.headers.get('etag')!;

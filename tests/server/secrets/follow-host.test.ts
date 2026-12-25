@@ -34,7 +34,7 @@ async function nodeWorker(stateDir: string, runs: FixtureRuns, follow: { host?: 
 async function pair(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tower-follow-host-'))); t.after(() => rm(root, { recursive: true, force: true }));
   const stateA = join(root, 'state-a'), stateB = join(root, 'state-b'), project = join(root, 'project-b'); await Promise.all([stateA, stateB, project].map(path => mkdir(path)));
-  const a = await host.open(stateA); const source = new SecretRuntime({ stateDir: stateA, service: a, runs: new FixtureRuns() });
+  const a = await host.open(stateA); const told = { count: 0 }; const source = new SecretRuntime({ stateDir: stateA, service: a, runs: new FixtureRuns(), onShareNotice: () => { told.count++; } });
   const runsB = new FixtureRuns(); const capB = runsB.add(project); const follow: { host?: string } = { host: HOST_ROUTE };
   let node = await nodeWorker(stateB, runsB, follow);
   t.after(() => { source.close(); node.runtime.close(); });
@@ -62,7 +62,7 @@ async function pair(t: TestContext) {
     return observed;
   }
   const run = (operationId: string, reference: string) => relay(node.runtime.tool(capB, 'secrets_run', { operationId, command: process.execPath, args: ['-e', "console.log(process.env.TOKEN ? 'token-present' : 'token-missing')"], env: { TOKEN: reference } })) as Promise<SecretRunResult>;
-  return { a, source, get node() { return node; }, restart: async () => { node.runtime.close(); node = await nodeWorker(stateB, runsB, follow); return node; }, capB, follow, following, links, relay, run, project };
+  return { a, source, told, get node() { return node; }, restart: async () => { node.runtime.close(); node = await nodeWorker(stateB, runsB, follow); return node; }, capB, follow, following, links, relay, run, project };
 }
 
 test('a clean computer that joins and follows: vault made by itself, trust aligned, an "all my machines" secret works, also after a restart', async t => {
@@ -138,6 +138,7 @@ test('unshared host secrets are listed by name, refused with the reason, pushed 
   const inTask = await f.run('use-2', token.reference);
   assert.match(inTask.stderr, /SECRET_NOT_SHARED/);
   assert.equal(f.source.shares().length, 1, 'one push per secret and computer per ten minutes');
+  assert.equal(f.told.count, 1, 'and the web is brought it at once');
 
   // The owner taps "share with this machine".
   const revision = f.a.settings().secrets.find(item => item.id === token.id)!.sharing!.revision;

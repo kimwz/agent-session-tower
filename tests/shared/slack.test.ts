@@ -30,7 +30,7 @@ test('a summary keeps what lists, read marks and hidden sessions need, and no me
   assert.deepEqual(sent(workflow), {
     id: 'm1', mode: 'conversation', status: 'completed', sessionId: 'claude:coordinator', runId: 'run-1', revision: slackCompletionRevision(workflow), autoPromptId: 'auto-1',
     createdAt: base.createdAt, activityAt: '2026-10-01T00:01:00.000Z', title: '배포 링크 확인 부탁드려요',
-    mention: { teamId: 'T1', channel: 'C1', user: 'U1', ts: '1.1', threadTs: '1.0' }, rule: { id: 'rule', name: '리뷰' }, reason: '판단 이유', error: '오류 내용', replied: true, replyCount: 2, reply: '보낸 답글',
+    mention: { teamId: 'T1', channel: 'C1', user: 'U1', ts: '1.1', threadTs: '1.0' }, rule: { name: '리뷰' }, reason: '판단 이유', error: '오류 내용', replied: true, replyCount: 2, reply: '보낸 답글', replyTs: '3.0',
     delegatedTasks: [{ createdSessionId: 'codex:done', delegatedFinished: true }],
   });
   assert.doesNotMatch(JSON.stringify(sent(workflow)), /BODY|SECRET/);

@@ -576,11 +576,14 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         }
       }
       if (path === '/api/slack' && req.method === 'GET') {
-        // Pages opened before an update go on reading every whole conversation; newer ones ask for the summary.
-        const summary = url.searchParams.get('view') === 'summary';
-        if (summary && backend.slackSummary) return conditional(res, await backend.slackSummary(heldTag(req)));
-        if (summary || !backend.slackOverview) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
+        // Every whole conversation, for pages opened before an update; newer ones read the summary.
+        if (!backend.slackOverview) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
         return json(res, 200, await backend.slackOverview());
+      }
+      // A path of its own: a Tower put back to an older version refuses it instead of answering in the old shape.
+      if (path === '/api/slack/summary' && req.method === 'GET') {
+        if (!backend.slackSummary) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });
+        return conditional(res, await backend.slackSummary(heldTag(req)));
       }
       if (path === '/api/slack/event' && req.method === 'GET') {
         if (!backend.slackWorkflow) return json(res, 503, { error: 'Slack 연동을 사용할 수 없습니다.' });

@@ -22,7 +22,7 @@ export function conditionalRead<T>(path: string): (signal?: AbortSignal) => Prom
 }
 
 /** The connection and every conversation without its messages; the canvas and the settings read the same one. */
-export const readSlackSummary = conditionalRead<SlackStatusSummary>('/api/slack?view=summary');
+export const readSlackSummary = conditionalRead<SlackStatusSummary>('/api/slack/summary');
 /** One whole conversation. */
 export const slackWorkflowReader = (id: string) => conditionalRead<SlackWorkflow>(`/api/slack/event?id=${encodeURIComponent(id)}`);
 

@@ -643,6 +643,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   options.triggers?.on('change', changed);
   options.publicAgents?.on('change', changed);
   options.sessionTasks?.on('change', changed);
+  options.slack?.on('change', changed);
   let stopChecks: (() => void) | undefined;
   let stopKeeping: (() => Promise<void>) | undefined;
   // Status alone is not enough: a cancelled turn may still be closing its provider process.
@@ -757,7 +758,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       options.runs.resumeAttachmentCleanup();
       options.autoPrompts?.resumeAttachmentCleanup();
     }
-    return { instance, socketPath: paths.socket, close, activate: (next: RunnerHostOptions) => {
+    return { instance, socketPath: paths.socket, close, changed, activate: (next: RunnerHostOptions) => {
       Object.assign(options, next);
       capabilities = options.capabilities ?? capabilities;
       Object.assign(mcp, { api: mcpApi(), capabilities, secretTools: options.secrets ? SECRET_TOOLS : undefined,
@@ -766,7 +767,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         slackTool: options.slack ? (workflowId: string, name: string, args: Record<string, unknown>) => options.slack!.tool(workflowId, name, args) : undefined,
         githubTool: options.github ? (workflowId: string, name: string, args: Record<string, unknown>) => options.github!.tool(workflowId, name, args) : undefined });
       options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
-      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed);
+      options.autoPrompts?.on('change', changed); options.triggers?.on('change', changed); options.publicAgents?.on('change', changed); options.slack?.on('change', changed);
       changed();
     } };
   } catch (error) { await close(); throw error; }
@@ -1249,6 +1250,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       } });
     const secrets = new SecretRuntime({ stateDir, service: secretService, runs, reviewer: secretReviewer, effects: requireEffects, effectsReady, followed: () => followedHost.reload(),
       onConnect: sessionId => runs.notifyToolChange(SECRET_CONNECTION_INSTRUCTIONS, sessionId),
+      onShareNotice: () => diagnosticHost?.changed(),
       isClosed: async id => { const saved = new ClosedSessionStore(stateDir); await saved.start(); return saved.closedIds().has(id); },
       migrate: () => secretStore.migrate(), pendingImports: () => listPendingSecretImports(stateDir),
       importPending: (id, password) => importPendingSecret(stateDir, id, password, secretService, { openLegacy: openLegacyImport, restoreTriggers: async backup => { if (!triggerEngine) throw new Error('Triggers are still starting.'); await triggerEngine.restoreBackup(backup); } }) });
