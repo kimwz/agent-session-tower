@@ -94,7 +94,7 @@ const kept: Step[] = [...working(),
 const waiting = (start: Start = {}): Step[] => [...working(start),
   { on: { out: [agent('review'), says('I will report.'), result()] }, then: { timers: [2 * HOUR], runs: { first: { says: `I will report.\n\n${WAITS}`, wait: { tasks: 1 } } } } }];
 
-export const CASES: Case[] = [
+const CASES: Case[] = [
   // ---- The start: saved before the prompt goes out (#256, start-saved.test.ts) --------------------------------------
   { name: 'the prompt waits until its start is saved', from: '#256', steps: [...startUnsaved,
     { on: { save: 'ok' }, then: { sent: ['prompt: Do the work'], saving: null } },
@@ -238,6 +238,9 @@ export const CASES: Case[] = [
     { on: { exit: 'SIGKILL' }, then: { input: 'closed' } }] },
   { name: 'an event of over two million characters ends the run', steps: [...working(),
     { on: { raw: 'x'.repeat(2_000_001) }, then: { signals: ['SIGTERM'], timers: [3 * SECOND] } },
+    { on: { exit: 'SIGTERM' }, then: { input: 'closed', timers: [], runs: { first: { status: 'error', error: 'Provider emitted an oversized output event.\nThe provider exited with signal SIGTERM.' } } } }] },
+  { name: 'the same when its end comes with it', steps: [...working(),
+    { on: { raw: `${'x'.repeat(2_000_001)}\n` }, then: { signals: ['SIGTERM'], timers: [3 * SECOND] } },
     { on: { exit: 'SIGTERM' }, then: { input: 'closed', timers: [], runs: { first: { status: 'error', error: 'Provider emitted an oversized output event.\nThe provider exited with signal SIGTERM.' } } } }] },
   { name: 'the context is read from the main conversation\'s last reply, not from an agent\'s or from before a compaction', steps: [...working(),
     { on: { out: [assistant([], {}, { usage: { input_tokens: 90_000, output_tokens: 10 } }), { type: 'system', subtype: 'compact_boundary' }, result({ modelUsage: { 'claude-fixture-1': { contextWindow: 200_000 } } })] }, then: { timers: [GRACE] } },
@@ -388,25 +391,29 @@ export const CASES: Case[] = [
   { name: 'a process that is gone right after its answer, its output held open: the run does not end',
     note: 'Suspicious: the grace finds the process gone, does nothing, and nothing looks again. The run shows as running until that output closes.', steps: [...working(),
     { on: { out: [says('Done.'), result()] }, then: { timers: [GRACE], runs: { first: { says: 'Done.\n\n' } } } },
-    { on: { gone: 0 } },
+    { on: { gone: 0 }, then: { input: 'closed' } },
     { on: { wait: GRACE }, then: { timers: [] } },
     { on: { wait: 3 * HOUR } },
-    { on: { exit: 0 }, then: { input: 'closed', runs: { first: { status: 'completed' } } } }] },
+    { on: { exit: 0 }, then: { runs: { first: { status: 'completed' } } } }] },
   { name: 'a process that is gone, its output held open by what it started, is asked nothing any more',
     note: 'Suspicious, as the one above: at the limit nothing happens either.', steps: [...waiting(),
     { on: { out: [ended('review')] }, then: { timers: [MINUTE, 2 * HOUR], runs: { first: { wait: { tasks: 0 } } } } },
-    { on: { gone: 1 } },
+    { on: { gone: 1 }, then: { input: 'closed' } },
     { on: { wait: MINUTE }, then: { timers: [119 * MINUTE] } },
     { on: { wait: 3 * HOUR }, then: { timers: [] } },
-    { on: { exit: 1 }, then: { input: 'closed', runs: { first: { status: 'error', error: `${LOST_WORK}\nThe provider exited with code 1.`, says: '\n[Tower] Provider exit: code=1, signal=none, result=true, inputClosedByTower=false, runningTasks=0, unreadTasks=1.\n\n[Tower] Scheduled background recovery 1/3.\n', wait: null }, continuation: RECOVERY } } }] },
+    { on: { exit: 1 }, then: { runs: { first: { status: 'error', error: `${LOST_WORK}\nThe provider exited with code 1.`, says: '\n[Tower] Provider exit: code=1, signal=none, result=true, inputClosedByTower=false, runningTasks=0, unreadTasks=1.\n\n[Tower] Scheduled background recovery 1/3.\n', wait: null }, continuation: RECOVERY } } }] },
   { name: 'the same after a signal: the notice goes to nobody, and the limit fails the run',
     note: 'Suspicious: only an exit code is read as "gone" by the timers, a signal is not.', steps: [...waiting(),
     { on: { out: [ended('review')] }, then: { timers: [MINUTE, 2 * HOUR], runs: { first: { wait: { tasks: 0 } } } } },
-    { on: { gone: 'SIGKILL' } },
-    { on: { wait: MINUTE }, then: { sent: [NOTICE], timers: [MINUTE, 119 * MINUTE], runs: { first: { says: HANDS_OVER } } } },
+    { on: { gone: 'SIGKILL' }, then: { input: 'closed' } },
+    { on: { wait: MINUTE }, then: { timers: [MINUTE, 119 * MINUTE], runs: { first: { says: HANDS_OVER } } } },
     { on: { wait: 2 * HOUR - MINUTE }, then: { timers: [GRACE], runs: { first: { status: 'error', error: PAST_LIMIT_UNREAD, says: `${UNANSWERED}${LIMIT_UNREAD}`, wait: null } } } },
-    { on: { wait: GRACE }, then: { input: 'closed', timers: [] } },
+    { on: { wait: GRACE }, then: { timers: [] } },
     { on: { exit: 'SIGKILL' } }] },
+  { name: 'a kept process that something killed, its output held open by what it started, takes no further message', steps: [...kept,
+    { on: { gone: 'SIGKILL' }, then: { input: 'closed' } },
+    { on: { send: 'second' }, then: { runs: { second: { status: 'queued', blocked: 'starting' } } } },
+    { on: { exit: 'SIGKILL' }, then: { sent: ['initialize'], input: 'open', timers: [15 * SECOND], runs: { first: { wait: null }, second: { status: 'running', blocked: null } } } }] },
 
   // ---- One background task, stopped or read by the owner --------------------------------------------------------------
   { name: 'the owner stops one of two tasks: the turn goes on, and the other is waited for and taken as ever', steps: [...working(),
@@ -834,8 +841,8 @@ export const CASES: Case[] = [
 // ---- Every phase, ended from outside ---------------------------------------------------------------------------------
 
 /** Where a run is, and what it takes to get there; then what the owner's stop, a clean exit and a crash each do. */
-export interface Phase { name: string; steps: Step[]; stop: string; stopped: Then; gone: Then; exits: Then; crashes: Then }
-export const PHASES: Phase[] = [
+interface Phase { name: string; steps: Step[]; stop: string; stopped: Then; gone: Then; exits: Then; crashes: Then }
+const PHASES: Phase[] = [
   { name: 'Claude has not answered yet', stop: 'first', steps: [sent()[0]],
     stopped: { signals: ['SIGTERM'], timers: [3 * SECOND], runs: { first: { status: 'cancelled' } } },
     gone: { input: 'closed', timers: [] },
@@ -916,3 +923,10 @@ export const PHASES: Phase[] = [
     exits: { input: 'closed', runs: { second: { status: 'error', error: UNFINISHED } } },
     crashes: { input: 'closed', runs: { second: { status: 'error', error: 'The provider exited with code 1.' } } } },
 ];
+
+/** Every case, and each phase with each way it can end. */
+export const TURNS: Case[] = [...CASES, ...PHASES.flatMap(({ name, steps, stop, stopped, gone, exits, crashes }): Case[] => [
+  { name: `${name}: the owner stops it`, steps: [...steps, { on: { stop }, then: stopped }, { on: { exit: 'SIGTERM' }, then: gone }] },
+  { name: `${name}: Claude exits`, steps: [...steps, { on: { exit: 0 }, then: exits }] },
+  { name: `${name}: Claude crashes`, steps: [...steps, { on: { exit: 1 }, then: crashes }] },
+])];

@@ -36,6 +36,8 @@ export function ownerMessage(run: Run): boolean {
 
 /** A run as anything outside the worker sees it: without its hidden instructions and the ID of the request that made it. */
 export function shown(run: Run): Run { const { instructions: _hidden, request: _request, ...rest } = run; return { ...rest }; }
+/** Adds to what a run shows; only the last of it is kept. */
+export function addOutput(run: Run, text: string): void { run.output = (run.output + text).slice(-MAX_OUTPUT); }
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 /** A conversation Tower may send a turn to; there is nothing native to look at of one being created. */
 export function assertResumable(session: Session | undefined, creating = false): asserts session is Session {

@@ -34,13 +34,13 @@ export class LiveTurns {
   occupied(): string[] { return [...this.preparing, ...[...this.turns.values()].map(turn => turn.sessionId)]; }
   occupies(sessionId: string): boolean { return this.occupied().includes(sessionId); }
 
-  /** The Claude process kept for background work after its last run ended (see claudeProcess), as that run. */
+  /** The Claude process kept for background work after its last run ended (see ClaudeTurn), as that run. */
   kept(sessionId: string): Run | undefined {
     for (const [id, turn] of this.turns) if (turn.sessionId === sessionId) { const run = this.table.runs.get(id); if (run && FINISHED.has(run.status)) return run; }
     return undefined;
   }
 
-  /** Whether a Claude process is kept for background work after its run ended (see claudeProcess). */
+  /** Whether a Claude process is kept for background work after its run ended (see ClaudeTurn). */
   keepsProcess(): boolean {
     return this.entries().some(([id]) => { const run = this.table.runs.get(id); return run && FINISHED.has(run.status) && run.backgroundWait; });
   }

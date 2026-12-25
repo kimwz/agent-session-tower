@@ -12,6 +12,7 @@ import { StorageCommandError, type ReceiptLookup } from '../../../../server/stor
 import type { Run, Session } from '../../../../shared/types.js';
 import { savedRows } from '../../../helpers/row-writes.js';
 import { until } from '../../../helpers/until.js';
+import { directPipe, type OpenPipe } from '../../../../server/turns/pipe.js';
 import { OpenRunManager as RunManager } from '../sql-fixture.js';
 
 // ---- What a case is made of: plain data, so another driver can play the same lists -----------------------------------
@@ -163,7 +164,8 @@ export class Replay {
   private readonly published = new Map<string, Run>();
   private closing = false;
 
-  static async open(t: TestContext): Promise<Replay> {
+  /** `through`: what every process's pipe goes through. */
+  static async open(t: TestContext, through: (open: OpenPipe) => OpenPipe = open => open): Promise<Replay> {
     const replay = new Replay();
     replay.directory = await realpath(await mkdtemp(join(tmpdir(), 'tower-claude-replay-')));
     replay.time = clock(t);
@@ -172,7 +174,7 @@ export class Replay {
       createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString(), lastMessage: '', messageCount: 1, isSubagent: false, resumable: true };
     replay.storage.save = (rows, write) => replay.saved(rows, write);
     replay.manager = new RunManager({ stateDir: replay.directory, storage: replay.storage.client, getSession: id => id === SESSION ? session : undefined, refreshSessions: async () => {},
-      findExecutable: async () => '/fixture/claude', env: {}, spawnProcess: () => replay.spawn() });
+      findExecutable: async () => '/fixture/claude', env: {}, openPipe: through(directPipe(() => replay.spawn())) });
     replay.manager.on('change', () => { for (const run of replay.manager.list()) replay.published.set(run.id, run); });
     await replay.manager.start();
     return replay;
@@ -218,7 +220,7 @@ export class Replay {
     else if ('raw' in on) this.process!.child.stdout.push(on.raw);
     else if ('err' in on) this.process!.child.stderr.push(on.err);
     else if ('wait' in on) await this.wait(on.wait);
-    else if ('gone' in on) Object.assign(this.process!.child, typeof on.gone === 'number' ? { exitCode: on.gone } : { signalCode: on.gone });
+    else if ('gone' in on) this.leave(on.gone);
     else if ('exit' in on) this.exit(on.exit);
     else if ('pipe' in on) this.pipe(on.pipe);
     else if ('send' in on) {
@@ -277,11 +279,17 @@ export class Replay {
     return made.child;
   }
 
+  private leave(how: number | NodeJS.Signals): [code: number | null, signal: NodeJS.Signals | null] {
+    const code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
+    Object.assign(this.process!.child, { exitCode: code, signalCode: signal });
+    // As Node does: nothing can be written to a process that has ended.
+    this.process!.child.stdin.destroy();
+    this.process!.child.emit('exit', code, signal);
+    return [code, signal];
+  }
   private exit(how: number | NodeJS.Signals): void {
-    const { child } = this.process!, code = typeof how === 'number' ? how : null, signal = typeof how === 'number' ? null : how;
-    Object.assign(child, { exitCode: code, signalCode: signal });
-    child.stdin.destroy();
-    child.emit('close', code, signal);
+    const { child } = this.process!, end = this.leave(how);
+    child.emit('close', ...end);
   }
 
   /** What Tower wrote to Claude, in a few words. */
@@ -372,9 +380,14 @@ export class Replay {
   private told(action: Promise<string>): void { action.then(what => { this.log.told.push(what); }, error => { this.log.refusedAction.push((error as Error).message); }); }
   private refused(action: Promise<unknown>): void { const { log } = this; action.catch(error => { log.refusedAction.push((error as Error).message); }); }
 
-  private async close(): Promise<void> {
+  /** Also at the test's end, if it was not closed before. */
+  async close(): Promise<void> {
+    if (this.closing) return;
     this.closing = true; this.held = false;
     this.waiting?.end('ok');
+    // One that left has no signal to end by.
+    const child = this.process?.child;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) child.emit('close', child.exitCode, child.signalCode);
     try { await this.manager.close(); } finally { this.time.restore(); await rm(this.directory, { recursive: true, force: true }); }
   }
 }

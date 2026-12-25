@@ -1,12 +1,12 @@
-import { randomUUID } from 'node:crypto';
 import type { Run } from '../../shared/types.js';
 import { validModelId } from '../providers/models.js';
 import { narrationText } from '../sessions/claude-narration.js';
 import { claudeInputTokens, contextCapacity, modelContextWindow } from '../sessions/context.js';
 import { ReplyLog } from './replies.js';
-import type { TurnHost } from './turn-host.js';
 
 type Event = Record<string, any>;
+/** The turn whose output this is. Its time, and an ID for a message that has none, come from its journal. */
+interface Turn { append(run: Run, text: string): void; notifyOutput(run: Run): void; now(): number; newId(): string }
 
 /** What the run a Claude process serves shows of its output, what is read aloud of it, and how full its context is. */
 export class ClaudeOutput {
@@ -21,10 +21,10 @@ export class ClaudeOutput {
   private context?: { model: string; usedTokens: number };
 
   /** `served`: none while Claude works by itself in a kept process; its words are in the conversation only. */
-  constructor(private readonly host: Pick<TurnHost, 'append' | 'notifyOutput'>, private readonly served: () => Run | undefined, private readonly master: boolean) {}
+  constructor(private readonly turn: Turn, private readonly served: () => Run | undefined, private readonly master: boolean) {}
 
   /** The process serves this run from here, or none. */
-  serve(run: Run | undefined): void { this.replies = run && this.master ? new ReplyLog(run, Date.now) : undefined; }
+  serve(run: Run | undefined): void { this.replies = run && this.master ? new ReplyLog(run, () => this.turn.now()) : undefined; }
 
   /** Each turn reports its own reply. */
   begin(): void { this.shown = false; this.messageHasPartial = false; }
@@ -32,7 +32,7 @@ export class ClaudeOutput {
   show(text: string): void {
     this.shown = true;
     const run = this.served();
-    if (run) this.host.append(run, text);
+    if (run) this.turn.append(run, text);
   }
 
   /** `main`: said by the main conversation, not by a subagent. */
@@ -54,7 +54,7 @@ export class ClaudeOutput {
     const { context } = this;
     const contextWindow = context && modelContextWindow(modelUsage, context.model);
     if (!context || !contextCapacity(contextWindow)) return undefined;
-    return { ...context, contextWindow, usedPercent: context.usedTokens / contextWindow * 100, updatedAt: new Date().toISOString() };
+    return { ...context, contextWindow, usedPercent: context.usedTokens / contextWindow * 100, updatedAt: new Date(this.turn.now()).toISOString() };
   }
 
   /** The main conversation's newest reply says how full its context is. */
@@ -65,12 +65,12 @@ export class ClaudeOutput {
 
   private replied(changed: boolean): void {
     const run = this.served();
-    if (changed && run) this.host.notifyOutput(run);
+    if (changed && run) this.turn.notifyOutput(run);
   }
 
   private readPart(replies: ReplyLog, part: any): void {
     const block = `${this.replyMessage}:${Number(part?.index) || 0}`;
-    if (part?.type === 'message_start') this.replyMessage = typeof part.message?.id === 'string' ? part.message.id : randomUUID();
+    if (part?.type === 'message_start') this.replyMessage = typeof part.message?.id === 'string' ? part.message.id : this.turn.newId();
     else if (part?.type === 'content_block_start' && part.content_block?.type === 'text') this.replied(replies.add(block, typeof part.content_block.text === 'string' ? part.content_block.text : ''));
     else if (part?.type === 'content_block_delta' && part.delta?.type === 'text_delta' && typeof part.delta.text === 'string') {
       this.streamedMessages.add(this.replyMessage);
@@ -85,7 +85,7 @@ export class ClaudeOutput {
   }
 
   private showMessage(message: any, replies: ReplyLog | undefined): void {
-    const id = typeof message?.id === 'string' ? message.id : randomUUID();
+    const id = typeof message?.id === 'string' ? message.id : this.turn.newId();
     for (const [index, block] of (message?.content ?? []).entries()) {
       if (block.type === 'text' && replies && !this.streamedMessages.has(id)) this.replied(replies.add(`${id}:a${index}`, String(block.text), true));
       if (block.type === 'text' && !this.messageHasPartial) this.show(String(block.text) + '\n\n');

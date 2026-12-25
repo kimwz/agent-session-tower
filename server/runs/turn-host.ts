@@ -1,6 +1,6 @@
-import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
 import type { Provider, Run, RunApprovalResponse, Session } from '../../shared/types.js';
 import type { AttachmentStore, StoredAttachment } from '../stores/attachments.js';
+import type { OpenPipe, SpawnProcess } from '../turns/pipe.js';
 import type { ClaudeTasks } from './claude-tasks.js';
 import type { LimitPassed } from './claude-turn-state.js';
 import type { CodexBridgeOptions, CodexBridgeRun } from './codex-bridge.js';
@@ -62,12 +62,12 @@ export interface LiveTurn {
   /** Whether `adopt` would take a run now. */
   canAdopt?(): boolean;
   /**
-   * Makes `run` the process's run and sends it as a turn of its own, if no turn is under way in it (see claudeProcess);
+   * Makes `run` the process's run and sends it as a turn of its own, if no turn is under way in it (see ClaudeTurn);
    * the promise settles when Claude takes it. Undefined when the process cannot take it now.
    */
   adopt?(run: Run, attachments: readonly StoredAttachment[]): Promise<void> | undefined;
-  /** An adopted run's message did not reach Claude: the process serves none again, `previous` was its last. */
-  disown?(run: Run, previous: Run): boolean;
+  /** An adopted run's message did not reach Claude: the process serves none again, the run before it was its last. */
+  disown?(run: Run): boolean;
 }
 
 /** What a turn module may read of the runner's options. */
@@ -75,7 +75,9 @@ export interface TurnOptions {
   env?: NodeJS.ProcessEnv;
   /** The launch shims put first in every turn's PATH (see turn-env.ts). */
   launchMarks?: LaunchMarks;
-  spawnProcess?: (file: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
+  /** How Claude's process is started and used; without it, started here with `spawnProcess` (see directPipe). */
+  openPipe?: OpenPipe;
+  spawnProcess?: SpawnProcess;
   /** How the master's Claude sign-in is checked before its turn (tests replace it). */
   checkClaudeSubscription?: typeof checkClaudeSubscription;
   /** Settings for every Claude Code turn Tower starts: the owner's allow rules for its folder. */
@@ -143,8 +145,8 @@ export type Prepared =
   /** A Codex app cannot take this turn (no app, or tools or instructions it must have); nothing to clean up. */
   | { kind: 'unsupported' }
   /**
-   * `open` starts Claude's process. `dispose` frees what was prepared when that throws or the last look refuses,
-   * `heldForUpdate` when only because Tower is switching workers. `start` may answer when it settles.
+   * `dispose` frees what was prepared when `open` throws or the last look refuses, `heldForUpdate` when only because
+   * Tower is switching workers. `start` may answer when it settles; what goes wrong from there is told by the turn's end.
    */
   | { kind: 'ready'; open(): LiveTurn; start(): void | Promise<void>; dispose(heldForUpdate: boolean): void | Promise<void> };
 

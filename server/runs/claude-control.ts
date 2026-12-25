@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { validateApprovalResponse } from '../../shared/approval-interactions.js';
 import type { RunApproval, RunApprovalResponse } from '../../shared/types.js';
 import { claudeApprovalReason } from './denials.js';
@@ -35,7 +34,11 @@ function questionInteraction(input: Message): RunApproval['interaction'] {
 }
 
 interface ClaudeControlOptions {
-  write(message: Message): Promise<void>;
+  /** Sends a message, after those before it. `lost` is told, later, if it did not reach Claude. */
+  write(message: Message, lost: () => void): void;
+  /** The time, and an ID no other step of this process has: read back from the turn's journal while that is rebuilt. */
+  now(): number;
+  newId(): string;
   /** Whether Claude's input is there to write to; without it no message is taken, so it stays queued. */
   open?(): boolean;
   onApproval(approval: RunApproval): void;
@@ -59,8 +62,8 @@ export type ControlAnswer = { kind: 'answered'; response: Message } | { kind: 'r
 export class ClaudeControl {
   private readonly pending = new Map<string, Pending>();
   private readonly settled = new Set<string>();
-  /** What Tower asked Claude and has no answer to yet, by request ID. */
-  private readonly asked = new Map<string, (answer: ControlAnswer) => void>();
+  /** What Tower asked Claude and has no answer to yet, by request ID, and until when it waits for one. */
+  private readonly asked = new Map<string, { due: number; end(answer: ControlAnswer): void }>();
   /** Tool calls refused through here; a `reason` only on Tower's own refusals, which nobody was asked about. */
   private readonly refusals = new Map<string, { reason?: string }>();
   private input?: Message;
@@ -68,12 +71,12 @@ export class ClaudeControl {
   private closed = false;
   private initialized = false;
   private sessionId?: string;
-  private readonly steers = new Map<string, { sessionId: string; resolve(): void; reject(error: SteeringError): void; timer?: ReturnType<typeof setTimeout>; background?: true; notice?: true }>();
+  private readonly steers = new Map<string, { sessionId: string; resolve(): void; reject(error: SteeringError): void; due?: number; background?: true; notice?: true }>();
   /** Claude takes a queued instruction at its next step, so it can only be overdue while no turn is running. */
   private turnIdle = false;
   private readonly submittedSteers = new Set<string>();
-  /** Answers being written: their requests are no longer shown. */
-  private answering = 0;
+  /** Answers on their way out, by the step that sent them: their requests are no longer shown. */
+  private readonly answering = new Map<string, (() => void)[]>();
 
   constructor(private readonly options: ClaudeControlOptions) {}
 
@@ -99,19 +102,25 @@ export class ClaudeControl {
 
   /** `settle` is called once, in the step that brings the answer: what follows the answer in Claude's output comes after it. */
   private ask(request: Message, limitMs: number, settle: (answer: ControlAnswer) => void): void {
-    const id = `tower-${randomUUID()}`;
-    const end = (answer: ControlAnswer): void => { if (this.asked.delete(id)) { clearTimeout(timer); settle(answer); } };
-    const timer = setTimeout(() => end({ kind: 'silent' }), limitMs);
-    timer.unref();
-    this.asked.set(id, end);
-    this.options.write({ type: 'control_request', request_id: id, request }).catch(() => end({ kind: 'closed' }));
+    const id = `tower-${this.options.newId()}`;
+    const end = (answer: ControlAnswer): void => { if (this.asked.delete(id)) settle(answer); };
+    this.asked.set(id, { due: this.options.now() + limitMs, end });
+    this.options.write({ type: 'control_request', request_id: id, request }, () => end({ kind: 'closed' }));
+  }
+
+  /** Until when Claude may leave each request and instruction without a word; `overdue` is told of one it did. */
+  dues(): [id: string, at: number][] {
+    return [...this.asked, ...this.steers].flatMap(([id, { due }]): [string, number][] => due === undefined ? [] : [[id, due]]);
+  }
+  overdue(id: string): void {
+    this.asked.get(id)?.end({ kind: 'silent' });
+    this.failSteer(id, 'Claude Code has not acknowledged this instruction. Delivery is uncertain; it will not be sent again automatically.');
   }
 
   handle(event: Message): boolean {
     if (event.type === 'user' && event.isReplay === true && typeof event.uuid === 'string') {
       const pending = this.steers.get(event.uuid);
       if (pending && event.session_id === pending.sessionId && event.parent_tool_use_id == null) {
-        if (pending.timer) clearTimeout(pending.timer);
         this.steers.delete(event.uuid); pending.resolve(); this.options.onTaken?.(Boolean(pending.notice)); return true;
       }
     }
@@ -120,7 +129,7 @@ export class ClaudeControl {
     if (event.type === 'control_response') {
       const response = event.response;
       if (record(response) && typeof response.request_id === 'string') {
-        this.asked.get(response.request_id)?.(response.subtype === 'success' ? { kind: 'answered', response: record(response.response) ? response.response : {} } : { kind: 'refused' });
+        this.asked.get(response.request_id)?.end(response.subtype === 'success' ? { kind: 'answered', response: record(response.response) ? response.response : {} } : { kind: 'refused' });
       }
       return true;
     }
@@ -138,10 +147,10 @@ export class ClaudeControl {
       // No SDK hooks or user-dialog handlers were registered by initialize.
       // A cancelled dialog is an explicit non-answer; an error-shaped response
       // can leave newer Claude versions waiting forever for a human answer.
-      if (request.subtype === 'request_user_dialog') void this.send({ type: 'control_response', response: {
+      if (request.subtype === 'request_user_dialog') this.send({ type: 'control_response', response: {
         subtype: 'success', request_id: requestId, response: { behavior: 'cancelled' },
       } });
-      else void this.send({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'This host does not support this control request.' } });
+      else this.send({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'This host does not support this control request.' } });
       return true;
     }
     if (!this.initialized || !validId(request.tool_name) || !record(request.input)) {
@@ -189,7 +198,7 @@ export class ClaudeControl {
   private refuse(requestId: string, toolUseId: string | undefined, message: string): void {
     this.settle(requestId);
     this.refusedCall(toolUseId, { reason: message });
-    void this.send({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
+    this.send({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
       response: { behavior: 'deny', message, ...(toolUseId ? { toolUseID: toolUseId } : {}) } } });
   }
 
@@ -208,11 +217,11 @@ export class ClaudeControl {
   private submit(): void {
     if (!this.initialized || !this.promptAllowed || !this.input) return;
     const input = this.input; this.input = undefined;
-    void this.send(input);
+    this.send(input);
     this.options.onReady?.();
   }
 
-  /** `denial` is what Claude is told when Tower, not the owner, denies it. */
+  /** `denial` is what Claude is told when Tower, not the owner, denies it. Settles once the answer has left (`written`). */
   async respond(id: string, decision: RunApprovalResponse, denial = 'The user denied this tool request in Agent Session Tower.'): Promise<void> {
     const pending = this.pending.get(id);
     if (this.closed || !pending?.shown) throw failed('This permission request is no longer pending. Refresh the conversation.');
@@ -221,28 +230,42 @@ export class ClaudeControl {
     if (typeof validated === 'object' && 'answers' in validated && pending.approval.interaction?.type === 'questions') {
       updatedInput.answers = Object.fromEntries(pending.approval.interaction.questions.map(question => [question.question, validated.answers[question.id].answers.join(', ')]));
     }
-    // Claim synchronously before writing so repeated clicks cannot answer twice.
-    this.answering++;
-    this.remove(pending);
-    if (validated === 'deny') this.refusedCall(pending.toolUseId, {});
     const response = validated !== 'deny'
       ? { behavior: 'allow', updatedInput, ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {}) }
       : { behavior: 'deny', message: denial, ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {}) };
-    try {
-      await this.options.write({ type: 'control_response', response: { subtype: 'success', request_id: pending.requestId, response } });
-    } catch {
-      const error = failed('Claude Code disconnected while the permission response was being sent. It was not sent again.');
-      this.fail(error); throw error;
-    } finally { this.answering--; }
-    this.options.onSettled?.();
+    return new Promise((resolve, reject) => {
+      // Claimed at once, so repeated clicks cannot answer twice.
+      const step = this.options.newId();
+      this.answering.set(step, [...this.answering.get(step) ?? [], resolve]);
+      this.remove(pending);
+      if (validated === 'deny') this.refusedCall(pending.toolUseId, {});
+      this.options.write({ type: 'control_response', response: { subtype: 'success', request_id: pending.requestId, response } }, () => {
+        this.answering.delete(step);
+        const error = failed('Claude Code disconnected while the permission response was being sent. It was not sent again.');
+        this.fail(error); reject(error);
+      });
+    });
   }
+
+  /** The steps whose answers are still on their way out; `written` is told of one whose answers have left. */
+  answers(): string[] { return [...this.answering.keys()]; }
+  written(step: string): void {
+    const answers = this.answering.get(step);
+    if (!answers) return;
+    this.answering.delete(step);
+    this.options.onSettled?.();
+    for (const settle of answers) settle();
+  }
+
+  /** The turn's own request has not gone out. */
+  get unsent(): boolean { return this.input !== undefined; }
 
   canSteer(): boolean { return this.initialized && !this.input && !this.closed && this.options.open?.() !== false; }
 
   hasPendingSteers(): boolean { return this.steers.size > 0; }
 
   /** Something sent to Claude is still on its way: an instruction it has neither taken nor lost, or an answer being written. */
-  sending(): boolean { return this.steers.size > 0 || this.answering > 0; }
+  sending(): boolean { return this.steers.size > 0 || this.answering.size > 0; }
 
   /**
    * Claude replays an instruction only when it takes it: at the next tool result of the running turn, which a long
@@ -250,22 +273,14 @@ export class ClaudeControl {
    */
   setTurnIdle(idle: boolean): void {
     this.turnIdle = idle;
-    for (const [id, pending] of this.steers) {
-      if (!idle && pending.timer) { clearTimeout(pending.timer); pending.timer = undefined; }
-      if (idle && !pending.timer) pending.timer = this.steerTimer(id);
-    }
+    for (const pending of this.steers.values()) pending.due = idle ? pending.due ?? this.steerDue() : undefined;
   }
 
-  private steerTimer(id: string): ReturnType<typeof setTimeout> {
-    const timer = setTimeout(() => this.failSteer(id, 'Claude Code has not acknowledged this instruction. Delivery is uncertain; it will not be sent again automatically.'), this.options.steerTimeoutMs ?? 15_000);
-    timer.unref();
-    return timer;
-  }
+  private steerDue(): number { return this.options.now() + (this.options.steerTimeoutMs ?? 15_000); }
 
   private failSteer(id: string, message: string): void {
     const pending = this.steers.get(id);
     if (!pending) return;
-    if (pending.timer) clearTimeout(pending.timer);
     this.steers.delete(id);
     pending.reject(new SteeringError(message, 'uncertain'));
   }
@@ -285,16 +300,14 @@ export class ClaudeControl {
     }
     if (this.submittedSteers.has(id)) return Promise.reject(new SteeringError('This instruction was already submitted and will not be sent again.', 'uncertain'));
     this.submittedSteers.add(id);
-    // Register before write: a replay can arrive before the write callback.
-    return new Promise<void>((resolve, reject) => {
-      const fail = (message: string) => this.failSteer(id, message);
-      this.steers.set(id, { sessionId: this.sessionId!, resolve, reject, ...(this.turnIdle ? { timer: this.steerTimer(id) } : {}), ...(options.background ? { background: true as const } : {}), ...(options.notice ? { notice: true as const } : {}) });
-      // "next" folds into the turn's next processing checkpoint (a tool result); "now" only ends the turn there.
-      try {
-        void this.options.write({ ...input, priority: 'next' }).then(() => { if (options.background && !this.turnIdle) this.backgroundForegroundWork(); },
-          () => fail('Claude Code disconnected while the instruction was being sent. Delivery is uncertain.'));
-      } catch { fail('Claude Code disconnected while the instruction was being sent. Delivery is uncertain.'); }
+    const taken = new Promise<void>((resolve, reject) => {
+      this.steers.set(id, { sessionId: this.sessionId!, resolve, reject, ...(this.turnIdle ? { due: this.steerDue() } : {}), ...(options.background ? { background: true as const } : {}), ...(options.notice ? { notice: true as const } : {}) });
     });
+    // "next" folds into the turn's next processing checkpoint (a tool result); "now" only ends the turn there.
+    this.options.write({ ...input, priority: 'next' }, () => this.failSteer(id, 'Claude Code disconnected while the instruction was being sent. Delivery is uncertain.'));
+    // In the same step, right behind it: sent later, it could be lost with the worker, or sent twice.
+    if (options.background && !this.turnIdle) this.backgroundForegroundWork();
+    return taken;
   }
 
   /**
@@ -310,20 +323,16 @@ export class ClaudeControl {
   /** Its answer is not awaited: a Claude Code without this request, or with nothing in the foreground, changes nothing. */
   private backgroundForegroundWork(): void {
     if (this.closed) return;
-    const request = { type: 'control_request', request_id: `tower-steer-background-${randomUUID()}`, request: { subtype: 'background_tasks' } };
-    // best-effort: the instruction is already queued; without this Claude takes it at its next step, as before.
-    void Promise.resolve().then(() => this.options.write(request)).catch(() => {});
+    // Lost, it changes nothing either: the instruction is already queued, and Claude takes it at its next step, as before.
+    this.options.write({ type: 'control_request', request_id: `tower-steer-background-${this.options.newId()}`, request: { subtype: 'background_tasks' } }, () => {});
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true; this.input = undefined;
-    for (const pending of this.steers.values()) {
-      if (pending.timer) clearTimeout(pending.timer);
-      pending.reject(new SteeringError('Claude Code closed before acknowledging the instruction. Delivery is uncertain.', 'uncertain'));
-    }
+    for (const pending of this.steers.values()) pending.reject(new SteeringError('Claude Code closed before acknowledging the instruction. Delivery is uncertain.', 'uncertain'));
     this.steers.clear();
-    for (const end of [...this.asked.values()]) end({ kind: 'closed' });
+    for (const { end } of [...this.asked.values()]) end({ kind: 'closed' });
     for (const pending of this.pending.values()) if (pending.shown) this.options.onCancelled(pending.approval.id);
     this.pending.clear(); this.settled.clear();
   }
@@ -339,10 +348,8 @@ export class ClaudeControl {
     this.settled.add(requestId);
     if (this.settled.size > 1000) this.settled.delete(this.settled.values().next().value!);
   }
-  private async send(message: Message): Promise<void> {
-    if (this.closed) return;
-    try { await this.options.write(message); }
-    catch { this.fail(new Error('Claude Code disconnected from its permission input channel.')); }
+  private send(message: Message): void {
+    if (!this.closed) this.options.write(message, () => this.fail(new Error('Claude Code disconnected from its permission input channel.')));
   }
   private fail(error: Error): void {
     if (this.closed) return;
