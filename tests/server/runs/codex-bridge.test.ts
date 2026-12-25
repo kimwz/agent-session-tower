@@ -348,9 +348,12 @@ test('a request of the app\'s own (an approval) is left to the app, and a notifi
   await run.bridge.start();
   const turn = fake.turns[0];
   fake.socket.send(JSON.stringify({ id: 1, method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: turn.id, itemId: 'tool', command: 'true' } }));
+  // Not even one that looks like news of this turn.
+  fake.socket.send(JSON.stringify({ id: 2, method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: turn.id, itemId: 'asked', delta: 'From a request.' } }));
   fake.socket.send(JSON.stringify({ method: 'skills/changed' }));
   fake.complete(turn, 'Done'); await run.bridge.done;
   assert.equal(run.finished[0].status, 'completed');
+  assert.equal(run.output.join(''), 'Done\n\n');
   assert.ok(fake.requests.every(request => request.method), 'Tower only ever sent requests of its own');
 });
 

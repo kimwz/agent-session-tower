@@ -271,7 +271,6 @@ class StdioRun implements CodexStdioRun {
   }
 
   private dispatch(value: ServerFrame): void {
-    if (this.result) return;
     if (!record(value.params)) throw new Error('Codex sent a method without parameters.');
     const params = value.params;
     // Codex up to 0.170 asks for it when the user's configuration takes the time from the client.

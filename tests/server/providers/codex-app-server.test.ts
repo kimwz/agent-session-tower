@@ -97,7 +97,15 @@ test('a process that exits while something else holds its output open gets a mom
   assert.deepEqual([f.lost.length, f.faults], [1, ['exited']]);
 });
 
-test('a process that does not start or stops reading ends the connection, and later errors of it are harmless', async t => {
+test('a process that does not start ends the connection with the reason the system gave', async t => {
+  const f = fixture(t);
+  const waiting = assert.rejects(f.client.request('one', {}), { message: 'spawn ENOENT' });
+  f.child.emit('error', new Error('spawn ENOENT'));
+  assert.deepEqual([f.lost, f.faults], [['spawn ENOENT'], ['lost']]);
+  await waiting;
+});
+
+test('a process that stops reading ends the connection, and later errors of it are harmless', async t => {
   const f = fixture(t);
   const waiting = assert.rejects(f.client.request('one', {}), { message: 'write EPIPE' });
   f.child.stdin.emit('error', new Error('write EPIPE'));
