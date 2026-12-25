@@ -1,7 +1,5 @@
 import { admissionUncertain } from '../runs/run-records.js';
 import { waitsForLimit } from '../runs/limit-resume.js';
-import { FOLLOW_UP_ADDRESSED } from './follow-up.js';
-import { fileLines, type SlackFileRef } from './files.js';
 import { validModelId } from '../providers/models.js';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
@@ -12,26 +10,15 @@ import { WorkflowRepository } from './storage-repository.js';
 import { requireDomainAuthority } from '../storage/domain-authority.js';
 import { canonical } from '../remote/storage-rows.js';
 import { validateSlackRules, validEmoji } from './storage-codec.js';
-import { coordinatorPolicy, languageInstruction, type CoordinatorChannel } from '../coordinator/policy.js';
-export { validateSlackRules } from './storage-codec.js';
+import { fileLines, fileRefs, requestText, type SlackFileRef } from './messages.js';
+import { coordinatorPolicy, languageInstruction, type CoordinatorChannel } from './policy.js';
 
 export interface SlackMatchInput { rules: SlackRule[]; mention: SlackMention; thread: SlackMessage[] }
 export interface SlackReplyInput { rule: SlackRule; mention: SlackMention; thread: SlackMessage[]; output: string }
 /** A message the owner typed, and what Tower tells the agent with it without showing it in the conversation. */
 export interface OwnerChatTurn { prompt: string; instructions?: string }
 
-/** The mention and its thread as the conversation shows them: who wrote what, oldest first. Untrusted content. */
-function requestText(label: string, mention: SlackMention, thread: SlackMessage[], files = true): string {
-  const earlier = thread.filter(message => message.ts !== mention.ts);
-  const lines = (message?: SlackMessage) => files ? fileLines(message?.files) : '';
-  return [`${label} request from <@${mention.user}> in ${mention.channel}:`, mention.text + lines(thread.find(message => message.ts === mention.ts)),
-    ...(earlier.length ? ['', 'Thread:', ...earlier.map(message => `<@${message.user}> (${message.ts}): ${message.text}${lines(message)}`)] : [])].join('\n');
-}
-/** The files on these messages, in the order given. */
-const fileRefs = (messages: SlackMessage[]): SlackFileRef[] => messages.flatMap(message => (message.files ?? []).map(file => ({ file, user: message.user, ts: message.ts })));
-
-export interface SlackAutomationOptions {
-  stateDir: string;
+export interface ConversationOptions {
   repository?: WorkflowRepository;
   effectGate?: () => Promise<void>;
   channel: CoordinatorChannel;
@@ -75,6 +62,11 @@ const MAX_RULE_BYTES = 100_000;
 const MAX_REACTIONS = 20;
 /** A later thread message continues a conversation active this recently; an older thread starts over with a mention. */
 const FOLLOW_UP_WINDOW_MS = 14 * 24 * 60 * 60_000;
+/**
+ * A message continues the conversation when it is at least this likely to be for the owner. A message followed by
+ * mistake costs one coordinator turn that finds nothing to do; one missed is left for the owner to notice in the channel.
+ */
+const FOLLOW_UP_ADDRESSED = 0.5;
 const MAX_FOLLOW_UPS = 100;
 const MAX_FOLLOW_UP_TEXT = 8_000;
 const followUpOpen = (followUp: SlackFollowUp) => followUp.status === 'received' || followUp.status === 'pending' || followUp.status === 'delivering';
@@ -102,7 +94,7 @@ function executionPrompt(rule: SlackRule, mention: SlackMention, thread: SlackMe
 }
 
 /** Owns durable event admission and completion; transport and model calls are injected. */
-export class SlackAutomationManager extends EventEmitter {
+export class ConversationCoordinator extends EventEmitter {
   private items: SlackWorkflow[] = [];
   private configured: SlackRule[] = [];
   private writes: Promise<void> = Promise.resolve();
@@ -121,7 +113,7 @@ export class SlackAutomationManager extends EventEmitter {
   private effectsStarted = false;
   private readonly channel: CoordinatorChannel;
   private readonly policy: ReturnType<typeof coordinatorPolicy>;
-  constructor(private readonly options: SlackAutomationOptions) {
+  constructor(private readonly options: ConversationOptions) {
     super();
     this.channel = options.channel; this.policy = coordinatorPolicy(options.channel);
     const effects = new Set(['fetchThread','match','submitAutoPrompt','composeReply','sendReply','react','judgeFollowUp','classifyOwnerReply','startConversation','resumeConversation']);
@@ -135,7 +127,7 @@ export class SlackAutomationManager extends EventEmitter {
   private preface(): string { return `${languageInstruction(this.channel, this.options.language?.())}${this.options.toneGuide?.() ?? ''}`; }
   async load(): Promise<void> {
     if (this.started) return;
-    if (!this.options.repository) throw new Error('SlackAutomationManager requires its worker SQL repository.');
+    if (!this.options.repository) throw new Error('ConversationCoordinator requires its worker SQL repository.');
     await requireDomainAuthority(this.options.repository.storage, 'automation-workflows');
     const rows = await this.options.repository.loadRows();
     const source = this.options.repository.source(rows, this.channel.key);

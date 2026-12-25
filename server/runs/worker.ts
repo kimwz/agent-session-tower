@@ -2,7 +2,7 @@ import { collectAutomationSettings, restoreAutomationSettings, guardSlackConnect
 import type { WorkerSqlSettings } from '../backup/payload.js';
 import { RemoteRepository } from '../remote/storage-repository.js';
 import { AutoPromptRepository } from '../auto-prompt/storage-repository.js';
-import { WorkflowRepository } from '../slack/storage-repository.js';
+import { WorkflowRepository } from '../coordinator/storage-repository.js';
 import { privateFile } from '../storage/paths.js';
 import { PermissionsRepository } from '../permissions/storage-repository.js';
 import { OPERATIONS, type OperationName } from '../../shared/api/operations.js';

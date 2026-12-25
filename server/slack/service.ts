@@ -11,13 +11,15 @@ import type { RunManager } from '../runs/manager.js';
 import type { RunOrigin } from '../../shared/types.js';
 import type { SlackProjection } from '../triggers/service.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
-import { SlackAutomationManager, validateSlackRules } from './automation.js';
+import { ConversationCoordinator } from '../coordinator/conversations.js';
+import { validateSlackRules } from '../coordinator/storage-codec.js';
+import type { SlackFileRef } from '../coordinator/messages.js';
 import { SlackApiError, SlackClient } from './client.js';
 import { SlackSocket, type SlackSocketOptions } from './socket.js';
 import { judgeSlackFollowUp } from './follow-up.js';
-import { collectSlackFiles, MAX_FILE_NOTE, type SlackFileRef } from './files.js';
+import { collectSlackFiles, MAX_FILE_NOTE } from './files.js';
 import type { DecisionEngine } from '../decisions/engine.js';
-import type { WorkflowRepository } from './storage-repository.js';
+import type { WorkflowRepository } from '../coordinator/storage-repository.js';
 import { TowerError } from '../../shared/errors.js';
 import type { TodoSlackThread } from '../../shared/todo/types.js';
 import type { SlackStatusSummary, SlackWorkflow } from '../../shared/slack.js';
@@ -78,14 +80,14 @@ export class SlackService extends EventEmitter {
   private operations: Promise<unknown> = Promise.resolve();
   private changedAt = new Date().toISOString();
   readonly tone: SlackToneStore;
-  readonly automation: SlackAutomationManager;
+  readonly automation: ConversationCoordinator;
   constructor(private readonly options: { stateDir: string; repository?: WorkflowRepository; effectGate?: () => Promise<void>; runs: Pick<RunManager, 'list'> & Partial<Pick<RunManager, 'create' | 'enqueue' | 'getSession' | 'sessionList'>>; autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>; refresh: () => Promise<void>;
     /** The fast-judgment engine for Slack follow-ups, read again each time; nothing when that feature is off. */
     followUpEngine?: () => Promise<DecisionEngine | undefined> }, private readonly dependencies: Dependencies = {}) {
     super();
     this.tone = new SlackToneStore(options.stateDir, () => this.emit('change'));
-    this.automation = new SlackAutomationManager({
-      stateDir: options.stateDir, repository: options.repository, effectGate: options.effectGate, channel: SLACK_CHANNEL,
+    this.automation = new ConversationCoordinator({
+      repository: options.repository, effectGate: options.effectGate, channel: SLACK_CHANNEL,
       toneGuide: () => this.tone.instruction(),
       language: () => this.settings.language ?? 'ko',
       ...(options.runs.create ? { startConversation: async (workflow, request, instructions, files) => {

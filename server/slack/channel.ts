@@ -1,6 +1,6 @@
 import { coordinatorTools, requestKey, toolInput } from '../coordinator/tools.js';
 import type { CoordinatorChannel } from '../coordinator/policy.js';
-import { validEmoji } from './storage-codec.js';
+import { validEmoji } from '../coordinator/storage-codec.js';
 
 export const SLACK_CHANNEL: CoordinatorChannel = {
   key: 'slack', label: 'Slack', korean: '슬랙',

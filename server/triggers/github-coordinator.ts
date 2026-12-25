@@ -8,8 +8,8 @@ import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { resolveModel } from '../models/settings.js';
 import type { RunManager } from '../runs/manager.js';
 import { followedRun } from '../runs/continuations.js';
-import type { WorkflowRepository } from '../slack/storage-repository.js';
-import { SlackAutomationManager } from '../slack/automation.js';
+import type { WorkflowRepository } from '../coordinator/storage-repository.js';
+import { ConversationCoordinator } from '../coordinator/conversations.js';
 import { ownerIntentPrompt, OWNER_REPLY_INTENT_SCHEMA, type CoordinatorChannel } from '../coordinator/policy.js';
 import { coordinatorTools, toolInput } from '../coordinator/tools.js';
 import { GitHubError, type GitHubFetch, type GitHubIssue } from './github.js';
@@ -90,7 +90,7 @@ export interface GitHubCoordinatorOptions {
  * delegating work, and proposing comments that are posted only when the owner approves them in Tower.
  */
 export class GitHubCoordinator extends EventEmitter {
-  readonly automation: SlackAutomationManager;
+  readonly automation: ConversationCoordinator;
   private timer?: ReturnType<typeof setInterval>;
   constructor(private readonly options: GitHubCoordinatorOptions) {
     super();
@@ -99,8 +99,8 @@ export class GitHubCoordinator extends EventEmitter {
     const issuePath = (mention: SlackMention) => `/repos/${mention.channel}/issues/${mention.threadTs}`;
     const pullPath = (mention: SlackMention) => `/repos/${mention.channel}/pulls/${mention.threadTs}`;
     const withReview = (workflow: SlackWorkflow, given?: string) => workflow.mention.review ? [given, reviewInstructions(workflow.mention.review.verdicts)].filter(Boolean).join('\n\n') : given;
-    this.automation = new SlackAutomationManager({
-      stateDir: options.stateDir, repository: options.repository, effectGate: options.effectGate,
+    this.automation = new ConversationCoordinator({
+      repository: options.repository, effectGate: options.effectGate,
       channel: GITHUB_CHANNEL,
       language: () => options.language?.() ?? 'ko',
       // The approval choice was fixed when the conversation began; later edits of the trigger do not change it.
