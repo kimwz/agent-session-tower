@@ -50,6 +50,11 @@
   background:#233a31;
   border-color:#395b4b
 }
+.status-badge.waiting {
+  color:#f0c690;
+  background:#3a2d1c;
+  border-color:#6b5230
+}
 .status-badge.completed {
   color:#8ba9a0
 }
@@ -875,6 +880,24 @@
 .chat-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; }
 .chat-images .chat-image { min-width: 0; }
 
+/* A session that waits in a terminal, above the composer that cannot answer it. */
+.terminal-wait-note {
+  display:flex;
+  align-items:flex-start;
+  gap:7px;
+  margin:0 0 8px;
+  padding:7px 10px;
+  border:1px solid #6b5230;
+  border-radius:8px;
+  color:#f0c690;
+  background:#2a231a;
+  font-size:11px;
+  line-height:1.5
+}
+.terminal-wait-note>svg {
+  flex:none;
+  margin-top:2px
+}
 /* The task the conversation works on now, above the message box; opened, every task it worked on above it, newest lowest. */
 .session-tasks {
   margin-bottom:10px;

@@ -54,6 +54,18 @@ test('the icon follows the session: starting shows at work, and what waits for t
   assert.equal(agentLook(agent('a'), session('claude:a', { outcome: 'done' })).flag, undefined);
 });
 
+test('a card whose issue master waits in a terminal is flagged and named so, and moves only for work it handed out', () => {
+  const waiting = session('claude:a', { status: 'working', waiting: { for: 'answer', since: '2026-12-25T00:00:00.000Z' } });
+  assert.equal(agentLook(agent('a'), waiting).flag, 'needsOwner');
+  const still = within(view([waiting]), card(task('a'), { a: agent('a') }));
+  assert.match(still, /이슈 마스터 · 응답 대기/);
+  assert.match(still, /todo-agent-flag needsOwner/);
+  assert.doesNotMatch(still, /agent-activity-border/);
+  const handedOut = within(view([waiting], undefined, { a: 2 }), card(task('a'), { a: agent('a') }));
+  assert.match(handedOut, /이슈 마스터 · 응답 대기 · 맡긴 작업 2개 진행 중/);
+  assert.match(handedOut, /agent-activity-border/);
+});
+
 const detail = (item: TodoTask, agents: Record<string, TodoAgent>, tab: DetailTab, readOnly = false) => {
   const world = withDetail(worldFromOverview(overview([item], { agents }), emptyWorld()), { task: item, subtasks: [], comments: [], files: [], completions: [], events: [], previous: [], next: [] });
   const uploads = { subscribe: () => () => undefined, getJobs: () => [], add() {}, cancel() {}, retry() {} };

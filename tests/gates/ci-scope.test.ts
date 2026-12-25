@@ -43,7 +43,7 @@ test('documentation and a patch version bump are quick; anything that runs is no
 
 test('server and shared code, sensitive browser views, build and CI, minor or major versions and unknown paths need the full run', () => {
   for (const path of ['server/storage/x.ts', 'tests/server/storage/x.test.ts', 'server/secrets/vault.ts', 'server/runs/worker.ts',
-    'server/slack/service.ts', 'server/slack/owner-consent.ts', 'server/triggers/http.ts', 'server/master/voice-turn-end.ts',
+    'server/slack/service.ts', 'server/coordinator/policy.ts', 'server/triggers/http.ts', 'server/master/voice-turn-end.ts',
     'shared/triggers.ts', 'shared/types.ts', 'tests/master/live-read.test.ts', 'tests/server/slack/service.test.ts',
     'client/src/secrets/SecretsPanel.tsx', 'client/src/auth/AuthGate.tsx', 'client/src/permissions/PermissionsPanel.tsx',
     'client/src/backup/RetentionPanel.tsx', 'tests/client/secrets.test.ts', 'scripts/release.mjs', '.github/workflows/ci.yml',

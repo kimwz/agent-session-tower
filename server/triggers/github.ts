@@ -1,4 +1,5 @@
 import type { GitHubWatch, IssueWatch } from '../../shared/triggers.js';
+import { CUT } from '../coordinator/messages.js';
 
 /** One GitHub API answer, reduced to what checking needs. */
 export interface GitHubResponse { status: number; body: unknown; etag?: string; truncated?: boolean; remaining?: number; reset?: number }
@@ -94,7 +95,7 @@ export function issueOf(item: Item, repository?: string): GitHubIssue {
     repository: repository || (record(item.repository) ? text(item.repository.full_name) : '') || fromUrl,
     number: Number(item.number),
     title: text(item.title).slice(0, 300),
-    body: body.length > BODY_CHARS ? `${body.slice(0, BODY_CHARS)}… [cut]` : body,
+    body: body.length > BODY_CHARS ? body.slice(0, BODY_CHARS) + CUT : body,
     author: login(item.user),
     authorAssociation: text(item.author_association),
     labels: labelsOf(item).slice(0, 20),

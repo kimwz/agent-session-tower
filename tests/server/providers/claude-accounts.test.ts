@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeAccounts } from '../../../server/providers/claude-accounts/accounts.js';
 import { ClaudeLogin } from '../../../server/providers/claude-accounts/login.js';
+import { refreshClaudeOAuth } from '../../../server/providers/claude-accounts/oauth.js';
 import { claudeStorage, readClaudeStore, writeClaudeOAuth, writeOAuthAccount, type Keychain } from '../../../server/providers/claude-accounts/storage.js';
 import { until } from '../../helpers/until.js';
 
@@ -194,6 +195,13 @@ test('an inactive account is renewed by Tower, and the rotated token is kept bef
   assert.match(store.kind === 'stored' ? (store.blob.claudeAiOauth as { refreshToken: string }).refreshToken : '', /^refresh-alpha~\d+$/);
   assert.equal(alpha.usage?.windows.find(window => window.id === 'five_hour')?.usedPercent, 42);
   assert.ok(f.anthropic.usageReads.every(token => token.startsWith('access-alpha~')));
+});
+
+test('a renewed sign-in carries the end Anthropic now gives it, or keeps the one it has when none is given', async () => {
+  const saved = { ...oauth('b'), refreshTokenExpiresAt: NOW + HOUR };
+  const renew = (extra: object) => refreshClaudeOAuth(saved, { now: () => NOW, fetch: async () => Response.json({ access_token: 'access-next', refresh_token: 'refresh-next', expires_in: 28_800, ...extra }) });
+  assert.equal((await renew({ refresh_token_expires_in: 30 * 24 * 3_600 })).refreshTokenExpiresAt, NOW + 30 * 24 * HOUR);
+  assert.equal((await renew({})).refreshTokenExpiresAt, saved.refreshTokenExpiresAt);
 });
 
 test('a refused saved sign-in asks for a new sign-in and is not switched to', async t => {

@@ -49,7 +49,7 @@ const currentStorageSources = [
   'server/remote/storage-schema.ts', 'server/remote/storage-codec.ts', 'server/remote/storage-commands.ts',
   'server/remote/storage-rows.ts', 'server/remote/storage-row-commands.ts',
   'server/auto-prompt/storage-schema.ts', 'server/auto-prompt/storage-codec.ts', 'server/auto-prompt/storage-commands.ts',
-  'server/slack/storage-schema.ts', 'server/slack/storage-codec.ts', 'server/slack/storage-commands.ts',
+  'server/coordinator/storage-schema.ts', 'server/coordinator/storage-codec.ts', 'server/coordinator/storage-commands.ts',
   'server/runs/origin.ts', 'shared/models.ts', 'shared/permissions.ts',
 ];
 

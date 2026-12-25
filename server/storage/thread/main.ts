@@ -1,6 +1,6 @@
 import { remoteDomain } from '../../remote/storage-commands.js';
 import { autoPromptDomain } from '../../auto-prompt/storage-commands.js';
-import { workflowsDomain } from '../../slack/storage-commands.js';
+import { workflowsDomain } from '../../coordinator/storage-commands.js';
 import { permissionsDomain } from '../../permissions/storage-commands.js';
 import { triggersDomain } from '../../triggers/storage-commands.js';
 import { runsDomain } from '../../runs/storage-commands.js';
