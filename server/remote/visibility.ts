@@ -64,7 +64,7 @@ const SESSION_FIELDS = ['id', 'nativeId', 'provider', 'title', 'customTitle', 'c
   'launchedByAgent', 'master', 'launchedBy', 'agentName', 'model', 'effort', 'contextUsage', 'status', 'statusReason', 'createdAt', 'updatedAt', 'lastRequestAt',
   'lastCompletedAt', 'lastMessage', 'messageCount', 'readRevision', 'isSubagent', 'resumable', 'activeProcess', 'scheduledAt', 'tasks'] as const satisfies readonly (keyof Session)[];
 const RUN_FIELDS = ['id', 'sessionId', 'unattended', 'towerTools', 'prompt', 'status', 'createdAt', 'startedAt', 'finishedAt', 'output', 'error', 'attachments', 'model',
-  'effort', 'codexApprovalsReviewer', 'autoPromptId', 'contextUsage', 'approvals', 'canSteer', 'steerBlocked', 'steering', 'scheduled', 'permissionNotice', 'updateWrapUp'] as const satisfies readonly (keyof Run)[];
+  'effort', 'codexApprovalsReviewer', 'autoPromptId', 'contextUsage', 'approvals', 'canSteer', 'steerBlocked', 'steering', 'scheduled', 'permissionNotice', 'updateWrapUp', 'asked'] as const satisfies readonly (keyof Run)[];
 const JOB_FIELDS = ['id', 'unattended', 'untrustedInput', 'sessionMode', 'model', 'effort', 'provider', 'cwd', 'prompt', 'codexApprovalsReviewer', 'routerModel', 'routerProvider', 'routerEffort',
   'status', 'stage', 'createdAt', 'updatedAt', 'attachments', 'sessionId', 'runId', 'error'] as const satisfies readonly (keyof AutoPromptJob)[];
 
@@ -106,7 +106,7 @@ export function remoteRepository(status: RepositoryStatus): RepositoryStatus {
   return { ...pick(status, ['cwd', 'root', 'branch', 'upstream', 'ahead', 'behind', 'changes', 'checkedAt', 'fetchedAt'] as const),
     ...(status.lastAction ? { lastAction: pick(status.lastAction, ['kind', 'ok', 'commits', 'at'] as const) } : {}) };
 }
-const MESSAGE_FIELDS = ['id', 'role', 'text', 'timestamp', 'toolName', 'isError', 'images', 'summary'] as const satisfies readonly (keyof ChatMessage)[];
+const MESSAGE_FIELDS = ['id', 'role', 'text', 'timestamp', 'toolName', 'callId', 'isError', 'images', 'summary', 'questions'] as const satisfies readonly (keyof ChatMessage)[];
 /** One page of a shared conversation. */
 export function remotePage(page: SessionDetail): SessionDetail {
   return { session: remoteSession(page.session), messages: page.messages.map(message => pick(message, MESSAGE_FIELDS) as ChatMessage), hasMore: page.hasMore,

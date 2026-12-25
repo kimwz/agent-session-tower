@@ -139,3 +139,12 @@ test('the message before the loaded window is the one before its earliest page',
   const start = prependOlderPage(window, { session, messages: [message('m1')], hasMore: false }, 30)!;
   assert.equal(start.previousUser, undefined);
 });
+
+test('a message whose questions arrive later replaces the one shown, and one with the same questions does not', () => {
+  const previous = page(0, 3), asking = page(0, 3), again = page(0, 3);
+  asking.messages[1].questions = [{ title: 'Which colour?', options: ['Red'] }];
+  again.messages[1].questions = [{ title: 'Which colour?', options: ['Red'] }];
+  const shown = mergeLatestPage(previous, asking);
+  assert.deepEqual(shown.messages[1].questions, asking.messages[1].questions);
+  assert.equal(mergeLatestPage(shown, again).messages, shown.messages);
+});

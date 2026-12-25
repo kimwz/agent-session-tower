@@ -2,6 +2,7 @@ import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import type { CodexBridgeRun } from './codex-bridge.js';
 import { ownerOrigin } from './origin.js';
+import { addAsked } from './questions.js';
 import { FINISHED, startNotSaved } from './run-records.js';
 import type { Prepared, TurnExit, TurnHost } from './turn-host.js';
 
@@ -40,6 +41,7 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
       host.changed(run);
     },
     onOutput: text => { if (!FINISHED.has(run.status)) host.append(run, text); },
+    onQuestions: (id, questions) => { if (!FINISHED.has(run.status) && addAsked(run, id, questions)) host.changed(run); },
     onFinished: result => end({ kind: 'bridge', run, session, result, started, heldForUpdate }),
   });
   if (!bridge) return { kind: 'unsupported' };

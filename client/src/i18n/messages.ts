@@ -3105,4 +3105,9 @@ export const english: Record<string, string> = {
   "이 세션을 시작한 결과를 확인하지 못했습니다. 고치지 않고 다시 시작하면 한 번만 시작됩니다.": "Whether this session started is not known. Started again unchanged, it starts only once.",
   "이 세션을 시작한 결과를 확인하지 못했습니다. 세션 목록에 없을 때만 다시 시작하세요.": "Whether this session started is not known. Start it again only if the session list does not show it.",
   "비우고 새로 쓰기": "Clear and start over",
+  "에이전트의 질문": "Question from the agent",
+  "답을 쓰세요": "Write your answer",
+  "답을 보내는 중…": "Sending your answer…",
+  "답을 보냈습니다.": "Your answer was sent.",
+  "내 답: {0}": "Your answer: {0}",
 };

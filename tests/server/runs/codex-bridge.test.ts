@@ -113,6 +113,18 @@ async function open(fake: Fake, runId = 'monitor-run', imagePaths?: string[], mo
 }
 
 
+test('a question the app\'s turn asks is reported once, under its message\'s ID', async t => {
+  const fake = await fixture(t);
+  const asked: [string, unknown][] = [];
+  const run = await open(fake, 'monitor-run', undefined, undefined, undefined, { onQuestions: (id, questions) => { asked.push([id, questions]); } });
+  t.after(() => run.bridge.close());
+  await run.bridge.start();
+  const item = { type: 'agentMessage', id: 'call_question', text: 'Which colour?', questions: [{ title: 'Which colour?', options: null }] };
+  for (let time = 0; time < 2; time++) fake.notice('item/completed', { threadId: 'thread', turnId: fake.turns[0].id, item });
+  fake.complete(fake.turns[0], 'Done.'); await run.bridge.done;
+  assert.deepEqual(asked, [['call_question', [{ title: 'Which colour?', options: null }]]]);
+});
+
 test('explicit model is acknowledged before queue admission and omission preserves native settings', async t => {
   const fake = await fixture(t, (request, fake) => {
     if (request.method === 'thread/settings/update') { fake.reply(request, {}); return true; }

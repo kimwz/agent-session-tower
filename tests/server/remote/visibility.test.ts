@@ -130,3 +130,13 @@ test('a conversation page keeps the mark on Claude\'s narration, so the controll
     messages: [{ id: 'm', role: 'assistant', text: 'Waiting for both workers.', timestamp: '2026-11-13T00:00:00.000Z', summary: true }] });
   assert.equal(page.messages[0].summary, true);
 });
+
+test('questions reach the controller with the page they are on and with the run that asked them', () => {
+  const questions = [{ title: 'Which colour?', options: ['Red', 'Blue'] }];
+  const page = remotePage({ session: { id: 'codex:a' } as Session, hasMore: false,
+    messages: [{ id: 'call_1', callId: 'call_1', role: 'assistant', text: 'Which colour?', timestamp: now, questions }, { id: 'fco_1:result', callId: 'call_1', role: 'tool', toolName: 'result', text: '{"accepted":true}', timestamp: now }] });
+  assert.deepEqual(page.messages[0].questions, questions);
+  assert.deepEqual(page.messages.map(message => message.callId), ['call_1', 'call_1'], 'the receipt of a question is told by the ID they share');
+  const asked = [{ id: 'call_1', askedAt: now, questions }];
+  assert.deepEqual(remoteSnapshot({ ...base(), runs: [run('r-open', 'codex:open', { asked })] }, scope()).runs[0].asked, asked);
+});
