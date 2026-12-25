@@ -79,7 +79,8 @@ async function harness(t: test.TestContext, options: { bound?: boolean; createSt
   await room.start();
   const tower = new TowerClient(2_000);
   tower.setCredentials({ port: (server.address() as { port: number }).port, token: 'a'.repeat(64), callerSecret: 'b'.repeat(64) });
-  const snapshot = (): Snapshot => ({ sessions: [], runs, autoPrompts: jobs, providers: [], scanning: false, hostname: 'here', version: 't', updatedAt: '' });
+  let scanning = false;
+  const snapshot = (): Snapshot => ({ sessions: [], runs: scanning ? [] : runs, autoPrompts: scanning ? [] : jobs, providers: [], scanning, hostname: 'here', version: 't', updatedAt: '' });
   const live = { fresh: async () => snapshot(), snapshot, node: () => undefined } as unknown as LiveState;
   const open = async () => {
     const session = new MasterSession({ stateDir: dir, dataDir: dir, settings, tower, live, room, followMs: 60_000, reportRetryMs: 1 });
@@ -91,7 +92,7 @@ async function harness(t: test.TestContext, options: { bound?: boolean; createSt
   const session = await open();
   // Reports Tower took: each became a turn of the master session.
   const reports = () => runs.filter(run => run.sessionId === MASTER && run.prompt.startsWith('[Tower report]')).map(run => ({ body: { prompt: run.prompt } }));
-  return { dir, session, settings, tower, runs, jobs, posted, finish, reports, open, tick, history, outcomes, setMessageStatus: (status: number) => { messageStatus = status; }, setPageSize: (size: number) => { pageSize = size; } };
+  return { dir, session, settings, tower, runs, jobs, posted, finish, reports, open, tick, history, outcomes, setScanning: (value: boolean) => { scanning = value; }, setMessageStatus: (status: number) => { messageStatus = status; }, setPageSize: (size: number) => { pageSize = size; } };
 }
 
 test('the first message starts the master session in its own folder, with its guide; a second start needs "replace"', async t => {
@@ -443,6 +444,23 @@ test('legacy nested delegation closure handles reversed runs and jobs without du
   await h.session.follow();
   assert.equal(h.session.delegatedTable().rows.length, 3);
   assert.equal(h.reports().length, 1, 'one batch with three distinct results');
+});
+
+test('while Tower cannot read its sessions, work handed out long ago is not taken for lost, and is reported once it ends', async t => {
+  const h = await harness(t, { bound: true });
+  const now = Date.now();
+  const run: Run = { id: 'long', sessionId: 'codex:long', prompt: 'long work', status: 'running', createdAt: h.tick(), output: '' };
+  h.runs.push(run);
+  await h.session.started({ method: 'POST', path: '/api/sessions', route: '/api/sessions', local: '/api/sessions', write: true }, { prompt: run.prompt }, { session: { id: run.sessionId }, run });
+  t.mock.method(Date, 'now', () => now + 60 * 60_000);
+  h.setScanning(true);
+  await h.session.follow();
+  assert.equal(h.session.activeTasks(), 1);
+  assert.equal(h.reports().length, 0);
+  h.setScanning(false);
+  h.finish(run, 'The long work is done.');
+  await h.session.follow();
+  assert.match(h.reports()[0].body.prompt, /"long work" — completed[\s\S]*The long work is done\./);
 });
 
 test('goal outcomes are separate from a completed run; a later turn cannot lend its done outcome', async t => {
