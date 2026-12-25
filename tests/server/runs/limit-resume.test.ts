@@ -391,6 +391,9 @@ test('a continuation the Codex app already has is under way: a new message goes 
   inner.runs.get(next.id)!.handedToApp = true;
   await f.manager.enqueue(SESSION, 'and the docs', {}, { origin: owner });
   assert.equal(f.run(next.id)?.status, 'queued');
+  // The app writes it down as the conversation's latest request, which is no one going on elsewhere.
+  f.session.lastRequestAt = new Date(Date.now() + HOUR).toISOString();
+  assert.equal((f.manager as unknown as { continuedOutside(run: Run): boolean }).continuedOutside(inner.runs.get(next.id)!), false);
 });
 
 test('Tower\'s own turn in between does not count as the owner going on elsewhere; a message outside Tower does', async t => {

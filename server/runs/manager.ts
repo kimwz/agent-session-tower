@@ -1499,7 +1499,8 @@ export class RunManager extends EventEmitter {
    * message, say) are requests there too.
    */
   private continuedOutside(run: Run): boolean {
-    if (!run.scheduled || run.scheduled.resume === 'update' || run.scheduled.resume === 'permission') return false;
+    // One the Codex app already has is that request itself.
+    if (!run.scheduled || run.handedToApp || run.scheduled.resume === 'update' || run.scheduled.resume === 'permission') return false;
     const requested = Date.parse(this.getSession(run.sessionId)?.lastRequestAt ?? '');
     if (!(requested > Date.parse(run.createdAt))) return false;
     return run.scheduled.resume !== 'limit' || ![...this.runs.values()].some(item => item.sessionId === run.sessionId && item.startedAt && Date.parse(item.createdAt) <= requested
