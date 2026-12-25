@@ -1,4 +1,3 @@
-import type { StorageDomainSchema } from '../../storage/contract.js';
 import { refuse, rowDomain, type RowStore } from '../../storage/row-commands.js';
 import { object } from '../../storage/rows.js';
 import { retentionSchema } from './storage-schema.js';
@@ -24,6 +23,4 @@ const retentionStore: RowStore<RetentionRow> = {
     return {};
   },
 };
-/** The same tables and commands under another cutover contract. */
-export const retentionDomainFor = (schema: StorageDomainSchema) => rowDomain(retentionStore, schema);
-export const retentionDomain = retentionDomainFor(retentionSchema);
+export const retentionDomain = rowDomain(retentionStore);

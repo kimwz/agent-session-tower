@@ -18,7 +18,7 @@ import { RemoteRepository } from '../../../server/remote/storage-repository.js';
 import { RemoteRequestLedger } from '../../../server/remote/request-ledger.js';
 import type { Run, Session } from '../../../shared/types.js';
 import type { PermissionRequest } from '../../../shared/permissions.js';
-import { until } from '../../helpers/until.ts';
+import { settle, until } from '../../helpers/until.ts';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { savedRows, savedText } from '../../helpers/row-writes.js';
 
@@ -297,9 +297,23 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
   const retention = t.mock.method(AttachmentStore.prototype,'retain',async function(this: AttachmentStore, ids: readonly string[]) {
     entered(); await attachmentGate; return retain.call(this,ids);
   });
+  let conflicted = false, saving = false, releaseSave!: () => void;
+  const saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
+  client.write = async <T>(...args: Parameters<typeof client.write>) => {
+    if (savedText(args)?.includes(nativeId)) {
+      saving = true; await saveGate;
+      if (outcome === 'known-failure' && !conflicted) {
+        conflicted = true;
+        const repository = new RunsRepository(client), current = await repository.exportCurrent();
+        await competing(repository,current.documents.runs.find(run => run.id === rId)!,'ordered-identity-known-conflict');
+      }
+    }
+    return write<T>(...args);
+  };
   const resolution = manager.resolveAdmission(qReceipt.commandId);
   const resolved = resolution.then(() => undefined,error => error);
-  await retaining;
+  // R's current identity is queued without waiting for Q's files.
+  await retaining; await until(() => saving);
   assert.equal(submissions,0,'Q attachment bookkeeping cannot authorize R delivery');
   const before = await new RunsRepository(client).exportCurrent();
   assert.equal(before.documents.created.find(row => row.runId === rId)!.confirmed,false);
@@ -309,20 +323,7 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
     // Re-arm the existing one-shot response-loss marker for the current identity write.
     await rm(join((await f.faults()).directory,'after-native-hold-consumed'));
   }
-  let conflicted = false, savedIdentity!: () => void, releaseSave!: () => void;
-  const saving = new Promise<void>(resolve => { savedIdentity = resolve; }), saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
-  client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (savedText(args)?.includes(nativeId)) {
-      savedIdentity(); await saveGate;
-      if (outcome === 'known-failure' && !conflicted) {
-        conflicted = true;
-        const repository = new RunsRepository(client), current = await repository.exportCurrent();
-        await competing(repository,current.documents.runs.find(run => run.id === rId)!,'ordered-identity-known-conflict');
-      }
-    }
-    return write<T>(...args);
-  };
-  release(); await saving;
+  release(); await settle();
   assert.equal(submissions,0,'R waits for the current identity commit, even after Q receipt resolution');
   releaseSave(); const failure = await resolved;
   retention.mock.restore(); client.write = write;

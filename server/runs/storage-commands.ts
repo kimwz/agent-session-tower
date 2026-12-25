@@ -1,4 +1,3 @@
-import type { StorageDomainSchema } from '../storage/contract.js';
 import { refuse, rowDomain, type RowStore } from '../storage/row-commands.js';
 import { object } from '../storage/rows.js';
 import { linkTriggerAdmissions, type TriggerAdmissionLink } from '../triggers/storage-commands.js';
@@ -31,6 +30,4 @@ const runsStore: RowStore<RunRow> = {
     return triggerAdmission ? { answer: { triggerAdmission } } : {};
   },
 };
-/** The same tables and commands under another cutover contract. */
-export const runsDomainFor = (schema: StorageDomainSchema) => rowDomain(runsStore, schema);
-export const runsDomain = runsDomainFor(runsSchema);
+export const runsDomain = rowDomain(runsStore);

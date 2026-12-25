@@ -21,13 +21,13 @@ import { currentStorage } from '../../helpers/current-storage.js';
 import { faultBuild } from '../../helpers/fault-storage.js';
 
 /** The build a fixture storage runs: the product's storage module and captured bundle, or a fault build. */
-export interface FixtureCapture { storage: typeof productStorage; bundle(): productStorage.CapturedStorageBundle; manifest: productStorage.StorageBuildManifest; version: string }
+export interface FixtureCapture { storage: typeof productStorage; bundle(): productStorage.CapturedStorageBundle; manifest: productStorage.StorageBuildManifest }
 async function productCapture(): Promise<FixtureCapture> {
  const bundle = await productStorage.captureStorageBundle();
  if (!bundle.ok) throw new Error(bundle.failure.message);
  const context = productStorage.storageBuildContext(bundle);
  if (!context.ok) throw new Error(context.failure.message);
- return { storage: productStorage, bundle: () => bundle, manifest: context.manifest, version: context.identity.appVersion };
+ return { storage: productStorage, bundle: () => bundle, manifest: context.manifest };
 }
 
 /**

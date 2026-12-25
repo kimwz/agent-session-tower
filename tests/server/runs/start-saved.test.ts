@@ -10,6 +10,7 @@ import { RunManager } from '../../../server/runs/manager.js';
 import { restoreRuns } from '../../../server/runs/run-history.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { StorageCommandError } from '../../../server/storage/contract.js';
+import { AttachmentStore } from '../../../server/stores/attachments.js';
 import type { Provider, Run, Session } from '../../../shared/types.js';
 import { savedRows } from '../../helpers/row-writes.js';
 import { until } from '../../helpers/until.ts';
@@ -40,8 +41,9 @@ const AFTERWARDS: Record<Through, { status: Run['status']; error: RegExp }> = {
  * One queued run in a real database, and a fake provider that reports each prompt; `save` takes the save of its start.
  * Without `start` it is sent as an ordinary message; with `create` it begins a new conversation, whose Claude names it
  * before it has the prompt. `other` takes the saves of another conversation's run, the first of which goes ahead of the start's.
+ * `opening` is how long Codex takes to open the conversation.
  */
-async function queued(t: TestContext, through: Through, start: Start | undefined, save: Save, { create = false, other }: { create?: boolean; other?: Save } = {}) {
+async function queued(t: TestContext, through: Through, start: Start | undefined, save: Save, { create = false, other, opening }: { create?: boolean; other?: Save; opening?: Promise<void> } = {}) {
   const app = through === 'codex app', provider: Provider = app ? 'codex' : through;
   const cwd = await realpath(await mkdtemp(join(tmpdir(), 'tower-start-saved-')));
   t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -98,6 +100,7 @@ async function queued(t: TestContext, through: Through, start: Start | undefined
       const end = (result: Parameters<typeof config.onFinished>[0]) => { if (over) return; over = true; config.onFinished(result); finish(); };
       return { done, close: finish, respondToApproval: async () => {}, cancel: async () => { end({ status: 'cancelled' }); }, start: async () => {
         // As the real adapter: the thread is open, and `turn/start` follows once onSession allows it.
+        await opening;
         try { const session = config.onSession(NATIVE); ready = true; await session; } catch (error) { end({ status: 'error', error: (error as Error).message }); return; }
         if (over) return;
         await prompted(); config.onStarted?.('turn'); end({ status: 'completed' });
@@ -109,7 +112,7 @@ async function queued(t: TestContext, through: Through, start: Start | undefined
   const run = () => manager.list().find(item => item.id !== OTHER)!;
   /** Tower has everything it needs from the provider to send the prompt, and had time to. */
   const waiting = async () => { await until(() => taken && ready); for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve)); };
-  return { manager, prompts, restored, waiting, run, named: () => named, started: () => until(() => run().status !== 'queued' || run().handedToApp) };
+  return { cwd, manager, prompts, restored, waiting, run, named: () => named, started: () => until(() => run().status !== 'queued' || run().handedToApp) };
 }
 
 const refusal = () => new StorageCommandError({ phase: 'command', code: 'sqlite-error', message: 'database or disk is full', disposition: 'not-committed', retryable: false });
@@ -194,6 +197,29 @@ test('a run taken back for an update before the Codex app got it is not given to
   release(); await f.manager.flushState();
   assert.equal(f.prompts.length, 0);
   assert.deepEqual((await f.restored()).map(run => run.status), ['queued']);
+  await f.manager.close();
+});
+
+test('a conversation Codex opens while a lost save is still being settled gets no prompt before its start is saved', async t => {
+  let open!: () => void, remove!: () => void, lose!: () => void, saving = false;
+  const opening = new Promise<void>(resolve => { open = resolve; }), removing = new Promise<void>(resolve => { remove = resolve; }), lost = new Promise<void>(resolve => { lose = resolve; });
+  const f = await queued(t, 'codex', STARTS["Tower's continuation after an update"](), async () => { saving = true; await lost; throw lostAnswer(); }, { opening });
+  await until(() => saving);
+  // Another request, with a file, waits behind that save. Settling the lost one undoes it, and removing its file takes a while.
+  const refused = assert.rejects(f.manager.create({ provider: 'codex', cwd: f.cwd, prompt: 'another request', attachments: [{ name: 'a.txt', mimeType: 'text/plain', data: 'YQ==' }] }, { trustWorkspace: false }),
+    (error: { disposition?: string }) => error.disposition === 'uncertain');
+  await until(() => f.manager.list().length === 2);
+  lose(); await refused;
+  const rollback = AttachmentStore.prototype.rollback;
+  const rollbacks = t.mock.method(AttachmentStore.prototype, 'rollback', async function (this: AttachmentStore, ids: readonly string[]) { await removing; return rollback.call(this, ids); });
+  const settled = f.manager.resolveAdmission(f.manager.pendingAdmission()!.commandId);
+  await until(() => rollbacks.mock.callCount() === 1);
+  open();
+  const [restored] = await until(() => f.prompts[0]?.restored);
+  assert.deepEqual([restored.id, restored.status], [RUN, AFTERWARDS.codex.status], 'a worker starting now would not send it again');
+  remove(); assert.equal((await settled).disposition, 'not-committed');
+  await until(() => f.run().status === 'completed');
+  assert.deepEqual(f.manager.list().map(run => run.id), [RUN]); assert.equal(f.prompts.length, 1);
   await f.manager.close();
 });
 
