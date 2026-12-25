@@ -4,6 +4,11 @@ Every release has a section here; it is published as that version's GitHub relea
 Versions follow [Semantic Versioning](https://semver.org): the CLI options, the state directory
 format, and saved browser preferences are the compatibility surface.
 
+## [1.196.1] - 2026-12-25
+
+- **다시 연 오래된 대화를 Claude Code가 지우지 않습니다.** Claude Code는 시작할 때 30일 넘게 쓰지 않은 기록을 지웁니다. 보관했던 Claude 대화를 다시 열면 파일이 예전 날짜 그대로 돌아와, 30일이 넘은 대화는 하루 안에 지워질 수 있었습니다. 이제 다시 연 때를 새 날짜로 씁니다. 이미 지워진 대화도 보관할 때 압축 사본을 만들어 두었다면 그 사본은 Tower에 남아 있습니다. (실행 워커가 1.196.1로 바뀐 뒤부터)
+- **macOS에서 Claude Code 자동 업데이트가 다시 됩니다.** Claude Code의 설치 프로그램이 새 버전을 앱 묶음으로 넣기 시작하면서 Tower가 이를 모르는 방식의 설치로 보았습니다. 1.190.2에서 되살렸다고 적은 자동 업데이트도 이런 컴퓨터에서는 Codex만 됐습니다. (실행 워커가 1.196.1로 바뀐 뒤부터)
+
 ## [1.196.0] - 2026-12-25
 
 - **실행 워커가 시작하는 중에 저장소 오류가 나도 "다시 시도"로 이어집니다.** (모두 실행 워커가 1.196.0으로 바뀐 뒤부터)

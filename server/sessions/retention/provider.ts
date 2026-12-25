@@ -1,4 +1,4 @@
-import { lstat, realpath, rename, link, unlink, open, mkdir } from 'node:fs/promises';
+import { lstat, realpath, rename, link, unlink, open, mkdir, utimes } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { channel } from 'node:diagnostics_channel';
@@ -330,16 +330,20 @@ export function createNativeRetentionAdapter(roots: Record<Provider, readonly st
                 if (cold) await safeFile(file.coldPath, [options!.coldRoot]);
                 if (hot) {
                   const current = await safeFile(file.originalPath, roots.claude);
-                  const linked = cold && sameFile(current, await safeFile(file.coldPath, [options!.coldRoot]));
-                  if (!linked && (cold || !same(current, file.identity))) throw new Error(RESTORE_REFUSED.occupied);
+                  // Back in its place with no copy here, it is the original, whatever was written to it since.
+                  if (cold && !sameFile(current, await safeFile(file.coldPath, [options!.coldRoot]))) throw new Error(RESTORE_REFUSED.occupied);
                 }
               }
+              const now = new Date();
               for (const file of files) {
-                if (!await exists(file.coldPath)) continue;
+                const cold = await exists(file.coldPath);
                 // Claude Code removes a project's folder once it holds no conversation.
-                if (!await exists(file.originalPath)) { await mkdir(dirname(file.originalPath), { recursive: true, mode: 0o700 }); await link(file.coldPath, file.originalPath); }
-                else if (!sameFile(await safeFile(file.originalPath, roots.claude), await safeFile(file.coldPath, [options!.coldRoot]))) throw new Error(RESTORE_REFUSED.occupied);
-                await sync(dirname(file.originalPath)); await unlink(file.coldPath); await sync(dirname(file.coldPath));
+                if (cold && !await exists(file.originalPath)) { await mkdir(dirname(file.originalPath), { recursive: true, mode: 0o700 }); await link(file.coldPath, file.originalPath); }
+                else if (cold && !sameFile(await safeFile(file.originalPath, roots.claude), await safeFile(file.coldPath, [options!.coldRoot]))) throw new Error(RESTORE_REFUSED.occupied);
+                // As it starts, it also removes every record not written for 30 days (`cleanupPeriodDays`). One brought back
+                // counts from now, before its other name goes.
+                await utimes(file.originalPath, now, now);
+                if (cold) { await sync(dirname(file.originalPath)); await unlink(file.coldPath); await sync(dirname(file.coldPath)); }
               }
             }
             const restored = await coldInspection([{ ...member, state: 'intent' }]); if (!restored.complete || restored.members[0]!.state !== 'restored') throw new Error('Native restoration not confirmed.'); member.state = 'restored'; delete member.error;
