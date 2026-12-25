@@ -800,7 +800,11 @@ export class RunManager extends EventEmitter {
   }
 
   /** Whether the Claude process a run's credentials were issued to still lives (they are kept while it does). */
-  holdsProcess(runId: string): boolean { return this.owned.has(this.servedBy(runId)); }
+  holdsProcess(runId: string): boolean {
+    const owned = this.owned.get(this.servedBy(runId));
+    // One told to stop still takes a moment to go.
+    return owned !== undefined && !owned.killTimer;
+  }
 
   private servedBy(runId: string): string {
     let id = runId;
