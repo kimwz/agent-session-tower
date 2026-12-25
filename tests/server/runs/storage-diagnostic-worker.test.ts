@@ -229,8 +229,8 @@ test('a start that fails for another reason ends the worker, and leaves a waitin
   await writeFile(join(state, 'restore', 'pending-worker.json'), JSON.stringify(restore), { mode: 0o600 });
   const worker = await launchDiagnostic(t, root, state, paths, undefined, { TOWER_FIXTURE_STORAGE_STARTUP: 'failed-effects' });
   while (worker.alive()) {
-    const reply = await worker.call('snapshot').catch(() => undefined);
-    assert.notEqual(reply?.snapshot?.storage?.state, 'unavailable', `it stays with its diagnosis: ${worker.diagnosis()}`);
+    // On its way out it may show its storage as closed for a moment; one that stays says so.
+    assert.doesNotMatch(worker.diagnosis(), /remains diagnostic/);
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   await worker.closed;

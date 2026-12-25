@@ -405,8 +405,7 @@ test('UI disconnect and reconnect preserve a running provider turn and its outpu
   const f = await fixture(); t.after(f.cleanup);
   const first = await f.connect();
   const run = await first.enqueue(f.session.id, 'Continue through the Tower restart');
-  await until(() => first.list().some(item => item.id === run.id && item.status === 'running'));
-  assert.equal(f.starts(), 1);
+  await until(() => f.starts() === 1 && first.list().some(item => item.id === run.id && item.status === 'running'));
   await first.close();
   f.output('Produced while the UI was disconnected.');
   assert.equal(f.cancels(), 0);
