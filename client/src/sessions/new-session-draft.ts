@@ -1,22 +1,38 @@
 import type { Provider } from '../../../shared/types';
-import { dropDraft, saveDraft, takeDraft } from '../common/draft-storage';
-import { resumeRequest, type PendingRequest } from '../remote/scope';
+import { dropDraft, readDraft, saveDraft } from '../common/draft-storage';
+import { nodeHeaders, pendingRequest, requestFingerprint, resumeRequest } from '../remote/scope';
+import { stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 
-/** The new-session dialog's draft, and the name its request to a joined computer keeps an ID under. */
-export const NEW_SESSION = 'new-session';
-/** What was being written in the dialog. `sent`: it was being started, so it comes back exactly as it was sent. */
-export interface KeptSession {
-  title: string; prompt: string;
-  sent?: { machine?: string; provider: Provider; cwd: string; model?: string; effort?: string; request?: PendingRequest };
+/** Where a new session runs and with what. `cwd` is that computer's own path. */
+export interface SessionTarget { machine?: string; provider: Provider; cwd: string; model?: string; effort?: string }
+export interface SessionRequest extends SessionTarget { title: string; prompt: string }
+/** A session that was being started. `body` is the fingerprint of what was sent to `machine`. */
+export interface SentSession extends Unconfirmed { machine?: string; body: string }
+
+/** A folder's own button keeps a draft of its own, so it never opens words written for another folder. */
+export const sessionDraftKey = (folder?: string) => folder ? `new-session:${folder}` : 'new-session';
+
+/** Kept with the whole target, so the words never come back for another computer or folder. */
+export function keepSession(key: string, session: SessionRequest, sent?: SentSession): void {
+  if (session.title.trim() || session.prompt.trim()) saveDraft(key, { ...session, ...(sent ? { sent } : {}) }); else dropDraft(key);
+}
+export function keptSession(key: string): { session: SessionRequest; sent?: SentSession } | undefined {
+  const saved = readDraft(key) as SessionRequest & { sent?: SentSession } | undefined;
+  if (typeof saved?.title !== 'string' || typeof saved.prompt !== 'string' || typeof saved.cwd !== 'string') return undefined;
+  const { sent, ...session } = saved;
+  return { session, sent: stillUnconfirmed(sent) };
 }
 
-export function keepSession(kept: KeptSession): void {
-  if (kept.title.trim() || kept.prompt.trim()) saveDraft(NEW_SESSION, kept); else dropDraft(NEW_SESSION);
+function sessionBody({ provider, cwd, prompt, title, model, effort }: SessionRequest): string {
+  return JSON.stringify({ provider, cwd: cwd.trim(), prompt: prompt.trim(), ...(title.trim() ? { title: title.trim() } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
 }
-/** What an earlier load of the page left. Started again unchanged, it is the same request. */
-export function keptSession(): KeptSession | undefined {
-  const saved = takeDraft(NEW_SESSION) as KeptSession | undefined;
-  if (typeof saved?.title !== 'string' || typeof saved.prompt !== 'string') return undefined;
-  if (saved.sent?.request) resumeRequest(saved.sent.machine, NEW_SESSION, saved.sent.request);
-  return saved;
+/** Whether starting `session` now would repeat the start whose outcome is not known. */
+export const sameStart = (sent: SentSession | undefined, session: SessionRequest) => !!sent && sent.machine === session.machine && sent.body === requestFingerprint(sessionBody(session));
+
+/** What to send to start `session`. The same session started again after an unknown outcome keeps its request ID, so it starts at most once. */
+export function startOf(key: string, session: SessionRequest, earlier: SentSession | undefined, headers: Record<string, string>): { body: string; headers: Record<string, string>; sent: SentSession } {
+  const { machine } = session, body = sessionBody(session);
+  if (earlier?.request) resumeRequest(earlier.machine, key, earlier.request);
+  const named = nodeHeaders(machine, headers, key, body), request = pendingRequest(machine, key);
+  return { body, headers: named, sent: { at: Date.now(), ...(machine ? { machine } : {}), body: requestFingerprint(body), ...(request ? { request } : {}) } };
 }

@@ -1,31 +1,27 @@
 import type { Run } from '../../../shared/types';
-import { dropDraft, MAX_DRAFT_AGE_MS, onDraftTaken, returnDraft, saveDraft, takeDraft } from '../common/draft-storage';
-import { nodeOf, requestFingerprint, resumeRequest, settleRequest, type PendingRequest } from '../remote/scope';
+import { clearDrafts, dropDraft, readDraft, saveDraft } from '../common/draft-storage';
+import { nodeHeaders, nodeOf, pendingRequest, requestFingerprint, resumeRequest, settleRequest } from '../remote/scope';
+import { leftUnconfirmed, stillUnconfirmed, type Unconfirmed } from '../remote/unconfirmed';
 import { savedAttachmentDraft, type DraftAttachment } from './chat-attachments';
 
 export interface ChatDraft { prompt: string; attachments: DraftAttachment[]; model?: string; effort?: string }
-/**
- * A request sent without its outcome being known. Only a request to a joined computer names itself (`request`), so only
- * there is sending it again certain to run once; on this computer the conversation is looked at instead (`confirmSend`).
- */
-export interface SentRequest {
-  at: number;
+/** A message on its way or without an answer. One to this computer has no request ID; its conversation is looked at instead (`confirmSend`). */
+interface SentMessage extends Unconfirmed {
   /** Fingerprint of the text, which the conversation's run repeats. */
   text: string;
-  /** How many files went with it. */
-  files: number;
+  /** The names of the files that went with it. */
+  files: string[];
   /** When the conversation's newest request known then was made, by the clock of the computer it runs on. */
   after?: string;
-  request?: PendingRequest;
 }
 interface ComposerState {
   draft: ChatDraft;
   stage?: 'preparing' | 'sending';
   error: string;
   /** The request on its way. */
-  sending?: SentRequest;
+  sending?: SentMessage;
   /** One sent earlier that may have been accepted. */
-  unconfirmed?: SentRequest;
+  unconfirmed?: SentMessage;
   /** The draft came back after a reload; `files` names what was attached, which is not kept. */
   restored?: { files: string[] };
 }
@@ -35,7 +31,7 @@ const states = new Map<string, ComposerState>();
 const listeners = new Map<string, Set<() => void>>();
 
 /** Under what name a conversation's message to a joined computer keeps its request ID. */
-export const messageKey = (id: string) => `message:${id}`;
+const messageKey = (id: string) => `message:${id}`;
 
 export function getComposerState(id: string): ComposerState { return states.get(id) || emptyState; }
 function show(id: string, state: ComposerState) {
@@ -48,30 +44,31 @@ function update(id: string, state: ComposerState) {
   if (value) saveDraft(id, value); else dropDraft(id);
 }
 
-interface KeptChat { prompt: string; model?: string; effort?: string; files?: string[]; sent?: SentRequest }
-const fileNames = ({ draft, restored }: ComposerState) => [...(restored?.files ?? []), ...draft.attachments.map(file => file.name)];
+interface KeptChat { prompt: string; model?: string; effort?: string; files?: string[]; sent?: SentMessage }
+const attachedNames = ({ draft }: ComposerState) => draft.attachments.map(file => file.name);
 const unwritten = (draft: ChatDraft) => !draft.prompt.trim() && !draft.attachments.length;
 /** What a reload brings back: the words and choices, the names of the files, and the request that may be under way. */
 function keptValue(state: ComposerState): KeptChat | undefined {
-  const { prompt, model, effort } = state.draft, files = fileNames(state), sent = state.sending ?? state.unconfirmed;
+  const { prompt, model, effort } = state.draft, files = [...new Set([...(state.restored?.files ?? []), ...attachedNames(state)])], sent = state.sending ?? state.unconfirmed;
   if (!prompt.trim() && !files.length) return undefined;
   return { prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(files.length ? { files } : {}), ...(sent ? { sent } : {}) };
 }
 const text = (value: unknown) => typeof value === 'string' && value ? value : undefined;
 function restore(id: string) {
   if (states.has(id)) return;
-  const saved = takeDraft(id) as Partial<KeptChat> | undefined;
+  const saved = readDraft(id) as Partial<KeptChat> | undefined;
   if (typeof saved?.prompt !== 'string') return;
   const draft: ChatDraft = { ...emptyDraft(text(saved.model), text(saved.effort)), prompt: saved.prompt };
   const files = Array.isArray(saved.files) ? saved.files.filter(name => typeof name === 'string') : [];
-  const sent = saved.sent && Date.now() - saved.sent.at < MAX_DRAFT_AGE_MS ? saved.sent : undefined;
-  if (sent?.request) resumeRequest(nodeOf(id), messageKey(id), sent.request);
+  const sent = stillUnconfirmed(saved.sent);
   show(id, { draft, error: '', restored: { files }, ...(sent ? { unconfirmed: sent } : {}) });
 }
-onDraftTaken(id => {
-  const value = states.has(id) && keptValue(getComposerState(id));
-  if (value) returnDraft(id, value);
-});
+/** Signing out leaves none of the owner's words, in the browser or in this page, which would write them back. */
+export function forgetDrafts(): void {
+  clearDrafts();
+  states.clear();
+  for (const subscribers of listeners.values()) subscribers.forEach(listener => listener());
+}
 
 /** The composer now shows `id`, with the draft an earlier load of the page left for it. */
 export function subscribeComposer(id: string, listener: () => void) {
@@ -106,40 +103,52 @@ export function startComposerSend(id: string): ChatDraft | undefined {
   update(id, { ...current, stage: current.draft.attachments.some(attachment => attachment.file) ? 'preparing' : 'sending', error: '' });
   return current.draft;
 }
-/** `sent` is kept before the request leaves, so a page closed while it is under way knows it may have arrived. */
-export function markComposerSending(id: string, sent?: SentRequest) { update(id, { ...getComposerState(id), stage: 'sending', ...(sent ? { sending: sent } : {}) }); }
-/** `lost`: the send failed without saying whether it was accepted. */
-export function finishComposerSend(id: string, submitted: ChatDraft, error = '', lost?: SentRequest) {
-  const { stage: _stage, sending: _sending, restored, unconfirmed, ...current } = getComposerState(id);
+export function markComposerSending(id: string, sent?: SentMessage) { update(id, { ...getComposerState(id), stage: 'sending', ...(sent ? { sending: sent } : {}) }); }
+/**
+ * The headers to send `body`, made from `submitted`, with. The request is kept before it leaves, so a page closed while it
+ * is under way knows that it may have arrived.
+ */
+export function sendingHeaders(id: string, submitted: ChatDraft, body: string, runs: readonly Run[], headers: Record<string, string>): Record<string, string> {
+  const node = nodeOf(id), key = messageKey(id), earlier = getComposerState(id).unconfirmed?.request;
+  if (earlier) resumeRequest(node, key, earlier);
+  const named = nodeHeaders(node, headers, key, body), request = pendingRequest(node, key);
+  const after = runs.reduce<string | undefined>((last, run) => run.sessionId === id && (!last || Date.parse(run.createdAt) > Date.parse(last)) ? run.createdAt : last, undefined);
+  markComposerSending(id, { at: Date.now(), text: requestFingerprint(submitted.prompt.trim()), files: submitted.attachments.map(file => file.name), ...(after ? { after } : {}), ...(request ? { request } : {}) });
+  return named;
+}
+/** `error` is what the owner reads, `failure` what the send ended in. */
+export function finishComposerSend(id: string, submitted: ChatDraft, error = '', failure?: unknown) {
+  const { stage: _stage, sending, restored, unconfirmed, ...current } = getComposerState(id);
+  if (sending || !error) settleRequest(nodeOf(id), messageKey(id), error ? failure ?? new Error(error) : undefined);
   if (!error && current.draft === submitted) { update(id, { draft: emptyDraft(submitted.model, submitted.effort), error }); return; }
-  const open = error ? lost ?? unconfirmed : undefined;
+  const open = error ? leftUnconfirmed(failure, sending, unconfirmed) : undefined;
   update(id, { ...current, error, ...(error && restored ? { restored } : {}), ...(open ? { unconfirmed: open } : {}) });
 }
 
-export function sentRequest(id: string, message: string, files: number, runs: readonly Run[], request?: PendingRequest): SentRequest {
-  const after = runs.reduce<string | undefined>((last, run) => run.sessionId === id && (!last || Date.parse(run.createdAt) > Date.parse(last)) ? run.createdAt : last, undefined);
-  return { at: Date.now(), text: requestFingerprint(message), files, ...(after ? { after } : {}), ...(request ? { request } : {}) };
+const sameFiles = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+/** Whether the composer still holds what was sent. After a reload the files are the ones that went with it until others are attached. */
+function unchanged(state: ComposerState): boolean {
+  const { draft, unconfirmed, restored } = state;
+  return !!unconfirmed && requestFingerprint(draft.prompt.trim()) === unconfirmed.text && sameFiles(draft.attachments.length ? attachedNames(state) : restored?.files ?? [], unconfirmed.files);
 }
-const unchanged = ({ draft, unconfirmed }: ComposerState) => !!unconfirmed && requestFingerprint(draft.prompt.trim()) === unconfirmed.text;
 /**
  * The conversation shows the request whose answer never came: it was accepted, so its copy leaves the composer before it
- * is sent a second time.
+ * is sent a second time. A draft changed since stays.
  */
 export function confirmSend(id: string, runs: readonly Run[]): void {
-  const state = getComposerState(id), sent = state.unconfirmed;
-  if (!sent || state.stage) return;
-  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && (run.attachments?.length ?? 0) === sent.files
+  const { unconfirmed: sent, ...current } = getComposerState(id);
+  if (!sent || current.stage) return;
+  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && sameFiles((run.attachments ?? []).map(file => file.name), sent.files)
     && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after)))) return;
-  const { unconfirmed: _unconfirmed, restored: _restored, ...current } = state;
   settleRequest(nodeOf(id), messageKey(id));
-  update(id, unchanged(state) ? { draft: emptyDraft(state.draft.model, state.draft.effort), error: '' } : current);
+  update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
 }
 
 /** What the owner should know about a draft that came back after a reload, if anything. */
 export function restoredNotice(state: ComposerState): { files: string[]; sent?: 'once' | 'unknown' } | undefined {
   if (!state.restored || state.stage) return undefined;
   const { files } = state.restored;
-  const sent = unchanged(state) ? state.unconfirmed!.request && !state.unconfirmed!.files ? 'once' : 'unknown' : undefined;
+  const sent = unchanged(state) ? state.unconfirmed!.request && !state.unconfirmed!.files.length ? 'once' : 'unknown' : undefined;
   return files.length || sent ? { files, ...(sent ? { sent } : {}) } : undefined;
 }
 export function dismissRestoredNotice(id: string) {

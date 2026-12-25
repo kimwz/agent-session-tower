@@ -4,8 +4,6 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Run } from '../../../shared/types.js';
 import type * as ChatDrafts from '../../../client/src/chat/chat-drafts.js';
-import type * as Scope from '../../../client/src/remote/scope.js';
-import type * as NewSession from '../../../client/src/sessions/new-session-draft.js';
 import type { restoredNotice } from '../../../client/src/chat/chat-drafts.js';
 import { MAX_DRAFT_AGE_MS } from '../../../client/src/common/draft-storage.js';
 import { savedAttachmentDraft } from '../../../client/src/chat/chat-attachments.js';
@@ -13,8 +11,8 @@ import { RestoredDraft } from '../../../client/src/chat/RestoredDraft.js';
 import { setLanguage } from '../../../client/src/i18n/i18n.js';
 import { fakeBrowser } from '../../helpers/browser-tabs.js';
 
-type Page = typeof ChatDrafts & { scope: typeof Scope; newSession: typeof NewSession };
-const open = () => fakeBrowser<Page>("export * from './chat/chat-drafts'; export * as scope from './remote/scope'; export * as newSession from './sessions/new-session-draft'");
+type Page = typeof ChatDrafts;
+const open = () => fakeBrowser<Page>("export * from './chat/chat-drafts'");
 const B = 'b'.repeat(32), HERE = 'claude:1', THERE = `@${B}/claude:1`;
 const at = Date.UTC(2026, 11, 25);
 const clock = (t: TestContext) => { t.mock.timers.enable({ apis: ['Date'], now: at }); return (ms: number) => t.mock.timers.tick(ms); };
@@ -25,15 +23,10 @@ const file = savedAttachmentDraft({ id: 'f', name: 'plan.pdf', mimeType: 'applic
 const show = (page: Page, id: string) => { page.subscribeComposer(id, () => {}); return page.getComposerState(id); };
 /** What the chat panel does up to the moment the request leaves; the page is then gone, or `answer` settles it. */
 function send(page: Page, id: string, runs: Run[] = [], answer?: 'accepted' | { status?: number; disposition?: string }) {
-  const submitted = page.startComposerSend(id)!, node = page.scope.nodeOf(id), key = page.messageKey(id);
-  const headers = page.scope.nodeHeaders(node, {}, key, JSON.stringify({ prompt: submitted.prompt, model: submitted.model }));
-  const sent = page.sentRequest(id, submitted.prompt.trim(), submitted.attachments.length, runs, page.scope.pendingRequest(node, key));
-  page.markComposerSending(id, sent);
-  if (answer === 'accepted') { page.scope.settleRequest(node, key); page.finishComposerSend(id, submitted); }
-  else if (answer) {
-    page.scope.settleRequest(node, key, answer);
-    page.finishComposerSend(id, submitted, 'failed', page.scope.refusedBeforeRunning(answer) ? undefined : { ...sent, ...(page.scope.outcomeUnknownThere(answer) ? { request: undefined } : {}) });
-  }
+  const submitted = page.startComposerSend(id)!;
+  const headers = page.sendingHeaders(id, submitted, JSON.stringify({ prompt: submitted.prompt.trim(), model: submitted.model }), runs, {});
+  if (answer === 'accepted') page.finishComposerSend(id, submitted);
+  else if (answer) page.finishComposerSend(id, submitted, 'failed', answer);
   return headers['X-Tower-Request-Id'];
 }
 
@@ -172,16 +165,50 @@ test('two tabs on one conversation keep their own words', () => {
   assert.equal(show(one.load(), HERE).draft.prompt, 'from the first tab, longer');
 });
 
-test('a new session that was being started on a joined computer keeps its request over a reload', () => {
-  const tab = open().tab(), page = tab.load(), body = JSON.stringify({ provider: 'claude', cwd: '/work', prompt: 'start' });
-  const first = page.scope.nodeHeaders(B, {}, page.newSession.NEW_SESSION, body)['X-Tower-Request-Id'];
-  const sent = { machine: B, provider: 'claude' as const, cwd: '/work', request: page.scope.pendingRequest(B, page.newSession.NEW_SESSION) };
-  page.newSession.keepSession({ title: '', prompt: 'start', sent });
-  const after = tab.load();
-  assert.deepEqual(after.newSession.keptSession(), { title: '', prompt: 'start', sent });
-  assert.equal(after.scope.nodeHeaders(B, {}, after.newSession.NEW_SESSION, body)['X-Tower-Request-Id'], first);
-  after.newSession.keepSession({ title: ' ', prompt: '' });
-  assert.equal(tab.load().newSession.keptSession(), undefined);
+test('text sent from one tab does not come back to it because another tab had it too', () => {
+  const browser = open(), one = browser.tab(), two = browser.tab();
+  const first = one.load(); show(first, HERE);
+  first.setComposerDraft(HERE, { prompt: 'deploy it', attachments: [] });
+  assert.equal(show(two.load(), HERE).draft.prompt, 'deploy it');
+  send(first, HERE, [], 'accepted');
+  assert.equal(show(one.load(), HERE).draft.prompt, '');
+  assert.equal(show(browser.tab().load(), HERE).draft.prompt, '', 'nor to a new tab');
+});
+
+test('the same words with other files are another request, so the draft stays', t => {
+  clock(t);
+  const tab = open().tab(), page = tab.load();
+  const attached = (name: string) => [{ id: name, name, mimeType: 'application/pdf', size: 10 }];
+  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
+  send(page, HERE, [], { status: 0 });
+  page.confirmSend(HERE, [run(HERE, 'read this', time(1), { attachments: attached('other.pdf') })]);
+  assert.equal(page.getComposerState(HERE).draft.prompt, 'read this');
+  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file, { ...file, key: 'second', name: 'second.pdf' }] });
+  page.confirmSend(HERE, [run(HERE, 'read this', time(1), { attachments: attached('plan.pdf') })]);
+  assert.deepEqual(page.getComposerState(HERE).draft.attachments.map(item => item.name), ['plan.pdf', 'second.pdf'], 'a file added since is not thrown away');
+  page.setComposerDraft(HERE, { prompt: 'read this', attachments: [file] });
+  send(page, HERE, [], { status: 0 });
+  const after = tab.load(); show(after, HERE);
+  after.confirmSend(HERE, [run(HERE, 'read this', time(1), { attachments: attached('plan.pdf') })]);
+  assert.deepEqual([after.getComposerState(HERE).draft.prompt, after.restoredNotice(after.getComposerState(HERE))], ['', undefined]);
+});
+
+test('signing out leaves no words behind, and the page does not write them back', () => {
+  const browser = open(), tab = browser.tab(), page = tab.load();
+  show(page, HERE); show(page, 'claude:2');
+  page.setComposerDraft(HERE, { prompt: 'private', attachments: [] });
+  page.setComposerDraft('claude:2', { prompt: 'on its way', attachments: [] });
+  browser.tab().load().setComposerDraft('claude:3', { prompt: 'in another tab', attachments: [] });
+  const submitted = page.startComposerSend('claude:2')!;
+  page.sendingHeaders('claude:2', submitted, '{}', [], {});
+  let told = 0;
+  page.subscribeComposer(HERE, () => { told++; });
+  page.forgetDrafts();
+  assert.equal(told, 1, 'an open composer is emptied');
+  page.setComposerError(HERE, 'signed out');
+  page.finishComposerSend('claude:2', submitted, 'signed out', { status: 401 });
+  assert.deepEqual([browser.local.length, tab.session.length], [0, 0]);
+  assert.equal(page.getComposerState(HERE).draft.prompt, '');
 });
 
 test('the note above a restored composer says what the owner has to know', t => {
@@ -196,8 +223,8 @@ test('the note above a restored composer says what the owner has to know', t => 
   };
   setLanguage('ko');
   assert.match(note({ files: ['a.png', 'b.pdf'] }), /새로고침하면 남지 않습니다.*a\.png, b\.pdf/);
-  assert.match(note({ files: [], sent: 'once' }), /한 번만 처리됩니다/);
-  assert.match(note({ files: [], sent: 'unknown' }), /대화에 없을 때만 다시 보내세요/);
+  assert.match(note({ files: [], sent: 'once' }), /결과를 확인하지 못했습니다.*한 번만 처리됩니다/);
+  assert.match(note({ files: [], sent: 'unknown' }), /결과를 확인하지 못했습니다.*대화에 없을 때만 다시 보내세요/);
   setLanguage('en');
   assert.match(note({ files: ['a.png'] }), /not kept when the page reloads.*a\.png/);
   assert.match(note({ files: [], sent: 'once' }), /only once/);

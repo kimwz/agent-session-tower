@@ -3,6 +3,7 @@ import { SettingsFrameContext, SettingsPane } from '../settings/SettingsPane';
 import { LoaderCircle, LogOut, RefreshCw } from 'lucide-react';
 import type { AuthOverview } from '../../../shared/auth';
 import { api } from '../common/lib';
+import { forgetDrafts } from '../chat/chat-drafts';
 import { locale, translateMessage, useI18n } from '../i18n/i18n';
 import { authPost, useAuth } from './AuthGate';
 
@@ -22,7 +23,7 @@ export function AccountSection() {
   async function logout() {
     if (!auth || busy) return;
     setBusy(true); setError('');
-    try { await authPost('/api/auth/logout', auth.status.token, {}); await auth.refresh(); }
+    try { await authPost('/api/auth/logout', auth.status.token, {}); forgetDrafts(); await auth.refresh(); }
     catch (error) { setError(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }

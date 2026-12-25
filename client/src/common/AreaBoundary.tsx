@@ -11,6 +11,8 @@ interface AreaBoundaryProps {
   showing?: string;
   /** Leaves an area that can be closed. */
   onClose?: () => void;
+  /** For an area the page does without: its failure can be put away until the next one. */
+  dismissible?: boolean;
   /** Draws the failure in the area's own frame. */
   frame?: (failure: ReactNode) => ReactNode;
   /** The whole page stopped: nothing else is left to use. */
@@ -18,15 +20,16 @@ interface AreaBoundaryProps {
   children: ReactNode;
 }
 interface Failed { error: unknown }
+interface AreaState { failed?: Failed; dismissed?: boolean }
 
 /** Keeps an error thrown while drawing one area of the page inside that area; without it React removes the whole page. */
-export class AreaBoundary extends Component<AreaBoundaryProps, { failed?: Failed }> {
-  state: { failed?: Failed } = {};
-  static getDerivedStateFromError(error: unknown) { return { failed: { error } }; }
+export class AreaBoundary extends Component<AreaBoundaryProps, AreaState> {
+  state: AreaState = {};
+  static getDerivedStateFromError(error: unknown): AreaState { return { failed: { error }, dismissed: false }; }
   componentDidCatch(error: unknown, info: ErrorInfo) { console.error(`Tower: "${this.props.area}" stopped.`, error, info.componentStack); }
-  componentDidUpdate(previous: AreaBoundaryProps, { failed }: { failed?: Failed }) {
-    // Only a failure from before the change: what is opened now had its own chance, and is not tried in a loop.
-    if (failed && failed === this.state.failed && previous.showing !== this.props.showing) this.retry();
+  componentDidUpdate(previous: AreaBoundaryProps, { failed }: AreaState) {
+    // Only what had failed before the change: what is opened now had its own chance, and is not tried in a loop.
+    if (failed && previous.showing !== this.props.showing) this.retry();
   }
   componentWillUnmount() { this.loadAnew(); }
   /** A part that did not load is asked for again the next time it is shown, here or after leaving and coming back. */
@@ -36,9 +39,10 @@ export class AreaBoundary extends Component<AreaBoundaryProps, { failed?: Failed
   }
   retry = () => { this.loadAnew(); this.setState({ failed: undefined }); };
   render() {
-    const { area, onClose, frame, whole, children } = this.props, { failed } = this.state;
+    const { area, onClose, dismissible, frame, whole, children } = this.props, { failed, dismissed } = this.state;
     if (!failed) return children;
-    const failure = <AreaFailure area={area} error={failed.error} onRetry={this.retry} onClose={onClose} whole={whole} />;
+    if (dismissed) return null;
+    const failure = <AreaFailure area={area} error={failed.error} onRetry={this.retry} onClose={dismissible ? () => this.setState({ dismissed: true }) : onClose} whole={whole} />;
     return frame ? frame(failure) : failure;
   }
 }

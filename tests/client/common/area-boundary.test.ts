@@ -45,18 +45,27 @@ test('an area recovers by itself when something else is opened in it, and does n
   logged(t);
   const broken = { broken: true, drawn: 0 }, fine = { broken: false };
   const draw = (showing: string, state: { broken: boolean }) => page.render(area({ area: '대화창', showing }, h(Part, { says: showing, state })));
-  await draw('claude:1', broken);
-  const drawn = broken.drawn;
-  await draw('claude:1', broken);
-  assert.equal(broken.drawn, drawn, 'an update of the same conversation does not try it again');
+  /** How often the broken one is drawn while `showing` is opened. */
+  const tries = async (showing: string, state = broken) => { const before = broken.drawn; await draw(showing, state); return broken.drawn - before; };
+  const once = await tries('claude:1');
+  assert.equal(await tries('claude:1'), 0, 'an update of the same conversation does not try it again');
   await draw('claude:2', fine);
   assert.equal(page.text(), 'claude:2');
-  await draw('claude:1', broken);
+  assert.equal(await tries('claude:1'), once, 'a broken one opened after a working one is tried once');
   assert.match(page.text(), /claude:1 is damaged/);
-  const again = broken.drawn;
-  await draw('claude:3', broken);
-  assert.ok(broken.drawn - again <= drawn * 2, 'a second broken one is tried once');
+  assert.equal(await tries('claude:3'), once, 'so is one opened after a broken one');
   assert.match(page.text(), /claude:3 is damaged/);
+});
+
+test('a failure put away stays away until the next one', async t => {
+  logged(t);
+  const state = { broken: true };
+  const draw = (showing: string) => page.render(area({ area: '마스터', showing, dismissible: true }, h(Part, { says: showing, state })));
+  await draw('master 1');
+  await page.press('닫기'); await draw('master 1');
+  assert.equal(page.text(), '');
+  await draw('master 2');
+  assert.match(page.text(), /master 2 is damaged/);
 });
 
 test('the whole page offers to reload', async t => {

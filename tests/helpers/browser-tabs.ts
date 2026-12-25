@@ -1,55 +1,46 @@
 import { buildSync } from 'esbuild';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { root } from './source-scan.js';
 
 /** The part of the browser's Storage the client uses. `room` limits the characters it holds, as a real quota does. */
 export class FakeStorage {
-  readonly entries = new Map<string, string>();
   room = Infinity;
-  constructor(private readonly changed: (key: string, value: string | null) => void = () => {}) {}
+  constructor(readonly entries = new Map<string, string>()) {}
   get length() { return this.entries.size; }
   key(index: number) { return [...this.entries.keys()][index] ?? null; }
   getItem(key: string) { return this.entries.get(key) ?? null; }
   setItem(key: string, value: string) {
     const others = [...this.entries].reduce((sum, [name, text]) => sum + (name === key ? 0 : name.length + text.length), 0);
     if (others + key.length + value.length > this.room) throw new Error('QuotaExceededError');
-    this.entries.set(key, value); this.changed(key, value);
+    this.entries.set(key, value);
   }
-  removeItem(key: string) { if (this.entries.delete(key)) this.changed(key, null); }
+  removeItem(key: string) { this.entries.delete(key); }
 }
 
 /**
- * One browser: tabs that share a localStorage and tell each other of its changes. Every `load` runs the client modules
- * anew, so whatever they hold only in memory is gone, as after a reload.
+ * One browser: its tabs share a localStorage and each has a sessionStorage of its own. Every `load` runs the client
+ * modules anew, so whatever they hold only in memory is gone, as after a reload. React stays the test's own, so a
+ * component of a loaded page can be mounted.
  */
 export function fakeBrowser<Modules>(entry: string) {
-  const code = buildSync({ stdin: { contents: entry, resolveDir: join(root, 'client/src'), loader: 'ts' }, bundle: true, write: false, format: 'cjs', platform: 'browser', jsx: 'automatic', logLevel: 'silent' }).outputFiles[0].text;
-  let writing: object | undefined;
-  const pages = new Map<object, (event: { key: string; newValue: string | null }) => void>();
-  const local = new FakeStorage((key, newValue) => {
-    // A tab hears of the others' changes, never of its own.
-    const writer = writing;
-    for (const [page, hear] of [...pages]) if (page !== writer) { writing = page; try { hear({ key, newValue }); } finally { writing = writer; } }
+  const code = buildSync({ stdin: { contents: entry, resolveDir: join(root, 'client/src'), loader: 'ts' }, bundle: true, write: false, format: 'cjs', platform: 'browser', jsx: 'automatic', external: ['react', 'react-dom'], logLevel: 'silent' }).outputFiles[0].text;
+  const local = new FakeStorage();
+  const tab = (session: FakeStorage) => ({
+    session,
+    load(): Modules {
+      const window = { navigator: { language: 'ko' }, localStorage: local, sessionStorage: session, addEventListener() {}, removeEventListener() {} };
+      const module = { exports: {} as Modules };
+      // Over plain http (a LAN address) a page has no crypto.randomUUID.
+      const plain = { getRandomValues: crypto.getRandomValues.bind(crypto) };
+      new Function('module', 'exports', 'require', 'window', 'crypto', code)(module, module.exports, createRequire(import.meta.url), window, plain);
+      return module.exports;
+    },
   });
   return {
     local,
-    tab() {
-      const session = new FakeStorage(), page = {};
-      return {
-        load(): Modules {
-          const heard: Array<(event: { key: string; newValue: string | null }) => void> = [];
-          pages.set(page, event => heard.forEach(listener => listener(event)));
-          const own = new Proxy(local, { get: (target, name) => {
-            const value = Reflect.get(target, name) as unknown;
-            return typeof value !== 'function' ? value : (...args: unknown[]) => { const before = writing; writing = page; try { return value.apply(target, args); } finally { writing = before; } };
-          } });
-          const window = { navigator: { language: 'ko' }, localStorage: own, sessionStorage: session, addEventListener: (type: string, listener: (event: { key: string; newValue: string | null }) => void) => { if (type === 'storage') heard.push(listener); } };
-          const module = { exports: {} as Modules };
-          new Function('module', 'exports', 'window', code)(module, module.exports, window);
-          return module.exports;
-        },
-        close() { pages.delete(page); },
-      };
-    },
+    tab: () => tab(new FakeStorage()),
+    /** The browser's "duplicate tab", which copies the tab's sessionStorage. */
+    duplicate: (other: { session: FakeStorage }) => tab(new FakeStorage(new Map(other.session.entries))),
   };
 }

@@ -31,7 +31,16 @@ class MiniNode {
   removeAttribute(name: string) { this.attributes.delete(name); }
   addEventListener() {}
   removeEventListener() {}
+  /** Of a select, as React chooses its value. */
+  get options(): MiniNode[] { return this.childNodes.flatMap(child => child.nodeName === 'OPTION' ? [child] : child.options); }
+  focus() {}
+  showModal() {}
+  close() {}
 }
+
+/** What React gave an element: its attributes, value and handlers. */
+export type ElementProps = Record<string, any>;
+const propsOf = (node: MiniNode) => Object.entries(node).find(([name]) => name.startsWith('__reactProps$'))?.[1] as ElementProps | undefined;
 
 /**
  * Mounts elements with the real React client on such a DOM. The globals it sets are never taken back, so a test file
@@ -57,13 +66,15 @@ export async function mountRoot() {
     render: (element: ReactNode) => act(async () => { root.render(element); }),
     /** What the page says, dialogs drawn over it included. */
     text: () => body.textContent,
+    /** The shown elements of one kind. */
+    find: (name: string): ElementProps[] => all(body).filter(node => node.nodeName === name.toUpperCase()).flatMap(node => propsOf(node) ?? []),
+    /** Calls a handler of an element, as the browser would on the owner's action. */
+    fire: (element: ElementProps, handler: string, event: object = {}) => act(async () => { element[handler](event); }),
     /** Presses the button that shows `label`. */
     press: (label: string) => act(async () => {
       const button = all(body).find(node => node.nodeName === 'BUTTON' && node.textContent === label);
       if (!button) throw new Error(`No button "${label}" in: ${body.textContent}`);
-      const props = Object.entries(button).find(([name]) => name.startsWith('__reactProps$'))![1] as { onClick(): void };
-      props.onClick();
+      propsOf(button)!.onClick();
     }),
-    unmount: () => act(async () => { root.unmount(); }),
   };
 }

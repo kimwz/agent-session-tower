@@ -10,7 +10,6 @@ import { followRoom, type RoomState } from './room-stream';
 import { AreaBoundary } from '../common/AreaBoundary';
 import { releaseWhileHidden } from '../common/hidden-release';
 import { lazyPart } from '../common/lazy-part';
-import { tabId } from '../common/tab-id';
 import { runScreenCommand, type MasterControls } from './screen';
 import { useWords } from './strings';
 import { VoiceSession, type VoiceView } from './voice-client';
@@ -20,8 +19,19 @@ const MasterPanel = lazyPart(() => import('./MasterPanel').then(module => ({ def
 
 export type { MasterControls } from './screen';
 
+const TAB_KEY = 'tower.master.tab';
 /** How often a tab showing the master says so, so the master's screen commands go there. */
 const PRESENCE_MS = 30_000;
+/** One id per browser tab, so the master opens results only where the owner is talking. */
+function tabId(): string {
+  try {
+    const known = window.sessionStorage.getItem(TAB_KEY);
+    if (known) return known;
+    const id = crypto.randomUUID();
+    window.sessionStorage.setItem(TAB_KEY, id);
+    return id;
+  } catch { return 'tab'; }
+}
 
 /**
  * The master agent's floating button (bottom left). The master is a session: the button opens its conversation like

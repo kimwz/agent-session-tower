@@ -23,14 +23,14 @@ import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl } from './
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
-import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, markComposerSending, messageKey, sentRequest, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft, type SentRequest } from './chat-drafts';
+import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
 import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
 import { EffortPicker, ModelPicker, supportedEffort } from './ModelPicker';
 import { useChatAppearance } from './chat-appearance';
 import { PanelResizeHandle } from '../common/panel-resize';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
-import { localPart, nodeHeaders, nodeOf, outcomeUnknownThere, pathFor, pendingRequest, refusedBeforeRunning, scopeDetail, scopedId, settleRequest } from '../remote/scope';
+import { localPart, nodeOf, pathFor, scopeDetail, scopedId } from '../remote/scope';
 import { SecretComposer, SecretChips, SecretComposerProvider } from '../secrets/SecretChatDialog';
 import { RemoteContent } from '../remote/remote-content';
 
@@ -206,27 +206,15 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if ((!message && !candidate.attachments.length) || !token || !reachable || !current?.resumable || !provider?.available) return;
     const submitted = startComposerSend(id);
     if (!submitted) return;
-    const node = nodeOf(id), key = messageKey(id);
-    let sent: SentRequest | undefined;
     try {
       const prepared = await prepareDraftAttachments(submitted.attachments, { kind: 'chat', sessionId: id, token });
       const body = JSON.stringify({ prompt: message, ...prepared, ...(submitted.model ? { model: submitted.model } : {}), ...(submitted.effort ? { effort: submitted.effort } : {}) });
-      const headers = nodeHeaders(node, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, key, body);
-      sent = sentRequest(id, message, submitted.attachments.length, currentRuns, pendingRequest(node, key));
-      markComposerSending(id, sent);
-      await api<{ run: Run }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/messages`), { method: 'POST', headers, body }).catch(error => {
-        settleRequest(node, key, error);
-        throw error;
-      });
-      settleRequest(node, key);
+      const headers = sendingHeaders(id, submitted, body, currentRuns, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
+      await api<{ run: Run }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/messages`), { method: 'POST', headers, body });
       finishComposerSend(id, submitted);
       if (mounted.current && sessionRef.current === id) { followRef.current = true; setFollowing(true); }
       onSnapshotRefresh();
-    } catch (error) {
-      // That computer gives this ID the same answer from now on; a reload lets the owner, told to look first, send it anew.
-      const lost = sent && !refusedBeforeRunning(error) ? { ...sent, ...(outcomeUnknownThere(error) ? { request: undefined } : {}) } : undefined;
-      finishComposerSend(id, submitted, error instanceof Error ? error.message : t("요청을 보내지 못했습니다."), lost);
-    }
+    } catch (error) { finishComposerSend(id, submitted, error instanceof Error ? error.message : t("요청을 보내지 못했습니다."), error); }
   }
 
   const cancelRun = useCallback(async (id: string) => {

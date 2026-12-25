@@ -1,10 +1,8 @@
-import { tabId } from './tab-id';
-
 /*
  * Unsent words kept in this browser, so a reload (a new version, a phone that let the page go) does not lose them.
- * Every tab writes a copy of its own, so two tabs on one conversation never replace each other's. A tab that has none
- * takes over the newest one left by another (a closed tab, a phone app that was started again); a tab still showing the
- * draft it lost that way puts it back.
+ * A draft is kept twice: as this tab's own copy, which no other tab sees, and as the browser's last-written one, which a
+ * new tab or a phone app that was started again goes on with. Two tabs on one conversation so keep their own words, and
+ * reading a draft never takes it from the tab that wrote it.
  */
 const PREFIX = 'agent-session-tower.draft:';
 /** As long as a joined computer remembers a request ID (REMOTE_REQUEST_RETENTION_MS), so none is sent after that. */
@@ -13,79 +11,74 @@ export const MAX_DRAFTS = 30;
 /** A request holds up to 32,000 characters; anything far beyond that is not a draft written here. */
 export const MAX_DRAFT_CHARS = 80_000;
 
-interface KeptDraft { key: string; tab: string; id: string; at: number; text: string; value: unknown }
+interface KeptDraft { at: number; value?: unknown }
 
-function storage(): Storage | undefined {
+function storage(kind: 'localStorage' | 'sessionStorage'): Storage | undefined {
   // best-effort: a browser that refuses storage keeps drafts for the open page only.
-  try { return typeof window === 'undefined' ? undefined : window.localStorage; } catch { return undefined; }
+  try { return typeof window === 'undefined' ? undefined : window[kind]; } catch { return undefined; }
 }
-const keyOf = (id: string) => `${PREFIX}${tabId()}:${id}`;
+const draftKeys = (store: Storage) => Array.from({ length: store.length }, (_, index) => store.key(index)).filter(key => key?.startsWith(PREFIX)) as string[];
 
-/** Every draft still worth keeping, oldest first; expired and unreadable ones are removed on the way. */
-function kept(store: Storage): KeptDraft[] {
-  const drafts: KeptDraft[] = [];
-  for (const key of Array.from({ length: store.length }, (_, index) => store.key(index))) {
-    if (!key?.startsWith(PREFIX)) continue;
-    const text = store.getItem(key) ?? '';
-    const name = key.slice(PREFIX.length), split = name.indexOf(':');
-    let saved: { at?: unknown; value?: unknown } | null = null;
-    // best-effort: a damaged draft is removed below like an expired one.
-    try { saved = JSON.parse(text) as { at?: unknown; value?: unknown } | null; } catch { saved = null; }
-    if (typeof saved?.at !== 'number' || Date.now() - saved.at > MAX_DRAFT_AGE_MS) { store.removeItem(key); continue; }
-    drafts.push({ key, tab: name.slice(0, split), id: name.slice(split + 1), at: saved.at, text, value: saved.value });
-  }
-  return drafts.sort((a, b) => a.at - b.at);
+function parsed(text: string | null | undefined): KeptDraft | undefined {
+  // best-effort: a damaged draft counts as none.
+  try { const saved = JSON.parse(text ?? 'null') as Partial<KeptDraft> | null; return typeof saved?.at === 'number' ? saved as KeptDraft : undefined; } catch { return undefined; }
 }
-
 function write(store: Storage, key: string, text: string): boolean {
   // best-effort: a full or refusing storage is answered by the caller.
   try { store.setItem(key, text); return true; } catch { return false; }
 }
 
-/** Keeps `value` as this tab's draft for `id`. When the browser has no room, the oldest other drafts go first. */
-export function saveDraft(id: string, value: unknown): void {
-  const store = storage();
-  if (!store) return;
-  const key = keyOf(id), text = JSON.stringify({ at: Date.now(), value });
-  if (text.length > MAX_DRAFT_CHARS) { store.removeItem(key); return; }
-  if (store.getItem(key) === null) for (const draft of kept(store).slice(0, -(MAX_DRAFTS - 1))) store.removeItem(draft.key);
-  if (write(store, key, text)) return;
-  for (const draft of kept(store)) {
-    if (draft.key === key) continue;
-    store.removeItem(draft.key);
-    if (write(store, key, text)) return;
+/** The browser's drafts still worth keeping, oldest first; expired and damaged ones are removed on the way. */
+function sharedKeys(store: Storage): string[] {
+  const drafts: Array<{ key: string; at: number }> = [];
+  for (const key of draftKeys(store)) {
+    const at = parsed(store.getItem(key))?.at;
+    if (at === undefined || Date.now() - at > MAX_DRAFT_AGE_MS) store.removeItem(key); else drafts.push({ key, at });
   }
-  console.warn('This draft could not be kept in the browser and is lost if the page reloads.');
+  return drafts.sort((a, b) => a.at - b.at).map(draft => draft.key);
+}
+/** When the browser has no room, the oldest other drafts go first. */
+function share(store: Storage, key: string, text: string): boolean {
+  if (store.getItem(key) === null) for (const old of sharedKeys(store).slice(0, -(MAX_DRAFTS - 1))) store.removeItem(old);
+  if (write(store, key, text)) return true;
+  for (const old of sharedKeys(store)) {
+    if (old === key) continue;
+    store.removeItem(old);
+    if (write(store, key, text)) return true;
+  }
+  return false;
 }
 
-/** Puts back a draft another tab took. It takes no room from other drafts, so two tabs never push each other's out in turn. */
-export function returnDraft(id: string, value: unknown): void {
-  const store = storage();
-  if (store) write(store, keyOf(id), JSON.stringify({ at: Date.now(), value }));
+export function saveDraft(id: string, value: unknown): void {
+  const key = PREFIX + id, text = JSON.stringify({ at: Date.now(), value } satisfies KeptDraft);
+  if (text.length > MAX_DRAFT_CHARS) { dropDraft(id); return; }
+  const own = storage('sessionStorage'), shared = storage('localStorage');
+  const kept = !!own && write(own, key, text);
+  // An earlier state of the words is not left to be read instead of the shared copy.
+  if (own && !kept) own.removeItem(key);
+  if (!(shared && share(shared, key, text)) && !kept && (own || shared)) console.warn('This draft could not be kept in the browser and is lost if the page reloads.');
 }
 
-export function dropDraft(id: string): void { storage()?.removeItem(keyOf(id)); }
-
-/** The draft kept for `id`: this tab's own, else the newest left by another tab, which is this tab's from here on. */
-export function takeDraft(id: string): unknown {
-  const store = storage();
-  if (!store) return undefined;
-  const drafts = kept(store).filter(draft => draft.id === id);
-  const own = drafts.find(draft => draft.tab === tabId());
-  if (own) return own.value;
-  const left = drafts.at(-1), took = `${PREFIX}${id}`;
-  // Once only: a tab that is still open keeps its copy, which would come back here after this tab has sent the text.
-  if (!left || window.sessionStorage.getItem(took)) return undefined;
-  if (!write(window.sessionStorage, took, '1') || !write(store, keyOf(id), left.text)) return left.value;
-  store.removeItem(left.key);
-  return left.value;
+/** The draft of `id`: this tab's own, else the browser's last-written one, which is this tab's too from here on. */
+export function readDraft(id: string): unknown {
+  const key = PREFIX + id, own = storage('sessionStorage'), shared = storage('localStorage');
+  const mine = parsed(own?.getItem(key));
+  if (mine) return mine.value;
+  if (!shared || !sharedKeys(shared).includes(key)) return undefined;
+  const text = shared.getItem(key)!;
+  if (own) write(own, key, text);
+  return parsed(text)?.value;
 }
 
-/** Tells this tab that another one took a draft of its own. */
-export function onDraftTaken(listener: (id: string) => void): void {
-  if (typeof window === 'undefined') return;
-  window.addEventListener('storage', event => {
-    const own = `${PREFIX}${tabId()}:`;
-    if (event.key?.startsWith(own) && event.newValue === null) listener(event.key.slice(own.length));
-  });
+/** Sent, or emptied. Another tab's words, which the shared copy may hold by now, stay. */
+export function dropDraft(id: string): void {
+  const key = PREFIX + id, own = storage('sessionStorage'), shared = storage('localStorage');
+  const mine = parsed(own?.getItem(key));
+  own?.removeItem(key);
+  if (mine && JSON.stringify(parsed(shared?.getItem(key))?.value) === JSON.stringify(mine.value)) shared?.removeItem(key);
+}
+
+/** Leaves none of the browser's drafts, nor this tab's. */
+export function clearDrafts(): void {
+  for (const store of [storage('sessionStorage'), storage('localStorage')]) if (store) for (const key of draftKeys(store)) store.removeItem(key);
 }

@@ -26,6 +26,7 @@ import { useMediaQuery } from '../common/use-media-query';
 import { ProvidersContext } from '../common/providers-context';
 import { AreaBoundary, DialogBoundary } from '../common/AreaBoundary';
 import { lazyPart } from '../common/lazy-part';
+import { FailedChat } from '../chat/FailedChat';
 import { api, providerLabels, recoverRefusedConnection, sessionTitle, sortSessions } from '../common/lib';
 import { listShows } from '../../../shared/session-activity';
 import { getMainSessionId, getMainSessions } from '../../../shared/session-family';
@@ -67,8 +68,6 @@ const MasterDock = lazyPart(() => import('../master/MasterDock').then(module => 
 // Its props stay the same while snapshots arrive, so the board is not drawn again for each.
 const TodoPage = lazyPart(() => import('../todo/TodoPage').then(module => ({ default: memo(module.TodoPage) })));
 const todoSidebarPreferenceKey = 'agent-session-tower.todo-sidebar-collapsed';
-/** A conversation that failed keeps its panel, so it can be closed. */
-const chatFrame = (failure: ReactNode) => <aside className="chat-panel" aria-label={t('세션 대화')}>{failure}</aside>;
 const readPage = (): TowerPage => isTodoPage(window.location.search) ? 'todo' : 'canvas';
 export function App() {
   const params = new URLSearchParams(window.location.search);
@@ -105,8 +104,6 @@ function TowerApp() {
   const [issueChatId, setIssueChatId] = useState<string | null>(null);
   // Work each todo's issue master handed out that is still running, as the master host follows it (MasterDock's overview).
   const [issueTasks, setIssueTasks] = useState<Readonly<Record<string, number>>>({});
-  /** Whether a master button that failed still says so in its corner. */
-  const [masterNote, setMasterNote] = useState(true);
   /** How that chat is left, for the master's `close`. */
   const issueChatClose = useRef<(() => void) | null>(null);
   /** The master's conversation shown over the Todo page (its button keeps the owner there); kept for coming back. */
@@ -503,7 +500,7 @@ function TowerApp() {
   const todoChat = useCallback((sessionId: string, onClose: () => void, widthProperty: string | null) => {
     const session = localSessions?.find(item => item.id === sessionId);
     const runs = (view?.runs || []).filter(run => run.sessionId === sessionId).sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt));
-    return <AreaBoundary area={t('대화창')} showing={sessionId} onClose={onClose} frame={chatFrame}><Suspense fallback={<div className="chat-loading"><LoaderCircle className="spin" size={20} /></div>}>
+    return <AreaBoundary area={t('대화창')} showing={sessionId} onClose={onClose} frame={failure => <FailedChat widthProperty={widthProperty}>{failure}</FailedChat>}><Suspense fallback={<div className="chat-loading"><LoaderCircle className="spin" size={20} /></div>}>
       <ChatPanel key={sessionId} sessionId={sessionId} session={session} allSessions={sessions} workspaceFolders={workspaceFolders} provider={(snapshot?.providers ?? []).find(item => item.provider === (session?.provider ?? (sessionId.startsWith('claude') ? 'claude' : 'codex')))}
         compactionReady={!!snapshot?.compaction} runs={runs} token={token} connected={connection === 'connected'} onClose={onClose} onNavigate={onSelect} onSnapshotRefresh={refresh} onSessionUpdate={onSessionUpdate}
         onAcknowledgeOutcome={() => acknowledgeOutcomeOf(sessionId)} widthProperty={widthProperty} />
@@ -565,7 +562,7 @@ function TowerApp() {
           tools={<button className="new-session-button canvas-new-session" onClick={() => openNewSession()} disabled={!token || connection !== 'connected'} aria-label={t("새 세션")} title={`${t("새 세션")} (Shift+N)`} aria-keyshortcuts="Shift+N"><Plus size={15} /><span>{t("새 세션")}</span></button>} />}
         </AreaBoundary>
       </main>
-      <AreaBoundary area={t('대화창')} showing={`${activeChatId} ${selectedSlackId} ${triggerEventId}`} onClose={closeChat} frame={chatFrame}>
+      <AreaBoundary area={t('대화창')} showing={`${activeChatId} ${selectedSlackId} ${triggerEventId}`} onClose={closeChat} frame={failure => <FailedChat>{failure}</FailedChat>}>
       {monitorOpen && !activeChatId && <TriggerMonitorPanel token={token} monitor={triggerMonitor} slack={slack} slackError={slackError} mentionId={selectedSlackId} jobs={snapshot?.autoPrompts || []} slackUnreadIds={slackUnreadIds} onSlackRead={acknowledgeSlack}
         events={triggerEvents} eventId={triggerEventId} triggerUnreadIds={triggerUnreadIds} onTriggerRead={acknowledgeTrigger} onEventUpdate={updateTriggerEvent} onClose={closeChat} onSelectMention={selectSlack} onSelectEvent={selectTriggerEvent} onNavigate={onSelect} />}
       {activeChatId && <Suspense fallback={<aside className="chat-panel"><div className="chat-loading"><LoaderCircle className="spin" size={20} /><span>{t("대화를 여는 중")}</span></div></aside>}><ChatPanel contextBanner={<><SlackConversationAlert workflow={slack?.events.find(event => event.id === selectedSlackId)} /><SlackReplyProposals token={token} key={selectedSlackId} workflow={slack?.events.find(event => event.id === selectedSlackId)} />
@@ -579,9 +576,9 @@ function TowerApp() {
     {issueCwd && <IssueDialog key={issueCwd} cwd={issueCwd} providers={snapshot?.providers || []} hosts={hosts} token={token} connected={connection === 'connected'} onClose={closeIssue} onCreated={sessionCreated} />}
     </DialogBoundary>
     <DialogBoundary area={t('새 세션')} open={showNewSession} onClose={closeNewSession}>
-    {showNewSession && <NewSessionDialog providers={snapshot?.providers || []} hosts={hosts} projects={projects} initialCwd={newSessionCwd || (selectedSession?.master ? undefined : selectedSession?.cwd) || (project !== 'all' ? project : undefined)} draft={newSessionDraft} token={token} connected={connection === 'connected'} onClose={closeNewSession} onCreated={sessionCreated} />}
+    {showNewSession && <NewSessionDialog providers={snapshot?.providers || []} hosts={hosts} projects={projects} folder={newSessionCwd} initialCwd={(selectedSession?.master ? undefined : selectedSession?.cwd) || (project !== 'all' ? project : undefined)} draft={newSessionDraft} token={token} connected={connection === 'connected'} onClose={closeNewSession} onCreated={sessionCreated} />}
     </DialogBoundary>
-    <AreaBoundary area={t('마스터')} showing={`${page} ${activeChatId}`} onClose={() => setMasterNote(false)} frame={failure => masterNote && <div className="area-failure-dock">{failure}</div>}>
+    <AreaBoundary area={t('마스터')} showing={`${page} ${activeChatId}`} dismissible frame={failure => <div className="area-failure-dock">{failure}</div>}>
     {token && <ProvidersContext.Provider value={snapshot?.providers || []}><Suspense fallback={null}><MasterDock token={token} controls={masterControls} sessionId={page === 'todo' ? todoChatId : activeChatId ?? null} issueChat={page === 'todo' && !!issueChatId} onIssueTasks={setIssueTasks} /></Suspense></ProvidersContext.Provider>}
     </AreaBoundary>
   </div>;
