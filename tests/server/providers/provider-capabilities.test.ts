@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import '../../helpers/skip-fsync.js';
 import test from 'node:test';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { settle, until } from '../../helpers/until.js';
 import { join } from 'node:path';
 import { parseClaudeUsage, parseCodexUsage, parseCodexModels, parseCodexConfig, readClaudeDefaultEffort, claudeStorage, readClaudeCredential, readClaudeUsage, readCodexCapabilities, ProviderCapabilities, parseSavedUsage, maskEmail, parseCodexAccount, readClaudeEmail } from '../../../server/providers/capabilities.js';
+import { loginReading, providerLogin } from '../../../server/link/readiness.js';
 import type { ProviderHealth, ProviderUsage } from '../../../shared/types.js';
 
 const now = Date.parse('2026-09-15T00:00:00Z');
@@ -437,4 +438,80 @@ test('the signed-in account is shown only as a masked email and a plan', async t
   };
   assert.deepEqual(await read(true), { email: 'ka***@example.com', plan: 'max' });
   assert.equal(await read(false), undefined, 'an environment token may be another account than the stored profile');
+});
+
+test('when a Claude sign-in ends is read from its own record, and nothing else of the record comes along', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tower-login-end-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await mkdir(join(directory, 'claude'));
+  const env = { CLAUDE_CONFIG_DIR: join(directory, 'claude'), CLAUDE_CODE_EFFORT_LEVEL: 'high' };
+  const ends = Date.now() + 20 * 86_400_000, at = new Date(ends).toISOString();
+  const write = (oauth: object) => writeFile(join(directory, 'claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { ...credential.claudeAiOauth, refreshTokenExpiresAt: ends, ...oauth } }));
+  const read = (over: object = {}) => readClaudeCredential({ platform: 'linux', signal: signal(), env, ...over });
+  await write({});
+  assert.equal((await read()).loginEndsAt, at);
+  await write({ expiresAt: 1 });
+  const waiting = await read();
+  assert.deepEqual([waiting.token, waiting.reason, waiting.loginEndsAt], [undefined, 'no_data', at], 'an access token that only waits to be renewed ends no sign-in');
+  await write({ expiresAt: 1, refreshTokenExpiresAt: 2 });
+  assert.equal((await read()).reason, 'not_signed_in', 'neither can be used any more');
+  await write({ expiresAt: 1, refreshTokenExpiresAt: undefined });
+  assert.equal((await read()).reason, 'not_signed_in', 'nothing says it can still be renewed');
+  for (const refreshTokenExpiresAt of [undefined, null, 'soon', 0, -1, Number.MAX_VALUE]) {
+    await write({ refreshTokenExpiresAt });
+    assert.equal((await read()).loginEndsAt, undefined, `${refreshTokenExpiresAt} is no date`);
+  }
+  await write({});
+  assert.equal((await read({ env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: 'explicit-oauth-token', CLAUDE_CODE_OAUTH_SCOPES: 'user:profile' } })).loginEndsAt, undefined, 'a token from the environment is another sign-in');
+  const kept = Date.now() + 3 * 86_400_000;
+  const fromKeychain = await read({ platform: 'darwin', keychain: async () => JSON.stringify({ claudeAiOauth: { ...credential.claudeAiOauth, refreshTokenExpiresAt: kept } }) });
+  assert.equal(fromKeychain.loginEndsAt, new Date(kept).toISOString(), 'the record Claude Code itself uses decides');
+
+  const initial: ProviderHealth[] = [{ provider: 'claude', available: true, executable: '/fixture/claude', sessionCount: 0 }];
+  const cache = new ProviderCapabilities(initial, { health: async () => initial, onChange: () => {}, env, stateDir: directory, claudeCredential: signal => readClaudeCredential({ platform: 'linux', signal, env }),
+    claudeUsage: async () => ({ status: 'error', windows: [], reason: 'unreachable' }) });
+  await cache.refresh(); await cache.stop();
+  assert.equal(cache.list()[0].loginEndsAt, at, 'known even when the quota is not');
+  assert.doesNotMatch(JSON.stringify([cache.list(), cache.reading('claude')]), /private-|[a-f0-9]{16}/);
+
+  await write({ expiresAt: 1 });
+  const waits = new ProviderCapabilities(initial, { health: async () => initial, onChange: () => {}, env, claudeCredential: signal => readClaudeCredential({ platform: 'linux', signal, env }) });
+  await waits.refresh(); await waits.stop();
+  assert.notEqual(providerLogin(waits.list()[0]), 'missing', 'the computer\'s card asks for no new sign-in');
+  assert.equal(waits.list()[0].loginEndsAt, at);
+});
+
+test('what a reading itself says of a sign-in is told apart from the quota still shown beside it', async t => {
+  const initial: ProviderHealth[] = [{ provider: 'codex', available: true, executable: '/fixture/codex', sessionCount: 0 }];
+  let answer: () => Promise<{ usage: ProviderUsage }> = async () => ({ usage: parseCodexUsage({ rateLimits: { primary: { usedPercent: 45 } } }) });
+  let health = async () => initial, now = Date.parse('2026-12-25T00:00:00Z');
+  const cache = new ProviderCapabilities(initial, { health: () => health(), onChange: () => {}, read: () => answer(), now: () => now });
+  t.after(() => cache.stop());
+  assert.equal(cache.reading('codex'), undefined, 'nothing was read yet');
+  await cache.refresh();
+  assert.deepEqual(loginReading(cache.reading('codex')), { state: 'ok', readAt: '2026-12-25T00:00:00.000Z' });
+  answer = async () => { now += 5_000; throw new Error('unreachable'); };
+  now += 60_000;
+  await cache.refresh();
+  assert.equal(providerLogin(cache.list()[0]), 'ok', 'the quota read before is still shown');
+  assert.deepEqual(loginReading(cache.reading('codex')), { state: 'unknown', readAt: '2026-12-25T00:01:00.000Z' }, 'which says nothing about the sign-in now');
+  answer = async () => ({ usage: { status: 'unavailable', windows: [], reason: 'not_signed_in' } });
+  await cache.refresh();
+  assert.equal(loginReading(cache.reading('codex'))?.state, 'missing');
+  health = async () => { throw new Error('no health'); };
+  await cache.refresh();
+  assert.equal(cache.reading('codex'), undefined, 'a round that failed as a whole leaves no older observation');
+});
+
+test('a Codex that is being updated is not asked, so it neither is signed in nor signed out', async t => {
+  const initial: ProviderHealth[] = [{ provider: 'codex', available: true, executable: '/fixture/codex', sessionCount: 0 }];
+  let answer: { usage: ProviderUsage } | undefined = { usage: { status: 'unavailable', windows: [], reason: 'not_signed_in' } };
+  const cache = new ProviderCapabilities(initial, { health: async () => initial, onChange: () => {}, unlessUpdating: async () => answer as never });
+  t.after(() => cache.stop());
+  await cache.refresh();
+  assert.equal(loginReading(cache.reading('codex'))?.state, 'missing');
+  answer = undefined;
+  await cache.refresh();
+  assert.equal(providerLogin(cache.list()[0]), 'missing', 'what was read before is still shown');
+  assert.equal(loginReading(cache.reading('codex'))?.state, 'unknown');
 });

@@ -4,7 +4,7 @@ export interface NotificationEvents {
   runCompleted: boolean;
   /** A trigger started work. */
   triggerStarted: boolean;
-  /** A conversation waits for your approval or your answer to its question. */
+  /** Something waits for you: a conversation for your approval or your answer to its question, here or in a terminal, or a sign-in to be made again. */
   runWaiting: boolean;
 }
 export const DEFAULT_NOTIFICATION_EVENTS: NotificationEvents = { runCompleted: true, triggerStarted: true, runWaiting: true };

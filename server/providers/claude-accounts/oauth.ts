@@ -40,8 +40,10 @@ export async function refreshClaudeOAuth(oauth: Json, options: { fetch?: OAuthFe
   const expiresIn = body?.expires_in;
   if (typeof accessToken !== 'string' || !accessToken || /[\r\n]/.test(accessToken) || typeof expiresIn !== 'number' || !(expiresIn > 0)) throw new Error('OAuth refresh answer is malformed');
   const nextRefresh = typeof body?.refresh_token === 'string' && body.refresh_token ? body.refresh_token : refreshToken;
+  const refreshExpiresIn = body?.refresh_token_expires_in, now = options.now ? options.now() : Date.now();
   const nextScopes = typeof body?.scope === 'string' && body.scope.trim() ? body.scope.trim().split(/\s+/) : oauth.scopes;
-  return { ...oauth, accessToken, refreshToken: nextRefresh, expiresAt: (options.now ? options.now() : Date.now()) + expiresIn * 1000, ...(nextScopes ? { scopes: nextScopes } : {}) };
+  return { ...oauth, accessToken, refreshToken: nextRefresh, expiresAt: now + expiresIn * 1000,
+    ...(typeof refreshExpiresIn === 'number' && refreshExpiresIn > 0 ? { refreshTokenExpiresAt: now + refreshExpiresIn * 1000 } : {}), ...(nextScopes ? { scopes: nextScopes } : {}) };
 }
 
 /** Whose sign-in a token is: account and organization, as Anthropic answers. */

@@ -49,6 +49,14 @@ test('a working agent shows the live activity border that a completed one drops'
   assert.match(completed, /class="agent-state completed"/);
 });
 
+test('a card whose terminal waits on its owner says so and stands still, unlike one at work', () => {
+  const waiting = agent({ waiting: { for: 'approval', since: '2026-09-15T00:00:00.000Z' } });
+  assert.match(waiting, /class="agent-card claude working waiting /);
+  assert.match(waiting, /class="agent-state waiting">.*승인 대기</);
+  assert.match(waiting, /aria-label="Claude Code: 리팩터링 계획 세우기, 승인 대기, 확인함\. 대화 열기"/);
+  assert.doesNotMatch(waiting, /agent-activity-border/);
+});
+
 test('a finished card shows how its last turn ended at the top right, apart from the top-left new-activity mark', () => {
   const done = agent({ status: 'completed', outcome: 'done' }, { unread: true });
   assert.match(done, /class="unread-dot"[^>]*><\/i><span class="agent-card-flags"><span class="agent-outcome done"><i><\/i>작업 완료<\/span><\/span>/);

@@ -14,11 +14,12 @@ import { CompactButton, CompactionStatus, compactBlock, useSessionCompaction } f
 import { ResumeCommandButton } from '../sessions/ResumeCommandButton';
 import { resumeCommand } from '../sessions/resume-command';
 import { sendAction } from '../common/change';
-import { absoluteTime, api, copyText, providerLabels, statusLabels } from '../common/lib';
+import { absoluteTime, api, copyText, providerLabels, sessionState, statusLabels } from '../common/lib';
 import { appendNewerPage, mergeLatestPage, pageAround, prependOlderPage, type ChatHistory, type ChatPlace } from './chat-history';
 import { ChatTranscript } from './ChatTranscript';
 import { PinnedPrompt } from './PinnedPrompt';
 import { SessionTasks } from './SessionTasks';
+import { TerminalWaitNote } from './TerminalWaitNote';
 import { WorktreeCleanupNote } from './WorktreeCleanupNote';
 import { DeniedActions, refusedTurn } from './DeniedActions';
 import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from './RunControl';
@@ -349,7 +350,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       <div className="chat-context-row">
         {/* A judged outcome says more than the plain finished status, so it takes the status's place. */}
         {current && (current.status !== 'working' && current.outcome ? <SessionOutcomeBadge outcome={current.outcome} disabled={!reachable || !token} onAcknowledge={onAcknowledgeOutcome} onError={setSendError} />
-          : <span className={`status-badge ${current.status}`} title={translateMessage(current.statusReason)}><i />{statusLabels[current.status]}</span>)}
+          : <span className={`status-badge ${current.waiting ? 'waiting' : current.status}`} title={translateMessage(current.statusReason)}><i />{current.waiting ? sessionState(current).label : statusLabels[current.status]}</span>)}
         <button className="chat-project" onClick={() => setShowMetadata(!showMetadata)} aria-expanded={showMetadata}><Folder size={12} /><span className="folder-tail" title={(current?.cwd && localPart(current.cwd)) || current?.project || t("세션 정보")}><bdi dir="ltr">{current?.project || t("세션 정보")}</bdi></span><ChevronDown size={12} className={showMetadata ? 'rotate' : ''} /></button>
         {current?.cwd && <WorkspaceActions key={current.cwd} cwd={current.cwd} token={token} disabled={!connected || (host ? !host.workspace : false)} note={host?.workspaceNote} machine={host?.name} />}
         <SessionFamilyNav sessions={allSessions} selectedId={sessionId} onNavigate={onNavigate} />
@@ -385,6 +386,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
       {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} onResume={resumeRun} resuming={resuming === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering || !!resuming} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {current?.waiting && <TerminalWaitNote waiting={current.waiting} machine={host?.name} />}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}
       <form className={`composer ${disabled ? 'disabled' : ''} ${dragging ? 'composer-dragging' : ''}`} onSubmit={event => { event.preventDefault(); void sendPrompt(); }}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = disabled || sending ? 'none' : 'copy'; if (!disabled && !sending) setDragging(true); } }}

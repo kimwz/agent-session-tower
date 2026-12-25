@@ -83,7 +83,8 @@ import { FollowedHostStore } from './link/follow.js';
 import { ManagedSettingsReceiver, ManagedSettingsSync, announcingHost } from './link/managed-settings.js';
 import { remoteUrlOf } from './repositories/remote-url.js';
 import { cloneAction, workspaceAction } from './repositories/clone.js';
-import { GhLogin, providerLogin } from './link/readiness.js';
+import { GhLogin, loginReading, providerLogin } from './link/readiness.js';
+import { unsharedSessions } from './remote/visibility.js';
 import type { ManagedFolder } from '../shared/managed.js';
 import { runLinkCommand } from './link/cli.js';
 import { runModelsCommand } from './models/cli.js';
@@ -103,7 +104,7 @@ import type { AutoUpdateStatus } from '../shared/link.js';
 import type { ComponentVersions, Snapshot, ProviderHealth, ProviderUsage, Run } from '../shared/types.js';
 import { defaultStateDir, isDefaultStateDir } from './state-dir.js';
 import { PublicListener } from './public-agents/listener.js';
-import { NotificationService, type FollowingComputer } from './notifications/service.js';
+import { NotificationService, type FollowingComputer, type WatchedComputer } from './notifications/service.js';
 import { judgeTurn } from './notifications/attention.js';
 import { DecisionService } from './decisions/service.js';
 import { SessionOutcomes } from './sessions/outcomes.js';
@@ -383,8 +384,11 @@ async function main() {
   const claudeLogin = new ClaudeLogin({ directory: claudeAccounts.directory, adopt: directory => claudeAccounts.adopt(directory), onChange: changed });
   const claudeAccountRoutes: ClaudeAccountRoutes = { accounts: claudeAccounts, login: claudeLogin, unavailable: () => claudeAccountsOff };
   // The probes start the CLIs, so they never run while this account's CLI is being updated.
-  const capabilities = new ProviderCapabilities(providers, { health: getProviderHealth, onChange: changed, stateDir, unlessUpdating: (provider, read) => unlessUpdating(stateDir, provider, read),
+  let readingChanged = (): void => {};
+  const capabilities = new ProviderCapabilities(providers, { health: getProviderHealth, onChange: () => { changed(); readingChanged(); }, stateDir, unlessUpdating: (provider, read) => unlessUpdating(stateDir, provider, read),
     ...(claudeAccountsOff ? {} : { onClaudeReading: (credential: ClaudeCredential, usage: ProviderUsage) => claudeAccounts.observe(credential, usage) }) });
+  // How long Codex stays signed out is counted from this, here or on a controlling Tower: only what a reading itself said.
+  const codexLogin = () => { const reading = loginReading(capabilities.reading('codex')); return reading ? { codexLogin: reading } : {}; };
   // This Tower keeps itself current when it runs as the service; its worker keeps Claude Code and Codex current.
   let pairedControllers = (): number => 0;
   const latestReleases = new LatestReleases();
@@ -414,6 +418,8 @@ async function main() {
   // Pushes for work this Tower sent to computers that follow it come from here; on a computer that follows one, from there.
   let followingComputers = (): { self: string; computers: FollowingComputer[] } | undefined => undefined;
   let followedHostId = (): string | undefined => undefined;
+  // The joined computers whose state arrives now, for what is told of them here.
+  let joinedComputers = (): WatchedComputer[] => [];
   let controllerJoined = (): { name: string; at: string } | undefined => undefined;
   let remoteNodes: RemoteNodes | undefined;
   let secretRouteKnown = (_direction: string, _id: string) => false;
@@ -490,6 +496,11 @@ async function main() {
     secretBlocks: () => runs.secretBlocks(),
     following: () => followingComputers(),
     followedHost: () => followedHostId(),
+    computers: () => {
+      const waiting = runs.waitingSessions(), coordinators = runs.coordinators();
+      const unshared = waiting.length && followedHostId() ? unsharedSessions(waiting, runs.sessionList(), coordinators && { matcher: exclusions.matcher(), coordinators }) : undefined;
+      return [{ name: hostname(), snapshot: { providers: capabilities.list(), sessions: waiting.length ? sessionViews(waiting) : [] }, ...codexLogin(), ...(unshared ? { unshared } : {}) }, ...joinedComputers()];
+    },
     secretShares: () => [...runs.secretShares(), ...followingSecrets?.notices() ?? []].map(notice => ({ ...notice, ...(followerName(notice.nodeId) ? { nodeName: followerName(notice.nodeId) } : {}) })),
     attention: async (input, signal) => {
       const engine = decisions.engine('attentionNotifications');
@@ -507,6 +518,7 @@ async function main() {
     },
   });
   runs.on('change', () => notifications.changed());
+  readingChanged = () => notifications.changed();
   // Visitor pages of public agents, on their own port bound to this computer only; a tunnel publishes them.
   const publicListener = new PublicListener({ stateDir, backend: runs, reservedPorts: () => [port] });
   /** A conversation as the lists show it: by the name the owner gave it, and whether it was closed. */
@@ -740,6 +752,7 @@ async function main() {
           ...(update ? { update } : {}), ...(free !== undefined ? { diskFree: free } : {}), autoUpdate: autoUpdate(),
           // Whether new work can start here, and how far the followed Tower's settings reached.
           logins: { claude: providerLogin(capabilities.list().find(item => item.provider === 'claude')), codex: providerLogin(capabilities.list().find(item => item.provider === 'codex')), gh },
+          ...codexLogin(),
           ...(managedReceiver.applied() ? { managed: managedReceiver.applied() } : {}) };
       },
     } });
@@ -770,12 +783,19 @@ async function main() {
   await nodeViews.start().catch(error => console.error(`Remote folder views were not loaded: ${error instanceof Error ? error.message : String(error)}`));
   if (controllerLinks) {
     remoteNodes = new RemoteNodes(controllerLinks, nodeViews);
-    remoteNodes.on('summary', changed);
+    remoteNodes.on('summary', () => { changed(); notifications.changed(); });
     const nodes = remoteNodes, links = controllerLinks, self = identity?.id;
     followingComputers = () => self ? { self, computers: links.list().filter(node => node.following).flatMap(node => {
       const snapshot = nodes.snapshot(node.id);
       return snapshot ? [{ id: node.id, name: node.label || node.name, snapshot }] : [];
     }) } : undefined;
+    joinedComputers = () => {
+      const live = new Set(nodes.list().filter(node => node.streaming).map(node => node.id));
+      return links.list().flatMap(node => {
+        const snapshot = live.has(node.id) ? nodes.snapshot(node.id) : undefined;
+        return snapshot ? [{ id: node.id, name: node.label || node.name, snapshot, ...(node.report?.codexLogin ? { codexLogin: node.report.codexLogin } : {}) }] : [];
+      });
+    };
     remoteNodes.on('change', () => notifications.changed());
     followingSecrets = new FollowingSecrets({ controller: controllerLinks, worker: runs, link: nodeSecretLink(nodes), canonical: (node, path) => folderSources(nodes, runs).ask(node, path), folders: id => managedSync?.folders(id) ?? [] });
     followingSecrets.on('change', changed);
