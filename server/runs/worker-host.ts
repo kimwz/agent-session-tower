@@ -98,6 +98,8 @@ export interface RunnerHostOptions {
   secretShares?: () => SecretShareNotice[];
   onHandedOff?: () => void;
   handoffHoldMs?: number;
+  /** Whether a restore waits for the next worker's start. */
+  restoreWaits?: () => boolean;
   /** The proof a predecessor gave this worker when it started it. */
   handoffNonce?: string;
   capabilities?: CapabilityRegistry;

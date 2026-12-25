@@ -129,6 +129,9 @@ export class WorkerHandover {
   /** From here messages are taken and queued, for the next worker to start. */
   private holdStarts(until: number): void { this.options.runs.beginUpdateDrain(until, this.options.delegated ?? (() => false)); }
 
+  /** Whether the next worker starts from restored settings; also when the restore's own request never got here. */
+  private restores(): boolean { return this.asked?.restore === true || !this.forced && this.options.restoreWaits?.() === true; }
+
   /** Nothing is under way that would end, or be lost, with this worker. */
   private quiet(): boolean { return !this.host.pending() && this.free(); }
   /** The same but for requests, which are answered in a moment. */
@@ -137,7 +140,7 @@ export class WorkerHandover {
     if (autoPrompts?.busy()) return false;
     // With storage held nothing goes on to its end here; what is saved goes on in the next worker.
     if (this.storageHeld()) return !runs.busy() && !busy?.('storage') && !runs.list().some(run => run.status === 'running' || run.approvals?.length);
-    if (this.asked?.restore) return !runs.busy() && !busy?.('ordinary') && !runs.hasWorkWithin(5 * 60 * 1000) && !autoPrompts?.list().some(job => !JOB_ENDED.includes(job.status));
+    if (this.restores()) return !runs.busy() && !busy?.('ordinary') && !runs.hasWorkWithin(5 * 60 * 1000) && !autoPrompts?.list().some(job => !JOB_ENDED.includes(job.status));
     // Queued messages, and the workflows waiting on them, are saved: the next worker takes them up.
     return !this.turns.ownsWork() && !busy?.(this.forced ? 'forced' : 'handoff');
   }
@@ -169,7 +172,7 @@ export class WorkerHandover {
     const now = Date.now(), waited = now - asked.requestedAt;
     if (!asked.held && waited >= (this.options.handoffHoldMs ?? HOLD_MS)) { asked.held = true; this.options.hold?.('intake'); }
     // Before a restore every turn is waited for, also one that would go on.
-    const [turns, kept] = asked.restore ? [this.running().length, this.options.runs.busy()] : [this.endingTurns(), this.turns.ownsWork()];
+    const [turns, kept] = this.restores() ? [this.running().length, this.options.runs.busy()] : [this.endingTurns(), this.turns.ownsWork()];
     this.turnSince = kept ? this.turnSince ?? now : undefined;
     const forTurn = turns > 0 || this.turnSince !== undefined && now - this.turnSince >= TURN_START_MS;
     this.holdFor('waiting', !forTurn);

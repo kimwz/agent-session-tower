@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TriggerBackup } from '../triggers/backup.js';
@@ -66,6 +67,8 @@ export async function writePendingWorker(stateDir: string, restore: WorkerRestor
 export async function readPendingWorker(stateDir: string): Promise<WorkerRestore | undefined> {
   return await readOptional(pendingPath(stateDir)) as WorkerRestore | undefined;
 }
+/** Whether the next worker that starts takes up a restore. */
+export const workerRestoreWaits = (stateDir: string): boolean => existsSync(pendingPath(stateDir));
 /** True when there was a waiting part to remove. */
 export async function removePendingWorker(stateDir: string): Promise<boolean> {
   try { await unlink(pendingPath(stateDir)); return true; }
