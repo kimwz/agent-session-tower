@@ -66,7 +66,8 @@ async function fixture(t: TestContext, options: { external?: boolean; onSteer?: 
   };
   const running = async (origin?: RunAdmission['origin']) => {
     const first = await manager.enqueue(session.id, 'Original instruction', {}, { origin });
-    await until(() => controls.length === 1 && read(first.id).status === 'running');
+    // A run counts as running before its provider turn starts; one that ends in between has no start time.
+    await until(() => controls.length === 1 && Boolean(read(first.id).startedAt));
     return first;
   };
   return { manager, session, controls, inputs, read, pair, running, stateDir, published, nativeStarts: () => nativeStarts };

@@ -222,6 +222,22 @@ test('a change that waits for the web is not sent once its turn has ended; anoth
   assert.deepEqual(sent, [['/api/groups', { name: 'before' }], ['/api/groups', { name: 'goes' }]]);
 });
 
+test('work a stopped turn was still asking for is not taken, though its provider has not confirmed the stop', async t => {
+  const f = await worker(t);
+  let entered!: () => void, admit!: () => void;
+  const preparing = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { admit = resolve; });
+  f.options.api!.call = (async (_operation: string, _input: unknown, _caller: unknown, _key: unknown, internal: { validate(): void }) => {
+    entered(); await gate; internal.validate(); return { accepted: true };
+  }) as unknown as TowerApi['call'];
+  const { run, server } = f.turn(session('codex:one'));
+  const asked = callTool(server('tower'), 'autoPrompt_submit', { prompt: 'work', requestKey: 'one' });
+  await preparing;
+  run.ownerStopped = true; // Codex: the run stays `running` until the interrupt is confirmed.
+  admit();
+  assert.match(JSON.stringify(await asked), /lost its Tower authority/);
+  assert.throws(() => callerDelegation(f.capabilities, f.servingRun, credentialOf(server('tower_local'))), { kind: 'forbidden', disposition: 'not-admitted' });
+});
+
 test('no turn in a master’s folder gets the owner’s own tools, the folders below it included', async t => {
   const f = await worker(t);
   const given = (cwd: string) => { const { tools } = f.turn(session('codex:mine', cwd)); assert.equal(tools.towerTools, 'attached'); return 'tower_local' in tools.servers!; };
