@@ -26,7 +26,7 @@ export function post(server: HttpMcpServer, body: unknown, { headers = {}, metho
       taken?.();
       res.setEncoding('utf8').on('data', chunk => { text += chunk; }).on('error', reject).on('end', () => {
         const data = res.headers['content-type'] === 'text/event-stream' ? text.split('\n').find(line => line.startsWith('data: '))?.slice(6) : text;
-        resolve({ status: res.statusCode!, headers: res.headers, body: data ? JSON.parse(data) : undefined });
+        try { resolve({ status: res.statusCode!, headers: res.headers, body: data ? JSON.parse(data) : undefined }); } catch (error) { reject(error); }
       });
     });
     req.on('error', reject).setTimeout(silentMs, () => req.destroy(new Error('No answer.')));
