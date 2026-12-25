@@ -70,6 +70,7 @@ export const EDGE: ReadonlyMap<string, string> = new Map([
   ['server/terminals/client.ts', 'web side of the terminal host wire'], ['server/terminals/host.ts', 'terminal host listener and wire'],
   ['server/tower-tools/live-state.ts', 'client of Tower over HTTP'], ['server/tower-tools/tower-client.ts', 'client of Tower over HTTP'],
   ['server/triggers/http.ts', 'HTTP trigger requests'],
+  ['server/turns/client.ts', 'worker side of the turn host wire'], ['server/turns/host.ts', 'turn host listener and wire'],
 ]);
 const HTTP_NAMES = new Set(['ServerResponse', 'IncomingMessage', 'Http2ServerRequest', 'Http2ServerResponse', 'Http2Server', 'Http2SecureServer', 'ClientHttp2Session', 'ClientHttp2Stream', 'ServerHttp2Stream']);
 const STATUS_API = new Set(['STATUS', 'statusOf', 'fromStatus']);

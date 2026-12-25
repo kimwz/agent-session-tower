@@ -9,7 +9,7 @@ import { statusOf } from '../../../shared/errors.js';
 import { removeTemporaryFixture, temporaryFixture } from '../../helpers/temporary.js';
 import { filesOf, HOSTS, send } from './fixtures/hosts.ts';
 
-/** What every build of the web and of the three local hosts relies on, whichever is the newer one. */
+/** What every build of the web, the execution worker and the local hosts relies on, whichever is the newer one. */
 async function state(t: TestContext) {
   const stateDir = await temporaryFixture('tower-host-contract-');
   const steps: Array<() => unknown> = [];
@@ -89,7 +89,7 @@ for (const kind of HOSTS) {
     assert.equal((await failed()).status, kind.absent, 'no credential: no host runs');
     for (const [content, mode] of [['c'.repeat(64), 0o640], ['c'.repeat(63), 0o600]] as const) {
       await writeFile(files.token, content); await chmod(files.token, mode);
-      assert.match((await failed()).message, /^Invalid (runner|terminal host|master host) credentials\.$/);
+      assert.match((await failed()).message, /^Invalid (runner|terminal host|master host|turn host) credentials\.$/);
       await rm(files.token);
     }
     assert.deepEqual(asked, [], 'nothing was sent without a credential of this user alone');
