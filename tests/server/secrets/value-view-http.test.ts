@@ -73,6 +73,8 @@ async function fixture(t: TestContext, account: 'configured' | 'unconfigured' | 
   return { root, stateDir, service, runtime, auth, cookie, actions, call, remote, masterSecret, replaceWorker: (value: boolean) => { olderWorker = value; } };
 }
 const code = (answer: Answer) => [answer.status, answer.body.code];
+/** Refused while the worker waits for its update: the page is told why, and that nothing was sent. */
+const updatePending = (answer: Answer) => assert.deepEqual([answer.status, answer.body.code, answer.body.disposition], [503, 'worker-update-pending', 'not-admitted']);
 
 test('a signed-in browser reads and edits values only after unlocking value viewing with the Tower password; nothing is cached', async t => {
   const f = await fixture(t);
@@ -139,8 +141,12 @@ test('a loopback page signs in to unlock value viewing; an older worker and a va
   assert.equal((await f.call('/api/secrets/settings', { cookie })).body.valueView, true);
   // An older worker is not asked; the page learns that the new one is pending.
   f.replaceWorker(true); const asked = f.actions.length;
-  assert.deepEqual(code(await f.call('/api/secrets/view-unlock', { body: { password: TOWER }, cookie })), [503, 'worker-update-pending']);
-  assert.deepEqual(code(await read(cookie)), [503, 'worker-update-pending']);
+  updatePending(await f.call('/api/secrets/view-unlock', { body: { password: TOWER }, cookie }));
+  updatePending(await read(cookie));
+  updatePending(await f.call('/api/secrets/settings', { cookie }));
+  const login = f.auth!.currentCredentialId();
+  updatePending(await f.call('/api/auth/credentials', { body: { username: 'monitor', password: 'fixture-changed-password' } }));
+  assert.equal(f.auth!.currentCredentialId(), login, 'the login stays');
   assert.deepEqual(f.actions.slice(asked), [], 'neither reached the worker');
   f.replaceWorker(false);
   // A locked vault without a wrapper for this login (changed while locked, or made before this release) needs the recovery password once.

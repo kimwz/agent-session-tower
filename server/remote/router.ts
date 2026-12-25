@@ -8,7 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import type { Backend } from '../http/server.js';
 import type { RequestContext } from '../http/request-context.js';
-import { attachmentUploadRoute, approvalResponse, ATTACHMENT_BODY_BYTES, errorDisposition, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
+import { attachmentUploadRoute, approvalResponse, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, httpError, parseAutoPrompt, parseCreateSession, parseMessage, readJson, UUID } from '../http/requests.js';
 import { publicSnapshot } from '../http/public-snapshot.js';
 import { SnapshotStream } from '../http/snapshot-stream.js';
 import { SseClient } from '../http/sse-client.js';
@@ -610,9 +610,8 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
         });
       } catch (error) {
         const status = errorStatus(error);
-        const disposition = errorDisposition(error);
         const message = error instanceof Error && (status < 500 || status === 503 || status === 507 || (error as { shown?: boolean }).shown) ? error.message : '요청을 처리하지 못했습니다.';
-        if (!res.headersSent) json(res, status, { error: message, ...(disposition ? { disposition } : {}), ...((error as { commitDisposition?: string }).commitDisposition ? { commitDisposition: (error as { commitDisposition?: string }).commitDisposition } : {}), ...((error as { admission?: unknown; identity?: unknown }).admission || (error as { identity?: unknown }).identity ? { admission: (error as { admission?: unknown }).admission ?? (error as { identity?: unknown }).identity } : {}) });
+        if (!res.headersSent) json(res, status, errorAnswer(error, message));
         else res.end();
       }
     },

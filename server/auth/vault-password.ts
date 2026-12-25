@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import type { SecretSessionError, SecretTowerPassword, SecretViewError, VaultStatus } from '../../shared/secrets.js';
-import { TowerError, type ErrorKind } from '../../shared/errors.js';
+import type { SecretTowerPassword, SecretViewError, VaultStatus } from '../../shared/secrets.js';
+import { isUpdatePending, TowerError, type ErrorKind } from '../../shared/errors.js';
 import { ownerInput } from '../secrets/owner-input.js';
 import { ViewGrants } from '../secrets/view-grants.js';
 import { sessionKey, type AuthStore } from './store.js';
@@ -10,11 +10,9 @@ type Auth = Pick<AuthStore, 'configured' | 'username' | 'currentCredentialId' | 
 type Secrets = (action: string, input: Record<string, unknown>) => Promise<unknown>;
 /** A request of the owner's page: its sign-in cookie (empty without one) and where it comes from. */
 export interface Viewer { token: string; ip: string; local: boolean }
-/** What a credentials change did to the vault: wrapped for the new password, locked (the next unlock needs the recovery password once), or no vault or an older worker. */
+/** What a credentials change did to the vault: wrapped for the new password, locked (the next unlock needs the recovery password once), or no vault. */
 export type VaultOutcome = 'rewrapped' | 'locked' | 'unavailable';
 
-const OLDER_WORKER: SecretSessionError = 'worker-update-pending';
-const older = (error: unknown) => (error as { code?: unknown }).code === OLDER_WORKER;
 const viewFail = (code: SecretViewError, kind: ErrorKind, message: string) => Object.assign(new TowerError(kind, message), { code });
 const accountRequired = () => viewFail('account-required', 'conflict', '값 보기에는 Tower 로그인 계정이 필요합니다. 로컬 계정 관리에서 계정을 설정하세요.');
 const loginRequired = (message = '값 보기에는 로그인이 필요합니다. 다시 로그인하세요.') => viewFail('login-required', 'unauthorized', message);
@@ -100,17 +98,18 @@ export class VaultPassword {
   /**
    * Changes the Tower login. Every value view ends; a candidate wrapper an earlier failed change left goes; the vault key
    * is wrapped for the new credentials before auth.json names them, and the other wrappers go only after that. Wherever
-   * it stops, the credentials auth.json names keep their wrapper (when the vault was open).
+   * it stops, the credentials auth.json names keep their wrapper (when the vault was open). While the worker waits for
+   * its update nothing changes: the vault may be open there, and the new password would not open it later.
    */
   changeCredentials(username: string, newPassword: string): Promise<VaultOutcome> {
     return this.serial(async () => {
       const auth = this.auth; if (!auth) throw new TowerError('unavailable', '계정 관리를 사용할 수 없습니다.');
       this.grants.clear();
-      let serves = !!this.secrets; const current = auth.currentCredentialId();
-      const step = async <T>(work: () => Promise<T>): Promise<T | undefined> => {
+      const serves = !!this.secrets; const current = auth.currentCredentialId();
+      const step = async <T>(work: () => Promise<T>): Promise<T> => {
         try { return await work(); }
         catch (error) {
-          if (older(error)) { serves = false; return undefined; }
+          if (isUpdatePending(error)) throw error;
           throw new TowerError('unavailable', '시크릿 보관함 열쇠를 새 비밀번호에 연결하지 못해 계정을 바꾸지 않았습니다. 잠시 후 다시 시도하세요.', { cause: error });
         }
       };

@@ -10,7 +10,7 @@ import { FollowingSecrets } from '../../../server/link/secret-follow.js';
 import { SECRET_MACHINES_FEATURE } from '../../../server/secrets/folders.js';
 import type { SecretMetadata, SecretRunResult } from '../../../shared/secrets.js';
 import type { NodeSummary } from '../../../shared/link.js';
-import { FixtureRuns, vaultTemplate } from '../../helpers/secrets.js';
+import { FixtureRuns, vaultTemplate, workerUpdatePending } from '../../helpers/secrets.js';
 import { fastVaultKdf } from '../../helpers/fast-kdf.js';
 
 fastVaultKdf();
@@ -196,6 +196,18 @@ test('a clone’s folder is added to the secrets of the same repository once, an
   await f.a.setSharing(repo.id, 2, { allMachines: false, folders: [{ hostId: f.a.device().id, root: hostFolder }] });
   await following.shareFolders(NODE_ROUTE, folders);
   assert.deepEqual(f.a.settings().secrets[0]!.sharing?.folders, [{ hostId: f.a.device().id, root: hostFolder }], 'the owner’s removal stays');
+});
+
+test('while this Tower’s worker waits for its update the trust check is left for later without a word; another failure is said', async t => {
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  let failure: Error = workerUpdatePending();
+  const following = new FollowingSecrets({ controller: { list: () => [{ id: NODE_ROUTE, name: 'n', fingerprint: 'f', status: 'connected', features: [SECRET_MACHINES_FEATURE], pairedAt: '', followHost: true }], following: () => true, on: () => undefined },
+    worker: { secretCall: async () => { throw failure; } }, link: async () => { throw new Error('not asked'); }, canonical: async (_id, path) => path });
+  await following.align(NODE_ROUTE);
+  assert.equal(warn.mock.callCount(), 0);
+  failure = new Error('disk full');
+  await following.align(NODE_ROUTE);
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /disk full/);
 });
 
 test('a computer that stops following while the trust is being made is not trusted with what came back', async t => {

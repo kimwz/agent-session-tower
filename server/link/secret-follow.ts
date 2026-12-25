@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { isUpdatePending } from '../../shared/errors.js';
 import type { NodeSummary } from '../../shared/link.js';
 import type { ManagedFolder } from '../../shared/managed.js';
 import type { NodeSecretStatus, SecretAlignment, SecretDevice, SecretPeer, SecretShareNotice } from '../../shared/secrets.js';
@@ -94,7 +95,7 @@ export class FollowingSecrets extends EventEmitter {
   align(id: string): Promise<void> {
     const current = this.running.get(id);
     if (current) { this.again.add(id); return current; }
-    const run = this.alignNow(id).catch(error => { console.warn(`Secret trust with a following computer was not checked: ${error instanceof Error ? error.message : String(error)}`); })
+    const run = this.alignNow(id).catch(error => { if (!isUpdatePending(error)) console.warn(`Secret trust with a following computer was not checked: ${error instanceof Error ? error.message : String(error)}`); })
       .finally(() => { this.running.delete(id); if (this.again.delete(id)) void this.align(id); });
     this.running.set(id, run);
     return run;

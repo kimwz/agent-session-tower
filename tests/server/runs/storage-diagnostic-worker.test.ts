@@ -119,9 +119,11 @@ test('explicit same-worker retry rechecks a repaired private database path witho
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tw-path-')));
   const state = join(root, 'state'); const paths = await runnerPaths(state);
   const database = join(state, 'state.sqlite'); await mkdir(database, { recursive: true, mode: 0o700 });
+  await writeFile(join(state, 'closed-sessions.json'), '["codex:fixture-closed"]', { mode: 0o600 });
   const worker = await launchDiagnostic(t, root, state, paths);
   const held = await waitForStorage(worker, false);
   assert.equal(held.snapshot?.storage?.code, 'storage-state-invalid');
+  assert.deepEqual(held.snapshot?.closedIds, ['codex:fixture-closed'], 'what the owner closed is known from the first answer');
   assert.equal((await worker.call('create')).error?.disposition, 'not-admitted');
   // The retry answers once its attempt has finished.
   assert.equal(((await worker.call('storageRetry')).result as { admissionOpen: boolean }).admissionOpen, false, 'unrepaired non-file DB remains refused');
@@ -160,10 +162,16 @@ test('known identity with absent DB stays held until explicit snapshot adoption 
 test('a held worker never hands off while an owned permission command runs, and does once it completes', { timeout: 90000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tw-command-')));
   const state = join(root, 'state'); const paths = await runnerPaths(state);
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  await writeFile(join(state, 'closed-sessions.json'), '["codex:fixture-closed"]', { mode: 0o600 });
   const worker = await launchDiagnostic(t, root, state, paths, undefined, { TOWER_FIXTURE_STORAGE_STARTUP: 'command', TOWER_FIXTURE_CHECKS: '1' });
   // The command started during startup; the next startup gate then failed for real and parked the worker.
   const held = await waitForStorage(worker, false);
   assert.equal(held.snapshot?.storage?.state, 'unavailable', worker.diagnosis());
+  // It lists the conversations already, so pages must be told which of them the owner closed.
+  assert.equal(held.snapshot?.storage?.sessionsAvailable, true);
+  assert.deepEqual(held.snapshot?.closedIds, ['codex:fixture-closed']);
+  assert.equal((await worker.call('setClosed', ['codex:fixture-closed', false])).error?.disposition, 'not-admitted');
   assert.equal(await readFile(join(state, 'fixture-command-started'), 'utf8'), 'started\n');
   assert.ok(await exists(join(state, 'fixture-startup-failure.json')));
   const marker = join(state, 'fixture-successor');

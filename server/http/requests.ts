@@ -7,7 +7,7 @@ import { requestedEffort, requestedModel } from '../providers/models.js';
 import { requestedApprovalsReviewer } from '../providers/approvals.js';
 import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { AUTO_PROMPT_SUGGESTION_MIN_CHARS, type AutoPromptSuggestionRequest } from '../../shared/decisions.js';
-import { fromStatus, statusOf, TowerError } from '../../shared/errors.js';
+import { fromStatus, isUpdatePending, statusOf, TowerError } from '../../shared/errors.js';
 
 /** Request bodies that carry attachments may hold the base64 form of the largest allowed upload. */
 export const ATTACHMENT_BODY_BYTES = Math.ceil(MAX_TOTAL_ATTACHMENT_BYTES / 3) * 4 + 256 * 1024;
@@ -141,6 +141,17 @@ export function errorDisposition(error: unknown): Disposition | undefined {
   if (value === 'handoff' || value === 'not-admitted') return 'not-admitted';
   if (value === 'uncertain' || value === 'unknown' || value === 'committed') return 'uncertain';
   return undefined;
+}
+/**
+ * What a failure answers with, to this computer's page and to a controlling one: the message, whether the request ran,
+ * and what the storage said of it. Of the codes only the one any request can meet (the worker waits for its update) is
+ * named here; a route whose page acts on others adds them.
+ */
+export function errorAnswer(error: unknown, message: string): Record<string, unknown> {
+  const disposition = errorDisposition(error);
+  const { commitDisposition, admission, identity } = (error ?? {}) as { commitDisposition?: string; admission?: unknown; identity?: unknown };
+  return { error: message, ...(disposition ? { disposition } : {}), ...(isUpdatePending(error) ? { code: 'worker-update-pending' } : {}),
+    ...(commitDisposition ? { commitDisposition } : {}), ...(admission || identity ? { admission: admission ?? identity } : {}) };
 }
 
 type Request = IncomingMessage | Http2ServerRequest;

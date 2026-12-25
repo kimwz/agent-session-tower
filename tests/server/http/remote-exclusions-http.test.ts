@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { createMonitorServer } from '../../../server/http/server.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
 import { createRemoteAuthFixture } from '../../helpers/auth.js';
+import { workerUpdatePending } from '../../helpers/secrets.js';
 import type { Snapshot } from '../../../shared/types.js';
 
 fastScrypt();
@@ -48,13 +49,17 @@ test('a message refused while the worker is being replaced tells the page it is 
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
     snapshot: () => snapshot, detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {},
-    enqueue: async () => { throw Object.assign(new Error('Tower is replacing its execution worker right now.'), { statusCode: 503, disposition: 'handoff' }); },
+    enqueue: async (_id, prompt) => { throw prompt === 'to an older worker' ? workerUpdatePending() : Object.assign(new Error('Tower is replacing its execution worker right now.'), { statusCode: 503, disposition: 'handoff' }); },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); });
   const { token } = await (await fetch(`${base}/api/bootstrap`)).json();
-  const refused = await fetch(`${base}/api/sessions/codex:x/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Monitor-Token': token }, body: JSON.stringify({ prompt: 'hi' }) });
+  const send = (prompt: string) => fetch(`${base}/api/sessions/codex:x/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Monitor-Token': token }, body: JSON.stringify({ prompt }) });
+  const refused = await send('hi');
   assert.equal(refused.status, 503);
-  assert.equal((await refused.json()).disposition, 'not-admitted');
+  assert.deepEqual(await refused.json(), { error: 'Tower is replacing its execution worker right now.', disposition: 'not-admitted' });
+  const waiting = await send('to an older worker');
+  assert.equal(waiting.status, 503);
+  assert.deepEqual(await waiting.json(), { error: workerUpdatePending().message, disposition: 'not-admitted', code: 'worker-update-pending' });
 });

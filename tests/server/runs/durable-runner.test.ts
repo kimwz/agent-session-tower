@@ -252,6 +252,18 @@ test('a worker without closure and retention owners says so and refuses their op
   assert.equal(existsSync(join(f.stateDir, 'closed-sessions.json')), false);
 });
 
+test('a worker whose storage is held still says which conversations the owner closed, and changes none', async t => {
+  const f = await fixture(true); t.after(f.cleanup);
+  await f.closedSessions!.set(f.session, true);
+  const saved = await readFile(join(f.stateDir, 'closed-sessions.json'), 'utf8');
+  f.host.activate({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, closedSessions: new ClosedSessionStore(f.stateDir),
+    storage: () => ({ state: 'unavailable', code: 'held', reason: 'fixture', admissionOpen: false, sessionsAvailable: true, healthStatus: 503 }) });
+  const client = await f.connect();
+  assert.equal(client.applyClosed(f.session).closed, true);
+  await assert.rejects(client.setClosed(f.session.id, false), { kind: 'unavailable', disposition: 'not-admitted' });
+  assert.equal(await readFile(join(f.stateDir, 'closed-sessions.json'), 'utf8'), saved);
+});
+
 test('retention RPC is advertised only with its worker-owned service and reports native blocking', async t => {
   const f = await fixture(true, true); t.after(f.cleanup);
   const client = await f.connect();
