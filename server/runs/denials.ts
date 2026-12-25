@@ -18,12 +18,14 @@ const validId = (value: unknown): value is string => text(value) && value.length
  */
 export function plainText(value: unknown, max: number): string | undefined {
   if (!text(value)) return undefined;
-  const plain = value.slice(0, max * 4).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
-  if (plain.length <= max) return plain || undefined;
-  return `${plain.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…`;
+  return cut(value.slice(0, max * 4).replace(REORDERING, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim(), max);
 }
-/** Whether plainText may have left out an end of it. */
-export const isCut = (plain: string | undefined): boolean => !!plain?.endsWith('…');
+/** The same for a command or its like, which keeps its lines and spaces: they decide what it does. */
+function actionText(value: unknown): string | undefined {
+  return text(value) ? cut(value.slice(0, MAX_TEXT * 4).replace(REORDERING, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim(), MAX_TEXT) : undefined;
+}
+const REORDERING = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const cut = (plain: string, max: number) => plain.length <= max ? plain || undefined : `${plain.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…`;
 
 /** Why Claude asks (`can_use_tool`): each of these fields is optional there. */
 export function claudeApprovalReason(request: Fields): RunApprovalReason | undefined {
@@ -44,7 +46,7 @@ export function recordDenial(run: Run, denial: RunDenial): boolean {
 function callDetail(input: unknown): string | undefined {
   if (!record(input)) return undefined;
   for (const key of ['command', 'file_path', 'notebook_path', 'path', 'url', 'query', 'pattern', 'description']) {
-    const detail = plainText(input[key], MAX_TEXT);
+    const detail = actionText(input[key]);
     if (detail) return detail;
   }
   return Object.keys(input).length ? plainText(JSON.stringify(input), MAX_TEXT) : undefined;
@@ -101,20 +103,27 @@ export class ClaudeDenials {
 }
 
 const list = (value: unknown): string | undefined => Array.isArray(value) ? value.filter(text).join(', ') : undefined;
+/** Words a program was started with; one that is more than a plain word is quoted, so it is seen where it ends. */
+const words = (value: unknown): string | undefined => Array.isArray(value) && value.length ? value.map(word => text(word) && /^[^\s"'\\]+$/.test(word) ? word : JSON.stringify(word)).join(' ') : undefined;
 
-/** A Codex review (`item/autoApprovalReview/completed`) that let the action not run; undefined for any other. `folder` is the conversation's own. */
-export function codexDenial(params: Fields, at: string, folder: string): RunDenial | undefined {
-  const review = params.review, action = record(params.action) ? params.action : {};
-  if (!validId(params.reviewId) || !record(review) || (review.status !== 'denied' && review.status !== 'timedOut')) return undefined;
-  const [tool, what] = action.type === 'command' ? ['Codex command', action.command]
-    : action.type === 'execve' ? ['Codex command', list(action.argv) ? (action.argv as unknown[]).filter(text).join(' ') : action.program]
+/** Which tool an action of a Codex review is, and what it does. */
+function codexAction(action: Fields): [tool: string, what: unknown] {
+  return action.type === 'command' ? ['Codex command', action.command]
+    : action.type === 'execve' ? ['Codex command', words(action.argv) ?? action.program]
     : action.type === 'writeStdin' ? ['Codex terminal input', action.stdin]
     : action.type === 'applyPatch' ? ['Codex file changes', list(action.files)]
     : action.type === 'networkAccess' ? ['Codex network access', action.target ?? action.host]
     : action.type === 'mcpToolCall' ? [`MCP: ${text(action.server) ? action.server : '?'}`, action.toolTitle ?? action.toolName]
     : action.type === 'requestPermissions' ? ['Codex permissions', action.reason]
     : ['Codex', undefined];
-  const detail = plainText(what, MAX_TEXT), reason = plainText(review.rationale, MAX_TEXT);
+}
+
+/** A Codex review (`item/autoApprovalReview/completed`) that let the action not run; undefined for any other. `folder` is the conversation's own. */
+export function codexDenial(params: Fields, at: string, folder: string): RunDenial | undefined {
+  const review = params.review, action = record(params.action) ? params.action : {};
+  if (!validId(params.reviewId) || !record(review) || (review.status !== 'denied' && review.status !== 'timedOut')) return undefined;
+  const [tool, what] = codexAction(action);
+  const detail = actionText(what), reason = plainText(review.rationale, MAX_TEXT);
   // The same command in another folder is another action, and the owner may be asked to allow one of them.
   const cwd = text(action.cwd) && resolve(action.cwd) !== resolve(folder) ? plainText(action.cwd, MAX_TEXT) : undefined;
   return { id: params.reviewId, tool: plainText(tool, MAX_NAME)!, ...(detail ? { detail } : {}), ...(cwd ? { cwd } : {}), ...(reason ? { reason } : {}), auto: true, at };
@@ -138,9 +147,13 @@ function guardianAction(action: Fields): Fields | undefined {
  * The event `thread/approveGuardianDeniedAction` takes, or undefined when this denial cannot be sent back. Verified with
  * Codex 0.178.0: it refuses the review as its own notification words it and wants the core's snake_case event.
  */
-export function guardianDenialEvent(params: Fields): Fields | undefined {
+export function guardianDenialEvent(params: Fields, denial: RunDenial): Fields | undefined {
   const review = params.review;
   const action = record(params.action) ? guardianAction(params.action) : undefined;
+  // Nothing is offered that the owner would see only a part of, or not as it is.
+  if (!record(params.action) || (denial.cwd && denial.cwd !== params.action.cwd)) return undefined;
+  const [, what] = codexAction(params.action);
+  if (!text(what) || denial.detail !== what.trim()) return undefined;
   if (!action || !record(review) || review.status !== 'denied') return undefined;
   return { id: params.reviewId, target_item_id: params.targetItemId ?? null, turn_id: params.turnId, started_at_ms: params.startedAtMs, completed_at_ms: params.completedAtMs,
     status: 'denied', risk_level: review.riskLevel ?? null, user_authorization: review.userAuthorization ?? null, rationale: review.rationale ?? null, decision_source: params.decisionSource, action };

@@ -6,7 +6,7 @@ import { validateApprovalResponse } from '../../shared/approval-interactions.js'
 import type { CodexApprovalsReviewer, RunApproval, RunApprovalResponse, RunDenial } from '../../shared/types.js';
 import { RequestRefused, stdioClient, type AppServerClient, type RequestId, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
-import { codexDenial, guardianDenialEvent, isCut, plainText, retryClosed } from './denials.js';
+import { codexDenial, guardianDenialEvent, plainText, retryClosed } from './denials.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_NAME, APP_TITLE, APP_VERSION } from '../../shared/app-identity.js';
 import type { CodexMcpServers } from './codex-mcp.js';
@@ -659,8 +659,7 @@ class StdioRun implements CodexStdioRun {
   private reviewed(threadId: string, turnId: string, params: RecordValue): void {
     const denial = codexDenial(params, new Date().toISOString(), this.options.cwd);
     if (!denial) return;
-    // Nothing is offered that the owner would see only a part of.
-    const event = [denial.detail, denial.cwd].some(isCut) ? undefined : guardianDenialEvent(params);
+    const event = guardianDenialEvent(params, denial);
     if (event && !this.refused.has(denial.id)) this.refused.set(denial.id, { threadId, turnId, event });
     const offered = [...this.refused.values()].filter(item => item.event);
     if (offered.length > MAX_RUN_DENIALS) delete offered[0]!.event;

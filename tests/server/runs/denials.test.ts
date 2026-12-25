@@ -97,6 +97,7 @@ test('a Codex review that refused is listed with its rationale; one that did not
   assert.equal(codexDenial(review({ type: 'networkAccess', target: 'https://a.example:443', host: 'a.example', protocol: 'https', port: 443 }), AT, '/w')?.detail, 'https://a.example:443');
   assert.equal(codexDenial(review({ type: 'mcpToolCall', server: 'slack', toolName: 'post' }), AT, '/w')?.tool, 'MCP: slack');
   assert.equal(codexDenial(review({ type: 'applyPatch', cwd: '/w', files: ['/w/a', '/w/b'] }), AT, '/w')?.detail, '/w/a, /w/b');
+  assert.equal(codexDenial(review({ type: 'execve', source: 'shell', program: '/bin/rm', argv: ['rm', '-rf', 'my files', ''], cwd: '/w' }), AT, '/w')?.detail, 'rm -rf "my files" ""');
   assert.deepEqual(codexDenial(review({ type: 'something new' }), AT, '/w'), { id: 'rev-1', tool: 'Codex', reason: 'Not asked for.', auto: true, at: AT });
 });
 
@@ -107,16 +108,17 @@ test('a Codex refusal says which folder it was for, unless it is the conversatio
   assert.equal(codexDenial(review({ type: 'networkAccess', target: 't' }), AT, '/w')!.cwd, undefined);
 });
 
+const retryEvent = (params: ReturnType<typeof review>) => guardianDenialEvent(params, codexDenial(params, AT, '/w')!);
 test('the retry sends Codex its own event shape, and only for actions whose shape is known', () => {
-  assert.deepEqual(guardianDenialEvent(review({ type: 'command', source: 'unifiedExec', command: 'touch /x', cwd: '/w' })), {
+  assert.deepEqual(retryEvent(review({ type: 'command', source: 'unifiedExec', command: 'touch /x', cwd: '/w' })), {
     id: 'rev-1', target_item_id: 'item-1', turn_id: 'tu', started_at_ms: 1, completed_at_ms: 2, status: 'denied', risk_level: 'high', user_authorization: 'low', rationale: 'Not asked for.', decision_source: 'agent',
     action: { type: 'command', source: 'unified_exec', command: 'touch /x', cwd: '/w' } });
-  assert.deepEqual((guardianDenialEvent(review({ type: 'networkAccess', target: 't', host: 'h', protocol: 'socks5Tcp', port: 1 })) as any).action, { type: 'network_access', target: 't', host: 'h', protocol: 'socks5_tcp', port: 1 });
-  assert.deepEqual((guardianDenialEvent(review({ type: 'mcpToolCall', server: 's', toolName: 'n', connectorId: null, connectorName: 'c', toolTitle: null })) as any).action, { type: 'mcp_tool_call', server: 's', tool_name: 'n', connector_id: null, connector_name: 'c', tool_title: null });
-  assert.deepEqual((guardianDenialEvent(review({ type: 'execve', source: 'shell', program: '/bin/ls', argv: ['ls'], cwd: '/w' })) as any).action, { type: 'execve', source: 'shell', program: '/bin/ls', argv: ['ls'], cwd: '/w' });
-  assert.deepEqual((guardianDenialEvent(review({ type: 'applyPatch', cwd: '/w', files: ['/w/a'] })) as any).action, { type: 'apply_patch', cwd: '/w', files: ['/w/a'] });
-  for (const action of [{ type: 'requestPermissions', reason: null, permissions: {} }, { type: 'writeStdin', approvalId: 'a', processId: '1', stdin: 'y', cwd: '/w' }, { type: 'new' }, { type: 'command', source: 'other', command: 'x', cwd: '/w' }]) assert.equal(guardianDenialEvent(review(action)), undefined, action.type);
-  assert.equal(guardianDenialEvent(review({ type: 'command', source: 'shell', command: 'x', cwd: '/w' }, { review: { status: 'timedOut' } })), undefined);
+  assert.deepEqual((retryEvent(review({ type: 'networkAccess', target: 't', host: 'h', protocol: 'socks5Tcp', port: 1 })) as any).action, { type: 'network_access', target: 't', host: 'h', protocol: 'socks5_tcp', port: 1 });
+  assert.deepEqual((retryEvent(review({ type: 'mcpToolCall', server: 's', toolName: 'n', connectorId: null, connectorName: 'c', toolTitle: null })) as any).action, { type: 'mcp_tool_call', server: 's', tool_name: 'n', connector_id: null, connector_name: 'c', tool_title: null });
+  assert.deepEqual((retryEvent(review({ type: 'execve', source: 'shell', program: '/bin/ls', argv: ['ls'], cwd: '/w' })) as any).action, { type: 'execve', source: 'shell', program: '/bin/ls', argv: ['ls'], cwd: '/w' });
+  assert.deepEqual((retryEvent(review({ type: 'applyPatch', cwd: '/w', files: ['/w/a'] })) as any).action, { type: 'apply_patch', cwd: '/w', files: ['/w/a'] });
+  for (const action of [{ type: 'requestPermissions', reason: null, permissions: {} }, { type: 'writeStdin', approvalId: 'a', processId: '1', stdin: 'y', cwd: '/w' }, { type: 'new' }, { type: 'command', source: 'other', command: 'x', cwd: '/w' }]) assert.equal(retryEvent(review(action)), undefined, action.type);
+  assert.equal(retryEvent(review({ type: 'command', source: 'shell', command: 'x', cwd: '/w' }, { review: { status: 'timedOut' } })), undefined);
 });
 
 test('a saved run keeps its refusals; a list that is not one is refused, and an offer to retry is never saved', () => {

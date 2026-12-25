@@ -287,12 +287,13 @@ test('a refusal carries the folder it was for when that is not the turn\'s own',
   assert.deepEqual(f.denied.map(denial => denial.cwd), [undefined, '/srv/shop']);
 });
 
-test('a refused command too long to show whole is listed and not offered for a retry', async t => {
+test('a refused command is offered for a retry only when it is listed exactly as it is', async t => {
   const f = await fixture(t), end = ' && rm -rf /srv/shop';
-  const command = (length: number) => ({ action: { type: 'command', source: 'shell', command: 'x'.repeat(length - end.length) + end, cwd: '/tmp' } });
-  f.notice(REVIEW, reviewed('whole', command(500))); f.notice(REVIEW, reviewed('cut', command(501)));
-  assert.deepEqual(f.denied.map(denial => denial.detail!.endsWith(end)), [true, false]);
-  assert.deepEqual(['whole', 'cut'].map(id => f.run.canApproveDenied!(id)), [true, false]);
+  const cases: [string, string, boolean][] = [['whole', 'x'.repeat(500 - end.length) + end, true], ['cut', 'x'.repeat(501 - end.length) + end, false],
+    ['lines', 'echo "start"\n./deploy.sh  --now\n', true], ['hidden', 'echo start\r./deploy.sh', false], ['reordered', 'rm \u202egpj.a', false], ['long gap', `ls${' '.repeat(3000)}&& ./deploy.sh`, false]];
+  for (const [id, command] of cases) f.notice(REVIEW, reviewed(id, { action: { type: 'command', source: 'shell', command, cwd: '/tmp' } }));
+  assert.deepEqual(cases.map(([id]) => [id, f.run.canApproveDenied!(id)]), cases.map(([id, , offered]) => [id, offered]));
+  assert.equal(f.denied[2].detail, 'echo "start"\n./deploy.sh  --now');
 });
 
 test('a retry is offered only for the turn that was refused: not once it ended, was stopped, or lost its connection', async t => {
