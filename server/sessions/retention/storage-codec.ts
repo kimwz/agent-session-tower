@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { object, type RowChange, type RowFormat } from '../../storage/rows.js';
 import type { RetentionJournalEntry } from './types.js';
 import type { RetentionPolicyState } from './store.js';
 
@@ -17,17 +17,11 @@ export const CANONICAL_OBSERVATION_BYTES = 6 * OBSERVATION_BYTES;
 // Reserve one command envelope for fences/wrappers. This stays below V8's
 // 512MiB string ceiling; shared SDK payload/result limits stay unchanged.
 export const RETENTION_INTENT_BYTES = CANONICAL_JOURNAL_BYTES + CANONICAL_OBSERVATION_BYTES + 6 * (JOURNAL_BYTES + OBSERVATION_BYTES) + 1024 * 1024;
-// Base64 prevents JSON escaping and UTF-16 surrogate splits from enlarging a message unexpectedly.
-export const RETENTION_CHUNK_BYTES = 192 * 1024;
-export const retentionHash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
+export const retentionFormat: RowFormat = { scope: 'retention', label: 'Retention', moved: 'Retention authority or current generation changed.', intentBytes: RETENTION_INTENT_BYTES, collection: ['kind'], order: 'insertion' };
 export interface InactiveObservation { fingerprint: string; since: string; observedAt: number; [key: string]: unknown }
 export interface JournalDocument { version: 1; migratedAt: number; entries: RetentionJournalEntry[]; policies?: RetentionPolicyState[] | null | false | 0 | ''; [key: string]: unknown }
 export interface ObservationDocument { version: 1; entries: [string, InactiveObservation, ...unknown[]][]; [key: string]: unknown }
 export interface RetentionDocuments { journal: JournalDocument; observations: ObservationDocument }
-export function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid retention object.');
-  return value as Record<string, unknown>;
-}
 export function entry(value: unknown): RetentionJournalEntry {
   const row = object(value);
   if (typeof row.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(row.id) || !row.candidate || !Array.isArray(object(row.candidate).ids)) throw new Error('Invalid retention journal entry.');
@@ -58,7 +52,7 @@ export function observationDocument(value: unknown): ObservationDocument {
 }
 export type RetentionRowKind = 'entry' | 'policy' | 'observation' | 'journal' | 'observations';
 export interface RetentionRow { kind: RetentionRowKind; id: string; json: string }
-export interface RetentionChange extends RetentionRow { previous: string | null; previousSha256?: string; remove?: boolean }
+export type RetentionChange = RowChange<RetentionRow>;
 export function rowsOf(documents: RetentionDocuments): RetentionRow[] {
   journalDocument(documents.journal); observationDocument(documents.observations);
   const { entries, policies, ...journal } = documents.journal;

@@ -46,7 +46,7 @@ test('actual unknown remote admission never executes after commit-response loss,
  const id=uuid(now),large={key:`owner\nenqueue\n${id}`,fingerprint:requestFingerprint({}),at:now,issued:now,padding:'x'.repeat(220_000)},row=lost.remote.row(large,0);
  await assert.rejects(lost.remote.update([{...row,previous:null}],'lost-intent'),(e:unknown)=>(e as {disposition:string}).disposition==='uncertain');
  assert.equal(lost.remote.pending()?.finalSent,true);
- await lost.storage.reopen();await lost.storage.prepare({allowMigration:false});assert.equal(await lost.remote.resolveUnknown(),'committed');await lost.storage.close();
+ await lost.storage.reopen();await lost.storage.prepare({allowMigration:false});assert.equal(await lost.remote.resolvePending(),'committed');await lost.storage.close();
  const successor=await externalStorageFixture(t,dir);const ledger=new RemoteRequestLedger(dir,()=>now,20_000,successor.remote,successor.effectGate);await ledger.start();let calls=0;
  await assert.rejects(ledger.once('owner','enqueue',id,{},async()=>{calls++;return {runId:'bad'};},record,replay),/확실하지/);assert.equal(calls,0);
  assert.equal((await successor.storage.receipt('lost-intent-commit')).found,true);

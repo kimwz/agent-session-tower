@@ -1,7 +1,6 @@
 import type { StorageDomainSchema } from '../storage/contract.js';
-import { RUN_CHUNK_BYTES, RUN_INTENT_BYTES } from './storage-codec.js';
-export const RUN_STAGE_COUNT = 16;
-export const RUN_STAGE_BYTES = 2 * RUN_INTENT_BYTES;
+import { ROW_CHUNK_BYTES, ROW_STAGE_COUNT, ROW_STAGE_INTENTS } from '../storage/rows.js';
+import { RUN_INTENT_BYTES } from './storage-codec.js';
 /** Released preparation and migration bytes remain stable across cutover. */
 export const runsSchema: StorageDomainSchema = {
   domain: 'runs', preparation: { requiredArtifactVersion: '1.122.0', readerContract: 1, writerContract: 1 },
@@ -17,14 +16,14 @@ CREATE INDEX runs_status ON runs_rows(status) WHERE kind = 'run';
 CREATE INDEX runs_session ON runs_rows(session_id) WHERE kind = 'run';
 CREATE TABLE runs_stages (
   intent TEXT PRIMARY KEY, owner_epoch INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK (bytes > 0 AND bytes <= ${RUN_INTENT_BYTES}),
-  sha256 TEXT NOT NULL, chunks INTEGER NOT NULL CHECK (chunks > 0 AND chunks <= ${Math.ceil(RUN_INTENT_BYTES / RUN_CHUNK_BYTES)})
+  sha256 TEXT NOT NULL, chunks INTEGER NOT NULL CHECK (chunks > 0 AND chunks <= ${Math.ceil(RUN_INTENT_BYTES / ROW_CHUNK_BYTES)})
 ) STRICT;
 CREATE TABLE runs_stage_chunks (
   intent TEXT NOT NULL REFERENCES runs_stages(intent) ON DELETE CASCADE,
   part INTEGER NOT NULL CHECK (part >= 0), data TEXT NOT NULL, PRIMARY KEY (intent,part)
 ) STRICT;
 CREATE TRIGGER runs_stage_bound_insert BEFORE INSERT ON runs_stages BEGIN
-  SELECT CASE WHEN (SELECT count(*) FROM runs_stages) >= ${RUN_STAGE_COUNT} OR (SELECT coalesce(sum(bytes),0) FROM runs_stages) + NEW.bytes > ${RUN_STAGE_BYTES} THEN RAISE(ABORT, 'Runs staging reservation limit exceeded.') END;
+  SELECT CASE WHEN (SELECT count(*) FROM runs_stages) >= ${ROW_STAGE_COUNT} OR (SELECT coalesce(sum(bytes),0) FROM runs_stages) + NEW.bytes > ${ROW_STAGE_INTENTS * RUN_INTENT_BYTES} THEN RAISE(ABORT, 'Runs staging reservation limit exceeded.') END;
 END;
 `.trim() }],
 };

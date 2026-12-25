@@ -117,7 +117,7 @@ for (const fault of ['before','after']) test(`actual SDK unknown writes (${fault
   await assert.rejects(owner.update(changes,'grow','fixed-identity'),error => (error as { disposition?: string }).disposition === 'unknown');
   assert.equal(owner.pending()?.id,'fixed-identity');
   await assert.rejects(owner.update(changes,'grow','new-id')); await client.reopen(); await client.prepare({ allowMigration: false });
-  assert.equal((await client.receipt('new-id-begin')).found,false);
+  assert.equal((await client.receipt('new-id-commit')).found,false);
   assert.equal(await owner.resolvePending(),fault === 'after' ? 'committed' : 'not-committed');
   assert.deepEqual((await owner.exportCurrent()).documents.trustedFolders,fault === 'after' ? ['/new'] : []);
 });
@@ -165,7 +165,7 @@ test('lost SQL startup restore response holds engine admission until the fixed r
   await assert.rejects(service.backup(),/not ready|Cannot save|held/);
   await client.reopen(); await client.prepare({ allowMigration: false });
   const db = new DatabaseSync(join(f.stateDir,'state.sqlite'),{ readOnly: true });
-  const receipts = db.prepare("SELECT command_id FROM operation_receipts WHERE scope = 'triggers' AND command = 'commit'").all() as { command_id: string }[];
+  const receipts = db.prepare("SELECT command_id FROM operation_receipts WHERE scope = 'triggers' AND command IN ('commit','apply')").all() as { command_id: string }[];
   assert.equal(receipts.length,2,'one seed and exactly one committed restore, with no new-ID replay'); db.close();
   assert.equal((await new TriggersRepository(client).exportCurrent()).documents.events[0].status,'cancelled');
   await service.tick(); assert.equal(calls,0,'reopening the SDK alone never resumes an uncertain owner');
@@ -216,7 +216,7 @@ test('not-committed SQL busy pending restore holds coordinator recovery until re
     assert.equal(service.event(event.id).status,'cancelled'); assert.equal(coordinators,0); assert.equal(workflows,0);
     assert.equal((await f.repository.exportCurrent()).documents.events[0].status,'cancelled');
     const db = new DatabaseSync(join(f.stateDir,'state.sqlite'),{ readOnly: true });
-    try { assert.equal(Number((db.prepare("SELECT count(*) AS n FROM operation_receipts WHERE scope = 'triggers' AND command = 'commit'").get() as { n: number }).n) >= 2,true); }
+    try { assert.equal(Number((db.prepare("SELECT count(*) AS n FROM operation_receipts WHERE scope = 'triggers' AND command IN ('commit','apply')").get() as { n: number }).n) >= 2,true); }
     finally { db.close(); }
     await taken.applied({ parts: ['triggers'],errors: [] });
     assert.equal(JSON.parse(await readFile(pending,'utf8')).triggers,undefined);
@@ -243,7 +243,7 @@ for (const status of ['queued', 'claimed', 'running'] as const) test(`SQL restor
   const before = await f.repository.exportCurrent();
   const committedReceipts = () => {
     const db = new DatabaseSync(join(f.stateDir, 'state.sqlite'), { readOnly: true });
-    try { return db.prepare("SELECT * FROM operation_receipts WHERE scope = 'triggers' AND command = 'commit' ORDER BY command_id").all(); }
+    try { return db.prepare("SELECT * FROM operation_receipts WHERE scope = 'triggers' AND command IN ('commit','apply') ORDER BY command_id").all(); }
     finally { db.close(); }
   };
   const receipts = committedReceipts();
@@ -320,12 +320,12 @@ for (const fault of ['before','after']) test(`actualStorage eventclaimed/runcomm
   const link = await store.admissionLink(event.id); assert.ok(link);
   const run = { id: '30000000-0000-4000-8000-000000000001',sessionId: 'codex:fixture',prompt: 'fixture',status: 'queued',createdAt: new Date(now()).toISOString(),output: '',autoPromptId: event.requestId,origin: { kind: 'trigger',triggerId: event.triggerId,eventId: event.id } };
   let effects = 0;
-  await assert.rejects((async () => { await runs.update([{ kind: 'run',id: run.id,json: runCanonical(run),previous: null }],'update','r6-fixed-admission',[link]); effects++; })(),error => (error as { disposition?: string }).disposition === 'unknown');
+  await assert.rejects((async () => { await runs.update([{ kind: 'run',id: run.id,json: runCanonical(run),previous: null }],'r6-fixed-admission',[link]); effects++; })(),error => (error as { disposition?: string }).disposition === 'unknown');
   assert.equal(effects,0);
-  await assert.rejects(runs.update([{ kind: 'run',id: run.id,json: runCanonical(run),previous: null }],'update','r6-new-id',[link]));
+  await assert.rejects(runs.update([{ kind: 'run',id: run.id,json: runCanonical(run),previous: null }],'r6-new-id',[link]));
   if (client.status().state === 'unavailable') { await client.reopen(); await client.prepare({ allowMigration: false }); }
   assert.equal(await runs.resolvePending(),fault === 'after' ? 'committed' : 'not-committed');
-  assert.equal((await client.receipt('r6-new-id-begin')).found,false);
+  assert.equal((await client.receipt('r6-new-id-commit')).found,false);
   const fixedReceipt = await client.receipt('r6-fixed-admission-commit');
   assert.equal(fixedReceipt.found,fault === 'after');
   if (fault === 'after') {
@@ -341,7 +341,7 @@ for (const fault of ['before','after']) test(`actualStorage eventclaimed/runcomm
   if (client.status().state === 'unavailable') { await client.reopen(); await client.prepare({ allowMigration: false }); }
   assert.equal(effects,0); assert.equal((await client.receipt('r6-fixed-admission-commit')).found,fault === 'after');
   assert.deepEqual(await client.receipt('r6-fixed-admission-commit'),fixedReceipt,'explicit SDK reopen only resolves the exact receipt, without replay');
-  assert.equal((await client.receipt('r6-new-id-begin')).found,false);
+  assert.equal((await client.receipt('r6-new-id-commit')).found,false);
 });
 
 test('explicit owner operations persist recovery, prune, audit eviction, deletion and restore with one commit per batch', async t => {
@@ -384,7 +384,7 @@ test('explicit owner operations persist recovery, prune, audit eviction, deletio
   assert.deepEqual(saved.documents.tombstones,[]);
   const db = new DatabaseSync(join(f.stateDir,'state.sqlite'),{ readOnly: true });
   try {
-    assert.equal((db.prepare("SELECT count(*) AS n FROM operation_receipts WHERE scope = 'triggers' AND command = 'commit'").get() as { n: number }).n,5);
+    assert.equal((db.prepare("SELECT count(*) AS n FROM operation_receipts WHERE scope = 'triggers' AND command IN ('commit','apply')").get() as { n: number }).n,5);
     assert.equal((db.prepare('SELECT logical_bytes FROM triggers_state').get() as { logical_bytes: number }).logical_bytes,Buffer.byteLength(serializeState(saved.documents)));
   } finally { db.close(); }
 });
@@ -408,7 +408,7 @@ test('refused explicit delete batch rolls back removal, cancellation, tombstone,
   assert.equal(store.state,current,'SQL refusal never publishes the mutated draft');
   assert.deepEqual(store.state,original); assert.deepEqual(await f.repository.exportCurrent(),before);
   const read = new DatabaseSync(join(f.stateDir,'state.sqlite'),{ readOnly: true });
-  try { assert.equal((read.prepare("SELECT count(*) AS n FROM operation_receipts WHERE scope = 'triggers' AND command = 'commit'").get() as { n: number }).n,1,'refused mixed row operations have no commit receipt'); }
+  try { assert.equal((read.prepare("SELECT count(*) AS n FROM operation_receipts WHERE scope = 'triggers' AND command IN ('commit','apply')").get() as { n: number }).n,1,'refused mixed row operations have no commit receipt'); }
   finally { read.close(); }
 });
 

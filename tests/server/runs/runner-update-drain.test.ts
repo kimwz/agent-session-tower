@@ -13,6 +13,7 @@ import type { Run, Session } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { savedRows } from '../../helpers/row-writes.js';
 
 const nativeId = '10000000-0000-4000-8000-000000000001';
 const owner = { kind: 'owner' as const };
@@ -434,14 +435,11 @@ test('a Codex app submission withdrawn for the update waits for the new worker',
 
 test('a wrap-up request is never saved as keepQueued', async t => {
   const f = await fixture(); t.after(f.cleanup);
-  // Inspect the real staged row payloads; the SDK still executes every command.
+  // Inspect the real row payloads; the SDK still executes every command.
   const client = f.manager.sqlFixture(), write = client.write.bind(client);
   const writes: Array<Array<Record<string, unknown>>> = [];
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      const lines = Buffer.from((args[2] as { data: string }).data, 'base64').toString('utf8').trim().split('\n');
-      writes.push(lines.slice(1).map(line => JSON.parse(line)).filter(row => row.kind === 'run' && !row.remove).map(row => row.value));
-    }
+    writes.push(savedRows(args).filter(row => row.kind === 'run' && !row.remove).map(row => row.value));
     return write<T>(...args);
   };
   t.after(() => { client.write = write; });

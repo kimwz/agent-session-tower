@@ -11,7 +11,9 @@ import { MASTER_FOLDER } from '../../../shared/master.js';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
 import { runToolResolver } from '../../../server/api/run-tools.js';
 import { RunManager, fixtureDocuments, fixtureReplaceRuns, fixtureCommandError } from './sql-fixture.js';
-import { canonical, runHash } from '../../../server/runs/storage-codec.js';
+import { canonical } from '../../../server/runs/storage-codec.js';
+import { sha256 } from '../../../server/storage/rows.js';
+import { savedText } from '../../helpers/row-writes.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { MAX_ATTACHMENT_BYTES } from '../../../shared/attachments.js';
@@ -462,7 +464,7 @@ test('failed admission and full queues roll back only newly saved attachment fil
     const client = f.manager.sqlFixture(), write = client.write.bind(client);
     let refused = false;
     client.write = async <T>(...args: Parameters<typeof client.write>) => {
-      if (!refused && args[0] === 'runs' && args[1] === 'begin') { refused = true; throw new Error('Known SQL admission refusal'); }
+      if (!refused && savedText(args)) { refused = true; throw new Error('Known SQL admission refusal'); }
       return write<T>(...args);
     };
     await assert.rejects(f.manager.enqueue(f.session.id, 'rejected', { attachmentIds: [first.attachments![0].id], attachments: [input] }), /Cannot save/);
@@ -715,28 +717,20 @@ test('rejected persistence never launches an instruction later from the polling 
   try{
     const before = await fixtureDocuments(f.manager);
     const repository = new RunsRepository(client), head = await repository.head();
-    let staged: Buffer | undefined, failedCommand: string | undefined, commits = 0;
+    let failedCommand: string | undefined, commits = 0;
     client.write = async <T>(...args: Parameters<typeof client.write>) => {
-      if (args[0] === 'runs' && args[1] === 'stage') {
-        const payload = args[2] as { part: number; data: string };
-        assert.equal(payload.part, 0, 'this small admission fits in one fixture chunk');
-        staged = Buffer.from(payload.data, 'base64');
-      }
-      if (args[0] === 'runs' && args[1] === 'commit') {
+      const text = savedText(args);
+      if (text) {
         commits++;
-        assert.ok(staged);
-        const lines = staged.toString('utf8').trimEnd().split('\n');
+        const lines = text.trimEnd().split('\n');
         const header = JSON.parse(lines[0]);
         assert.ok(lines.slice(1).some(line => JSON.parse(line).kind === 'instruction'));
-        // The real SQL handler writes both rows, then rejects the canonical request hash.
-        // Its transaction must roll back those writes before admission can be acknowledged.
+        // The real SQL handler rejects the canonical request hash; no row may stay behind,
+        // and admission must not be acknowledged.
         lines[0] = canonical({ ...header, requestSha256: '0'.repeat(64) });
         const bytes = Buffer.from(lines.join('\n') + '\n');
-        const intent = `${(args[2] as { intent: string }).intent}-fault`;
-        await write('runs', 'begin', { intent, bytes: bytes.length, sha256: runHash(bytes), chunks: 1 }, `${intent}-begin`);
-        await write('runs', 'stage', { intent, part: 0, data: bytes.toString('base64') }, `${intent}-stage`);
         failedCommand = args[3];
-        try { return await write<T>('runs', 'commit', { intent }, args[3]); }
+        try { return await write<T>('runs', 'apply', { intent: 'fault', sha256: sha256(bytes), data: bytes.toString('base64') }, args[3]); }
         catch (error) {
           assert.ok(error instanceof fixtureCommandError(client));
           assert.equal(error.code, 'domain-failed');

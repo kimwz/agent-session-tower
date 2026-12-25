@@ -6,9 +6,11 @@ import type { DomainWriteContext } from '../../../server/storage/domain.js';
 import { runsDomain } from '../../../server/runs/storage-commands.js';
 import { runsSchema } from '../../../server/runs/storage-schema.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
-import { canonical, runHash, type RunChange } from '../../../server/runs/storage-codec.js';
+import { canonical, type RunChange } from '../../../server/runs/storage-codec.js';
+import { sha256 } from '../../../server/storage/rows.js';
+import { savedText } from '../../helpers/row-writes.js';
 import { triggersSchema } from '../../../server/triggers/storage-schema.js';
-import { rowsOf, logicalBytes, rowCost, triggerHash } from '../../../server/triggers/storage-codec.js';
+import { rowsOf, logicalBytes, rowCost } from '../../../server/triggers/storage-codec.js';
 import type { TriggerAdmissionLink } from '../../../server/triggers/storage-commands.js';
 import { empty } from '../../../server/triggers/state.js';
 import { restoreRuns } from '../../../server/runs/run-history.js';
@@ -42,15 +44,15 @@ function fixture() {
   db.prepare('INSERT INTO triggers_state VALUES (1,1,?)').run(logicalBytes(rows));
   // Seed row costs through the same codec; settings and event are the only fixture rows.
   for (const row of rows) db.prepare('UPDATE triggers_rows SET logical_bytes = ? WHERE kind = ? AND id = ?').run(rowCost(row,row.json),row.kind,row.id);
-  const link: TriggerAdmissionLink = { storageId,generation: 1,revision: 1,eventId: 'event',requestId,eventSha256: triggerHash(rows.find(row => row.kind === 'events')!.json) };
+  const link: TriggerAdmissionLink = { storageId,generation: 1,revision: 1,eventId: 'event',requestId,eventSha256: sha256(rows.find(row => row.kind === 'events')!.json) };
   const run = { id: '20000000-0000-4000-8000-000000000001',sessionId: 'codex:fixture',prompt: 'fixture',status: 'queued',createdAt: '2026-10-01T00:00:00Z',output: '',autoPromptId: requestId,origin: { kind: 'trigger',eventId: 'event',triggerId: 'trigger' },attachments: [{ id: '30000000-0000-4000-8000-000000000001',name: 'fixture.txt',mimeType: 'text/plain',size: 1 }] };
   const changes = (): RunChange[] => [{ kind: 'run',id: run.id,json: canonical(run),previous: null }];
   let loseResponse = false;
-  const writes: string[] = [], lookups: string[] = [];
+  const writes: string[] = [], payloads: unknown[] = [], lookups: string[] = [];
   const receipt = (id: string) => {
     lookups.push(id);
     const row = db.prepare('SELECT payload,result FROM receipts WHERE id = ?').get(id) as { payload: string; result: string } | undefined;
-    return row ? { found: true,receipt: { scope: 'runs',command: id.endsWith('-commit') ? 'commit' : id.endsWith('-begin') ? 'begin' : 'stage',payloadSha256: runHash(row.payload),result: { state: 'included',value: JSON.parse(row.result) } } } : { found: false };
+    return row ? { found: true,receipt: { scope: 'runs',command: 'apply',payloadSha256: sha256(row.payload),result: { state: 'included',value: JSON.parse(row.result) } } } : { found: false };
   };
   const storage = {
     gate: async () => ({ open: true,reasons: [] }),receipt: async (id: string) => receipt(id),
@@ -59,7 +61,7 @@ function fixture() {
       return { revision: Number((db.prepare('SELECT revision FROM runs_state').get() as { revision: number }).revision),authority: { authority: 'database',generation: 1 } };
     },
     write: async (_scope: string,command: string,payload: unknown,id: string) => {
-      writes.push(id);
+      writes.push(id); payloads.push(payload);
       const previous = db.prepare('SELECT payload,result FROM receipts WHERE id = ?').get(id) as { payload: string; result: string } | undefined;
       if (previous) { assert.equal(previous.payload,JSON.stringify(payload)); return JSON.parse(previous.result); }
       db.exec('BEGIN IMMEDIATE');
@@ -70,35 +72,35 @@ function fixture() {
         db.prepare('INSERT INTO receipts VALUES (?,?,?)').run(id,JSON.stringify(payload),JSON.stringify(result));
         db.exec('COMMIT');
         committed = true;
-        if (command === 'commit' && loseResponse) throw Object.assign(new Error('Lost commit response'),{ disposition: 'unknown' });
+        if (command === 'apply' && loseResponse) throw Object.assign(new Error('Lost commit response'),{ disposition: 'unknown' });
         return result;
       } catch (error) { if (!committed) db.exec('ROLLBACK'); throw error; }
     },
   } as unknown as StorageClient;
   const repository = new RunsRepository(storage);
   const event = () => JSON.parse((db.prepare("SELECT json FROM triggers_rows WHERE kind = 'events'").get() as { json: string }).json);
-  return { db,run,link,changes,repository,event,writes,lookups,loseResponse: () => { loseResponse = true; } };
+  return { db,run,link,changes,repository,event,writes,payloads,lookups,loseResponse: () => { loseResponse = true; } };
 }
 
 test('local session event, fresh run and fixed receipt commit together; duplicate returns receipt and payload conflicts refuse', async t => {
   const f = fixture(); t.after(() => f.db.close());
-  await f.repository.update(f.changes(),'update','fixed',[f.link]);
+  await f.repository.update(f.changes(),'fixed',[f.link]);
   assert.equal(f.event().status,'running'); assert.equal(f.event().dispatch.runId,f.run.id);
   assert.deepEqual(JSON.parse((f.db.prepare("SELECT json FROM runs_rows WHERE kind = 'run'").get() as { json: string }).json).attachments,f.run.attachments);
   assert.equal((f.db.prepare('SELECT revision FROM triggers_state').get() as { revision: number }).revision,2);
   const count = f.writes.length;
-  await f.repository.update(f.changes(),'update','fixed',[f.link]);
+  await f.repository.update(f.changes(),'fixed',[f.link]);
   assert.equal(f.writes.length,count);
-  await assert.rejects(f.repository.update(f.changes(),'update','fixed',[{ ...f.link,requestId: 'other' }]),/conflicts/);
+  await assert.rejects(f.repository.update(f.changes(),'fixed',[{ ...f.link,requestId: 'other' }]),/conflicts/);
 });
 
 test('commit response loss leaves provider at zero; resolve only exact command/hash without replay', async t => {
   const f = fixture(); t.after(() => f.db.close());
   f.loseResponse(); let providers = 0;
-  await assert.rejects((async () => { await f.repository.update(f.changes(),'update','lost',[f.link]); providers++; })(),/Lost/);
+  await assert.rejects((async () => { await f.repository.update(f.changes(),'lost',[f.link]); providers++; })(),/Lost/);
   assert.equal(providers,0); assert.equal(f.event().status,'running');
   const pending = f.repository.pending()!; assert.equal(pending.attemptedCommandId,'lost-commit');
-  assert.equal(pending.attemptedPayloadSha256,runHash(JSON.stringify({ intent: 'lost' })));
+  assert.equal(pending.attemptedPayloadSha256,sha256(JSON.stringify(f.payloads.at(-1))));
   const count = f.writes.length;
   assert.equal(await f.repository.resolvePending(),'committed');
   assert.equal(f.writes.length,count); assert.equal(f.lookups.at(-1),'lost-commit'); assert.equal(providers,0);
@@ -106,7 +108,7 @@ test('commit response loss leaves provider at zero; resolve only exact command/h
 
 test('crash after commit before provider never replays an ordinary queued trigger run on restoration', async t => {
   const f = fixture(); t.after(() => f.db.close());
-  await f.repository.update(f.changes(),'update','crash',[f.link]);
+  await f.repository.update(f.changes(),'crash',[f.link]);
   const saved = JSON.parse((f.db.prepare("SELECT json FROM runs_rows WHERE kind = 'run'").get() as { json: string }).json);
   assert.equal(restoreRuns([saved],new Map()).runs[0].status,'cancelled');
   assert.equal(f.event().status,'running'); assert.equal(f.event().dispatch.runId,saved.id);
@@ -116,7 +118,7 @@ for (const [name,patch] of [
   ['revision',{ revision: 2 }],['generation',{ generation: 2 }],['storage identity',{ storageId: 'foreign' }],['request',{ requestId: 'foreign' }],['event hash',{ eventSha256: '0'.repeat(64) }],
 ] as const) test(`invalid ${name} rolls back run, event and receipt`, async t => {
   const f = fixture(); t.after(() => f.db.close());
-  await assert.rejects(f.repository.update(f.changes(),'update','refused',[{ ...f.link,...patch }]));
+  await assert.rejects(f.repository.update(f.changes(),'refused',[{ ...f.link,...patch }]));
   assert.equal(f.event().status,'claimed'); assert.equal(f.db.prepare('SELECT 1 FROM runs_rows').get(),undefined);
   assert.equal(f.db.prepare("SELECT 1 FROM receipts WHERE id = 'refused-commit'").get(),undefined);
 });
@@ -124,7 +126,7 @@ for (const [name,patch] of [
 test('another run with the same request refuses without admitting a second run', async t => {
   const f = fixture(); t.after(() => f.db.close());
   f.db.prepare('INSERT INTO runs_rows VALUES (?,?,?,?,?,?)').run('run','other',0,canonical({ ...f.run,id: 'other' }),'queued',f.run.sessionId);
-  await assert.rejects(f.repository.update(f.changes(),'update','duplicate',[f.link]),/already admitted/);
+  await assert.rejects(f.repository.update(f.changes(),'duplicate',[f.link]),/already admitted/);
   assert.equal(f.event().status,'claimed');
   assert.equal((f.db.prepare('SELECT count(*) AS n FROM runs_rows').get() as { n: number }).n,1);
 });
@@ -141,20 +143,20 @@ for (const guard of ['status','untrusted','remote','folder','coordinator','runs-
   f.db.prepare("UPDATE triggers_rows SET json = ? WHERE kind = 'events'").run(json);
   if (guard.endsWith('-authority')) f.db.prepare("UPDATE domain_imports SET authority = 'legacy-exported' WHERE domain = ?").run(guard.split('-')[0]);
   if (guard === 'budget') f.db.prepare("UPDATE triggers_rows SET logical_bytes = 10000001 WHERE kind = 'settings'").run();
-  await assert.rejects(f.repository.update(f.changes(),'update','guard',[{ ...f.link,eventSha256: triggerHash(json) }]));
+  await assert.rejects(f.repository.update(f.changes(),'guard',[{ ...f.link,eventSha256: sha256(json) }]));
   assert.equal(f.event().status,event.status); assert.equal(f.db.prepare('SELECT 1 FROM runs_rows').get(),undefined);
   assert.equal(f.db.prepare("SELECT 1 FROM receipts WHERE id = 'guard-commit'").get(),undefined);
 });
 
 test('unknown receipt with a different payload hash stays unresolved and cannot admit or replay', async t => {
   const f = fixture(); t.after(() => f.db.close()); f.loseResponse();
-  await assert.rejects(f.repository.update(f.changes(),'update','unknown',[f.link]));
+  await assert.rejects(f.repository.update(f.changes(),'unknown',[f.link]));
   const pending = f.repository.pending();
   f.db.prepare("UPDATE receipts SET payload = ? WHERE id = 'unknown-commit'").run(JSON.stringify({ intent: 'different' }));
   const count = f.writes.length;
   await assert.rejects(f.repository.resolvePending(),/hash conflict/);
   assert.equal(f.repository.pending(),pending); assert.equal(f.writes.length,count);
-  await assert.rejects(f.repository.update(f.changes(),'update','new-id',[f.link]),/Lost/);
+  await assert.rejects(f.repository.update(f.changes(),'new-id',[f.link]),/Lost/);
   assert.equal(f.writes.length,count);
 });
 
@@ -183,14 +185,10 @@ for (const response of ['known','lost'] as const) test(`actual dispatch local tr
     create: async () => { throw new Error('Fixture forbids folder creation'); },
   }, () => Date.parse(session.createdAt), { isHeld: () => false,githubClient: async () => { throw new Error('Fixture forbids GitHub'); } });
   const write = client.write.bind(client);
-  let entered!: () => void, release!: () => void, targetIntent: string | undefined;
+  let entered!: () => void, release!: () => void;
   const saving = new Promise<void>(resolve => { entered = resolve; }), held = new Promise<void>(resolve => { release = resolve; });
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      const payload = args[2] as { intent: string; data: string };
-      if (Buffer.from(payload.data,'base64').toString('utf8').includes('triggerLinks')) targetIntent = payload.intent;
-    }
-    if (args[0] === 'runs' && args[1] === 'commit' && (args[2] as { intent: string }).intent === targetIntent) {
+    if (savedText(args)?.includes('triggerLinks')) {
       entered(); await held;
       const result = await write<T>(...args);
       if (response === 'lost') throw Object.assign(new Error('Lost linked commit response'),{ disposition: 'unknown' });

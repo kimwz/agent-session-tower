@@ -176,7 +176,7 @@ export class RunHistory {
       }
       const triggerLinks = changes.filter(row => row.kind === 'run' && row.previous === null && !row.remove)
         .flatMap(row => { const link = this.triggerLinks.get(row.id); return link ? [link] : []; });
-      try { await this.repository!.update(changes, 'update', id, triggerLinks.length ? triggerLinks : undefined); }
+      try { await this.repository!.update(changes, id, triggerLinks); }
       catch (error) {
         if (admissionUncertain(error)) {
           this.unknown = new RunAdmissionUncertain('Run admission has an uncertain durable result. Resolve its fixed receipt before starting or resending.',

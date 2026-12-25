@@ -30,7 +30,7 @@ interface ClaudeControlOptions {
   onApproval(approval: RunApproval): void;
   onCancelled(id: string): void;
   onError(error: Error): void;
-  /** Claude answered `initialize`: from now on the turn can take inserted instructions. */
+  /** Claude has the prompt: from now on the turn can take inserted instructions. */
   onReady?(): void;
   initializeTimeoutMs?: number;
   /** How long an instruction may wait for its replay once the turn has ended. */
@@ -43,6 +43,7 @@ export class ClaudeControl {
   private readonly pending = new Map<string, Pending>();
   private readonly settled = new Set<string>();
   private input?: Message;
+  private promptAllowed = false;
   private closed = false;
   private initialized = false;
   private timer?: ReturnType<typeof setTimeout>;
@@ -54,6 +55,7 @@ export class ClaudeControl {
 
   constructor(private readonly options: ClaudeControlOptions) {}
 
+  /** Prepares the turn; its prompt goes out once Claude answered `initialize` and `allowPrompt` was called. */
   start(input: Message): void {
     this.input = input;
     this.sessionId = typeof input.session_id === 'string' ? input.session_id : undefined;
@@ -79,9 +81,7 @@ export class ClaudeControl {
       if (response.subtype !== 'success') { this.fail(new Error('Claude Code could not initialize its permission connection. No instruction was submitted.')); return true; }
       this.initialized = true;
       if (this.timer) clearTimeout(this.timer);
-      const input = this.input; this.input = undefined;
-      if (input) void this.send(input);
-      this.options.onReady?.();
+      this.submit();
       return true;
     }
     if (event.type === 'control_cancel_request') {
@@ -130,6 +130,16 @@ export class ClaudeControl {
     return true;
   }
 
+  /** The start of the turn is saved, so no later worker would start it again (see TurnHost.runSaved). */
+  allowPrompt(): void { this.promptAllowed = true; this.submit(); }
+
+  private submit(): void {
+    if (!this.initialized || !this.promptAllowed || !this.input) return;
+    const input = this.input; this.input = undefined;
+    void this.send(input);
+    this.options.onReady?.();
+  }
+
   /** `denial` is what Claude is told when Tower, not the owner, denies it. */
   async respond(id: string, decision: RunApprovalResponse, denial = 'The user denied this tool request in Agent Session Tower.'): Promise<void> {
     const pending = this.pending.get(id);
@@ -152,7 +162,7 @@ export class ClaudeControl {
     }
   }
 
-  canSteer(): boolean { return this.initialized && !this.closed; }
+  canSteer(): boolean { return this.initialized && !this.input && !this.closed; }
 
   hasPendingSteers(): boolean { return this.steers.size > 0; }
 

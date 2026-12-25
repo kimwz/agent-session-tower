@@ -158,43 +158,41 @@ ${fault === 'inspect-exit-once' ? `parentPort.on('message', message => {
 });` : ''}
 const schema = ${retentionCutover ? `{ ...retentionSchema, cutover: { artifactVersion: '1.121.0', importContract: 1 } }` : 'retentionSchema'};
 ${!['before', 'after', 'runs-before'].includes(fault) ? '' : `let commitId = -1;
-parentPort.on('message', message => { if (message.op === 'write' && message.command === 'commit'${fault === 'runs-before' ? " && message.domain === 'runs'" : ''}) { commitId = message.id; ${['before', 'runs-before'].includes(fault) ? 'process.exit(9);' : ''} } });
+parentPort.on('message', message => { if (message.op === 'write' && ['commit', 'apply'].includes(message.command)${fault === 'runs-before' ? " && message.domain === 'runs'" : ''}) { commitId = message.id; ${['before', 'runs-before'].includes(fault) ? 'process.exit(9);' : ''} } });
 const post = parentPort.postMessage.bind(parentPort);
 parentPort.postMessage = message => { if (message.id === commitId) process.exit(9); post(message); };`}
 const domain = retentionDomainFor(schema);
+// The text of the rows a one-command save carries.
+const savedRows = message => message.op === 'write' && message.command === 'apply' ? Buffer.from(JSON.parse(message.payload).data, 'base64').toString('utf8') : '';
 ${['after-native-hold', 'after-steer-hold', 'runs-refuse-compensation-loss'].includes(fault) ? `let lostIntent, lostCommitId = -1;
 const lossMarker = ${JSON.stringify(join(directory, `${fault}-consumed`))};
 parentPort.on('message', message => {
-  if (!existsSync(lossMarker) && message.op === 'write' && message.command === 'stage' && Buffer.from(JSON.parse(message.payload).data, 'base64').toString('utf8').includes(${JSON.stringify(fault === 'after-steer-hold' ? 'sending' : 'native-hold-response-lost')})) lostIntent = JSON.parse(message.payload).intent;
-  if (message.op === 'write' && message.command === 'commit' && lostIntent && JSON.parse(message.payload).intent === lostIntent) lostCommitId = message.id;
+  if (existsSync(lossMarker) || !savedRows(message).includes(${JSON.stringify(fault === 'after-steer-hold' ? 'sending' : 'native-hold-response-lost')})) return;
+  lostIntent = JSON.parse(message.payload).intent; lostCommitId = message.id;
 });
 const post = parentPort.postMessage.bind(parentPort);
 parentPort.postMessage = message => { if (message.id === lostCommitId && message.ok) { writeFileSync(lossMarker, 'consumed', { flag: 'wx', mode: 0o600 }); process.exit(9); } post(message); };` : ''}
-${fault === 'after-unsent-compensation' && runsRelease ? `let armed = false, compensationIntent, compensationCommit = -1;
+${fault === 'after-unsent-compensation' && runsRelease ? `let armed = false, compensationCommit = -1;
 const compensationMarker = ${JSON.stringify(join(directory, 'after-unsent-compensation-consumed'))};
 parentPort.on('message', message => {
-  if (existsSync(compensationMarker) || message.domain !== 'runs' || message.op !== 'write') return;
-  const payload = JSON.parse(message.payload);
-  if (message.command === 'stage') {
-    const text = Buffer.from(payload.data, 'base64').toString('utf8');
-    if (text.includes('sending')) armed = true;
-    else if (armed && text.includes('queued')) compensationIntent = payload.intent;
-  }
-  if (message.command === 'commit' && payload.intent === compensationIntent) compensationCommit = message.id;
+  if (existsSync(compensationMarker) || message.domain !== 'runs') return;
+  const text = savedRows(message);
+  if (text.includes('sending')) armed = true;
+  else if (armed && text.includes('queued')) compensationCommit = message.id;
 });
 const post = parentPort.postMessage.bind(parentPort);
 parentPort.postMessage = message => { if (message.id === compensationCommit && message.ok) { writeFileSync(compensationMarker, 'consumed', { flag: 'wx', mode: 0o600 }); process.exit(9); } post(message); };` : ''}
-${fault === 'runs-refuse-compensation-loss' && runsRelease ? `const commit = runsDomain.commands.commit;
+${fault === 'runs-refuse-compensation-loss' && runsRelease ? `const apply = runsDomain.commands.apply;
 let refused = false;
-runsDomain.commands.commit = { ...commit, run(context, payload) {
+runsDomain.commands.apply = { ...apply, run(context, payload) {
   if (!refused && lostIntent === payload.intent && !existsSync(lossMarker)) { refused = true; throw Object.assign(new Error('fixture known runs write refusal'), { storageCode: 'domain-failed' }); }
-  return commit.run(context, payload);
+  return apply.run(context, payload);
 } };` : ''}
-${fault === 'refuse-once' ? `const commit = domain.commands.commit;
+${fault === 'refuse-once' ? `const apply = domain.commands.apply;
 let refused = false;
-domain.commands.commit = { ...commit, run(context, payload) {
+domain.commands.apply = { ...apply, run(context, payload) {
   if (!refused) { refused = true; throw Object.assign(new Error('fixture known write refusal'), { storageCode: 'domain-failed' }); }
-  return commit.run(context, payload);
+  return apply.run(context, payload);
 } };` : ''}
 ${['corrupt', 'io'].includes(fault) ? `const head = domain.commands.head;
 domain.commands.head = { ...head, run(context, payload) {
@@ -205,10 +203,11 @@ domain.commands.head = { ...head, run(context, payload) {
   try { db.prepare('SELECT * FROM damage').all(); } finally { db.close(); }
   return head.run(context, payload);
 } };` : ''}
-${fault === 'remote-completed-refused' && externalDomains ? `const mutate = remoteDomain.commands.mutate;
-remoteDomain.commands.mutate = { ...mutate, run(context, payload) {
-  if (payload.changes.some(row => JSON.parse(row.json).result)) throw Object.assign(new Error('fixture completed receipt refusal'), { storageCode: 'domain-failed' });
-  return mutate.run(context, payload);
+${fault === 'remote-completed-refused' && externalDomains ? `const apply = remoteDomain.commands.apply;
+remoteDomain.commands.apply = { ...apply, run(context, payload) {
+  const [, ...rows] = Buffer.from(payload.data, 'base64').toString('utf8').trimEnd().split('\\n');
+  if (rows.some(row => JSON.parse(JSON.parse(row).json).result)) throw Object.assign(new Error('fixture completed receipt refusal'), { storageCode: 'domain-failed' });
+  return apply.run(context, payload);
 } };` : ''}
 runStorageThread([domain${runsRelease ? ', runsDomain' : ''}${triggersRelease ? ', triggersDomain' : ''}${includePermissions ? ', permissionsDomain' : ''}${externalDomains ? ', remoteDomain, autoPromptDomain, workflowsDomain' : ''}${threadFaultDomain ? ', fixtureDomain' : ''}]);`;
     const profile = JSON.stringify({ root, version, preparation, retentionCutover, includePermissions, externalDomains, threadFaultDomain, manifest: manifest.digest, capture, actualACapture, triggerACapture, product: product && { sourceHash: product.artifact.sourceHash, serviceFixture: product.serviceFixture } });

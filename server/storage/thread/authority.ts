@@ -12,10 +12,10 @@ import type { DomainAuthorityWriter } from '../domain.js';
  * holds the domain, under the reader/writer contracts this build has.
  */
 
-interface Row { domain: string; authority: string; generation: number; manifest_sha256: string; reader_contract: number; writer_contract: number; committed_at: string; app_version: string; source_hash: string; owner_epoch: number }
+export interface AuthorityRow { domain: string; authority: string; generation: number; manifest_sha256: string; reader_contract: number; writer_contract: number; committed_at: string; app_version: string; source_hash: string; owner_epoch: number }
 const SHA256 = /^[0-9a-f]{64}$/;
 
-function authorityOf(row: Row): DomainAuthority {
+export function authorityOf(row: AuthorityRow): DomainAuthority {
   return {
     domain: row.domain, authority: row.authority as DomainAuthority['authority'], generation: Number(row.generation), manifestSha256: row.manifest_sha256,
     readerContract: Number(row.reader_contract), writerContract: Number(row.writer_contract), committedAt: row.committed_at,
@@ -24,13 +24,13 @@ function authorityOf(row: Row): DomainAuthority {
 }
 
 export function readAuthority(db: DatabaseSync): DomainAuthority[] {
-  return (db.prepare('SELECT * FROM domain_imports ORDER BY domain').all() as unknown as Row[]).map(authorityOf);
+  return (db.prepare('SELECT * FROM domain_imports ORDER BY domain').all() as unknown as AuthorityRow[]).map(authorityOf);
 }
 
 /** The writer one domain's write command receives. It may only change that domain's row. */
 export function authorityWriter(db: DatabaseSync, schema: StorageDomainSchema, context: { ownerEpoch: number; now: string; identity: StorageBuildIdentity }): DomainAuthorityWriter {
   const current = () => {
-    const row = db.prepare('SELECT * FROM domain_imports WHERE domain = ?').get(schema.domain) as unknown as Row | undefined;
+    const row = db.prepare('SELECT * FROM domain_imports WHERE domain = ?').get(schema.domain) as unknown as AuthorityRow | undefined;
     return row ? authorityOf(row) : undefined;
   };
   const refuse = (storageCode: 'no-cutover-contract' | 'authority-missing' | 'contract-mismatch', message: string) => Object.assign(new Error(message), { storageCode });

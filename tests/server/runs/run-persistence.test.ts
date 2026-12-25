@@ -15,6 +15,7 @@ import { retainedReceipts } from '../../../server/runs/permission-continuation.j
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { parseRunDocuments } from '../../../server/runs/storage-codec.js';
 import { until } from '../../helpers/until.ts';
+import { savedText } from '../../helpers/row-writes.js';
 
 const ID = '10000000-0000-4000-8000-000000000001';
 
@@ -155,11 +156,8 @@ test('a known SQL failure retries only the touched run and does not rewrite save
   const write = f.db.write.bind(f.db);
   let failed = false, identityWrites = 0;
   f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => {
-    if (!failed && args[0] === 'runs' && args[1] === 'begin') { failed = true; throw new Error('Known refusal before staging'); }
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      const payload = Buffer.from((args[2] as { data: string }).data, 'base64').toString('utf8');
-      if (payload.includes(createdId)) identityWrites++;
-    }
+    if (!failed && savedText(args)) { failed = true; throw new Error('Known refusal'); }
+    if (savedText(args)?.includes(createdId)) identityWrites++;
     return write<T>(...args);
   };
   live.prompt = 'Saved after the failure'; f.internals.changed(live);
@@ -264,7 +262,7 @@ test('a required-instruction SQL failure admits neither the run nor its instruct
   const run: Run = { id, sessionId: `codex:${ID}`, origin: { kind: 'owner' }, prompt: 'Needs policy', status: 'queued', createdAt: new Date().toISOString(), output: '', instructions: { text: 'Policy', required: true } };
   f.internals.runs.set(id, run);
   const write = f.db.write.bind(f.db);
-  f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => { if (args[0] === 'runs' && args[1] === 'commit') throw new Error('Known instruction commit failure'); return write<T>(...args); };
+  f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => { if (savedText(args)) throw new Error('Known instruction commit failure'); return write<T>(...args); };
   f.internals.changed(run);
   await assert.rejects(f.manager.flushState(), { kind: 'unavailable', message: /Cannot save the instruction queue/ });
   const current = (await new RunsRepository(f.db).exportCurrent()).documents;

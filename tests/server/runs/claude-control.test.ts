@@ -15,12 +15,26 @@ function fixture(timeout = 5000, steerTimeout = 5000) {
     onApproval: approval => approvals.push(approval), onCancelled: id => cancelled.push(id), onError: error => errors.push(error), initializeTimeoutMs: timeout, steerTimeoutMs: steerTimeout,
   });
   const input = { type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text: 'literal $(not a command)' }] } };
-  control.start(input);
+  control.start(input); control.allowPrompt();
   const initialize = () => control.handle({ type: 'control_response', response: { subtype: 'success', request_id: written[0].request_id, response: { account: { private: true } } } });
   const ask = (id = 'permission-1', input: object = { command: 'gh --version' }) => control.handle({ type: 'control_request', request_id: id,
     request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tool-1', input, description: 'Read the CLI version' } });
   return { control, written, approvals, cancelled, errors, initialize, input, ask, failWrites: () => { failWrites = true; } };
 }
+
+test('the prompt waits for allowPrompt, and nothing can be inserted before it', async t => {
+  const written: Record<string, any>[] = [];
+  let ready = 0;
+  const control = new ClaudeControl({ write: async message => { written.push(message); }, onApproval: () => {}, onCancelled: () => {}, onError: error => assert.fail(error), onReady: () => { ready++; } });
+  t.after(() => control.close());
+  const input = { type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: 'hi' } };
+  control.start(input);
+  control.handle({ type: 'control_response', response: { subtype: 'success', request_id: written[0].request_id } });
+  assert.equal(written.length, 1); assert.equal(control.canSteer(), false); assert.equal(ready, 0);
+  await assert.rejects(control.steer({ ...input, uuid: 'early' }), { disposition: 'rejected' });
+  control.allowPrompt(); control.allowPrompt();
+  assert.deepEqual(written.slice(1), [input]); assert.equal(control.canSteer(), true); assert.equal(ready, 1);
+});
 
 test('Claude initializes its control channel before submitting the user input exactly once', t => {
   const f = fixture(); t.after(() => f.control.close());
@@ -151,7 +165,7 @@ test('the background request goes only once the instruction is written, and its 
       onApproval: () => {}, onCancelled: () => {}, onError: error => assert.fail(error), initializeTimeoutMs: 5000, steerTimeoutMs: 5000,
     });
     t.after(() => control.close());
-    control.start({ type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: 'hi' } });
+    control.start({ type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: 'hi' } }); control.allowPrompt();
     control.handle({ type: 'control_response', response: { subtype: 'success', request_id: written[0].request_id } });
     const input = { type: 'user', session_id: 'native-session', parent_tool_use_id: null, uuid: 'steer-held', message: { role: 'user', content: 'now' } };
     const sent = control.steer(input, { background: true });
@@ -254,7 +268,7 @@ test('steering registers its replay handler before transport write returns', asy
   });
   t.after(() => control.close());
   const input = { type: 'user', session_id: 'native-session', parent_tool_use_id: null, message: { role: 'user', content: 'hello' } };
-  control.start(input);
+  control.start(input); control.allowPrompt();
   control.handle({ type: 'control_response', response: { subtype: 'success', request_id: written[0].request_id } });
   await control.steer({ ...input, uuid: 'steer-1' });
   assert.equal(control.hasPendingSteers(), false);

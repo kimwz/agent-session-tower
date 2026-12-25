@@ -57,8 +57,12 @@ export interface TurnHost {
   append(run: Run, text: string): void;
   notifyOutput(run: Run): void;
   flush(): Promise<void>;
-  /** Native identity only: wait for its fixed receipt; false means explicit cancellation. */
-  persistNativeIdentity(run: Run): Promise<boolean>;
+  /**
+   * Waits until what was reported of the run so far is on disk, through the receipt of a write whose answer was lost;
+   * false means it was stopped meanwhile. A provider gets the prompt only after this for the run's start: a run still
+   * saved as queued may be started again by a later worker (see restoreRuns). Also used for a new conversation's identity.
+   */
+  runSaved(run: Run): Promise<boolean>;
   stopping(): boolean;
   updating(): boolean;
   /** Whether this run may take the goal's next turn, or should end at this turn so something else can go first. */
