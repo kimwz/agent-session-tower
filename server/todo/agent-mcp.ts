@@ -35,13 +35,13 @@ export async function todoToolsKey(stateDir: string): Promise<string> {
  * The Todo tools as a tool server: each request goes to the web, found anew after a restart, with the turn's Slack
  * thread when its conversation has one, for the tasks it adds (the web checks it).
  */
-export function todoBridge(stateDir: string, slackThread?: TodoSlackThread, ports?: () => Promise<number[]>): ToolBridge {
+export function todoBridge(stateDir: string, slackThread?: TodoSlackThread, ports?: () => Promise<number[]>, live?: () => boolean): ToolBridge {
   const call = async (body: Record<string, unknown>) => {
     let key: unknown;
     try { key = ((await readPrivateJson(join(stateDir, KEY_FILE), 4096)) as { key?: unknown }).key; }
     catch { throw new Error('Agent Session Tower has not started on this computer yet, or could not write its todo tools key, so the todos cannot be reached.'); }
     if (typeof key !== 'string' || !KEY.test(key)) throw new Error('The todo tools key is damaged; restarting Tower writes a new one.');
-    return callWebTools(stateDir, TODO_TOOLS_PATH, key, body, ports);
+    return callWebTools(stateDir, TODO_TOOLS_PATH, key, body, ports, live);
   };
   return { name: TODO_TOOLS_SERVER,
     // The list is this build's own, so a turn that starts while the web restarts still has the tools.
