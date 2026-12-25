@@ -13,7 +13,7 @@ import { BackgroundTaskTracker, messageText, type FinishedTask } from './backgro
 import { buildCreateArgs, buildResumeArgs } from './claude-args.js';
 import { ClaudeControl } from './claude-control.js';
 import { ReplyLog } from './replies.js';
-import { errorMessage, MAX_PROMPT, RunError } from './run-records.js';
+import { errorMessage, MAX_PROMPT, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { privateMcpConfig } from './claude-mcp.js';
 import { awaitToolServers } from './session-mcp.js';
@@ -437,7 +437,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         session.nativeId = actualId;
         host.changed(run);
         identitySaving = true;
-        identitySaved = host.persistNativeIdentity(run).then(() => {}).catch(error => {
+        identitySaved = host.runSaved(run).then(() => {}).catch(error => {
           streamError = `Cannot save the new conversation identity: ${errorMessage(error)}`;
           host.stop(last.id, owned);
         }).finally(() => { identitySaving = false; });
@@ -581,8 +581,13 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
         outstanding: tasks.outstanding, noticePending: Boolean(noticeId), runningTasks: tasks.runningCount, unreadTasks: tasks.unreadCount,
         pendingApproval, pendingSteer: Boolean(pendingSteer), wakeup: wakeups.pending } });
     });
-    owned.claude.start(input);
     host.changed(run);
+    owned.claude.start(input);
+    // Saved while Claude Code initializes, so the prompt rarely waits for it.
+    void host.runSaved(run).then(saved => { if (saved) owned.claude?.allowPrompt(); }, error => {
+      streamError = startNotSaved(error);
+      host.stop(last.id, owned);
+    });
   };
   return { spawn: spawnTurn, start };
 }

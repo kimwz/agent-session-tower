@@ -152,7 +152,7 @@ async function lifecycle(f: Awaited<ReturnType<typeof fixture>>, toolsStop: () =
   // These lifecycle hooks represent a ready host, after production startup has completed.
   const context: Record<string, unknown> = { startupComplete: true, runs: f.runs, autoPrompts: f.auto, retention, temporary, receiptCleanup, clearInterval, secretExpiry: undefined, expiryTimer: undefined, releaseTimer: undefined, stopTelling: () => {}, paused: false, publishCold: () => {}, storageStatus: { admissionOpen: true },
     tools: { ...noop, stop: toolsStop, pause: () => {}, resume: () => {} } };
-  for (const name of ['secrets', 'triggers', 'github', 'slack', 'publicAgents', 'skills', 'tasks', 'compactions', 'worktrees', 'reviewer', 'runner', 'permissions', 'sessions', 'ledger', 'receiptCleanup']) context[name] = noop;
+  for (const name of ['secrets', 'triggers', 'github', 'slack', 'publicAgents', 'skills', 'tasks', 'compactions', 'worktrees', 'reviewer', 'runner', 'permissions', 'sessions', 'ledger']) context[name] = noop;
   context.reviewer = new Proxy({}, { get: (_, name) => name === 'release' ? () => { reviewerCalls.push('release'); } : async () => {} });
   const lifecycleSource = source.slice(source.indexOf('      onIdle: async () =>'));
   const callback = (name: string) => { const match = lifecycleSource.match(new RegExp(`^      ${name}: (.+),$`, 'm')); assert.ok(match, name); return runInNewContext(`(${match[1]})`, context) as () => Promise<void>; };

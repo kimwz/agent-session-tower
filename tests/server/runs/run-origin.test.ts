@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { savedText } from '../../helpers/row-writes.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -172,7 +173,7 @@ test('a session is not started when its provenance cannot be saved', async t => 
     findExecutable: async () => '/fixture/codex', spawnProcess: () => { launches++; throw new Error('never'); }, openCodexStdio: async () => { launches++; throw new Error('never'); } });
   await manager.start();
   const client = manager.sqlFixture(), write = client.write.bind(client);
-  client.write = async <T>(...args: Parameters<typeof client.write>) => { if (args[0] === 'runs' && args[1] === 'commit') throw new Error('Cannot save provenance SQL'); return write<T>(...args); };
+  client.write = async <T>(...args: Parameters<typeof client.write>) => { if (savedText(args)) throw new Error('Cannot save provenance SQL'); return write<T>(...args); };
   try {
     await assert.rejects(manager.create({ provider: 'codex', cwd: f.directory, prompt: 'Owner task' }, { origin: { kind: 'owner' } }), /Cannot save/);
     await new Promise(resolve => setTimeout(resolve, 50));

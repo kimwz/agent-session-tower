@@ -77,8 +77,7 @@ export class RetentionStore {
     for (const entry of inputs) validateOperationId(entry.id);
     return this.enqueue(async () => {
       const targets = new Map(inputs.map(entry => [entry.id, entry]));
-      await this.requiredRepository().update([...targets].map(([id, value]) => this.change('entry', id, value, this.entries.get(id))));
-      for (const [id, value] of targets) this.entries.set(id, value);
+      await this.saveEntries(targets);
     });
   }
   async putIfUnchanged(updates: { previous: RetentionJournalEntry; next: RetentionJournalEntry }[], allowed: (id: string) => boolean): Promise<void> {
@@ -88,16 +87,12 @@ export class RetentionStore {
       if (item.previous.id !== item.next.id) throw new Error('Retention guarded update cannot change operation ID.');
     }
     return this.enqueue(async () => {
-      const changes: RetentionChange[] = [];
       const targets = new Map<string, RetentionJournalEntry>();
       for (const { previous, next } of inputs) {
         const current = targets.get(previous.id) ?? this.entries.get(previous.id);
-        if (allowed(previous.id) && JSON.stringify(current) === JSON.stringify(previous)) {
-          changes.push(this.change('entry', next.id, next, current)); targets.set(next.id, next);
-        }
+        if (allowed(previous.id) && JSON.stringify(current) === JSON.stringify(previous)) targets.set(next.id, next);
       }
-      await this.requiredRepository().update(changes);
-      for (const [id, value] of targets) this.entries.set(id, value);
+      await this.saveEntries(targets);
     });
   }
   async removeMetadata(ids: string[]): Promise<void> {
@@ -111,6 +106,10 @@ export class RetentionStore {
       await this.requiredRepository().update(changes);
       for (const change of changes) this.entries.delete(change.id);
     });
+  }
+  private async saveEntries(targets: ReadonlyMap<string, RetentionJournalEntry>): Promise<void> {
+    await this.requiredRepository().update([...targets].map(([id, value]) => this.change('entry', id, value, this.entries.get(id))));
+    for (const [id, value] of targets) this.entries.set(id, value);
   }
   private change(kind: RetentionChange['kind'], id: string, value: unknown, previous: unknown): RetentionChange {
     return { kind, id, json: JSON.stringify(value), previous: previous === undefined ? null : JSON.stringify(previous) };

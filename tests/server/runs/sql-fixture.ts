@@ -1,11 +1,10 @@
 import { mkdir } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { RunManager as ProductionRunManager } from '../../../server/runs/manager.js';
 import type { StorageClient, StorageClientOptions } from '../../../server/storage/client.js';
 import { StorageCommandError } from '../../../server/storage/contract.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { RetentionRepository } from '../../../server/sessions/retention/storage-repository.js';
-import type { RunDocuments } from '../../../server/runs/storage-codec.js';
+import { canonical, type RunDocuments } from '../../../server/runs/storage-codec.js';
 import { TriggersRepository } from '../../../server/triggers/storage-repository.js';
 import { empty, serializeState } from '../../../server/triggers/state.js';
 import { currentStorage } from '../../helpers/current-storage.js';
@@ -119,8 +118,11 @@ export async function fixtureReplaceRuns(manager: RunManager, runs: RunDocuments
   const client = manager.sqlFixture(), closed = manager.fixtureIsClosed();
   if (closed) { await client.reopen(); await client.prepare({ allowMigration: false }); }
   try {
-    const repository = new RunsRepository(client), current = await repository.exportCurrent();
-    await repository.restore({ ...current.documents, runs }, `fixture-restore-${randomUUID()}`);
+    const repository = new RunsRepository(client), { rows } = await repository.exportCurrent();
+    await repository.update([
+      ...rows.filter(row => row.kind === 'run').map(row => ({ ...row, previous: row.json, remove: true })),
+      ...runs.map(run => ({ kind: 'run' as const, id: run.id, json: canonical(run), previous: null })),
+    ]);
   } finally { if (closed) await client.close(); }
 }
 

@@ -13,14 +13,18 @@ import { faultBuild, type FaultBuild } from '../../helpers/fault-storage.js';
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { RunHistory } from '../../../server/runs/run-history.js';
 import { RunManager } from '../../../server/runs/manager.js';
-import { parseRunDocuments, RUN_SOURCE_BYTES, type RunDocuments } from '../../../server/runs/storage-codec.js';
+import { canonical, parseRunDocuments, RUN_SOURCE_BYTES, type RunDocuments } from '../../../server/runs/storage-codec.js';
 import { RemoteRepository } from '../../../server/remote/storage-repository.js';
 import { RemoteRequestLedger } from '../../../server/remote/request-ledger.js';
 import type { Run, Session } from '../../../shared/types.js';
 import type { PermissionRequest } from '../../../shared/permissions.js';
 import { until } from '../../helpers/until.ts';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
+import { savedRows, savedText } from '../../helpers/row-writes.js';
 
+/** Another writer's committed change to one run. */
+const competing = (repository: RunsRepository, run: Run, id: string) =>
+  repository.update([{ kind: 'run', id: run.id, json: canonical({ ...run, output: 'competing revision' }), previous: canonical(run) }], id);
 async function folder(t: TestContext) {
   const path = await realpath(await mkdtemp(join(tmpdir(),'tower-runs-fixture-')));
   t.after(() => rm(path,{ recursive: true, force: true })); return path;
@@ -160,7 +164,7 @@ for (const wrapUp of [false,true]) test(`actual ${wrapUp ? 'update wrap-up globa
   let entered!: () => void, release!: () => void;
   const saving = new Promise<void>(resolve => { entered = resolve; }), wait = new Promise<void>(resolve => { release = resolve; });
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (args[0] === 'runs' && args[1] === 'commit') { entered(); await wait; }
+    if (savedText(args)) { entered(); await wait; }
     return write<T>(...args);
   };
   let outputLost: Promise<void> | undefined;
@@ -227,14 +231,9 @@ test('actual SQLite output reply loss preserves a running ordinary turn after a 
   assert.equal(turns.length,2);
   const write = client.write.bind(client);
   let entered!: () => void, release!: () => void;
-  let outputIntent: string | undefined;
   const saving = new Promise<void>(resolve => { entered = resolve; }), wait = new Promise<void>(resolve => { release = resolve; });
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      const payload = args[2] as { intent: string; data: string };
-      if (Buffer.from(payload.data,'base64').toString('utf8').includes('native-hold-response-lost')) outputIntent = payload.intent;
-    }
-    if (outputIntent && args[0] === 'runs' && args[1] === 'commit' && (args[2] as { intent: string }).intent === outputIntent) { entered(); await wait; }
+    if (savedText(args)?.includes('native-hold-response-lost')) { entered(); await wait; }
     return write<T>(...args);
   };
   turns[1].output('native-hold-response-lost');
@@ -290,7 +289,7 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
   await assert.rejects(manager.permissionDecision(request,'native-hold-response-lost'),(error: { disposition?: string }) => error.disposition === 'uncertain');
   const qReceipt = manager.pendingAdmission()!;
   const identified = identify().then(() => undefined,error => error);
-  await until(() => manager['nativeIdentityWaiters'].get(rId)?.commandId === qReceipt.commandId);
+  await until(() => manager['saveWaiters'].get(rId)?.commandId === qReceipt.commandId);
   await client.reopen(); await client.prepare({ allowMigration: false }); manager.holdStorage();
   let entered!: () => void, release!: () => void;
   const retaining = new Promise<void>(resolve => { entered = resolve; }), attachmentGate = new Promise<void>(resolve => { release = resolve; });
@@ -310,18 +309,15 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
     // Re-arm the existing one-shot response-loss marker for the current identity write.
     await rm(join((await f.faults()).directory,'after-native-hold-consumed'));
   }
-  let staged = false, conflicted = false, savedIdentity!: () => void, releaseSave!: () => void;
+  let conflicted = false, savedIdentity!: () => void, releaseSave!: () => void;
   const saving = new Promise<void>(resolve => { savedIdentity = resolve; }), saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      if (Buffer.from((args[2] as { data: string }).data,'base64').toString('utf8').includes(nativeId)) staged = true;
-    }
-    if (staged && args[0] === 'runs' && args[1] === 'commit') {
+    if (savedText(args)?.includes(nativeId)) {
       savedIdentity(); await saveGate;
       if (outcome === 'known-failure' && !conflicted) {
         conflicted = true;
         const repository = new RunsRepository(client), current = await repository.exportCurrent();
-        await repository.output(current.documents.runs.find(run => run.id === rId)!,'competing revision','ordered-identity-known-conflict');
+        await competing(repository,current.documents.runs.find(run => run.id === rId)!,'ordered-identity-known-conflict');
       }
     }
     return write<T>(...args);
@@ -341,14 +337,14 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
     assert.equal((failure as { disposition?: string }).disposition,'uncertain');
     const rReceipt = manager.pendingAdmission()!;
     assert.notEqual(rReceipt.commandId,qReceipt.commandId);
-    await until(() => manager['nativeIdentityWaiters'].get(rId)?.commandId === rReceipt.commandId);
+    await until(() => manager['saveWaiters'].get(rId)?.commandId === rReceipt.commandId);
     assert.equal(submissions,0);
     await assert.rejects(manager.close()); await identified;
-    assert.equal(manager['nativeIdentityWaiters'].size,0); assert.equal(submissions,0);
+    assert.equal(manager['saveWaiters'].size,0); assert.equal(submissions,0);
   } else {
     assert.ok(failure); assert.ok(await identified); assert.equal(conflicted,true);
     assert.equal(manager.pendingAdmission(),undefined); assert.equal(submissions,0);
-    assert.equal(manager['nativeIdentityWaiters'].size,0);
+    assert.equal(manager['saveWaiters'].size,0);
     await assert.rejects(manager.close());
   }
 });
@@ -360,17 +356,13 @@ for (const provider of ['codex','claude'] as const) for (const outcome of ['rece
     await new RunsRepository(initial).importPrepared({ runs: [],created: [],instructions: {} },'a'.repeat(64),'identity-empty'); await initial.close();
     const client = await f.open(knownFailure ? 'normal' : 'after-native-hold');
     const originalWrite = client.write.bind(client);
-    let identityStaged = false, conflicted = false;
+    let conflicted = false;
     if (knownFailure) client.write = async <T>(...args: Parameters<typeof client.write>) => {
-      if (args[0] === 'runs' && args[1] === 'stage') {
-        const payload = args[2] as { data: string };
-        if (Buffer.from(payload.data,'base64').toString('utf8').includes('native-hold-response-lost')) identityStaged = true;
-      }
-      if (identityStaged && !conflicted && args[0] === 'runs' && args[1] === 'commit') {
+      if (!conflicted && savedText(args)?.includes('native-hold-response-lost')) {
         conflicted = true;
         const repository = new RunsRepository(client), current = await repository.exportCurrent();
         // A real competing SQLite revision makes this identity commit a known refusal.
-        await repository.output(current.documents.runs[0],'competing revision','identity-known-conflict');
+        await competing(repository,current.documents.runs[0],'identity-known-conflict');
       }
       return originalWrite<T>(...args);
     };
@@ -470,7 +462,7 @@ test('actual target termination before handover and compensation loss never laun
   let terminated = false;
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
     const result = await write<T>(...args);
-    if (!terminated && args[0] === 'runs' && args[1] === 'commit' && manager.list().find(run => run.id === queued.id)?.steering?.state === 'sending') { terminated = true; end(); }
+    if (!terminated && savedText(args) && manager.list().find(run => run.id === queued.id)?.steering?.state === 'sending') { terminated = true; end(); }
     return result;
   };
   await assert.rejects(manager.steer(queued.id,{ targetRunId: target.id }),(error: { disposition?: string }) => error.disposition === 'uncertain');
@@ -513,9 +505,9 @@ test('R6 operation snapshots only touched rows, preserves queued A→B→A order
   const other = restored.find(row => row.id === untouched.id)!;
   Object.defineProperty(other, 'output', { get() { throw new Error('Untouched history must never be serialized by a write'); } });
   const before = await repository.exportCurrent(), beforeRow = before.rows.find(row => row.id === untouched.id)!;
-  const stagePayloads: string[] = [], write = client.write.bind(client);
+  const saves: Parameters<typeof client.write>[] = [], write = client.write.bind(client);
   client.write = async <T>(...args: Parameters<typeof client.write>) => {
-    if (args[0] === 'runs' && args[1] === 'stage') stagePayloads.push(Buffer.from((args[2] as { data: string }).data, 'base64').toString('utf8'));
+    if (savedText(args)) saves.push(args);
     return write<T>(...args);
   };
   const save = () => history.saveRows({ runs: [run], deleted: [], created: [], deletedCreated: [], retained: new Set() });
@@ -524,13 +516,13 @@ test('R6 operation snapshots only touched rows, preserves queued A→B→A order
   let current = await repository.exportCurrent();
   assert.equal(current.documents.runs.find(row => row.id === touchedId)!.prompt, original);
   assert.equal(current.rows.find(row => row.id === untouched.id)!.json, beforeRow.json);
-  assert.ok(stagePayloads.length >= 2);
-  assert.ok(stagePayloads.every(payload => !payload.includes(untouched.id) && Buffer.byteLength(payload) < 10_000));
-  stagePayloads.length = 0;
+  assert.ok(saves.length >= 2);
+  assert.ok(saves.every(args => !savedText(args)!.includes(untouched.id) && Buffer.byteLength(savedText(args)!) < 10_000));
+  saves.length = 0;
   run.status = 'completed'; run.output = 'Final'; save(); await history.flush();
   current = await repository.exportCurrent();
   assert.equal(current.documents.instructions[touchedId], undefined);
-  const finalRows = stagePayloads.join('').trim().split('\n').slice(1).map(line => JSON.parse(line));
+  const finalRows = saves.flatMap(args => savedRows(args));
   assert.ok(finalRows.some(row => row.kind === 'run' && row.value.status === 'completed'));
   assert.ok(finalRows.some(row => row.kind === 'instruction' && row.id === touchedId && row.remove === true));
   assert.equal((current.documents.runs.find(row => row.id === touchedId) as unknown as { needsInstructions?: boolean }).needsInstructions, undefined);

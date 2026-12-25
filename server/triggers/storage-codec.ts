@@ -1,24 +1,19 @@
-import { createHash } from 'node:crypto';
 import { OnceConsumptionSchema, TriggerInputSchema, TriggerSettingsSchema, type Trigger } from '../../shared/triggers.js';
+import { object, type RowChange, type RowFormat } from '../storage/rows.js';
 import { encodeOnceTrigger } from './once-storage.js';
 import { empty, type EngineState } from './state.js';
 
-export const TRIGGER_CHUNK_BYTES = 196608;
 export const TRIGGER_INTENT_BYTES = 481048576;
 export const ACCEPT_TRIGGER_BYTES = 8_000_000;
 export const MAX_TRIGGER_BYTES = 10_000_000;
-export const triggerHash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
-// Preserve JSON property order as well as collection order. Payload hashes use these exact bytes.
+// Rows keep their JSON property order, so a trigger's stored text is its plain JSON.
 export const canonical = JSON.stringify;
-export function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid trigger storage object.');
-  return value as Record<string, unknown>;
-}
+export const triggersFormat: RowFormat = { scope: 'triggers', label: 'Triggers', moved: 'Triggers authority or current generation changed.', intentBytes: TRIGGER_INTENT_BYTES, collection: ['kind'], order: 'owner' };
 export const ROW_KINDS = ['onceConsumed','triggers','revisions','tombstones','cursors','events','fired','audit','settings','trustedFolders','recentFires','secretGrants'] as const;
 export type TriggerRowKind = typeof ROW_KINDS[number];
 const ARRAYS = new Set<TriggerRowKind>(['triggers','tombstones','events','audit','trustedFolders','recentFires']);
 export interface TriggerRow { kind: TriggerRowKind; id: string; ordinal: number; json: string }
-export interface TriggerChange extends TriggerRow { previous: string | null; previousOrdinal?: number; remove?: boolean }
+export type TriggerChange = RowChange<TriggerRow> & { previousOrdinal?: number };
 export function validateRow(row: TriggerRow): void {
   if (!ROW_KINDS.includes(row.kind) || typeof row.id !== 'string' || !Number.isSafeInteger(row.ordinal) || row.ordinal < 0 || typeof row.json !== 'string') throw new Error('Invalid trigger row.');
   const value: unknown = JSON.parse(row.json);
@@ -91,18 +86,4 @@ export function changesOf(previous: readonly TriggerRow[], next: readonly Trigge
   for (const row of next) { const key = canonical([row.kind,row.id]), old = before.get(key); before.delete(key); if (!old || old.json !== row.json || old.ordinal !== row.ordinal) changes.push({ ...row,previous: old?.json ?? null,previousOrdinal: old?.ordinal }); }
   for (const row of before.values()) changes.push({ ...row,previous: row.json,previousOrdinal: row.ordinal,remove: true });
   return changes;
-}
-export function documentsHash(state: EngineState): string {
-  const hash = createHash('sha256');
-  for (const row of rowsOf(state)) hash.update(canonical([row.kind,row.id,row.ordinal])).update('\n').update(row.json).update('\n');
-  return hash.digest('hex');
-}
-export function transferRow(row: TriggerRow | TriggerChange, replacing: boolean): string {
-  const change = row as TriggerChange;
-  return canonical({ kind: row.kind,id: row.id,ordinal: row.ordinal,json: row.json,...(replacing ? {} : { previousSha256: change.previous === null ? null : triggerHash(change.previous),previousOrdinal: change.previousOrdinal,...(change.remove ? { remove: true } : {}) }) }) + '\n';
-}
-export function requestHash(mode: string, rows: readonly (TriggerRow | TriggerChange)[]): string {
-  const hash = createHash('sha256').update(canonical({ mode }) + '\n');
-  for (const row of rows) hash.update(transferRow(row,mode === 'import' || mode === 'restore'));
-  return hash.digest('hex');
 }

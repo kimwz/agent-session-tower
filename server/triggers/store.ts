@@ -1,6 +1,7 @@
 import type { StorageClient } from '../storage/client.js';
 import { TriggersRepository } from './storage-repository.js';
-import { canonical, logicalBytes, triggerHash, rowCost, projectedJson, ROW_KINDS, type TriggerChange, type TriggerRow, type TriggerRowKind } from './storage-codec.js';
+import { sha256 } from '../storage/rows.js';
+import { canonical, logicalBytes, rowCost, projectedJson, ROW_KINDS, type TriggerChange, type TriggerRow, type TriggerRowKind } from './storage-codec.js';
 import { consumedSnapshot, isolateConsumed, normalizeOnce } from './once.js';
 import { failure } from './errors.js';
 import { beginRowOperations, mergeRowOperations, writeRows, empty, pruneState, type RowOperations, type EngineState } from './state.js';
@@ -108,7 +109,7 @@ export class TriggerStore {
     if (!row || head.revision !== this.revision || !head.authority) throw failure('Trigger admission fence changed.','conflict');
     const event = JSON.parse(row.json);
     if (event.status !== 'claimed') throw failure('Trigger event is no longer claimed.','conflict');
-    return { storageId: head.storageId,generation: head.authority.generation,revision: head.revision!,eventId,requestId: event.requestId,eventSha256: triggerHash(row.json) };
+    return { storageId: head.storageId,generation: head.authority.generation,revision: head.revision!,eventId,requestId: event.requestId,eventSha256: sha256(row.json) };
   }
   private current: EngineState = empty();
   private writes: Promise<unknown> = Promise.resolve();

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { RunManager } from '../../../server/runs/manager.js';
-import { restoreRuns, RETIRED_STAGE_NOT_STARTED, savedRun, SCHEDULED_OUTPUT, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
+import { HANDED_TO_APP_NOT_RESTARTED, restoreRuns, RETIRED_STAGE_NOT_STARTED, savedRun, SCHEDULED_OUTPUT, UPDATE_RESUME_WAIT } from '../../../server/runs/run-history.js';
 import type { CodexBridgeOptions } from '../../../server/runs/codex-bridge.js';
 import { checkedInstructions } from '../../../server/runs/turn-notes.js';
 import { UUID, type CreatedSession } from '../../../server/runs/saved-state.js';
@@ -15,6 +15,7 @@ import { retainedReceipts } from '../../../server/runs/permission-continuation.j
 import { RunsRepository } from '../../../server/runs/storage-repository.js';
 import { parseRunDocuments } from '../../../server/runs/storage-codec.js';
 import { until } from '../../helpers/until.ts';
+import { savedText } from '../../helpers/row-writes.js';
 
 const ID = '10000000-0000-4000-8000-000000000001';
 
@@ -159,11 +160,8 @@ test('a known SQL failure retries only the touched run and does not rewrite save
   const write = f.db.write.bind(f.db);
   let failed = false, identityWrites = 0;
   f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => {
-    if (!failed && args[0] === 'runs' && args[1] === 'begin') { failed = true; throw new Error('Known refusal before staging'); }
-    if (args[0] === 'runs' && args[1] === 'stage') {
-      const payload = Buffer.from((args[2] as { data: string }).data, 'base64').toString('utf8');
-      if (payload.includes(createdId)) identityWrites++;
-    }
+    if (!failed && savedText(args)) { failed = true; throw new Error('Known refusal'); }
+    if (savedText(args)?.includes(createdId)) identityWrites++;
     return write<T>(...args);
   };
   live.prompt = 'Saved after the failure'; f.internals.changed(live);
@@ -256,7 +254,7 @@ test('a required-instruction SQL failure admits neither the run nor its instruct
   const run: Run = { id, sessionId: `codex:${ID}`, origin: { kind: 'owner' }, prompt: 'Needs policy', status: 'queued', createdAt: new Date().toISOString(), output: '', instructions: { text: 'Policy', required: true } };
   f.internals.runs.set(id, run);
   const write = f.db.write.bind(f.db);
-  f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => { if (args[0] === 'runs' && args[1] === 'commit') throw new Error('Known instruction commit failure'); return write<T>(...args); };
+  f.db.write = async <T>(...args: Parameters<typeof f.db.write>) => { if (savedText(args)) throw new Error('Known instruction commit failure'); return write<T>(...args); };
   f.internals.changed(run);
   await assert.rejects(f.manager.flushState(), { kind: 'unavailable', message: /Cannot save the instruction queue/ });
   const current = (await new RunsRepository(f.db).exportCurrent()).documents;
@@ -303,6 +301,21 @@ test('restoreRuns keeps a scheduled continuation within its hour of grace and en
   assert.deepEqual(runs.map(run => run.status), ['queued', 'cancelled']);
   assert.equal(runs[0].output, SCHEDULED_OUTPUT);
   assert.deepEqual([carried, restoredRetained], [[], []]);
+});
+
+test('restoreRuns starts no run the owner stopped or that was handed to the Codex app, whatever would restart it', () => {
+  const now = Date.parse('2026-01-01T12:00:00.000Z'), at = new Date(now).toISOString();
+  const restart = [{ scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001' } }, { scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001', resume: 'update' } },
+    { scheduled: { at, afterRunId: '60000000-0000-4000-8000-000000000001', resume: 'permission' } }, { keepQueued: true }];
+  const saved = (mark: object) => restart.map((rule, index) => ({ id: `50000000-0000-4000-8000-00000000000${index}`, sessionId: 'codex:one', prompt: 'p', status: 'queued', createdAt: at, output: '', ...rule, ...mark }));
+  assert.deepEqual(restoreRuns(saved({}), new Map(), now).runs.map(run => run.status), restart.map(() => 'queued'));
+  const stopped = restoreRuns(saved({ ownerStopped: true }), new Map(), now);
+  assert.deepEqual([stopped.carried, stopped.runs.map(run => [run.status, run.error, run.finishedAt !== undefined])], [[], restart.map(() => ['cancelled', undefined, true])]);
+  for (const mark of [{ handedToApp: true }, { handedToApp: true, ownerStopped: true }]) {
+    const handed = restoreRuns(saved(mark), new Map(), now);
+    assert.deepEqual([handed.carried, handed.runs.map(run => [run.status, run.error, run.handedToApp])], [[], restart.map(() => ['cancelled', HANDED_TO_APP_NOT_RESTARTED, undefined])]);
+  }
+  assert.match(HANDED_TO_APP_NOT_RESTARTED, /check the conversation/);
 });
 
 test('restoreRuns after a retired runs stage starts no queued run by itself: each may already have started', () => {

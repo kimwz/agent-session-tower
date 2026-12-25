@@ -1,6 +1,7 @@
 import { TriggersRepository } from '../../../server/triggers/storage-repository.js';
 import { triggerBackupOf } from '../../../server/triggers/backup.js';
 import { serializeState, type EngineState } from '../../../server/triggers/state.js';
+import { changesOf, rowsOf as triggerRowsOf } from '../../../server/triggers/storage-codec.js';
 import { slackRequestId, workflowRows } from '../../../server/slack/storage-codec.js';
 import { randomUUID } from 'node:crypto';
 import { PermissionsRepository } from '../../../server/permissions/storage-repository.js';
@@ -120,7 +121,7 @@ async function openSettingsOwner(stateDir: string) {
  const beforeClose: Array<() => Promise<void>> = [];
  const seedTriggers = async (state: EngineState) => {
   if (!await triggers.databaseAuthority()) await triggers.importPrepared(state, 'c'.repeat(64), 'backup-fixture-triggers', f.checkActivation);
-  else await triggers.restore(state, `backup-fixture-triggers-${randomUUID()}`);
+  else await triggers.update(changesOf((await triggers.exportCurrent()).rows, triggerRowsOf(state)), 'settle');
  };
  const triggerState = async () => (await triggers.exportCurrent()).documents;
  const triggersBackup = async () => await triggers.databaseAuthority() ? triggerBackupOf(JSON.parse(serializeState(await triggerState()))) : undefined;
