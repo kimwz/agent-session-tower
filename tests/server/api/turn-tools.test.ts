@@ -53,7 +53,7 @@ async function worker(t: TestContext) {
   const echo = (service: string) => async (...args: unknown[]) => { asked.push([service, ...args]); return { service }; };
   const options = { stateDir, runs, capabilities, sessions: Object.assign(new EventEmitter(), { list: () => [] }) as unknown as SessionService,
     api: { call: echo('api'), toolOperations: async () => undefined, heartbeatBlocked: () => false } as unknown as TowerApi,
-    slack: { sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: (id: string) => id === 'codex:slack' ? THREAD : undefined, tool: echo('slack'), coordinatorSessionIds: () => [] },
+    slack: { on: () => undefined, sessionWorkflow: (id: string) => id === 'codex:slack' ? WORKFLOW : undefined, sessionThread: (id: string) => id === 'codex:slack' ? THREAD : undefined, tool: echo('slack'), coordinatorSessionIds: () => [] },
     github: { sessionWorkflow: (id: string) => id === 'codex:github' ? 'github-1' : undefined, tool: echo('github'), coordinatorSessionIds: () => [] },
     secrets: { initialized: () => true, subject: () => ({ mode: 'owner' }), authorizeCapability: async () => {}, publicChain: () => undefined, tool: echo('secrets') } } as unknown as RunnerHostOptions;
   const host = await startRunnerHost(options);
