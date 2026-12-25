@@ -148,6 +148,7 @@ test('only what the owner wrote into the conversation can be taken back', async 
   const others: Record<string, RunAdmission> = {
     trigger: { origin: { kind: 'trigger', triggerId: 'daily' } }, slack: { origin: { kind: 'slack', workflowId: 'thread' } }, agent: { origin: { kind: 'agent' } },
     'another turn': { delegation: caller }, master: { sender: 'master' }, 'with instructions that must go along': { instructions: { text: 'Tower acted on it when it came.', required: true } },
+    "a controlling computer's issue master": { origin: { ...OWNER, controllerId: 'office' }, hostTodo: { assignment: randomUUID(), todo: 'todo' } },
   };
   for (const [who, admission] of Object.entries(others)) {
     const run = await f.send(who, admission);
