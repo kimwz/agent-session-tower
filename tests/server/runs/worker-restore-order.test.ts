@@ -42,4 +42,8 @@ test('all seven authorities precede restore and effects; the storage opens with 
   assert.ok(at('domainsReady = true') < at('await takeWorkerRestore'));
   const skills = source.slice(at('const skills = new SkillService'), at('// Skills never keep'));
   assert.match(skills, /runAutoPromptModel\(request, \{ stateDir, beforeSpawn:requireEffects/);
+  // Old receipts go only once every domain has read its own unresolved writes, and never past a handoff or a hold.
+  assert.ok(at('permissionRepository.load()') < at('receiptCleanup.start()'));
+  assert.ok(at('startupComplete = true;') < at('receiptCleanup.start()'));
+  assert.match(source, /ready: async \(\) => \{ if \(paused\) return false; await requireEffects\(\); return !paused && !runs\.pendingAdmission\(\); \}/);
 });

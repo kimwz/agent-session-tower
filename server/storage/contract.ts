@@ -206,6 +206,8 @@ export interface ReceiptRecord {
   result: { state: 'included'; value: unknown } | { state: 'omitted'; bytes: number; sha256: string; limit: number };
 }
 export type ReceiptLookup = { found: true; receipt: ReceiptRecord } | { found: false };
+/** What one batch of StorageClient.pruneReceipts removed. `more`: the batch ended before the old receipts did. */
+export interface PruneResult { deleted: number; more: boolean }
 /** Answered only once the storage identity beside the database names this storage (durably); see StorageClient.prepare. */
 export interface PrepareResult {
   ownerEpoch: number;
@@ -291,6 +293,7 @@ export type ThreadRequest =
   | { id: number; op: 'receipt'; commandId: string }
   | { id: number; op: 'read'; domain: string; command: string; payload: string }
   | { id: number; op: 'write'; domain: string; command: string; payload: string; commandId: string; ownerEpoch: number }
+  | { id: number; op: 'prune-receipts'; before: string; limit: number; budgetMs: number; ownerEpoch: number }
   | { id: number; op: 'snapshot'; target: string }
   | { id: number; op: 'probe' }
   | { id: number; op: 'flush' }

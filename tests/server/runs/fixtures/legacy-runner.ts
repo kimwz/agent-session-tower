@@ -7,7 +7,7 @@ import { RUNNER_PROTOCOL, runnerPaths, type RunnerReply, type RunnerSnapshot } f
  * Speaks the runner protocol exactly as 1.12.x workers do: snapshots carry no capabilities, and
  * any operation the build does not know fails with 400 "Unknown runner operation.".
  */
-export async function startLegacyRunner(stateDir: string, content: Pick<RunnerSnapshot, 'runs' | 'sessions' | 'nativeIds' | 'settled' | 'autoPrompts'>) {
+export async function startLegacyRunner(stateDir: string, content: Pick<RunnerSnapshot, 'runs' | 'sessions' | 'nativeIds' | 'settled' | 'autoPrompts' | 'process'>) {
   const paths = await runnerPaths(stateDir);
   const token = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '');
   const instance = randomUUID();
@@ -32,6 +32,7 @@ export async function startLegacyRunner(stateDir: string, content: Pick<RunnerSn
   await writeFile(paths.token, token, { flag: 'wx', mode: 0o600 });
   await new Promise<void>(resolve => server.listen(paths.socket, resolve));
   return {
+    instance,
     methods,
     close: async () => {
       server.closeAllConnections();

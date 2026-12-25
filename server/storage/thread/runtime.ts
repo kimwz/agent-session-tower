@@ -4,7 +4,7 @@ import { parentPort } from 'node:worker_threads';
 import { APP_VERSION } from '../../../shared/app-identity.js';
 import {
   jsonBytesWith, STORAGE_DATABASE_FORMAT, STORAGE_PROTOCOL, writeResult,
-  type AppliedMigration, type CheckRequest, type CommitDisposition, type OpenRequest, type OpenResult, type PrepareThreadResult, type ProbeResult, type ReceiptLookup,
+  type AppliedMigration, type CheckRequest, type CommitDisposition, type OpenRequest, type OpenResult, type PrepareThreadResult, type ProbeResult, type PruneResult, type ReceiptLookup,
   type SchemaState, type SnapshotThreadResult, type StorageBuildIdentity, type StorageErrorCode, type StorageExpectation, type StorageInspection, type StoragePragmas, type ThreadError,
   type ThreadHello, type ThreadRequest, type ThreadResponse,
 } from '../contract.js';
@@ -345,17 +345,24 @@ export function runStorageThread(domains: readonly StorageDomain[]): void {
     } catch (error) { throw sqliteFailure(error, 'not-committed'); }
   }
 
+  /** A short write transaction of the worker that holds the storage; refused once another one has claimed it. */
+  function owning<T>(current: Connection, ownerEpoch: number, work: () => T): T {
+    if (current.claimedEpoch === undefined) throw failure('not-prepared', 'The storage was not prepared by this worker.');
+    if (ownerEpoch !== current.claimedEpoch) throw failure('stale-owner', 'The command carries another owner epoch.');
+    return writing(current.db, () => {
+      if (Number(readMeta(current.db).owner_epoch) !== ownerEpoch) throw failure('stale-owner', 'Another worker has claimed the storage since this one prepared it.');
+      return work();
+    });
+  }
+
   function doWrite(domain: string, name: string, payload: string, commandId: string, ownerEpoch: number) {
     const current = open();
     const { owner, command } = commandOf(domain, name, 'write');
     if (!COMMAND_ID.test(commandId)) throw failure('invalid-command', 'The command ID is invalid.');
-    if (current.claimedEpoch === undefined) throw failure('not-prepared', 'The storage was not prepared by this worker.');
-    if (ownerEpoch !== current.claimedEpoch) throw failure('stale-owner', 'The command carries another owner epoch.');
     const input = parsePayload(payload);
     const payloadSha256 = sha256(payload);
     const now = new Date().toISOString();
-    return writing(current.db, () => {
-      if (Number(readMeta(current.db).owner_epoch) !== ownerEpoch) throw failure('stale-owner', 'Another worker has claimed the storage since this one prepared it.');
+    return owning(current, ownerEpoch, () => {
       const replayed = replay(current.db, commandId, domain, name, payloadSha256, current.maxResultBytes);
       if (replayed) return { result: replayed.result, replayed: true };
       const context: DomainWriteContext = { ...contextFor(current, domain), commandId, ownerEpoch, now, authority: authorityWriter(current.db, owner.schema, { ownerEpoch, now, identity: current.identity }) };
@@ -364,6 +371,29 @@ export function runStorageThread(domains: readonly StorageDomain[]): void {
       const result = bounded(synchronous(command.run(context, input)), current.maxResultBytes, writeResult(null, false, commandId));
       insertReceipt(current.db, { commandId, scope: domain, command: name, payloadSha256, ownerEpoch, now, result });
       return { result: JSON.parse(result), replayed: false };
+    });
+  }
+
+  /**
+   * Removes receipts committed before `before`, the oldest first: rowid order is the order they were written in, so no
+   * index is needed. One transaction of at most `limit` rows that takes no further row once `budgetMs` has passed, so
+   * neither a slow disk nor a cold cache keeps the commands behind it waiting. It leaves no receipt of its own.
+   */
+  function doPruneReceipts({ before, limit, budgetMs, ownerEpoch }: Extract<ThreadRequest, { op: 'prune-receipts' }>): PruneResult {
+    const current = open();
+    return owning(current, ownerEpoch, () => {
+      const deadline = performance.now() + budgetMs;
+      const rows = current.db.prepare('SELECT rowid AS id, committed_at AS at FROM operation_receipts ORDER BY rowid LIMIT ?').all(limit) as { id: number; at: string }[];
+      const remove = current.db.prepare('DELETE FROM operation_receipts WHERE rowid = ?');
+      let deleted = 0;
+      for (const { id, at } of rows) {
+        // Skipped, not a reason to stop: a clock that once ran ahead must not keep every later receipt.
+        if (at >= before) continue;
+        remove.run(id);
+        deleted++;
+        if (performance.now() >= deadline) return { deleted, more: true };
+      }
+      return { deleted, more: deleted > 0 && rows.length === limit };
     });
   }
 
@@ -424,6 +454,7 @@ export function runStorageThread(domains: readonly StorageDomain[]): void {
       }
       case 'read': return doRead(request.domain, request.command, request.payload);
       case 'write': return doWrite(request.domain, request.command, request.payload, request.commandId, request.ownerEpoch);
+      case 'prune-receipts': return doPruneReceipts(request);
       case 'snapshot': return doSnapshot(request.target);
       case 'probe': return doProbe();
       case 'flush': return { flushed: true };

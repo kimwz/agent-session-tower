@@ -17,6 +17,7 @@ import type { WorkspaceTerminalBackend } from '../workspace-terminals.js';
 import { markMaster, subscriptionOnly } from './subscription.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
 import { readHandoff } from './handoff.js';
+import { stillRuns } from '../instance/process-start.js';
 import type { TriggerOverview } from '../../shared/triggers.js';
 import { APP_VERSION } from '../../shared/app-identity.js';
 import { newerVersion } from '../link/service.js';
@@ -28,13 +29,17 @@ import type { SecretShareNotice } from '../../shared/secrets.js';
 import type { StreamSink } from '../streams/sink.js';
 
 interface Options { stateDir: string; workerEntry?: string; startupTimeoutMs?: number; pollMs?: number; version?: string;
-  /** How long a handed-off worker's successor may stay silent before this web starts a worker itself. */
+  /** How long the worker may stay silent before this web, once that worker is proven gone, starts one itself. */
   successorTimeoutMs?: number;
   /** While an update of this computer is being tried, the worker is not handed over to this web's build; rejects when that cannot be told. */
   handoffHeld?: () => Promise<boolean>;
   /** Meanwhile a worker that has to be started is the previous version's, from this entry point. */
   heldWorkerEntry?: () => Promise<string | undefined>;
   spawn?: (command: { execPath: string; args: string[] }) => void }
+
+/** A worker that ends sooner than this after this web started it is started again only after a growing pause. */
+const WORKER_SETTLED_MS = 10 * 60_000;
+const MAX_RESTART_DELAY_MS = 60_000;
 
 /** A disposable UI connection. Only the independent worker owns provider lifetimes. */
 /**
@@ -61,8 +66,10 @@ export class DurableRunManager extends EventEmitter {
   private closedIds = new Set<string>();
   private archiveRequestedIds = new Set<string>();
   private unreachableSince?: number;
-  /** Set once a proven handoff's successor stayed silent; retried with backoff until a worker answers. */
+  /** Set once the silent worker is proven gone (handed off, or its process ended); retried with backoff until a worker answers. */
   private recovery?: { nextAt: number; delay: number };
+  /** The last worker started that way, and the pause before the next one if it ends soon as well. */
+  private restarted?: { at: number; delay: number };
   private timer?: ReturnType<typeof setInterval>;
   private polling = false;
   private closed = false;
@@ -121,7 +128,7 @@ export class DurableRunManager extends EventEmitter {
       if (spawnError) throw spawnError;
       try { await this.call('snapshot'); break; }
       catch (retryError) {
-        if ((retryError as { incompatible?: boolean }).incompatible || Date.now() >= deadline) throw retryError;
+        if (this.closed || (retryError as { incompatible?: boolean }).incompatible || Date.now() >= deadline) throw retryError;
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     }
@@ -172,21 +179,41 @@ export class DurableRunManager extends EventEmitter {
   private async poll(): Promise<void> {
     try { await this.call('snapshot'); this.unreachableSince = undefined; this.recovery = undefined; await this.releaseHandoff(); return; }
     catch (error) {
-      if ((error as { incompatible?: boolean }).incompatible || statusOf(error) !== 503) return;
+      if ((error as { incompatible?: boolean }).incompatible) {
+        // Another web replaced the worker after it ended: attach to that one, as a restarted web would.
+        if (await this.workerEnded()) this.forgetWorker();
+        return;
+      }
+      if (statusOf(error) !== 503) return;
     }
     if (!this.recovery) {
-      // A worker that handed off started its successor. If that successor never answers, start one here.
+      // A worker that handed off started its successor, and one that lives may still answer. Only when that successor
+      // stays silent, or the worker's own process has ended (a crash, an idle close), is a worker started here.
       this.unreachableSince ??= Date.now();
-      if (Date.now() - this.unreachableSince < (this.options.successorTimeoutMs ?? 20_000) || !this.snapshot || !(await this.handoffFrom(this.snapshot.instance))) return;
-      // From here it is exactly a web restart: start a worker, then attach to whichever worker holds the lock.
-      this.recovery = { nextAt: 0, delay: 1000 };
-      this.snapshot = undefined;
-      this.closedIds.clear(); this.archiveRequestedIds.clear();
+      if (Date.now() - this.unreachableSince < (this.options.successorTimeoutMs ?? 20_000) || !this.snapshot
+        || !(await this.handoffFrom(this.snapshot.instance)) && !(await this.workerEnded())) return;
+      const again = this.restarted && Date.now() - this.restarted.at < WORKER_SETTLED_MS ? this.restarted.delay : undefined;
+      this.recovery = { nextAt: again ? Date.now() + again : 0, delay: again ?? 1000 };
+      this.forgetWorker();
     }
     const recovery = this.recovery;
-    if (Date.now() < recovery.nextAt) return;
-    try { await this.spawnWorker(); this.recovery = undefined; this.unreachableSince = undefined; }
-    catch { recovery.nextAt = Date.now() + recovery.delay; recovery.delay = Math.min(recovery.delay * 2, 60_000); }
+    if (this.closed || Date.now() < recovery.nextAt) return;
+    const longer = Math.min(recovery.delay * 2, MAX_RESTART_DELAY_MS);
+    try { await this.spawnWorker(); this.recovery = undefined; this.unreachableSince = undefined; this.restarted = { at: Date.now(), delay: longer }; }
+    catch { recovery.nextAt = Date.now() + recovery.delay; recovery.delay = longer; }
+  }
+
+  /** Whether the attached worker's process is proven to have ended. A worker that never said which process it is proves nothing. */
+  private async workerEnded(): Promise<boolean> {
+    const worker = this.snapshot?.process;
+    return worker !== undefined && !(await stillRuns(worker));
+  }
+
+  /** From here it is exactly a web restart: attach to whichever worker holds the lock, and ask an outdated one to hand off. */
+  private forgetWorker(): void {
+    this.snapshot = undefined;
+    this.closedIds.clear(); this.archiveRequestedIds.clear();
+    this.handoffDue = true;
   }
 
   private async releaseHandoff(): Promise<void> {

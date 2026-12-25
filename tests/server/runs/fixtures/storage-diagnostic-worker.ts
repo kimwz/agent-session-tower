@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { runRunnerWorker } from '../../../../server/runs/worker.js';
 import { StorageClient, StorageCommandError } from '../../../../server/storage/index.js';
 import { PermissionService } from '../../../../server/permissions/service.js';
+import { ReceiptCleanup } from '../../../../server/storage/receipt-cleanup.js';
 import { WorktreeJanitor } from '../../../../server/worktrees/janitor.js';
 import { RunManager } from '../../../../server/runs/manager.js';
 import type { Session } from '../../../../shared/types.js';
@@ -52,6 +53,13 @@ if (process.env.TOWER_FIXTURE_STORAGE_STARTUP === 'command') {
     }
     return gate.call(this, scope);
   };
+}
+
+// The receipt clean-up without its pauses. Each completed step appends one byte, as the handoff checks do below.
+if (process.env.TOWER_FIXTURE_RECEIPTS === '1') {
+  const { start, step } = ReceiptCleanup.prototype;
+  ReceiptCleanup.prototype.start = function () { start.call(this, 10); };
+  ReceiptCleanup.prototype.step = async function () { const pause = await step.call(this); appendFileSync(join(state, 'fixture-receipt-steps'), '.'); return pause; };
 }
 
 // Each completed handoff check appends one byte, so a test counts real checks instead of waiting for them.

@@ -2,7 +2,7 @@ import { lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } fro
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { isSea } from 'node:sea';
-import { processStart } from './process-start.js';
+import { processIdentity, stillRuns, type ProcessIdentity } from './process-start.js';
 
 /**
  * How a process was started, so it can be started again the same way: its command, and the part of its environment
@@ -21,7 +21,7 @@ export function commandEnvironment(recorded: Record<string, string> | undefined,
  * `started` tells the owner apart from a later process given the same pid, as after a restart. `command` is missing in
  * records of older versions.
  */
-interface Owner { pid: number; port: number; createdAt: string; started?: string; command?: OwnerCommand }
+interface Owner extends ProcessIdentity { port: number; createdAt: string; command?: OwnerCommand }
 
 /** This process's own command: Node's options (a loader such as tsx) first; a single executable is its own entry. */
 function ownCommand(): OwnerCommand {
@@ -42,18 +42,6 @@ export class MonitorAlreadyRunning extends Error {
   constructor(public readonly owner: Owner, stateDir: string) {
     super(`Agent Session Tower is already using ${stateDir} (PID ${owner.pid}). Open http://localhost:${owner.port || 8000}, or stop that process first.`);
   }
-}
-
-function isAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
-}
-/** Whether the owner still runs: its pid lives and, when the start time is known, belongs to the same process. */
-async function ownerRunning(owner: Owner): Promise<boolean> {
-  if (!isAlive(owner.pid)) return false;
-  if (!owner.started) return true;
-  const now = await processStart(owner.pid);
-  return now === undefined || now === owner.started;
 }
 
 /**
@@ -88,8 +76,8 @@ async function acquireLock(stateDir: string, port: number, strict: boolean): Pro
   const marker = `owner-${nonce}.json`;
   const prepared = join(stateDir, `.instance-lock-${process.pid}-${nonce}`);
   await mkdir(prepared, { mode: 0o700 });
-  const started = await processStart(process.pid);
-  await writeFile(join(prepared, marker), JSON.stringify({ pid: process.pid, port, createdAt: new Date().toISOString(), ...(started ? { started } : {}), command: ownCommand() } satisfies Owner), { mode: 0o600, flag: 'wx' });
+  const self = await processIdentity(process.pid);
+  await writeFile(join(prepared, marker), JSON.stringify({ ...self, port, createdAt: new Date().toISOString(), command: ownCommand() } satisfies Owner), { mode: 0o600, flag: 'wx' });
   let acquired = false;
   try {
     for (let attempts = 0; attempts < 8; attempts++) {
@@ -118,7 +106,7 @@ async function acquireLock(stateDir: string, port: number, strict: boolean): Pro
           throw new Error(`Cannot read the Agent Session Tower lock at ${lock}. Inspect it before removing it.`);
         }
         if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw new Error(`Invalid Agent Session Tower owner at ${lock}. Inspect it before removing it.`);
-        if (await ownerRunning(owner)) {
+        if (await stillRuns(owner)) {
           throw new MonitorAlreadyRunning(owner, stateDir);
         }
         // Another process may already have removed this exact stale marker.
@@ -167,7 +155,7 @@ export async function lockOwners(stateDir: string): Promise<Array<{ pid: number;
   const owners: Array<{ pid: number; port: number; command?: OwnerCommand }> = [];
   for (const name of names.filter(item => /^owner-[\da-f-]{36}\.json$/.test(item))) {
     const owner = await readFile(join(lock, name), 'utf8').then(text => JSON.parse(text) as Owner).catch(() => undefined);
-    if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !Number.isInteger(owner.port) || owner.port <= 0 || !await ownerRunning(owner)) continue;
+    if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !Number.isInteger(owner.port) || owner.port <= 0 || !await stillRuns(owner)) continue;
     const command = parseCommand(owner.command);
     owners.push({ pid: owner.pid, port: owner.port, ...(command ? { command } : {}) });
   }

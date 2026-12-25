@@ -5,6 +5,7 @@ import type { AutoPromptJob, Run, Session, SessionDetail } from '../../shared/ty
 import type { WorkerStorageStatus } from '../../shared/storage.js';
 import type { TriggerOverview } from '../../shared/triggers.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
+import type { ProcessIdentity } from '../instance/process-start.js';
 
 export const RUNNER_PROTOCOL = 1;
 export const MAX_RPC_BYTES = 40 * 1024 * 1024;
@@ -18,6 +19,8 @@ export type RunnerCapability = typeof RUNNER_CAPABILITIES[number];
 export type SessionHistoryPage = Pick<SessionDetail, 'messages' | 'hasMore' | 'nextBefore' | 'previousUser' | 'skipped'>;
 export interface RunnerSnapshot {
   instance: string;
+  /** The worker's own process, so the web can prove later that it ended. Absent from workers that predate it. */
+  process?: ProcessIdentity;
   storage?: WorkerStorageStatus;
   revision: number;
   runs: Run[];

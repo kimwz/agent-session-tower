@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from '
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import test, { after, type TestContext } from 'node:test';
 import { build } from 'esbuild';
@@ -191,4 +192,52 @@ test('a held worker never hands off while an owned permission command runs, and 
     if (performance.now() > deadline) assert.fail('The successor never started.');
     await new Promise(resolve => setTimeout(resolve, 25));
   }
+});
+
+test('a serving worker removes receipts older than a week, none while a permission outcome is unresolved, and still hands off', { timeout: 90000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tw-receipts-')));
+  const state = join(root, 'state'); const paths = await runnerPaths(state);
+  await (await currentStorage(state)).close();
+  const database = <T>(work: (db: DatabaseSync) => T): T => {
+    const db = new DatabaseSync(join(state, 'state.sqlite'));
+    try { db.exec('PRAGMA busy_timeout = 5000'); return work(db); } finally { db.close(); }
+  };
+  const aged = () => database(db => (db.prepare("SELECT count(*) AS n FROM operation_receipts WHERE command_id LIKE 'aged-%'").get() as { n: number }).n);
+  const recent = () => database(db => (db.prepare("SELECT count(*) AS n FROM operation_receipts WHERE command_id NOT LIKE 'aged-%'").get() as { n: number }).n);
+  let added = 0;
+  const age = (count: number) => database(db => {
+    const insert = db.prepare("INSERT INTO operation_receipts (command_id, scope, command, payload_sha256, owner_epoch, committed_at, result) VALUES (?, 'runs', 'commit', ?, 1, '2020-01-01T00:00:00.000Z', '{}')");
+    db.exec('BEGIN IMMEDIATE');
+    for (let index = 0; index < count; index++) insert.run(`aged-${added++}`, '0'.repeat(64));
+    db.exec('COMMIT');
+  });
+  age(50);
+  const seeded = recent();
+  assert.ok(seeded > 0);
+
+  const worker = await launchDiagnostic(t, root, state, paths, undefined, { TOWER_FIXTURE_RECEIPTS: '1', TOWER_FIXTURE_CHECKS: '1' });
+  const serving = await waitForStorage(worker, true, 'ready');
+  await poll(worker, 'removed old receipts', async () => aged() === 0 || undefined);
+  assert.ok(recent() >= seeded, 'receipts of the last week stay');
+
+  const steps = async () => (await readFile(join(state, 'fixture-receipt-steps'), 'utf8')).length;
+  const stepsMore = async (count: number) => { const from = await steps(); await poll(worker, `${count} more clean-up steps`, async () => await steps() >= from + count || undefined); };
+  // What the permission store keeps while it does not know how its commit ended. One step may already be past the check.
+  const intent = join(state, 'storage-permissions-pending.json');
+  await writeFile(intent, '{}', { mode: 0o600 });
+  await stepsMore(2);
+  age(50);
+  await stepsMore(3);
+  assert.equal(aged(), 50, 'an unresolved write keeps every receipt');
+  await rm(intent);
+  await poll(worker, 'cleaning again', async () => aged() === 0 || undefined);
+
+  // More than it can remove before the handoff: the successor finds a sound storage and goes on from there.
+  age(20_000);
+  assert.deepEqual((await worker.call('requestHandoff', [{ execPath: '/bin/sh', args: ['-c', 'exit 0', '--runner-worker', paths.stateDir] }])).result, { accepted: true });
+  await worker.closed;
+  assert.equal((await readHandoff(paths.runtime))?.previous, serving.instance, worker.diagnosis());
+  const successor = await currentStorage(state);
+  try { assert.equal(successor.status().state, 'ready'); } finally { await successor.close(); }
+  assert.ok(recent() >= seeded);
 });
