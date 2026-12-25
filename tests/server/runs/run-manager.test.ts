@@ -289,6 +289,11 @@ test('Claude retains exact root context, persists it, and enriches only the matc
   assert.equal(f.manager.sessionList([f.session])[0]?.contextUsage?.contextWindow, 200_000);
   result.contextUsage!.contextWindow = 1;
   assert.equal(f.manager.list().find(run => run.id === accepted.id)?.contextUsage?.contextWindow, 200_000);
+  const alone = f.manager.get(accepted.id)!;
+  assert.deepEqual(alone, f.manager.list()[0], 'one run reads as the list has it');
+  alone.contextUsage!.contextWindow = 1;
+  assert.equal(f.manager.get(accepted.id)?.contextUsage?.contextWindow, 200_000, 'and is a copy too');
+  assert.equal(f.manager.get('unknown'), undefined);
   await f.manager.close();
   const saved = JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs));
   assert.equal(saved[0].contextUsage.contextWindow, 200_000);

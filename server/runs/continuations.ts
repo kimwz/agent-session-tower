@@ -69,12 +69,12 @@ export function continuedRunById(runs: readonly Run[], id: string | undefined): 
 /**
  * A run as one that follows it by ID sees it: its own identity, with the outcome and output of whatever carries it on.
  * So a workflow that started a run waits while a continuation is queued (`scheduled` says for what), and reads what that
- * ended with.
+ * ended with. `copy` is made only of the runs the answer is taken from.
  */
-export function followedRun(runs: readonly Run[], id: string): Run | undefined {
+export function followedRun(runs: readonly Run[], id: string, copy = (run: Run) => run): Run | undefined {
   const own = runs.find(item => item.id === id), last = continuedRunById(runs, id);
-  if (!last || last.id === id) return own;
-  return { ...last, id, ...(own ? { prompt: own.prompt, createdAt: own.createdAt } : {}), ...(own?.autoPromptId ? { autoPromptId: own.autoPromptId } : {}) };
+  if (!last || last.id === id) return own && copy(own);
+  return { ...copy(last), id, ...(own ? { prompt: own.prompt, createdAt: own.createdAt } : {}), ...(own?.autoPromptId ? { autoPromptId: own.autoPromptId } : {}) };
 }
 
 /**

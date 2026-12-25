@@ -75,7 +75,7 @@ export interface GitHubCoordinatorOptions {
   repository?: WorkflowRepository;
   effectGate?: () => Promise<void>;
   stateDir: string;
-  runs: Pick<RunManager, 'list' | 'create' | 'enqueue'>;
+  runs: Pick<RunManager, 'list' | 'followed' | 'create' | 'enqueue'>;
   autoPrompts: Pick<AutoPromptManager, 'get' | 'submit'>;
   refresh: () => Promise<void>;
   currentSource?: (triggerId: string) => Trigger['source'] | undefined;

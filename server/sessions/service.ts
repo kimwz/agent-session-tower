@@ -1,15 +1,17 @@
 import { resolveExecLineage } from './exec-lineage.js';
 import { EventEmitter } from 'node:events';
+import { statSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { ChatMessage, Provider, Session, SessionDetail } from '../../shared/types.js';
-import { sortSessions } from '../../shared/session-activity.js';
+import { byActivity } from '../../shared/session-activity.js';
 import { LaunchProofFile } from './launch-proofs.js';
 import { matchLaunchMarks, readLaunchMarks, type LaunchMark } from './launch-marks.js';
 import { inspectProcesses, type ProcessSnapshot } from './processes.js';
-import { appendFile, applyStatus, initial, ownHistory, parseMessages, walk, CHUNK, MAX_LINE, type RecordState } from './parser.js';
+import { appendFile, applyStatus, initial, ownHistory, parseMessages, CHUNK, MAX_LINE, type RecordState } from './parser.js';
 import { compressedTranscript, MAX_CONTENT, openTranscript, transcriptChunks, type TranscriptFile } from './transcript-file.js';
+import { slices, TranscriptFolders } from './transcript-folders.js';
 import { TranscriptLines } from './transcript-lines.js';
 import { isAnswer, isCommandOutput, isLocalCommand } from '../../shared/local-command.js';
 
@@ -50,6 +52,7 @@ export class SessionService extends EventEmitter {
   private readonly compressedSearchBytes: number;
   private readonly readProcesses: () => Promise<ProcessSnapshot>;
   private timer?: ReturnType<typeof setInterval>;
+  private readonly folders: Record<'codex' | 'archived' | 'claude', TranscriptFolders>;
   private records = new Map<string, RecordState>();
   private index = new Map<string, RecordState>();
   private pendingRefresh?: Promise<void>;
@@ -83,6 +86,8 @@ export class SessionService extends EventEmitter {
     super();
     this.codexHome = options.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex');
     this.claudeHome = options.claudeHome || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    this.folders = { codex: new TranscriptFolders(join(this.codexHome, 'sessions'), { compressed: true }),
+      archived: new TranscriptFolders(join(this.codexHome, 'archived_sessions'), { compressed: true }), claude: new TranscriptFolders(join(this.claudeHome, 'projects')) };
     this.interval = Math.max(250, options.pollIntervalMs ?? 1500);
     this.compressedSearchBytes = options.compressedSearchBytes ?? MAX_CONTENT;
     this.readProcesses = options.inspectProcesses ?? (() => inspectProcesses(this.claudeHome, this.codexHome));
@@ -113,7 +118,7 @@ export class SessionService extends EventEmitter {
     if (this.proofFile?.failed) throw new Error('Proofs of agent-launched runs could not be saved.');
   }
   resume(): void { this.quiesced = false; }
-  list(): Session[] { return [...this.index.values()].map((record) => ({ ...record.session })).sort(sortSessions); }
+  list(): Session[] { return byActivity([...this.index.values()].map((record) => ({ ...record.session }))); }
   /** Metadata only, including internal guardian records omitted from ordinary discovery. */
   retentionRecords(): { launchers: ReadonlyMap<string, readonly string[]>; complete: boolean; issues: string[]; records: { session: Session; internal: boolean; fingerprint: string; lastActivityAt?: string; latestTaskEndedAt?: string }[] } {
     const chosen = new Map(this.index);
@@ -161,9 +166,9 @@ export class SessionService extends EventEmitter {
       // A provider whose history could not be listed completely (a folder unreadable or missing) proves no conversation of it is gone.
       const incomplete = new Set<Provider>();
       const coldIdsAtStart = new Set(this.coldIds);
+      const pause = slices();
       const [codex, archived, claude] = await Promise.all([
-        walk(join(this.codexHome, 'sessions'), 6, () => incomplete.add('codex'), { compressed: true }), walk(join(this.codexHome, 'archived_sessions'), 6, () => incomplete.add('codex'), { compressed: true }),
-        walk(join(this.claudeHome, 'projects'), 6, () => incomplete.add('claude')),
+        this.folders.codex.find(() => incomplete.add('codex'), pause), this.folders.archived.find(() => incomplete.add('codex'), pause), this.folders.claude.find(() => incomplete.add('claude'), pause),
       ]);
       const observedProviders = new Set([...this.records.values()].map(state => state.session.provider));
       if (Date.now() - this.lastProcesses > 8000) await this.inspect();
@@ -180,28 +185,28 @@ export class SessionService extends EventEmitter {
       await Promise.all(Array.from({ length: 3 }, async () => {
         while (cursor < files.length) {
           const entry = files[cursor++]!;
+          await pause();
           try {
-            const info = await stat(entry.path);
+            const info = statSync(entry.path);
             let state = this.records.get(entry.path);
-            const before = state ? JSON.stringify(state.session) : '';
-            if (compressedTranscript(entry.path)) {
-              // A compressed transcript does not grow: it is read whole once, and again only once it is replaced.
-              if (!state || state.ino !== Number(info.ino) || state.stored !== info.size || state.mtimeMs !== info.mtimeMs) {
-                state = initial(entry.path, entry.provider, info, entry.archived);
-                this.records.set(entry.path, state);
-                state.size = await appendFile(state);
-                state.stored = info.size; state.mtimeMs = info.mtimeMs;
-              }
-            } else {
-              if (!state || state.ino !== Number(info.ino) || info.size < state.size || (info.size === state.size && info.mtimeMs !== state.mtimeMs)) {
+            // A compressed transcript does not grow: it is read whole once, and again only once it is replaced.
+            const compressed = compressedTranscript(entry.path);
+            const unread = !state || state.ino !== Number(info.ino) || state.mtimeMs !== info.mtimeMs || (compressed ? state.stored : state.size) !== info.size;
+            const before = unread && state ? JSON.stringify(state.session) : '';
+            if (unread) {
+              if (!state || compressed || state.ino !== Number(info.ino) || info.size <= state.size) {
                 state = initial(entry.path, entry.provider, info, entry.archived);
                 this.records.set(entry.path, state);
               }
-              if (info.size !== state.size || info.mtimeMs !== state.mtimeMs) await appendFile(state, info.size);
-              state.size = info.size; state.mtimeMs = info.mtimeMs;
+              const end = await appendFile(state, compressed ? undefined : info.size);
+              state.size = compressed ? end : info.size;
+              if (compressed) state.stored = info.size;
+              state.mtimeMs = info.mtimeMs;
             }
-            applyStatus(state, this.processes, Date.now());
-            if (before !== JSON.stringify(state.session)) changed = true;
+            // Of a file that is as it was read, only the status can change: with its process, or as time passes. Thousands
+            // are, so their sessions are not written out to compare them.
+            const status = applyStatus(state!, this.processes, Date.now());
+            if (unread ? before !== JSON.stringify(state!.session) : status) changed = true;
           } catch (error) {
             incomplete.add(entry.provider);
             if (this.diagnostics.length < 20) this.diagnostics.push({ provider: entry.provider, message: `Could not read ${basename(entry.path)}: ${(error as NodeJS.ErrnoException).code || 'read error'}` });
@@ -256,7 +261,7 @@ export class SessionService extends EventEmitter {
       this.retentionComplete = this.retentionIssues.length === 0;
       if ((this.proofsChanged || this.proofFile?.failed) && this.proofFile?.save(this.launchers)) this.proofsChanged = false;
       this.scanning = false;
-      if (changed) this.emit('change', this.list());
+      if (changed) this.emit('change');
     } finally { this.scanning = false; }
   }
 
