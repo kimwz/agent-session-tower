@@ -17,7 +17,7 @@ import { errorMessage, MAX_PROMPT, RunError } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { privateMcpConfig } from './claude-mcp.js';
 import { awaitToolServers } from './session-mcp.js';
-import { checkClaudeSubscription, MASTER_APPROVED_TOOLS, MASTER_TOOL_TIMEOUT_SECONDS } from './subscription.js';
+import { checkClaudeSubscription, MASTER_APPROVED_TOOLS } from './subscription.js';
 import { turnEnv } from './turn-env.js';
 import type { OwnedProcess, Prepared, TurnHost } from './turn-host.js';
 import { WakeupTracker } from './wakeup.js';
@@ -79,7 +79,6 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
   const master = host.masterSession(session);
   const env = turnEnv(host.options.env, master, tools, host.options.launchMarks);
   if (master) {
-    env.MCP_TOOL_TIMEOUT = String(MASTER_TOOL_TIMEOUT_SECONDS * 1000);
     // Asked the way the turn will start: same program, folder and environment.
     await (host.options.checkClaudeSubscription ?? checkClaudeSubscription)(executable, session.cwd, env);
     await host.prepareLaunch(run);

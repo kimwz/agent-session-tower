@@ -5,6 +5,9 @@ import { PassThrough } from 'node:stream';
 import { HEALTH_APPLICATION_ID } from '../../shared/app-identity.js';
 import { serveToolBridge } from '../../server/mcp/stdio.js';
 import { OWNER_TOOLS, OWNER_TOOLS_SERVER, OwnerTools, ownerGuide, startOwnerMcp } from '../../server/owner-mcp/tools.js';
+import type { TowerClient } from '../../server/tower-tools/tower-client.js';
+import { TowerTools } from '../../server/tower-tools/tools.js';
+import { settle, until } from '../helpers/until.js';
 
 interface Seen { method: string; path: string; token?: string; agent?: string; master?: string; caller?: string; body?: unknown }
 
@@ -88,6 +91,46 @@ test('when Tower\'s web restarts, the tools find it again and a change is sent o
   assert.equal(third.seen.filter(item => item.path === '/api/sessions').length, 1);
 });
 
+test('a call made while the web restarts waits for the new one, also when another call lost the old one', async t => {
+  // The old web no longer knows its page token, and none is found, until the new one is there.
+  let gone = false;
+  const first = await fakeWeb(t, 'a'.repeat(64), (_item, res) => { if (gone) res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: '연결 인증이 만료되었습니다.' })); return gone; });
+  let ports = [first.port], looked = 0;
+  const tools = new OwnerTools('/unused', { ports: async () => { looked++; return ports; }, watchMs: 5 });
+  t.after(() => tools.close());
+  const read = () => tools.call('tower_api', { method: 'GET', path: '/api/skills' }) as Promise<{ state?: string; error?: string }>;
+  assert.equal((await read()).state, 'succeeded');
+  gone = true; ports = [];
+  const lost = read();
+  await until(() => !tools.tower.hasCredentials());
+  let answered = false;
+  const next = read().finally(() => { answered = true; });
+  // Its own look for the web has come back empty by then.
+  const before = looked;
+  await until(() => looked > before + 3);
+  assert.equal(answered, false);
+  ports = [(await fakeWeb(t, 'b'.repeat(64))).port];
+  assert.deepEqual([(await lost).state, (await next).state], ['succeeded', 'succeeded']);
+});
+
+test('changes asked for together keep to what a joined computer takes in a minute, one after another', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const node = 'a'.repeat(32), other = 'b'.repeat(32), sent = new Map<string, number[]>();
+  const tower = { hasCredentials: () => true, call: async (_method: string, path: string) => {
+    const to = /nodes\/(\w+)\//.exec(path)![1]!; sent.set(to, [...sent.get(to) ?? [], Date.now()]); return { status: 200, state: 'succeeded', body: {} }; } } as unknown as TowerClient;
+  const tools = new TowerTools({ tower, started: async () => {}, delegated: () => ({ name: 'delegated', columns: [], rows: [] }) });
+  const change = (to: string) => tools.call('tower_api', { method: 'POST', path: '/api/groups', node: to, body: {} });
+  for (let i = 0; i < 30; i++) { await change(node); t.mock.timers.tick(1000); }
+  const waiting = [change(node), change(node), change(node)];
+  await change(other);
+  assert.deepEqual([sent.get(node)!.length, sent.get(other)!.length], [30, 1], 'another computer has a minute of its own');
+  for (let i = 0; i < 40; i++) { t.mock.timers.tick(1000); await settle(); }
+  await Promise.all(waiting);
+  const times = sent.get(node)!;
+  assert.equal(times.length, 33);
+  for (const [index, at] of times.entries()) assert.ok(times.slice(0, index).filter(earlier => at - earlier < 60_000).length < 30, `change ${index + 1}`);
+});
+
 test('the guide tells an agent every route and each operation\'s input; the tools speak MCP over stdio', async t => {
   const guide = ownerGuide(8123);
   for (const text of ['/api/skills/save', '/api/v1/permissions.save', '/api/backup/export', 'http://127.0.0.1:8123/api/bootstrap', 'X-Tower-Agent: local', 'register-issue']) assert.ok(guide.includes(text), text);
@@ -131,7 +174,7 @@ test('owner HTTP tools forward reporting credentials and distinguish linked, unl
   });
   const tools = new OwnerTools('/unused', { ports: async () => [web.port] });
   t.after(() => tools.close());
-  const call = (id: string) => tools.call('tower_api', { method: 'POST', path: `/api/sessions/${id}/messages`, body: { prompt: 'work' } }, credential) as Promise<{ state: string; tracking?: { state: string; note?: string } }>;
+  const call = (id: string) => tools.call('tower_api', { method: 'POST', path: `/api/sessions/${id}/messages`, body: { prompt: 'work' } }, { credential }) as Promise<{ state: string; tracking?: { state: string; note?: string } }>;
   assert.equal((await call('linked')).tracking?.state, 'linked');
   const unlinked = await call('unlinked');
   assert.equal(unlinked.tracking?.state, 'unlinked');

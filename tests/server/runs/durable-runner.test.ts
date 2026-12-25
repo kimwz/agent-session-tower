@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { summarizeSlackStatus, type SlackPublicStatus } from '../../../shared/slack.js';
 import { tagged } from '../../../server/slack/reads.js';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { TowerError } from '../../../shared/errors.js';
 import { RunManager, fixtureDocuments, importFixtureRetention, importFixtureTriggers, fixtureTriggerText, stopFixtureWriter, fixtureCommandError } from './sql-fixture.js';
@@ -28,6 +28,8 @@ import { nativeHistory } from '../../../server/sessions/native-history.js';
 import { AttachmentStore } from '../../../server/stores/attachments.js';
 import { startLegacyRunner } from './fixtures/legacy-runner.ts';
 import { CapabilityRegistry } from '../../../server/api/mcp.js';
+import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
+import { callTool, listTools, post } from '../../helpers/tool-endpoint.js';
 import { handoffHeld, updatePaths } from '../../../server/link/update.js';
 import { runtimePaths } from '../../../server/link/service.js';
 import fsPromises from 'node:fs/promises';
@@ -476,72 +478,108 @@ test('a stale client cannot send cancellation to a replacement runner instance',
   await replacement.close();
 });
 
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** A detached worker with the fake provider beside it; `startUi` starts a Tower UI process of its own and waits until it shows the turn. */
+async function detachedFixture(t: TestContext, provider: 'claude' | 'codex') {
+  const directory = await temporaryFixture(`tower-process-${provider}-`);
+  const stateDir = join(directory, 'state');
+  for (const name of ['home', 'codex', 'claude']) await mkdir(join(directory, name));
+  const paths = await runnerPaths(stateDir);
+  const entry = fileURLToPath(new URL('./fixtures/durable-process.ts', import.meta.url));
+  const uis: ReturnType<typeof spawn>[] = [], clients: DurableRunManager[] = [];
+  const ended = (child: ReturnType<typeof spawn>) => child.exitCode !== null || child.signalCode !== null;
+  const read = (name: string) => readFile(join(directory, name), 'utf8');
+  t.after(async () => {
+    for (const client of clients) await client.close();
+    for (const ui of uis) if (!ended(ui)) ui.kill('SIGTERM');
+    const workerPid = existsSync(join(directory, 'worker-pid')) ? Number(readFileSync(join(directory, 'worker-pid'), 'utf8')) : undefined;
+    if (workerPid && alive(workerPid)) {
+      process.kill(workerPid, 'SIGTERM');
+      await until(() => !alive(workerPid), 5000).catch(() => { if (alive(workerPid)) process.kill(workerPid, 'SIGKILL'); });
+    }
+    await removeTemporaryFixture(directory);
+    await rm(paths.directory, { recursive: true, force: true });
+  });
+  return {
+    read,
+    startUi: async () => {
+      const ui = spawn(process.execPath, ['--import', 'tsx', entry, '--fixture-ui', stateDir], {
+        env: { ...process.env, HOME: join(directory, 'home'), CODEX_HOME: join(directory, 'codex'), CLAUDE_CONFIG_DIR: join(directory, 'claude'),
+          FIXTURE_PROVIDER: provider, FIXTURE_ROOT: directory },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      uis.push(ui);
+      let stderr = '';
+      ui.stderr.on('data', data => { stderr += data; });
+      const ready = await until(async () => {
+        if (ended(ui)) throw new Error(`Fixture UI exited before ready: ${stderr}`);
+        const shown = existsSync(join(directory, 'ui-ready.json')) && JSON.parse(await read('ui-ready.json')) as { pid: number; runId: string; sessionId: string };
+        return shown && shown.pid === ui.pid && shown;
+      }, 15_000);
+      /** Ends this UI process as a restart does. */
+      const stop = async () => { ui.kill('SIGTERM'); await until(() => ended(ui)); assert.equal(ui.exitCode, 0, stderr); };
+      return { ...ready, stop };
+    },
+    connect: async () => { const client = new DurableRunManager({ stateDir, pollMs: 10 }); clients.push(client); await client.start(); return client; },
+  };
+}
+
 for (const provider of ['claude', 'codex'] as const) {
   test(`detached ${provider} stdio task survives actual UI SIGTERM, retains approval, and supports explicit cancel`, { timeout: 30_000 }, async t => {
-    const directory = await temporaryFixture(`tower-process-${provider}-`);
-    const stateDir = join(directory, 'state');
-    for (const name of ['home', 'codex', 'claude']) await mkdir(join(directory, name));
-    const paths = await runnerPaths(stateDir);
-    const entry = fileURLToPath(new URL('./fixtures/durable-process.ts', import.meta.url));
-    const ui = spawn(process.execPath, ['--import', 'tsx', entry, '--fixture-ui', stateDir], {
-      env: { ...process.env, HOME: join(directory, 'home'), CODEX_HOME: join(directory, 'codex'), CLAUDE_CONFIG_DIR: join(directory, 'claude'),
-        FIXTURE_PROVIDER: provider, FIXTURE_ROOT: directory },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stderr = '';
-    ui.stderr.on('data', data => { stderr += data; });
-    let workerPid: number | undefined;
-    let client: DurableRunManager | undefined;
-    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-    t.after(async () => {
-      await client?.close();
-      if (ui.exitCode === null && ui.signalCode === null) ui.kill('SIGTERM');
-      if (!workerPid && existsSync(join(directory, 'worker-pid'))) workerPid = Number(readFileSync(join(directory, 'worker-pid'), 'utf8'));
-      if (workerPid && alive(workerPid)) {
-        const fixtureWorkerPid = workerPid;
-        process.kill(fixtureWorkerPid, 'SIGTERM');
-        await until(() => !alive(fixtureWorkerPid), 5000).catch(() => { if (alive(fixtureWorkerPid)) process.kill(fixtureWorkerPid, 'SIGKILL'); });
-      }
-      await removeTemporaryFixture(directory);
-      await rm(paths.directory, { recursive: true, force: true });
-    });
-    await until(() => {
-      if (ui.exitCode !== null || ui.signalCode !== null) throw new Error(`Fixture UI exited before ready: ${stderr}`);
-      return existsSync(join(directory, 'ui-ready.json'));
-    }, 15_000);
-    const ready = JSON.parse(await readFile(join(directory, 'ui-ready.json'), 'utf8')) as { runId: string; sessionId: string };
-    workerPid = Number(await readFile(join(directory, 'worker-pid'), 'utf8'));
-    const providerPid = JSON.parse((await readFile(join(directory, 'provider-pids.jsonl'), 'utf8')).trim().split('\n')[0]).pid as number;
+    const f = await detachedFixture(t, provider);
+    const ui = await f.startUi();
+    const workerPid = Number(await f.read('worker-pid'));
+    const providerPid = JSON.parse((await f.read('provider-pids.jsonl')).trim().split('\n')[0]).pid as number;
     assert.notEqual(workerPid, ui.pid);
     assert.equal(alive(providerPid), true);
-    ui.kill('SIGTERM');
-    await until(() => ui.exitCode !== null || ui.signalCode !== null);
-    assert.equal(ui.exitCode, 0, stderr);
+    await ui.stop();
     assert.equal(alive(workerPid), true, 'detached worker must outlive the UI process');
     assert.equal(alive(providerPid), true, 'the same native stdio process must remain alive');
 
-    client = new DurableRunManager({ stateDir, pollMs: 10 });
-    await client.start();
-    const resumed = client.list().find(run => run.id === ready.runId)!;
+    const client = await f.connect();
+    const resumed = client.list().find(run => run.id === ui.runId)!;
     assert.equal(resumed.status, 'running');
     assert.equal(resumed.approvals?.length, 1);
-    assert.equal((await readFile(join(directory, 'provider-pids.jsonl'), 'utf8')).trim().split('\n').length, 1, 'UI reconnect must not spawn another provider');
+    assert.equal((await f.read('provider-pids.jsonl')).trim().split('\n').length, 1, 'UI reconnect must not spawn another provider');
     await client.respondToApproval(resumed.id, resumed.approvals![0].id, 'allow');
-    await until(() => client!.list().find(run => run.id === resumed.id)?.status === 'completed');
+    await until(() => client.list().find(run => run.id === resumed.id)?.status === 'completed');
 
-    const waiting = await client.enqueue(ready.sessionId, 'hold-for-cancel');
+    const waiting = await client.enqueue(ui.sessionId, 'hold-for-cancel');
     await until(() => {
-      const active = client!.list().find(run => run.id === waiting.id);
+      const active = client.list().find(run => run.id === waiting.id);
       return active?.status === 'running' && (provider !== 'codex' || active.output.includes('fixture-holding'));
     });
     await client.cancel(waiting.id);
-    await until(() => client!.list().find(run => run.id === waiting.id)?.status === 'cancelled');
-    const transcript = await readFile(join(directory, 'transcript.jsonl'), 'utf8');
+    await until(() => client.list().find(run => run.id === waiting.id)?.status === 'cancelled');
+    const transcript = await f.read('transcript.jsonl');
     if (provider === 'codex') assert.equal(transcript.split('\n').filter(line => line.includes('"method":"turn/interrupt"')).length, 1);
     assert.equal(alive(workerPid), true);
   });
 }
 
+test('a turn’s tools keep answering its credential while the web process ends and another one attaches, until the turn ends', { timeout: 60_000 }, async t => {
+  const f = await detachedFixture(t, 'codex');
+  const first = await f.startUi();
+  // As the provider was given them, for the whole of its turn.
+  const opened = (await f.read('transcript.jsonl')).trim().split('\n').map(line => JSON.parse(line)).find(frame => frame.method === 'thread/resume');
+  const server = (name: string): HttpMcpServer => { const { url, http_headers } = opened.params.config.mcp_servers[name]; return { url, headers: http_headers }; };
+  const todos = () => callTool(server('tower_todos'), 'todos_overview');
+  assert.deepEqual(await todos(), { value: { web: first.pid } });
+
+  await first.stop();
+  assert.ok((await listTools(server('tower'))).length, 'the worker answers by itself');
+  assert.match((await todos()).error!, /not running/, 'the todos are the web’s');
+
+  const second = await f.startUi();
+  assert.deepEqual([second.runId, second.pid === first.pid], [first.runId, false]);
+  assert.ok((await listTools(server('tower'))).length);
+  assert.deepEqual(await todos(), { value: { web: second.pid } });
+  assert.equal((await f.read('provider-pids.jsonl')).trim().split('\n').length, 1, 'by the same provider process');
+
+  const client = await f.connect();
+  await client.cancel(first.runId);
+  await until(async () => (await post(server('tower_todos'), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status === 403);
+});
 
 test('Slack monitoring keeps execution worker alive without web clients until explicitly paused', async t => {
   const f = await fixture(); t.after(f.cleanup);

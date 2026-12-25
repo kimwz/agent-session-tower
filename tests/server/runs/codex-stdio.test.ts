@@ -517,19 +517,18 @@ test('the agent\'s words go out by message as they stream, and what it did not s
 });
 
 
-test('a tool server the user registered with Codex under the same name serves the turn itself; any other clash still fails it', async t => {
+test('a program the user registered with Codex under the name of one of Tower’s servers is off for the turn, which keeps its own under another', async t => {
   const servers = Object.fromEntries(['tower', 'tower_sessions', 'tower_todos', 'tower_local', 'tower_secrets'].map(name => [name, { url: `http://127.0.0.1:1/mcp/${name}`, headers: { Authorization: `Bearer ${'a'.repeat(64)}` } }]));
   const mcpServers = codexMcpServers(servers, false)!;
-  const f = await fixture(t, 'complete', { mcpServers, env: { ...process.env, FIXTURE_MODE: 'complete', FIXTURE_USER_SERVERS: 'tower_sessions,tower_local' } });
+  const f = await fixture(t, 'complete', { mcpServers, env: { ...process.env, FIXTURE_MODE: 'complete', FIXTURE_USER_SERVERS: 'tower_todos,tower_local' } });
   await f.run.start(); await f.run.done;
   assert.equal(f.finished[0]?.status, 'completed');
   const opened = f.sent.filter(frame => frame.method === 'thread/resume').map(frame => frame.params.config.mcp_servers);
   assert.equal(opened.length, 3);
-  assert.deepEqual(opened.at(-1), { ...mcpServers, tower_sessions: { tools: mcpServers.tower_sessions!.tools }, tower_local: { tools: {} } });
-  assert.match(f.output.join(''), /uses the tower_sessions tools from your Codex configuration[\s\S]*uses the tower_local tools/);
-  const refused = await fixture(t, 'complete', { mcpServers, env: { ...process.env, FIXTURE_MODE: 'complete', FIXTURE_USER_SERVERS: 'tower_secrets' } });
-  await assert.rejects(refused.run.start(), /url is not supported for stdio/, 'its secrets would be missing without a word');
-  assert.equal(refused.sent.some(frame => frame.method === 'turn/start'), false);
+  // The same servers with this turn's credentials (its caller, its Slack thread), limits and approvals.
+  assert.deepEqual(opened.at(-1), { ...mcpServers, tower_todos: { enabled: false }, tower_todos_turn: mcpServers.tower_todos, tower_local: { enabled: false }, tower_local_turn: mcpServers.tower_local });
+  assert.ok(opened.at(-1).tower_todos_turn.tools.todos_add);
+  assert.match(f.output.join(''), /has its own tower_todos server\. This turn uses Tower's as tower_todos_turn\.[\s\S]*as tower_local_turn\./);
 });
 
 test('a resumed agent session receives fresh secret MCP configuration, and loses it once it may not use secrets', async t => {

@@ -34,8 +34,8 @@ export async function openToolEndpoint(open: (server: string, credential: string
     const name = /^\/mcp\/([a-z_]+)$/.exec(req.url ?? '')?.[1];
     if (!name) return refuse(res, 404, 'Not found.');
     const credential = /^Bearer ([a-f\d]{64})$/.exec(req.headers.authorization ?? '')?.[1];
-    const bridge = credential && open(name, credential);
-    if (!bridge) return refuse(res, 403, 'This tool credential is not valid here, or its turn has ended.');
+    const ended = 'This tool credential is not valid here, or its turn has ended.';
+    if (!credential || !open(name, credential)) return refuse(res, 403, ended);
     // No stream of its own and no session to end: the server never speaks first.
     if (req.method !== 'POST') return refuse(res, 405, 'Only POST is served.', { allow: 'POST' });
     if (!req.headers['content-type']?.startsWith('application/json')) return refuse(res, 415, 'A JSON request is required.');
@@ -45,6 +45,9 @@ export async function openToolEndpoint(open: (server: string, credential: string
       if (size > MAX_MCP_READ) return refuse(res, 413, 'The request is too large.');
       chunks.push(chunk);
     }
+    // The turn may have ended while its request came in.
+    const bridge = open(name, credential);
+    if (!bridge) return refuse(res, 403, ended);
     let frame: unknown;
     try { frame = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
     catch { return refuse(res, 400, 'Invalid JSON.'); }
@@ -56,8 +59,8 @@ export async function openToolEndpoint(open: (server: string, credential: string
       return;
     }
     // A call may take long, so its answer is a stream whose head goes out at once: Claude Code waits a minute for one. A
-    // client that goes away meanwhile (a cancelled call, a turn that ended) only loses the answer: what it asked for goes
-    // on, as it did when its own tool server was closed.
+    // client that goes away meanwhile only loses the answer: what it asked for goes on, as over stdio. A change that
+    // still waits to be sent is stopped by the end of the turn itself (see OwnerTools.call).
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'close' }).flushHeaders();
     const beat = setInterval(() => { res.write(': working\n\n'); }, options.keepAliveMs ?? KEEP_ALIVE_MS).unref();
     res.once('close', () => clearInterval(beat));

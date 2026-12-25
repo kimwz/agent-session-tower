@@ -214,7 +214,7 @@ const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment'
 
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
 export async function startRunnerHost(options: RunnerHostOptions) {
-  let capabilities = options.capabilities ?? new CapabilityRegistry();
+  let capabilities = options.capabilities ?? new CapabilityRegistry(heldByTurn(options.runs));
   const [paths, self] = await Promise.all([runnerPaths(options.stateDir), processIdentity(process.pid)]);
   const release = options.releaseStateLock ?? await acquireStateLock(paths.runtime, 0);
   let context: Awaited<ReturnType<typeof runnerContext>> | undefined;

@@ -4,11 +4,10 @@ import test, { type TestContext } from 'node:test';
 import { openToolEndpoint } from '../../../server/mcp/endpoint.js';
 import { MAX_MCP_INPUT, type ToolBridge } from '../../../server/mcp/stdio.js';
 import type { HttpMcpServer } from '../../../server/runs/session-mcp.js';
-import { callTool, listTools, post } from '../../helpers/tool-endpoint.js';
+import { callTool, listTools, post, stillServed } from '../../helpers/tool-endpoint.js';
 import { until } from '../../helpers/until.js';
 
 const CREDENTIAL = 'a'.repeat(64);
-const LIST = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
 const CALL = { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'echo', arguments: { text: 'hi' } } };
 
 /** An endpoint with one server, `tower`, that echoes what a call sends unless the test answers it otherwise. */
@@ -68,6 +67,22 @@ test('nothing without the credential of that very server is answered, and no ref
   assert.deepEqual(calls, []);
 });
 
+test('a request whose turn ends while it comes in is refused, not carried out', async t => {
+  let live = true, asked = 0;
+  const calls: string[] = [];
+  const endpoint = await openToolEndpoint(() => { asked++; return live ? { name: 'tower', listTools: async () => [], callTool: async name => { calls.push(name); return {}; } } : undefined; });
+  t.after(() => endpoint.close());
+  const { url, headers } = endpoint.server('tower', CREDENTIAL), body = JSON.stringify(CALL);
+  let status: number | undefined;
+  const req = request(url, { method: 'POST', agent: false, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), ...headers } }, res => { status = res.statusCode; res.resume(); });
+  req.write(body.slice(0, 10));
+  await until(() => asked === 1);
+  live = false;
+  req.end(body.slice(10));
+  await until(() => status !== undefined);
+  assert.deepEqual([status, calls], [403, []]);
+});
+
 test('a request past the size limit is told so, as over stdio, and the next one is served', async t => {
   const { server, calls } = await fixture(t);
   const reply = await post(server, { ...CALL, params: { name: 'echo', arguments: { text: 'x'.repeat(MAX_MCP_INPUT) } } });
@@ -100,7 +115,7 @@ test('a client that goes away during a call loses only the answer', async t => {
   assert.deepEqual(await callTool(server, 'other'), { value: 'next' });
 });
 
-test('closing the endpoint ends the calls under way and frees its port', async t => {
+test('closing the endpoint ends the calls under way and serves nothing after', async t => {
   const { endpoint, server } = await fixture(t, () => new Promise(() => {}), 5);
   const seen = open(server, CALL);
   let closed = false;
@@ -109,5 +124,5 @@ test('closing the endpoint ends the calls under way and frees its port', async t
   await endpoint.close();
   await until(() => closed);
   assert.equal(seen.ended, false);
-  await assert.rejects(post(server, LIST), { code: 'ECONNREFUSED' });
+  assert.equal(await stillServed(server), false);
 });

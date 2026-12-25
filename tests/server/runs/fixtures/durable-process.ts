@@ -3,8 +3,13 @@ import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import fsPromises, { readFile, rename, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { acquireStateLock } from '../../../../server/instance/state-lock.js';
+import { todoToolsKey } from '../../../../server/todo/agent-mcp.js';
+import { TODO_TOOLS_PATH } from '../../../../server/todo/agent-tools.js';
 import { DurableRunManager } from '../../../../server/runs/durable-runner.js';
 import { RunManager } from '../sql-fixture.js';
 import { startRunnerHost } from '../../../../server/runs/worker.js';
@@ -117,16 +122,26 @@ if (process.argv.includes('--runner-worker') && process.env.FIXTURE_LOCKED_STATE
   process.once('SIGTERM', () => { void host.close().then(() => runs.close()).then(() => process.exit(0)); });
   await publish('worker-pid', String(process.pid));
 } else {
-  // This process is the disposable Tower UI; only its actual SIGTERM is tested.
+  // This process is the disposable Tower UI; only its actual SIGTERM is tested. It answers the todo tools with its own
+  // process ID, and takes over the turn an earlier one started.
+  const key = await todoToolsKey(stateDir);
+  const web = createServer((req, res) => {
+    req.resume().on('end', () => {
+      const own = req.url === TODO_TOOLS_PATH && req.headers.authorization === `TodoKey ${key}`;
+      res.writeHead(own ? 200 : 403, { 'content-type': 'application/json' }).end(JSON.stringify(own ? { result: { web: process.pid } } : {}));
+    });
+  });
+  await new Promise<void>(resolve => web.listen(0, '127.0.0.1', resolve));
+  const release = await acquireStateLock(stateDir, (web.address() as AddressInfo).port);
   const client = new DurableRunManager({ stateDir, workerEntry: fileURLToPath(import.meta.url), pollMs: 10, startupTimeoutMs: 10_000 });
   await client.start();
-  const run = await client.enqueue(session.id, 'approval-after-ui-restart');
+  const run = client.list().find(value => value.status === 'running') ?? await client.enqueue(session.id, 'approval-after-ui-restart');
   const timer = setInterval(() => {}, 1000);
   const deadline = Date.now() + 10_000;
   while (!client.list().find(value => value.id === run.id)?.approvals?.length) {
     if (Date.now() > deadline) throw new Error('Fixture approval did not arrive.');
     await new Promise(resolve => setTimeout(resolve, 10));
   }
-  process.once('SIGTERM', () => { void client.close().then(() => { clearInterval(timer); process.exit(0); }); });
-  await publish('ui-ready.json', JSON.stringify({ runId: run.id, sessionId: session.id }));
+  process.once('SIGTERM', () => { void client.close().then(release).then(() => { clearInterval(timer); process.exit(0); }); });
+  await publish('ui-ready.json', JSON.stringify({ pid: process.pid, runId: run.id, sessionId: session.id }));
 }

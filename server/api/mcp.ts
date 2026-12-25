@@ -24,8 +24,9 @@ export type Capability = { kind: 'owner-run'; runId: string; sessionId: string }
 const MAX_CAPABILITIES = 2000;
 
 /**
- * Run-scoped credentials for tool servers the worker attaches to provider turns. They live only in this
- * worker's memory, never in a file or in native configuration, and differ from the worker's own RPC credential.
+ * Run-scoped credentials for the tool servers of provider turns. What each opens is known only here, in this worker's
+ * memory. A turn holds its own in its provider's private configuration (a 0600 file, a Codex thread's settings) while it
+ * runs; they never reach the user's configuration or an argument, and differ from the worker's own RPC credential.
  */
 export class CapabilityRegistry {
   private readonly tokens = new Map<string, Capability>();
@@ -102,7 +103,7 @@ export interface McpContext {
   secretTool?(capability: Extract<Capability, { kind: 'secret-run' }>, name: string, args: Record<string, unknown>): Promise<unknown>;
 }
 
-/** Handles one request from a tool server process. Only the capability decides what it may do. */
+/** Handles one tool request, from the worker's endpoint or a tool server process. Only the capability decides what it may do. */
 export async function handleMcpRequest(context: McpContext, token: string, body: { method?: unknown; name?: unknown; arguments?: unknown }): Promise<unknown> {
   const capability = context.capabilities.resolve(token);
   if (!capability) throw new TowerError('forbidden', 'This tool credential is not valid.');
