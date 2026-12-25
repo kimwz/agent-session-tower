@@ -17,13 +17,15 @@ export interface TurnToolsOptions {
 
 /**
  * Whether the turn a credential was issued for still has a provider process: its own, or one kept for background work,
- * whose credentials serve the run it takes next.
+ * whose credentials serve the run it takes next. A stopped turn's authority ends at once, though its process takes a
+ * moment to go: what it still had waiting is not done.
  */
 export function heldByTurn(runs: Pick<RunManager, 'servingRun' | 'holdsProcess'>): (capability: Capability) => boolean {
   return capability => {
     if (capability.kind === 'session-reader') return true;
-    const status = runs.servingRun(capability.runId)?.status;
-    return status === 'running' || status === 'queued' || runs.holdsProcess(capability.runId);
+    const run = runs.servingRun(capability.runId);
+    if (run?.ownerStopped || run?.status === 'cancelled') return false;
+    return run?.status === 'running' || run?.status === 'queued' || runs.holdsProcess(capability.runId);
   };
 }
 
