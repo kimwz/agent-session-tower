@@ -16,7 +16,7 @@ import { ClaudeTasks, type TaskRequest } from './claude-tasks.js';
 import { awaitsAnswer, dueTimes, reduceClaudeTurn, servedRun, startedTurn, takesEarlierNotices, takesNextRun, turnError, turnUnderWay, TURN_TIMERS, withRuns, type Facts, type TurnEffect, type TurnError, type TurnEvent, type TurnState } from './claude-turn-state.js';
 import { ClaudeDenials } from './denials.js';
 import { ClaudeLimitWatch } from './limit-resume.js';
-import { addOutput, assertResumable, asWritten, errorMessage, FINISHED, MAX_PROMPT, startNotSaved } from './run-records.js';
+import { addOutput, assertResumable, asWritten, errorMessage, FINISHED, MAX_PROMPT, noted, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { privateMcpConfig, removeMcpConfig } from './claude-mcp.js';
 import { awaitToolServers } from './session-mcp.js';
@@ -141,8 +141,6 @@ type TurnNote =
 /** What a note does not carry: the run itself, of which it has a copy, and the message, which its step has as a line. */
 interface Given { run?: Run; message?: Message }
 
-/** A run as a note has it: without what was asked, which decides nothing here. */
-const noted = ({ prompt: _prompt, instructions: _instructions, attachments: _attachments, ...run }: Run): Run => run as Run;
 /** What a turn writes into its runs; the rest of a run is not its own. */
 const WRITTEN = ['output', 'replies', 'repliesTrimmed', 'approvals', 'backgroundWait', 'denied', 'contextUsage'] as const;
 
@@ -300,7 +298,7 @@ export class ClaudeTurn extends JournaledTurn<TurnNote, Given> implements Restor
   }
 
   /** Others change the run too, and the turn is judged by that. */
-  protected missed(): TurnNote | undefined { const { status } = this.state.last; return status === this.status ? undefined : { kind: 'status', status }; }
+  protected override missed(): TurnNote | undefined { const { status } = this.state.last; return status === this.status ? undefined : { kind: 'status', status }; }
   protected dues(): [string, number][] { return [...Object.entries(dueTimes(this.state)).filter(([, at]) => at !== undefined), ...this.claude.dues()]; }
   protected override handled(): void { for (let lost; (lost = this.unsent.shift());) lost(); }
   /** Begins its saves, and reports its end. */

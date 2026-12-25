@@ -331,6 +331,8 @@ export class RunManager extends EventEmitter {
   /** Called about once a second while a forced update waits: wrap-up requests, Codex app submissions, the deadline. */
   driveUpdateDrain(now = Date.now()): void { this.drain.drive(now); }
   holdGoalFollowing(held: boolean): void { this.queue.goalsHeld = held; }
+  /** Whether a new worker waits also for the turns that would go on without this one, whose goals then give way like the others'. */
+  awaitEveryTurn(awaited: boolean): void { this.queue.everyTurnAwaited = awaited; }
   holdProvider(provider: Provider): (() => void) | undefined { return this.queue.holdProvider(provider); }
   hasWorkWithin(withinMs: number): boolean { return this.queue.hasWorkWithin(withinMs); }
   /** Whether the run's process is one of the turn host's, so that it goes on whatever becomes of this worker: from its start there until it is gone, also when the run ended before it. */

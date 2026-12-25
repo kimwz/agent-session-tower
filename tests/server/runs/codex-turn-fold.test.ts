@@ -66,15 +66,21 @@ test('a new conversation gets its message once its identity is saved; a turn who
   await unsaved.check();
 });
 
-test('a run whose status others changed takes no more text, also when it is rebuilt', async t => {
-  const played = await playCodex(t), { codex, run } = played;
-  await codex.begins();
-  delta(codex, 'm1', 'Before. ');
-  run.status = 'error';
-  delta(codex, 'm1', 'After.'); codex.asks('late');
-  assert.equal(run.output, 'Before. '); assert.equal(run.approvals, undefined);
-  assert.ok((await kinds(played)).includes('status'));
-  await played.check();
+test('a turn that got no answer in time because no process was ever started is started again; one that was stopped is over', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const waiting = await playCodex(t);
+  t.mock.timers.tick(15_000);
+  assert.ok(waiting.codex.stopped, 'it gave up on Codex'); assert.deepEqual(waiting.exits, []);
+  waiting.codex.neverWas();
+  assert.deepEqual([waiting.exits.map(({ kind }) => kind), waiting.run.status], [['unstarted'], 'queued']);
+
+  for (const [after, status] of [[0, 'cancelled'], [15_000, 'error']] as const) {
+    const stopping = await playCodex(t);
+    t.mock.timers.tick(after);
+    void stopping.turn.stop().catch(() => {});
+    stopping.codex.neverWas();
+    assert.deepEqual([stopping.exits.map(({ kind }) => kind), stopping.run.status], [['codex'], status]);
+  }
 });
 
 test('a goal\'s turns: each next one is taken or not as the runs say, and what was refused before it is over', async t => {
@@ -185,6 +191,36 @@ test('a turn the usage limit ended ends once Codex says when that resets', async
   assert.deepEqual(played.exits.map(exit => 'result' in exit && exit.result.limit), [{ resetsAt: (START + 3600) * 1000, progressed: false }]);
 });
 
+test('what Codex is asked about a line that was read long after it came has its whole time from then, also in the next worker', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const limited = await playCodex(t);
+  await limited.codex.begins();
+  limited.codex.late = 60_000;
+  limited.codex.completes({ status: 'failed', error: { message: 'Limit reached.', codexErrorInfo: 'usageLimitExceeded' } });
+  t.mock.timers.tick(4_999); assert.equal(limited.codex.stopped, false, 'it still waits for the limits');
+  limited.codex.answer('account/rateLimits/read', { result: { rateLimits: { primary: { usedPercent: 100, resetsAt: START + 3600 } } } });
+
+  const asking = await playCodex(t);
+  await asking.codex.begins();
+  asking.codex.late = 60_000;
+  asking.codex.asks('patch', 'item/fileChange/requestApproval', { threadId: CHILD, turnId: 'child-turn', itemId: 'patch' });
+  t.mock.timers.tick(14_999); assert.ok(!asking.codex.sent.some(({ frame }) => frame.id === 'patch'), 'whose it is, is still looked up');
+  t.mock.timers.tick(1); assert.ok(asking.codex.sent.find(({ frame }) => frame.id === 'patch')?.frame.error);
+
+  const stopping = await playCodex(t);
+  stopping.codex.answer('initialize', { result: {} }); stopping.codex.opens(); await settled();
+  void stopping.turn.stop().catch(() => {});
+  stopping.codex.late = 60_000;
+  stopping.codex.answer('turn/start', { result: { turn: { id: TURN, status: 'inProgress', startedAt: START, items: [] } } });
+  t.mock.timers.tick(11_000); assert.equal(stopping.codex.stopped, false, 'it is still being interrupted');
+  stopping.codex.answer('turn/interrupt', { result: {} }); stopping.codex.completes({ status: 'interrupted' });
+
+  t.mock.timers.reset();
+  for (const played of [limited, asking, stopping]) await played.check();
+  assert.deepEqual(limited.exits.map(exit => 'result' in exit && exit.result.limit), [{ resetsAt: (START + 3600) * 1000, progressed: false }]);
+  assert.equal(stopping.run.status, 'cancelled');
+});
+
 test('no credential of a tool server and no private answer is in the journal, and the turn is rebuilt without them', async t => {
   const token = 'a-token-of-this-turn-only';
   const servers = { tower_todos: { url: 'http://127.0.0.1:1/mcp/tower_todos', headers: { Authorization: `Bearer ${token}` } }, tower_browser: { command: '/node', args: ['serve'], env: { KEY: token } } };
@@ -275,6 +311,35 @@ test('an answer that did not reach Codex is not called given, and the turn ends 
   await gone.check();
 });
 
+test('what surely did not reach Codex is not said to have, and a message inserted then may be sent again', async t => {
+  const alone = await playCodex(t);
+  await alone.codex.begins(); alone.codex.broken = true;
+  await assert.rejects(alone.turn.steer({ id: 'insert', prompt: 'And this' }), { disposition: 'rejected' });
+  alone.codex.exits(1); await alone.check();
+
+  const behind = await playCodex(t);
+  await behind.codex.begins(); behind.codex.asks('open'); reviewed(behind.codex, 'r1'); behind.codex.broken = true;
+  const [answer, insert, retry] = await Promise.allSettled([behind.turn.answer!(behind.run.approvals![0].id, 'allow'), behind.turn.steer({ id: 'insert', prompt: 'And this' }), behind.turn.approveDenied!('r1')]);
+  assert.match(String((answer as PromiseRejectedResult).reason), /ended before it took this answer/);
+  assert.equal((insert as PromiseRejectedResult).reason.disposition, 'rejected', 'as nothing after a line that was lost arrives');
+  assert.match(String((retry as PromiseRejectedResult).reason), /ended before it took the retry/);
+  behind.codex.exits(1); await behind.check();
+
+  const arrived = await playCodex(t);
+  await arrived.codex.begins(); arrived.codex.asks('open');
+  const inserted = arrived.turn.steer({ id: 'insert', prompt: 'And this' });
+  await settled(); arrived.codex.broken = true;
+  void arrived.turn.answer!(arrived.run.approvals![0].id, 'allow').catch(() => {});
+  await assert.rejects(inserted, { disposition: 'uncertain' }, 'it had left before');
+  arrived.codex.exits(1); await arrived.check();
+
+  const unasked = await playCodex(t);
+  unasked.codex.answer('initialize', { result: {} }); unasked.codex.opens(); unasked.codex.broken = true;
+  await settled(); unasked.codex.exits(1);
+  assert.doesNotMatch(JSON.stringify(unasked.exits), /may have received/);
+  await unasked.check();
+});
+
 test('a message that did not leave leaves nothing to go on with', async t => {
   const played = await playCodex(t), { codex } = played;
   codex.answer('initialize', { result: {} }); codex.broken = true; codex.opens(); await settled();
@@ -307,6 +372,6 @@ test('whatever order things happen in, the journal alone makes the same turn and
     } catch (error) { t.mock.timers.reset(); throw new Error(`Seed ${seed}: ${(error as Error).message}`, { cause: error }); }
   }
   // `closed` is what the adapter's own tests end with.
-  assert.deepEqual([...seen].sort(), ['answered', 'broke', 'codex started', 'due', 'heard', 'inserted', 'retried', 'status', 'stopped']);
+  assert.deepEqual([...seen].sort(), ['answered', 'asked late', 'broke', 'codex started', 'due', 'heard', 'inserted', 'retried', 'stopped']);
   assert.deepEqual([...results].sort(), ['cancelled', 'completed', 'error']);
 });

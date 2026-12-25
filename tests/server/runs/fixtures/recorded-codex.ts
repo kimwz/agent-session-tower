@@ -3,7 +3,7 @@ import type { TestContext } from 'node:test';
 import { CODEX_MAX_LINE, codexStdioRunOf, type CodexStdioEvents, type CodexStdioOptions } from '../../../../server/runs/codex-stdio.js';
 import { asHandled, type JournalEntry, type JournalItem, type Step } from '../../../../server/turns/journal.js';
 import { foldJournal } from '../../../../server/turns/journaled.js';
-import { directPipe, type OpenPipe, type PipeReader } from '../../../../server/turns/pipe.js';
+import { directPipe, type OpenPipe, type PipeReader, type SpawnProcess } from '../../../../server/turns/pipe.js';
 import { asJournaled, assertSamePicture, leaves } from './recorded-turn.js';
 
 /**
@@ -36,8 +36,8 @@ export class CodexJournal {
   /** By the number of the entry. */
   readonly pictures = new Map<number, string>();
   constructor(private readonly look: (turn: PipeReader) => string) {}
-  private add(item: JournalItem): Entry {
-    this.lines.push(JSON.stringify({ n: this.lines.length + 1, at: Date.now(), ...item }));
+  private add(item: JournalItem, at = Date.now()): Entry {
+    this.lines.push(JSON.stringify({ n: this.lines.length + 1, at, ...item }));
     return JSON.parse(this.lines.at(-1)!);
   }
   /** In the order the turn handled them. */
@@ -50,8 +50,8 @@ export class CodexJournal {
     return reader => {
       const pipe = open({
         broke: message => reader.broke(message), unstarted: () => reader.unstarted(), replaced: () => reader.replaced(),
-        take: ({ n: _n, at: _at, ...item }) => {
-          const entry = this.add(item);
+        take: ({ n: _n, at, ...item }) => {
+          const entry = this.add(item, at);
           reader.take(entry);
           // What followed from it at once is no part of it.
           if (this.lines.length === entry.n) this.pictures.set(entry.n, this.look(reader));
@@ -59,7 +59,8 @@ export class CodexJournal {
       });
       return { start: spec => pipe.start(spec), step: step => {
         const now = this.look(reader);
-        if (step.key === `line-${step.seen}`) this.pictures.set(step.seen, now);
+        // A note in its step says more than the line does.
+        if (step.key === `line-${step.seen}` && !step.step.some(part => 'note' in part)) this.pictures.set(step.seen, now);
         this.pictures.set(this.add(asJournaled(step)).n, now);
         return pipe.step(step);
       } };
@@ -73,11 +74,11 @@ function noting(events: Partial<CodexStdioEvents>, told: string[], over: string[
   return { ...events, ...Object.fromEntries(TOLD.map(name => [name, (...args: unknown[]) => { (name === 'onFinished' ? over : told).push(JSON.stringify([name, ...args])); (events[name] as ((...args: unknown[]) => void) | undefined)?.(...args); }])) } as CodexStdioEvents;
 }
 
-/** `options` for a turn whose journal is kept. Once it is over, `check` uses that journal; `also` is looked at too, at each step. */
-export function recordedCodex(options: CodexStdioOptions, also: () => string = () => ''): { options: CodexStdioOptions; journal: CodexJournal; check(t: TestContext): Promise<void> } {
+/** `options` for a turn whose journal is kept; its process is started by `spawnProcess` where they have no pipe. Once it is over, `check` uses that journal; `also` is looked at too, at each step. */
+export function recordedCodex({ spawnProcess, ...options }: Omit<CodexStdioOptions, 'openPipe'> & { openPipe?: OpenPipe; spawnProcess?: SpawnProcess }, also: () => string = () => ''): { options: CodexStdioOptions; journal: CodexJournal; check(t: TestContext): Promise<void> } {
   const told: string[] = [], over: string[] = [];
   const journal = new CodexJournal(turn => `${pictureOf(turn)}\n${told.length}\n${also()}`);
-  const open = options.openPipe ?? directPipe(options.spawnProcess, CODEX_MAX_LINE);
+  const open = options.openPipe ?? directPipe(spawnProcess, CODEX_MAX_LINE);
   return { journal, options: { ...options, ...noting(options, told, over), openPipe: journal.pipe(open) }, check: async t => {
     // What the test did to the clock is over.
     t.mock.timers.reset();
@@ -92,15 +93,12 @@ export function recordedCodex(options: CodexStdioOptions, also: () => string = (
   } };
 }
 
-const rebuilt = async (order: readonly Entry[], count: number, events: CodexStdioEvents) => (await foldJournal(again(order), count, note => codexStdioRunOf(note, (turn?: { run: { status: string } }) => {
-  let status = turn?.run.status;
-  return { ...events, ...(status === undefined ? {} : { status: () => status!, onStatus: now => { status = now; } }) };
-})))!;
+const rebuilt = async (order: readonly Entry[], count: number, events: CodexStdioEvents) => (await foldJournal(again(order), count, note => codexStdioRunOf(note, () => events)))!;
 /** A journal as a reader gets it. */
 export const again = (order: readonly Entry[]): AsyncIterator<Entry> => structuredClone(order as Entry[]).values() as unknown as AsyncIterator<Entry>;
 
 /** At every entry the journal up to there makes the turn that was there then, and tells what it told then. */
-async function sameAtEveryEntry(journal: CodexJournal, order: readonly Entry[], told: readonly string[], options: CodexStdioOptions): Promise<void> {
+async function sameAtEveryEntry(journal: CodexJournal, order: readonly Entry[], told: readonly string[], options: Pick<CodexStdioOptions, 'continueGoal'>): Promise<void> {
   assert.equal(new Set(steps(order).map(({ key }) => key)).size, steps(order).length, 'one entry leads to one step');
   let seen = 0, compared = 0;
   for (const entry of order) if ('step' in entry) assert.equal(entry.seen, seen, 'a step says what its turn knew'); else seen = entry.n;
@@ -143,7 +141,7 @@ export function goesOnWith(t: TestContext, turn: PipeReader, next: readonly Entr
   const { timers } = turn as unknown as { timers: Map<string, unknown> };
   for (const entry of structuredClone(next as Entry[])) {
     const note = noteOf(entry);
-    if ('step' in entry && (!note || note.kind === 'heard')) continue;
+    if ('step' in entry && (!note || note.kind === 'heard' || note.kind === 'asked late')) continue;
     if (note?.kind === 'due') assert.ok(timers.has(note.name!), `it waits for ${JSON.stringify(note)}`);
     t.mock.timers.setTime(Math.max(Date.now(), entry.at));
     turn.take(entry);
@@ -152,7 +150,7 @@ export function goesOnWith(t: TestContext, turn: PipeReader, next: readonly Entr
 }
 
 /** When this step was its worker's last, the turn goes on in another: the rest has the same outcome, and nothing happens twice. */
-async function goesOnAfter(t: TestContext, order: readonly Entry[], count: number, told: readonly string[], options: CodexStdioOptions): Promise<void> {
+async function goesOnAfter(t: TestContext, order: readonly Entry[], count: number, told: readonly string[], options: Pick<CodexStdioOptions, 'continueGoal'>): Promise<void> {
   const cut = order.indexOf(steps(order)[count - 1]), done = order.slice(0, cut + 1), next = order.slice(cut + 1);
   const before: string[] = [], after: string[] = [], sent: Step[] = [];
   let log = before;

@@ -9,7 +9,7 @@ import { CODEX_MAX_LINE, codexStdioRunOf, openCodexStdioRun, type CodexStdioEven
 import { recordDenial } from './denials.js';
 import { addAsked } from './questions.js';
 import { ReplyLog } from './replies.js';
-import { addOutput, assertResumable, asWritten, FINISHED, startNotSaved } from './run-records.js';
+import { addOutput, assertResumable, asWritten, FINISHED, noted, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
 import { awaitToolServers } from './session-mcp.js';
 import { turnEnv } from './turn-env.js';
@@ -30,7 +30,6 @@ const WRITTEN = ['output', 'replies', 'repliesTrimmed', 'approvals', 'denied', '
 function runEvents(served: Served): CodexStdioEvents {
   const changed = () => served.host?.changed(served.run), over = () => FINISHED.has(served.run.status);
   return {
-    status: () => served.run.status, onStatus: status => { served.run.status = status as Run['status']; },
     ...(!served.master ? { continueGoal: () => served.host!.goalMayContinue(served.run) } : {}),
     onStarted: (_turnId, startedAt) => {
       if (over()) return;
@@ -106,7 +105,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
       try { await host.runSaved(run); }
       catch (error) { throw new Error(startNotSaved(error, creating ? 'new conversation identity' : undefined)); }
     },
-    ...runEvents(served), turn: () => { const { prompt: _prompt, instructions: _instructions, attachments: _attachments, ...noted } = run; return { run: noted, master }; },
+    ...runEvents(served), turn: () => ({ run: noted(run), master }),
   });
   // Opening an adapter does not spawn. Admission can be cancelled during discovery.
   try { await host.prepareLaunch(run); } catch (error) { handle.close(); throw error; }

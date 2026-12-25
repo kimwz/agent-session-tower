@@ -26,6 +26,8 @@ export class FakeCodex {
   over = false;
   /** What becomes of the next steps' lines: they do not arrive. */
   broken = false;
+  /** How long ago it wrote what is read of it now. */
+  late = 0;
   private reader!: PipeReader;
   /** Of each line on its way to it: whether it is lost. */
   private readonly coming: boolean[] = [];
@@ -46,7 +48,7 @@ export class FakeCodex {
       this.lines.step(key, step);
     } };
   };
-  private entry(item: JournalItem): void { if (!this.over) this.reader.take({ n: 0, at: Date.now(), ...item }); }
+  private entry(item: JournalItem): void { if (!this.over) this.reader.take({ n: 0, at: Date.now() - this.late, ...item }); }
 
   say(frame: Frame): void { this.entry({ out: JSON.stringify(frame) }); }
   notice(method: string, params: object): void { this.say({ method, params: { threadId: ROOT, turnId: TURN, ...params } }); }
@@ -60,6 +62,8 @@ export class FakeCodex {
   has(method: string): boolean { return this.sent.some(item => item.frame.method === method); }
   leaves(code: number | null, signal: NodeJS.Signals | null = null): void { this.entry({ left: { code, signal } }); }
   breaks(text: string): void { this.reader.broke(text); }
+  /** It turns out that no process was ever started. */
+  neverWas(): void { this.over = true; this.reader.unstarted(); }
   exits(code: number | null, signal: NodeJS.Signals | null = null, stderr = ''): void { this.lines.over(); this.entry({ exit: { code, signal, stderr } }); this.over = true; }
 
   /** Up to its confirmation of the turn. */
@@ -92,7 +96,7 @@ const hostOf = (setup: Setup, session: Session, exits: TurnExit[], more: object 
   changed: hear, touch() {}, append: (run: Run, text: string) => { addOutput(run, text); hear(run); }, notifyOutput: hear, runSaved: setup.saved ?? (async () => true), stopping: () => false, updating: () => false,
   goalMayContinue: setup.mayContinue ?? (() => true), prepareLaunch: async () => {}, refusedAtLaunch: () => false,
   // As the outcomes do; the turn has nothing more to say then.
-  exited: (exit: TurnExit) => { exits.push(structuredClone(exit)); exit.run.status = (exit as Extract<TurnExit, { kind: 'codex' }>).result.status; },
+  exited: (exit: TurnExit) => { exits.push(structuredClone(exit)); exit.run.status = exit.kind === 'codex' ? exit.result.status : 'queued'; },
   runTools: () => ({ required: false, servers: setup.servers }), executable: async () => '/fixture/codex', getSession: () => session, writtenElsewhere: () => false, masterSession: () => Boolean(setup.master), ...more,
 }) as unknown as TurnHost;
 

@@ -38,6 +38,8 @@ export function ownerMessage(run: Run): boolean {
 export function shown(run: Run): Run { const { instructions: _hidden, request: _request, turn: _turn, ...rest } = run; return { ...rest }; }
 /** Adds to what a run shows; only the last of it is kept. */
 export function addOutput(run: Run, text: string): void { run.output = (run.output + text).slice(-MAX_OUTPUT); }
+/** A run as a note of its turn's journal has it: without what was asked, which decides nothing there. */
+export const noted = ({ prompt: _prompt, instructions: _instructions, attachments: _attachments, ...run }: Run): Run => run as Run;
 /**
  * A run with what its turn wrote on a `copy` of it while it was rebuilt; the copy itself, if the run is gone. The turn's
  * journal has everything from its start, so that takes the place of whatever was last saved.

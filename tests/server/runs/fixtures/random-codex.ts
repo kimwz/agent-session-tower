@@ -75,14 +75,15 @@ export async function randomCodex(t: TestContext, random: Random): Promise<Playe
     [3, () => { root = `turn-${++turns}`; codex.say({ method: 'turn/started', params: { threadId: ROOT, turn: { id: root, status: 'inProgress', startedAt: START + 60 } } }); }],
     [3, () => codex.notice('item/autoApprovalReview/completed', { ...place(), reviewId: chance(4) ? `review-${random(reviews + 1)}` : `review-${++reviews}`, targetItemId: 'i', startedAtMs: 1, completedAtMs: 2, decisionSource: 'agent', review: { status: 'denied', rationale: 'No.' }, action: { type: 'command', source: 'shell', command: 'make', cwd: '/w' } })],
     [1, () => codex.say({ id: `clock-${++calls}`, method: 'currentTime/read', params: {} })],
-    // The owner, and whoever else changes the run.
+    // The owner.
     [5, () => { const approval = run.approvals?.[random(run.approvals.length)]; if (approval) asked(turn.answer!(approval.id, chance(2) ? 'deny' : approvalOf(approval))); }],
     [3, () => { if (turn.canSteer()) asked(turn.steer({ id: `insert-${++calls}`, prompt: 'And this' })); }],
     [3, () => { const denial = run.denied?.find(({ id }) => turn.canApproveDenied!(id)); if (denial) asked(turn.approveDenied!(denial.id)); }],
     // The clock and the pipe.
     [4, () => t.mock.timers.tick(one([1, 90, 700, 5000, 9000]))],
+    [1, () => { codex.late = one([0, 40, 20_000]); }],
   ];
-  const rare: (() => void)[] = [() => asked(turn.stop()), () => asked(turn.end()), () => { run.status = 'error'; }, () => { codex.broken = true; }, () => codex.breaks('write ECONNRESET'), () => codex.leaves(chance(2) ? 1 : null, 'SIGKILL'), () => codex.exits(1, null, 'codex: fell over'), () => codex.say(null as never), () => t.mock.timers.tick(20_000)];
+  const rare: (() => void)[] = [() => asked(turn.stop()), () => asked(turn.end()), () => { codex.broken = true; }, () => codex.breaks('write ECONNRESET'), () => codex.leaves(chance(2) ? 1 : null, 'SIGKILL'), () => codex.exits(1, null, 'codex: fell over'), () => codex.say(null as never), () => t.mock.timers.tick(20_000)];
   const deck = events.flatMap(([weight, event]) => Array<() => void>(weight).fill(event));
   for (let count = 20 + random(60); count && !codex.over && !codex.stopped; count--) {
     // Until Codex took the turn there is little else to happen.

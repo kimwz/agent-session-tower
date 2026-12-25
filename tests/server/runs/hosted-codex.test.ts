@@ -177,6 +177,18 @@ test('a message Codex refused after its worker died waits again and becomes a tu
   assert.equal(next.lines.find(line => line.method === 'turn/start')!.params.input[0].text, 'And this');
 });
 
+test('a message that surely did not reach Codex waits again and becomes a turn of its own', async t => {
+  const world = await opened(t), { run, codex } = await working(world);
+  codex.do({ deaf: true });
+  await codex.has('deaf');
+  const { id } = await world.manager.enqueue(SESSION, 'And this', {}, OWNER);
+  void world.manager.steer(id).catch(() => {});
+  await world.reached(manager => manager.get(run.id)?.status === 'error');
+  const next = await codexOf(world, 2);
+  await next.open();
+  assert.equal(next.lines.find(line => line.method === 'turn/start')!.params.input[0].text, 'And this');
+});
+
 test('a stop asked for again after a change of workers interrupts nothing twice, and is answered by the same end', async t => {
   const world = await opened(t), { run, codex } = await working(world);
   void world.manager.cancel(run.id).catch(() => {});
@@ -222,6 +234,16 @@ test('a goal goes on in its next turns while Tower changes its worker for an upd
   codex.say(goal('complete'), completes({ id: 'turn-2', completedAt: START + 20 }));
   await world.reached(manager => manager.get(run.id)?.status === 'completed');
   assert.deepEqual([codex.asked('turn/interrupt'), codex.asked('turn/steer'), world.manager.get(run.id)!.finishedAt], [false, false, new Date((START + 20) * 1000).toISOString()]);
+});
+
+test('a goal gives way at its next turn\'s end once a new worker that waits for every turn has waited too long', async t => {
+  const world = await opened(t), { run, codex } = await working(world);
+  world.manager.awaitEveryTurn(true);
+  codex.say(goal('active'), completes(), begins('turn-2'), says('m2', 'Next.', 'turn-2'));
+  await world.reached(manager => manager.get(run.id)?.output.includes('Next.'));
+  world.manager.holdGoalFollowing(true);
+  codex.say(completes({ id: 'turn-2', completedAt: START + 20 }));
+  await world.reached(manager => manager.get(run.id)?.status === 'completed');
 });
 
 // ---- Tools, and what is the owner's alone ----------------------------------------------------------------------------

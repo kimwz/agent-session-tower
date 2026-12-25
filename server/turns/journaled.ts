@@ -45,10 +45,10 @@ export abstract class JournaledTurn<Note extends { kind: string }, Given = unkno
    */
   protected abstract happens(note: Note | OwnNote, given?: Given): Promise<unknown> | void;
   /** What others changed that the turn is judged by, if that is not noted yet. */
-  protected abstract missed(): Note | undefined;
+  protected missed(): Note | undefined { return undefined; }
   /** What it waits for, and until when: it is told once that is `due`. */
   protected abstract dues(): Iterable<[name: string, at: number]>;
-  /** The last thing done about an entry. */
+  /** The last thing done about an entry, whose step can still get notes. */
   protected handled(): void {}
   /** After every entry of a turn that lives: asks and tells others what follows from what the turn is, however it became that. */
   protected abstract attend(): void;
@@ -115,7 +115,7 @@ export abstract class JournaledTurn<Note extends { kind: string }, Given = unkno
     // The answer itself, as one that is wrapped again comes too late: who waits for it hears of it before the turn's end is told.
     return this.step(randomUUID(), () => { this.look(); return this.note(note, Date.now(), given); }) ?? Promise.resolve();
   }
-  private note(note: Note | OwnNote, at: number, given?: Given): Promise<unknown> | void {
+  protected note(note: Note | OwnNote, at: number, given?: Given): Promise<unknown> | void {
     this.at = at;
     this.put({ note: { ...note, at } });
     return this.happens(note, given);
