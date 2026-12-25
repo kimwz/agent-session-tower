@@ -1,7 +1,7 @@
 import type { SQLInputValue } from 'node:sqlite';
 import type { StorageDomainSchema } from './contract.js';
 import { defineStorageDomain, type DomainCommand, type DomainReadContext, type DomainWriteContext, type StorageDomain } from './domain.js';
-import { canonical, object, requestDigest, rowKey, rowsDigest, sha256, ROW_CHUNK_BYTES, ROW_STAGE_COUNT, ROW_STAGE_INTENTS, type RowFormat, type RowHead, type RowRequest, type StoredRow } from './rows.js';
+import { object, requestDigest, rowKey, rowsDigest, sha256, ROW_CHUNK_BYTES, ROW_STAGE_COUNT, ROW_STAGE_INTENTS, type RowFormat, type RowHead, type RowRequest, type StoredRow } from './rows.js';
 import { strandedStageCommands } from './stranded-stage-commands.js';
 import { authorityOf, type AuthorityRow } from './thread/authority.js';
 
@@ -70,10 +70,9 @@ export function putRow<Row extends StoredRow>(context: DomainWriteContext, store
     .run(...collection, row.id, ordinal, row.json, ...Object.values(columns));
 }
 
-/** The commands of one row store. `schema` may carry another cutover than the store's own (fixtures); its tables may not differ. */
-export function rowDomain<Row extends StoredRow>(store: RowStore<Row>, schema = store.schema): StorageDomain {
+/** The commands of one row store. */
+export function rowDomain<Row extends StoredRow>(store: RowStore<Row>): StorageDomain {
   const { label, prefix, rowTable, collection } = store, stages = `${prefix}_stages`, chunks = `${prefix}_stage_chunks`;
-  if (schema.domain !== store.scope || canonical([schema.migrations, schema.preparation]) !== canonical([store.schema.migrations, store.schema.preparation])) throw new Error(`${label} schema/contract mismatch.`);
   const selected = [...collection, 'id', 'ordinal', 'json'].join(','), byKey = `SELECT ${selected} FROM ${rowTable} WHERE ${where([...collection, 'id'])}`;
   const identified = (payload: unknown) => {
     const input = object(payload), intent = String(input.intent);
@@ -130,7 +129,7 @@ export function rowDomain<Row extends StoredRow>(store: RowStore<Row>, schema = 
     return { revision: state.revision, generation: context.authority.current()!.generation, mode: request.mode, requestSha256, intentSha256, ...(documentsSha256 === undefined ? {} : { documentsSha256 }), ...details.answer };
   }
 
-  return defineStorageDomain({ schema, commands: {
+  return defineStorageDomain({ schema: store.schema, commands: {
     head: { kind: 'read', run: context => rowHead(context, store) },
     ...strandedStageCommands(prefix),
     bootstrapHistory: { kind: 'read', run: context => context.prepare(`SELECT count(*) AS stages FROM ${stages}`).get() },

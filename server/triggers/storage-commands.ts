@@ -1,4 +1,3 @@
-import type { StorageDomainSchema } from '../storage/contract.js';
 import type { DomainReadContext, DomainWriteContext } from '../storage/domain.js';
 import { putRow, refuse, rowDomain, rowHead, type RowStore } from '../storage/row-commands.js';
 import { object, sha256, type RowHead } from '../storage/rows.js';
@@ -81,6 +80,4 @@ const triggersStore: RowStore<TriggerRow> = {
   },
   commands: { head: { kind: 'read',run: (context): TriggersHead => ({ ...rowHead(context,triggersStore),logicalBytes: storedBytes(context) ?? null }) } },
 };
-/** The same tables and commands under another cutover contract. */
-export const triggersDomainFor = (schema: StorageDomainSchema) => rowDomain(triggersStore,schema);
-export const triggersDomain = triggersDomainFor(triggersSchema);
+export const triggersDomain = rowDomain(triggersStore);

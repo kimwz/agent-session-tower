@@ -447,13 +447,16 @@ export class RunManager extends EventEmitter {
   async resolveAdmission(commandId: string): Promise<{ disposition: 'committed' | 'not-committed'; runIds: string[] }> {
     if (this.history.pendingAdmission()?.commandId !== commandId) throw new RunError('Unknown admission receipt identity.', 'conflict');
     const resolved = await this.history.resolveAdmission(), runIds = [...new Set([...resolved.newRunIds, ...this.uncertainAdmissions])];
+    // The history holds nothing any more, so until the current state is queued again below, a turn that asks whether its
+    // start is saved (runSaved) would hear yes. Nothing is awaited in between; the files follow.
+    const files: Promise<void>[] = [];
     for (const id of runIds) {
       const prepared = this.uncertainPrepared.get(id), run = resolved.newRuns.get(id) ?? this.runs.get(id);
       const unsentTarget = this.unsentSteering.get(id);
       if (resolved.newRunIds.includes(id) && !resolved.runIds.has(id) && !unsentTarget) {
         this.runs.delete(id);
         if (prepared?.sessionId) this.registry.removeUnconfirmed(prepared.sessionId,id);
-        if (prepared) await this.attachments.rollback(prepared.createdIds);
+        if (prepared) files.push(this.attachments.rollback(prepared.createdIds));
       } else if (run) {
         if (resolved.newRuns.has(id)) this.runs.set(id, run);
         if (unsentTarget) {
@@ -462,7 +465,7 @@ export class RunManager extends EventEmitter {
           run.status = 'error'; run.finishedAt = new Date().toISOString();
           run.error = 'Instruction was not sent to the target turn. Send a new instruction to deliver it.';
         }
-        await this.retainAttachments(run);
+        files.push(this.retainAttachments(run));
       }
       this.uncertainPrepared.delete(id); this.uncertainAdmissions.delete(id); this.admissions.delete(id);
       this.unsentSteering.delete(id);
@@ -475,6 +478,7 @@ export class RunManager extends EventEmitter {
       if (this.runs.has(id)) waiter.settle(true);
       else waiter.settle(false, new Error('The write was not committed. No receipt authorized delivery.'));
     }
+    await Promise.all(files);
     await this.flush();
     return { disposition: resolved.disposition, runIds };
   }
