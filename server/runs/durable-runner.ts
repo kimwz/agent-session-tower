@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../shared/slack.js';
 import { found, tagged, type Tagged } from '../slack/reads.js';
 import type { PublicAgentOverview, PublicConversationView, PublicVisitorState } from '../../shared/public-agents.js';
+import type { SessionSearchPage, SessionSearchRequest } from '../../shared/session-search.js';
 import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, Session, SessionCompaction } from '../../shared/types.js';
 import type { RunAdmission } from './manager.js';
 import { FORCE_UPDATE_DEADLINE_MS, MAX_RPC_BYTES, MIN_WORKER_VERSION, OLD_WORKER_OPERATIONS, RUNNER_PROTOCOL, runnerPaths, type RunnerCapability, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage, type UpdateDrainStatus } from './runner-protocol.js';
@@ -32,6 +33,8 @@ interface Options { stateDir: string; workerEntry?: string; startupTimeoutMs?: n
   /** Meanwhile a worker that has to be started is the previous version's, from this entry point. */
   heldWorkerEntry?: () => Promise<string | undefined>;
   spawn?: (command: { execPath: string; args: string[] }) => void }
+
+const SEARCH_NEEDS_WORKER = '실행 워커가 아직 새 버전으로 바뀌지 않아 대화 본문을 검색할 수 없습니다. 진행 중인 작업이 끝나면 바뀝니다.';
 
 /** A worker that ends sooner than this after this web started it is started again only after a growing pause. */
 const WORKER_SETTLED_MS = 10 * 60_000;
@@ -330,8 +333,15 @@ export class DurableRunManager extends EventEmitter {
   getAutoPrompt(id: string): AutoPromptJob | undefined { return this.autoPromptList().find(job => job.id === id.toLowerCase()); }
   async submitAutoPrompt(input: AutoPromptInput, internal: RunAdmission = {}): Promise<AutoPromptJob> { return this.call('submitAutoPrompt', [input, forwarded(internal)]) as Promise<AutoPromptJob>; }
   async cancelAutoPrompt(id: string): Promise<AutoPromptJob> { return this.call('cancelAutoPrompt', [id]) as Promise<AutoPromptJob>; }
-  async sessionHistory(nativeId: string, before?: number, limit?: number): Promise<SessionHistoryPage | undefined> {
-    return await this.call('sessionHistory', [nativeId, before, limit]) as SessionHistoryPage | undefined;
+  async sessionHistory(nativeId: string, before?: number, limit?: number, after?: number): Promise<SessionHistoryPage | undefined> {
+    // An older worker would answer with the newest page instead of the one after this place.
+    if (after !== undefined && !this.supports('sessionSearch')) throw new TowerError('unavailable', SEARCH_NEEDS_WORKER, { disposition: 'not-admitted' });
+    return await this.call('sessionHistory', [nativeId, before, limit, ...(after === undefined ? [] : [after])]) as SessionHistoryPage | undefined;
+  }
+  /** The owner's search of what conversations say (server/sessions/page-search.ts). */
+  async sessionSearch(input: SessionSearchRequest): Promise<SessionSearchPage> {
+    if (!this.supports('sessionSearch')) throw new TowerError('unavailable', SEARCH_NEEDS_WORKER, { disposition: 'not-admitted' });
+    return await this.call('sessionSearch', [input]) as SessionSearchPage;
   }
 
   private async credential(): Promise<string> {

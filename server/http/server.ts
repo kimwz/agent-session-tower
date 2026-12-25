@@ -26,6 +26,7 @@ import { proxyToNode } from '../link/proxy.js';
 import { normalizeProjectGroupPatch } from '../stores/project-groups.js';
 import { todoRoute, TODO_OPS_PATH, type TodoBackend } from './todo-routes.js';
 import { TODO_TOOLS_PATH } from '../todo/agent-tools.js';
+import type { SessionSearchPage, SessionSearchRequest } from '../../shared/session-search.js';
 import type { AutoPromptJob, AutoPromptInput, NewSessionInput, MessageAttachments, ProjectGroup, ProjectGroupPatch, Snapshot, Session, SessionCompaction, SessionDetail, Run, RunApprovalResponse } from '../../shared/types.js';
 import { acceptedEncoding, compressedEventStream, isBuildAsset, sendBody, StaticCompression } from './compression.js';
 import { SseClient } from './sse-client.js';
@@ -86,7 +87,10 @@ export interface Backend {
     importPlan(bundle: unknown): Promise<SkillImportPlan>;
   };
   snapshot(): Snapshot;
-  detail(id: string, before?: number, limit?: number): Promise<SessionDetail | undefined>;
+  /** The page before `before`, the one going on from `after`, or the newest. */
+  detail(id: string, before?: number, limit?: number, after?: number): Promise<SessionDetail | undefined>;
+  /** The owner's search of what this computer's conversations say. */
+  sessionSearch?(input: SessionSearchRequest): Promise<SessionSearchPage>;
   setTitle?(id: string, title: string): Promise<Session | undefined>;
   setClosed?(id: string, closed: boolean): Promise<Session | undefined>;
   retention?(action: string, value?: string, extra?: string): Promise<unknown>;
@@ -734,7 +738,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!backend.storageRetry) throw new TowerError('unavailable', 'Storage recovery is unavailable.');
         return json(res, 200, await backend.storageRetry());
       }
-      if (req.method === 'GET' && (path === '/api/snapshot' || path.startsWith('/api/sessions/')) && backend.storageStatus?.()?.sessionsAvailable === false) throw new TowerError('unavailable', backend.storageStatus?.()?.reason ?? 'Sessions are unavailable.');
+      if (req.method === 'GET' && (path === '/api/snapshot' || path === '/api/session-search' || path.startsWith('/api/sessions/')) && backend.storageStatus?.()?.sessionsAvailable === false) throw new TowerError('unavailable', backend.storageStatus?.()?.reason ?? 'Sessions are unavailable.');
       if (req.method === 'GET' && path === '/api/bootstrap') return json(res, 200, { token });
       if (req.method === 'GET' && path === '/api/snapshot') {
         const scope = scopeFromParams(url.searchParams);
@@ -1036,15 +1040,24 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const compaction = await backend.compaction(compactionMatch[2] ? 'cancel' : 'start', compactionMatch[1]);
         return json(res, compactionMatch[2] ? 200 : 202, { compaction });
       }
+      if (req.method === 'GET' && path === '/api/session-search') {
+        // Agents have `sessions.search`, which answers in their own shape and with their own budget.
+        if (agentAsking) return json(res, 403, { error: '화면의 대화 본문 검색은 소유자만 쓸 수 있습니다. 에이전트는 sessions.search를 쓰세요.' });
+        if (!backend.sessionSearch) return json(res, 503, { error: '대화 본문을 검색할 수 없습니다.' });
+        // The worker checks the values (page-search.ts).
+        const given = (name: keyof SessionSearchRequest) => { const value = url.searchParams.get(name); return value === null ? {} : { [name]: name === 'days' ? Number(value) : value }; };
+        return json(res, 200, await backend.sessionSearch({ query: url.searchParams.get('q') ?? '', ...given('days'), ...given('provider'), ...given('cwd'), ...given('cursor') }));
+      }
       const detailMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === 'GET' && detailMatch) {
-        const beforeValue = url.searchParams.get('before');
-        const before = beforeValue === null ? undefined : Number(beforeValue);
+        const position = (name: string) => { const value = url.searchParams.get(name); return value === null ? undefined : Number(value); };
+        const [before, after] = [position('before'), position('after')];
         const limit = Number(url.searchParams.get('limit') || 100);
-        if ((before !== undefined && (!Number.isSafeInteger(before) || before < 0)) || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+        if ([before, after].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0)) || (before !== undefined && after !== undefined)
+          || !Number.isInteger(limit) || limit < 1 || limit > 200) {
           return json(res, 400, { error: '올바르지 않은 페이지 요청입니다.' });
         }
-        const detail = await backend.detail(detailMatch[1], before, limit);
+        const detail = await backend.detail(detailMatch[1], before, limit, after);
         if (!detail) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
         return json(res, 200, { ...withChatImages(detail), session: publicSession(detail.session) });
       }

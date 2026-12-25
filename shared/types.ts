@@ -121,6 +121,8 @@ export interface SessionDetail {
   messages: ChatMessage[];
   hasMore: boolean;
   nextBefore?: number;
+  /** Where the page after this one starts, on a page read onward from a place in the conversation; absent at its end. */
+  nextAfter?: number;
   /** Your last message before this page, which the page's first messages answer; only when there is earlier history. */
   previousUser?: ChatMessage;
   /** Records on this page that could not be read (too large or malformed) and are left out. */
@@ -529,6 +531,8 @@ export interface Snapshot {
   triggers?: TriggerOverview;
   /** This computer's execution worker compacts conversations (absent while an older one awaits replacement). */
   compaction?: true;
+  /** This computer's execution worker searches what conversations say, for the page (absent while an older one awaits replacement). */
+  sessionSearch?: true;
   /**
    * This computer's execution worker serves per-secret sharing and the secret settings and session views (absent while
    * an older one awaits replacement; their routes then answer 503 with `code: 'worker-update-pending'`).

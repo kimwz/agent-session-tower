@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { isSea } from 'node:sea';
 import { withoutMasterFolder } from './runs/subscription.js';
+import { asListed } from './sessions/page-search.js';
 import { SessionTitleStore } from './stores/session-titles.js';
 import { DismissedRunStore } from './stores/dismissed-runs.js';
 import { worktreeCleanupFor, worktreeCleanupVisible } from './worktrees/janitor.js';
@@ -445,6 +446,7 @@ async function main() {
       runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: !runs.sessionsKnown(), hostname: hostname(), version: APP_VERSION,
       ...(runs.triggerOverview() ? { triggers: runs.triggerOverview() } : {}),
       ...(runs.fullService() ? { compaction: true as const, secretSharing: true as const } : {}),
+      ...(runs.supports('sessionSearch') ? { sessionSearch: true as const } : {}),
       ...(runs.runnerVersion() ? { runnerVersion: runs.runnerVersion() } : {}),
       ...(componentVersions ? { componentVersions } : {}),
       // Only an older worker is waiting to be replaced; a newer one left by an update that was undone stays as it is.
@@ -459,14 +461,14 @@ async function main() {
       updatedAt: new Date().toISOString(),
     };
   };
-  const detail = async (id: string, before?: number, limit?: number) => {
+  const detail = async (id: string, before?: number, limit?: number, after?: number) => {
     const session = runs.getSession(id);
     if (!session) return undefined;
-    const page = await runs.sessionHistory(runs.nativeSessionId(id), before, limit);
+    const page = await runs.sessionHistory(runs.nativeSessionId(id), before, limit, after);
     // What became of the worktrees it made, once its work was over; the worker records it. Why one was kept only holds while
     // the conversation stays closed (or its automated work finished).
     const over = worktreeCleanupVisible(session, id => runs.getSession(id), root => Boolean(runs.applyClosed(root).closed));
-    const worktrees = before === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
+    const worktrees = before === undefined && after === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
     return { ...(page || { messages: [], hasMore: false }), session: runs.applyClosed(titles.apply(session)), ...(worktrees.length ? { worktrees } : {}) };
   };
   // A retried request returns the message it already queued; that message is judged once only.
@@ -504,11 +506,13 @@ async function main() {
   runs.on('change', () => notifications.changed());
   // Visitor pages of public agents, on their own port bound to this computer only; a tunnel publishes them.
   const publicListener = new PublicListener({ stateDir, backend: runs, reservedPorts: () => [port] });
+  /** A conversation as the lists show it: by the name the owner gave it, and whether it was closed. */
+  const listed = (id: string) => { const found = runs.getSession(id); return found && runs.applyClosed(titles.apply(found)); };
   const backend: Backend = {
     storageStatus: () => runs.storageStatus(), storageRetry: () => runs.storageRetry(), storageRecovery: (action, input) => runs.storageRecovery(action, input),
-    snapshot, detail,
+    snapshot, detail, sessionSearch: async input => asListed(await runs.sessionSearch(input), listed),
     retention: (action, value, extra) => runs.retention(action, value, extra),
-    session: id => { const found = runs.getSession(id); return found && runs.applyClosed(titles.apply(found)); },
+    session: listed,
     coordinators: () => runs.coordinators(),
     setTitle: async (id, title) => {
       const session = runs.getSession(id);

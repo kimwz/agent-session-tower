@@ -2,6 +2,9 @@ import type { ChatMessage, SessionDetail } from '../../../shared/types';
 
 export type ChatHistory = SessionDetail & { resetToLatest?: boolean };
 
+/** A message a conversation is opened at and held at: `cursor` is just after it. */
+export interface ChatPlace { messageId: string; timestamp: string; cursor: number }
+
 function unchangedMessage(previous: ChatMessage | undefined, next: ChatMessage): boolean {
   return previous !== undefined && previous.id === next.id && previous.role === next.role
     && previous.text === next.text && previous.timestamp === next.timestamp
@@ -56,4 +59,21 @@ export function prependOlderPage(previous: ChatHistory | null, older: SessionDet
     previousUser: older.previousUser,
     resetToLatest: previous.resetToLatest && older.hasMore,
   };
+}
+
+/**
+ * The window around a place, from the page that ends at it and the one that goes on from it. Undefined when the message
+ * is not there any more: some records name a message only by its position, so its time has to match too.
+ */
+export function pageAround(place: ChatPlace, before: SessionDetail, after: SessionDetail): ChatHistory | undefined {
+  if (!before.messages.some(message => message.id === place.messageId && message.timestamp === place.timestamp)) return undefined;
+  return appendNewerPage({ ...before, nextAfter: place.cursor }, after, place.cursor)!;
+}
+
+export function appendNewerPage(previous: ChatHistory | null, newer: SessionDetail, requestedAfter: number): ChatHistory | null {
+  // The window may have been left for the latest messages while this request was in flight.
+  if (!previous || previous.session.id !== newer.session.id || previous.nextAfter !== requestedAfter) return previous;
+  const messages = new Map([...previous.messages, ...newer.messages].map(message => [message.id, message]));
+  const { nextAfter: _, ...rest } = previous;
+  return { ...rest, session: newer.session, messages: [...messages.values()], ...(newer.nextAfter !== undefined ? { nextAfter: newer.nextAfter } : {}) };
 }

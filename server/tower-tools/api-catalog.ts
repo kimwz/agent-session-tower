@@ -8,7 +8,8 @@ import { issueRequest } from '../../shared/issues.js';
 const ROUTES = `
 State
 - GET /api/snapshot — everything the canvas shows: sessions (id, provider, cwd, title, status, lastMessage), runs (status, prompt; no output), autoPrompts, groups, repositories, triggers overview, providers.
-- GET /api/sessions/{id}?limit=&before= — a conversation's messages (newest last) and the session.
+- GET /api/sessions/{id}?limit=&before=|after= — a conversation's messages (newest last) and the session: the newest page, the one ending at \`before\`, or the one going on from \`after\` (a joined computer on an older version ignores \`after\` and answers the newest page).
+- GET /api/session-search?q=&days=&provider=&cwd=&cursor= — the owner's sidebar search of what conversations say; agents are refused and use sessions.search.
 - GET /api/attachments/{id} · GET /api/chat-images/{id} — a file attached to a message, an image shown in a conversation.
 
 Sessions and work

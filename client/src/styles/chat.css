@@ -221,12 +221,45 @@
   color:#8da7cc;
   font-size:10px
 }
+/* Clear of the pinned prompt, which lies over the top of the page. */
+.pinned-prompt-anchor+.load-older {
+  margin-top:48px
+}
 .load-older:hover {
   background:#1c2b40
 }
 .chat-message {
   margin-top:25px;
   position:relative
+}
+/* Where a search opened the conversation. */
+.chat-message.found:before {
+  content:'';
+  position:absolute;
+  inset:-8px -10px -5px;
+  border:1px solid #a8803a;
+  border-radius:12px;
+  background:#e9b7830a;
+  pointer-events:none
+}
+.place-gone {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin:10px 0 0;
+  padding:6px 6px 6px 12px;
+  border:1px solid #5a4a30;
+  border-radius:8px;
+  color:#dcc095;
+  background:#2a231a;
+  font-size:11px;
+  line-height:1.6
+}
+.place-gone>svg {
+  flex:none
+}
+.place-gone>button {
+  margin-left:auto
 }
 .message-meta {
   display:flex;
