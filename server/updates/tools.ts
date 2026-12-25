@@ -80,9 +80,9 @@ export function classifyInstall(provider: Provider, real: string): Install {
   const marker = `${sep}lib${sep}node_modules${sep}${PACKAGES[provider].split('/').join(sep)}${sep}`;
   const at = real.indexOf(marker);
   if (at > 0) return { method: 'npm', prefix: real.slice(0, at) };
-  // Claude Code's installer keeps every version in its own versions folder. What it puts there is its own business: it
-  // was one file per version, and on macOS became an app bundle reached through a link.
-  return provider === 'claude' && /[/\\]claude[/\\]versions[/\\]./.test(real) ? { method: 'native' } : { method: 'unsupported' };
+  // Claude Code's installer keeps each version in its own versions folder and points the command at one: a file named
+  // by the version, or a link of that name into an app bundle under `bundles` (macOS). Anything else there is not its own.
+  return provider === 'claude' && /[/\\]claude[/\\]versions[/\\](?:\d+\.\d+\.\d+[^/\\]*|bundles[/\\].+)$/.test(real) ? { method: 'native' } : { method: 'unsupported' };
 }
 
 function alive(pid: number): boolean {
