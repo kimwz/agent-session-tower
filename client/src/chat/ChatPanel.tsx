@@ -99,6 +99,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const loadedView = useRef<ChatPlace | string | undefined>(undefined);
+  /** The place whose message was brought into view since it was last read. */
+  const shownPlace = useRef<ChatPlace | undefined>(undefined);
   // Messages that arrived while the connection was down, or a read that failed with it, are read again once it is back.
   const wasConnected = useRef(connected);
   const heldRef = useRef(false);
@@ -118,6 +120,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
         if (controller.signal.aborted) return;
         if (!next) { setPlaceGone(true); onLeavePlace?.(); return; }
         loadedView.current = place ?? sessionId;
+        shownPlace.current = undefined;
         setDetail(previous => place ? next : mergeLatestPage(previous, next));
         setLoading(false); setLoadError('');
       }).catch(error => {
@@ -131,7 +134,6 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   }, [sessionId, place, refreshKey, retry]);
 
   // Once, when the message the conversation was opened at is there: a little below the top, clear of the pinned prompt.
-  const shownPlace = useRef<ChatPlace | undefined>(undefined);
   useLayoutEffect(() => {
     const element = scroller.current;
     // Until the pages around this place are read, what is shown is the conversation as it was before.
@@ -202,31 +204,37 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     followRef.current = true; setFollowing(true); scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
   }, [place, onLeavePlace]);
 
+  /** Whether the view is still the one it is now: a page asked for here has no place in one opened meanwhile. */
+  function sameView() {
+    const id = sessionId, at = place;
+    return () => sessionRef.current === id && placeRef.current === at;
+  }
+
   async function loadOlder() {
     if (!detail?.hasMore || detail.nextBefore === undefined || loadingOlder) return;
     setLoadingOlder(true);
     const oldHeight = scroller.current?.scrollHeight || 0;
     const oldTop = scroller.current?.scrollTop || 0;
-    const id = sessionId;
+    const id = sessionId, still = sameView();
     const requestedBefore = detail.nextBefore;
     try {
       const older = scopeDetail(nodeOf(id), await api<SessionDetail>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}?limit=100&before=${requestedBefore}`)));
-      if (sessionRef.current !== id) return;
+      if (!still()) return;
       followRef.current = false; setFollowing(false);
       setDetail(previous => prependOlderPage(previous, older, requestedBefore));
-      requestAnimationFrame(() => { if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight - oldHeight + oldTop; });
-    } catch (error) { setLoadError(error instanceof Error ? error.message : t("이전 대화를 불러오지 못했습니다.")); }
+      requestAnimationFrame(() => { if (scroller.current && still()) scroller.current.scrollTop = scroller.current.scrollHeight - oldHeight + oldTop; });
+    } catch (error) { if (still()) setLoadError(error instanceof Error ? error.message : t("이전 대화를 불러오지 못했습니다.")); }
     finally { setLoadingOlder(false); }
   }
 
   async function loadNewer() {
-    const id = sessionId, from = detail?.nextAfter;
+    const id = sessionId, from = detail?.nextAfter, still = sameView();
     if (from === undefined || loadingNewer) return;
     setLoadingNewer(true);
     try {
       const newer = scopeDetail(nodeOf(id), await api<SessionDetail>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}?limit=100&after=${from}`)));
-      if (sessionRef.current === id) { setDetail(previous => appendNewerPage(previous, newer, from)); setLoadError(''); }
-    } catch (error) { setLoadError(error instanceof Error ? error.message : t("이후 대화를 불러오지 못했습니다.")); }
+      if (still()) { setDetail(previous => appendNewerPage(previous, newer, from)); setLoadError(''); }
+    } catch (error) { if (still()) setLoadError(error instanceof Error ? error.message : t("이후 대화를 불러오지 못했습니다.")); }
     finally { setLoadingNewer(false); }
   }
 

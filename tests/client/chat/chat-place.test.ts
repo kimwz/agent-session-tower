@@ -110,6 +110,87 @@ test('each result chosen brings its message into view, in a conversation that is
   await screen.render(null);
 });
 
+test('an earlier page asked for at one result leaves alone the one opened meanwhile', async t => {
+  const f = mounted(t);
+  const frames: FrameRequestCallback[] = [];
+  t.mock.method(globalThis, 'requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  const draw = () => { for (const callback of frames.splice(0)) callback(0); };
+  const older = () => { let give!: (response: Response) => void; f.next.push(() => new Promise(resolve => { give = resolve; })); return (response: Response) => give(response); };
+  const page = () => Response.json(answer(new URLSearchParams('limit=100&before=70')));
+  const open = async (n: number) => {
+    scroller.scrollTop = 0;
+    screen.lay({ '.chat-scroll': 100, '.chat-message.found': 900 });
+    await f.show({ place: placeAt(n) });
+    assert.equal(scroller.scrollTop, 710);
+  };
+  await f.show({ place: placeAt(119) });
+  const scroller = screen.element('.chat-scroll');
+  Object.assign(scroller, { clientHeight: 400, scrollHeight: 5000 });
+
+  // Nothing else opened: what was in view stays in view below the page that arrived.
+  await open(119);
+  scroller.scrollTop = 42;
+  let give = older();
+  await screen.press('이전 대화 불러오기');
+  give(page());
+  await f.settle();
+  scroller.scrollHeight = 9000;
+  draw();
+  assert.equal(scroller.scrollTop, 4042);
+  assert.match(screen.text(), /line 0\./);
+  scroller.scrollHeight = 5000;
+
+  // Another result opened before the answer, before it is drawn, or before it fails; the same one chosen again too.
+  for (const [next, order] of [[200, 'answered late'], [200, 'drawn late'], [119, 'answered late'], [200, 'failed late']] as const) {
+    await open(119);
+    scroller.scrollTop = 42;
+    give = older();
+    await screen.press('이전 대화 불러오기');
+    if (order === 'drawn late') { give(page()); await f.settle(); }
+    await open(next);
+    if (order === 'answered late') give(page());
+    if (order === 'failed late') give(Response.json({ error: 'the record is busy' }, { status: 503 }));
+    await f.settle();
+    draw();
+    assert.equal(scroller.scrollTop, 710, `${next}, ${order}`);
+    assert.doesNotMatch(screen.text(), /line 0\.|the record is busy/, `${next}, ${order}`);
+  }
+  screen.lay({});
+  await screen.render(null);
+});
+
+test('a later page that fails after another result was opened says nothing there', async t => {
+  const f = mounted(t);
+  await f.show({ place: placeAt(119) });
+  let fail!: () => void;
+  f.next.push(() => new Promise(resolve => { fail = () => resolve(Response.json({ error: 'the record is busy' }, { status: 503 })); }));
+  await screen.press('이후 대화 불러오기');
+  await f.show({ place: placeAt(60) });
+  fail();
+  await f.settle();
+  assert.match(screen.text(), /line 60\./);
+  assert.doesNotMatch(screen.text(), /the record is busy/);
+  await screen.render(null);
+});
+
+test('reading the place again after a failure brings its message into view again', async t => {
+  const f = mounted(t);
+  await f.show({ place: placeAt(119) });
+  const scroller = screen.element('.chat-scroll');
+  Object.assign(scroller, { clientHeight: 400, scrollHeight: 5000 });
+  f.next.push(() => Response.json({ error: 'the record is busy' }, { status: 503 }));
+  await screen.press('이후 대화 불러오기');
+  await f.settle();
+  scroller.scrollTop = 0;
+  screen.lay({ '.chat-scroll': 100, '.chat-message.found': 900 });
+  await screen.press('다시 불러오기');
+  await f.settle();
+  assert.doesNotMatch(screen.text(), /the record is busy/);
+  assert.equal(scroller.scrollTop, 710);
+  screen.lay({});
+  await screen.render(null);
+});
+
 test('reading on again after a failure takes the error away', async t => {
   const f = mounted(t);
   const place = placeAt(119);
