@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Replay, type Case, type On } from './fixtures/claude-replay.js';
-import { CASES, PHASES } from './fixtures/claude-turns.js';
+import { Replay } from './fixtures/claude-replay.js';
+import { TURNS } from './fixtures/claude-turns.js';
 
 /**
  * What a Claude turn does with every order of events that broke it once, and with some that may still.
@@ -19,18 +19,9 @@ import { CASES, PHASES } from './fixtures/claude-turns.js';
  * is kept until it is decided on: whoever changes it changes the expectation with it. One that begins with "Was" says
  * what happened before such a change (2026-12-25), so an old conversation's end can still be explained.
  */
-const play = (name: string, steps: Case['steps']): void => {
-  test(name, async t => {
+for (const { name, from, steps } of TURNS) {
+  test(from ? `${name} (${from})` : name, async t => {
     const replay = await Replay.open(t);
     for (const [index, { on, then = {} }] of steps.entries()) assert.deepEqual({ step: index + 1, on, then: await replay.step(on) }, { step: index + 1, on, then });
   });
-};
-
-for (const { name, from, steps } of CASES) play(from ? `${name} (${from})` : name, steps);
-
-for (const { name, steps, stop, stopped, gone, exits, crashes } of PHASES) {
-  const end = (on: On, then: Case['steps'][number]['then']) => ({ on, then });
-  play(`${name}: the owner stops it`, [...steps, end({ stop }, stopped), end({ exit: 'SIGTERM' }, gone)]);
-  play(`${name}: Claude exits`, [...steps, end({ exit: 0 }, exits)]);
-  play(`${name}: Claude crashes`, [...steps, end({ exit: 1 }, crashes)]);
 }

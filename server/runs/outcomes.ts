@@ -23,7 +23,7 @@ export class Outcomes {
     private readonly options: { refreshSessions(): Promise<void>; backgroundRecoveryMs?: number }) {}
 
   /**
-   * A Claude run ended at its answer while its process stays for background work no run waits for (see claudeProcess):
+   * A Claude run ended at its answer while its process stays for background work no run waits for (see ClaudeTurn):
    * it is settled now, and its conversation is free for its next run, which goes into that process.
    */
   answered(run: Run, error?: string, limit?: LimitStop): void {

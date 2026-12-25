@@ -151,7 +151,7 @@ export class Inserts {
   }
 
   /**
-   * Sends `run` into `target`'s idle Claude process as a turn of its own (see claudeProcess `adopt`): from here the
+   * Sends `run` into `target`'s idle Claude process as a turn of its own (see ClaudeTurn `adopt`): from here the
    * process is held under `run`, which gets its own output, approvals and outcome, and its tools' credentials serve
    * `run` (see LiveTurns.served). `into` already requires the same origin and calling turn, so the authority is the same.
    */
@@ -182,7 +182,7 @@ export class Inserts {
     this.table.changed(run);
     void delivery.catch(error => {
       // Claude never took it: the process goes back to being kept for its background work, under the run it served.
-      if (this.live.get(run.id) === turn && turn.disown?.(run, target)) this.live.giveBack(target.id, run.id);
+      if (this.live.get(run.id) === turn && turn.disown?.(run)) this.live.giveBack(target.id, run.id);
       if (FINISHED.has(run.status)) return;
       if (error instanceof SteeringError && error.disposition === 'rejected') { run.output = ''; this.requeue(run); } else this.unconfirmed(run, error);
     }).catch(error => console.error('Recording an undelivered request failed:', error));

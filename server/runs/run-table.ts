@@ -6,7 +6,7 @@ import { continuedForLimit } from './limit-resume.js';
 import { noteHanded } from './own-requests.js';
 import { retainedReceipts } from './permission-continuation.js';
 import { MAX_RUNS, RunHistory } from './run-history.js';
-import { admissionUncertain, errorMessage, FINISHED, finishedTime, MAX_OUTPUT, RunError } from './run-records.js';
+import { addOutput, admissionUncertain, errorMessage, FINISHED, finishedTime, RunError } from './run-records.js';
 import { CreatedSessionRegistry } from './session-registry.js';
 
 /** What the table asks of, and tells, the parts around it. */
@@ -112,7 +112,7 @@ export class RunTable {
   waits(run: Run, reason: string): void { if (run.output !== reason) { run.output = reason; this.changed(run); } }
 
   append(run: Run, value: string): void {
-    run.output = (run.output + value).slice(-MAX_OUTPUT);
+    addOutput(run, value);
     this.notifyOutput(run);
   }
 

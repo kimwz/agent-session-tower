@@ -94,7 +94,7 @@ const kept: Step[] = [...working(),
 const waiting = (start: Start = {}): Step[] => [...working(start),
   { on: { out: [agent('review'), says('I will report.'), result()] }, then: { timers: [2 * HOUR], runs: { first: { says: `I will report.\n\n${WAITS}`, wait: { tasks: 1 } } } } }];
 
-export const CASES: Case[] = [
+const CASES: Case[] = [
   // ---- The start: saved before the prompt goes out (#256, start-saved.test.ts) --------------------------------------
   { name: 'the prompt waits until its start is saved', from: '#256', steps: [...startUnsaved,
     { on: { save: 'ok' }, then: { sent: ['prompt: Do the work'], saving: null } },
@@ -834,8 +834,8 @@ export const CASES: Case[] = [
 // ---- Every phase, ended from outside ---------------------------------------------------------------------------------
 
 /** Where a run is, and what it takes to get there; then what the owner's stop, a clean exit and a crash each do. */
-export interface Phase { name: string; steps: Step[]; stop: string; stopped: Then; gone: Then; exits: Then; crashes: Then }
-export const PHASES: Phase[] = [
+interface Phase { name: string; steps: Step[]; stop: string; stopped: Then; gone: Then; exits: Then; crashes: Then }
+const PHASES: Phase[] = [
   { name: 'Claude has not answered yet', stop: 'first', steps: [sent()[0]],
     stopped: { signals: ['SIGTERM'], timers: [3 * SECOND], runs: { first: { status: 'cancelled' } } },
     gone: { input: 'closed', timers: [] },
@@ -916,3 +916,10 @@ export const PHASES: Phase[] = [
     exits: { input: 'closed', runs: { second: { status: 'error', error: UNFINISHED } } },
     crashes: { input: 'closed', runs: { second: { status: 'error', error: 'The provider exited with code 1.' } } } },
 ];
+
+/** Every case, and each phase with each way it can end. */
+export const TURNS: Case[] = [...CASES, ...PHASES.flatMap(({ name, steps, stop, stopped, gone, exits, crashes }): Case[] => [
+  { name: `${name}: the owner stops it`, steps: [...steps, { on: { stop }, then: stopped }, { on: { exit: 'SIGTERM' }, then: gone }] },
+  { name: `${name}: Claude exits`, steps: [...steps, { on: { exit: 0 }, then: exits }] },
+  { name: `${name}: Claude crashes`, steps: [...steps, { on: { exit: 1 }, then: crashes }] },
+])];

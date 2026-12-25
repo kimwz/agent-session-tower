@@ -20,7 +20,7 @@ const TERMINAL = new Set(['completed', 'failed', ...STOPPED]);
 const OPEN_ENDED_TYPES = new Set(['in_process_teammate']);
 /**
  * `service`: a long-lived service run in the background (a dev server, a watcher), which never ends by itself. Only an
- * owner's run ends before those (see claudeProcess). Everything else is `work` a run waits for: background agents,
+ * owner's run ends before those (see ClaudeTurn). Everything else is `work` a run waits for: background agents,
  * monitors (bounded by their timeout) and any other command, such as an agent CLI, a build or tests.
  */
 type Kind = 'service' | 'work';
