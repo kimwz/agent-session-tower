@@ -3,7 +3,7 @@ import type { AskedQuestions, Run, RunDelegation, Session } from '../../shared/t
 import { attachmentMetadata } from '../stores/attachments.js';
 import { validEffort, validModelId } from '../providers/models.js';
 import { PROVIDERS } from '../providers/discovery.js';
-import { MAX_LIMITS } from './limit-resume.js';
+import { MAX_LIMITS } from './run-records.js';
 import type { SessionOrigin } from './origin.js';
 import { isSavedDenials } from './denials.js';
 

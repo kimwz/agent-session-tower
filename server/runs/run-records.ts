@@ -16,6 +16,8 @@ export function notAdmitted(error: RunError): RunError { if (error.disposition =
 
 export const MAX_PROMPT = 32_000;
 export const MAX_OUTPUT = 64_000;
+/** This many turns in a row that a usage limit ended before they got anywhere: Tower stops trying by itself. */
+export const MAX_LIMITS = 5;
 
 export const FINISHED = new Set<Run['status']>(['completed', 'error', 'cancelled']);
 /** When a run finished, for keeping the most recently finished ones. */

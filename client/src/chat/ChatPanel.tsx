@@ -206,7 +206,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const runProjection = useMemo(() => matchChatRuns(detail?.messages || emptyMessages, currentRuns, sessionId), [detail?.messages, currentRuns, sessionId]);
   // A page held in the middle of the conversation ends before what was asked since.
   const atEnd = detail?.nextAfter === undefined;
-  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, atEnd ? currentRuns : [], runProjection.matchedRunIds), [detail?.messages, atEnd, currentRuns, runProjection]);
+  const transcript = useMemo(() => withAsked(detail?.messages || emptyMessages, atEnd ? currentRuns : [], runProjection.matchedRunIds, place?.messageId), [detail?.messages, atEnd, currentRuns, runProjection, place?.messageId]);
   const contextDescription = useId();
   const compactionSupported = host ? !!host.compaction : compactionReady;
   const compaction = useSessionCompaction(sessionId, token, attached, onNavigate);
@@ -367,8 +367,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
         {detail?.hasMore && <button className="load-older" onClick={() => { void loadOlder(); }} disabled={loadingOlder}>{loadingOlder ? <LoaderCircle className="spin" size={13} /> : <ArrowUp size={13} />}{loadingOlder ? t("불러오는 중…") : t("이전 대화 불러오기")}</button>}
         {detail?.resetToLatest && <p className="muted" role="status">{t("대화가 갱신되어 최근 내용부터 표시합니다.")}{detail.hasMore && t(" 앞선 내용은 ‘이전 대화 불러오기’에서 확인할 수 있습니다.")}</p>}
         {detail && !detail.hasMore && detail.messages.length > 0 && <div className="conversation-start"><span>{t("세션 시작")}</span><time>{absoluteTime(detail.session.createdAt)}</time></div>}
-        {detail && <div className="chat-transcript"><QuestionAnswers key={sessionId} sessionId={sessionId} token={token} disabled={disabled} messages={transcript} runs={currentRuns} delivered={runProjection.matchedRunIds} onError={setSendError} onSent={onSnapshotRefresh}>
-          <ChatTranscript messages={transcript} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} />
+        {detail && <div className="chat-transcript"><QuestionAnswers key={sessionId} sessionId={sessionId} token={token} disabled={disabled} messages={transcript.asked} runs={currentRuns} delivered={runProjection.matchedRunIds} onError={setSendError} onSent={onSnapshotRefresh}>
+          <ChatTranscript messages={transcript.shown} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} />
         </QuestionAnswers></div>}
         {detail?.nextAfter !== undefined && <button className="load-older" onClick={() => { void loadNewer(); }} disabled={loadingNewer}>{loadingNewer ? <LoaderCircle className="spin" size={13} /> : <ArrowDown size={13} />}{loadingNewer ? t("불러오는 중…") : t("이후 대화 불러오기")}</button>}
         {refused && atEnd && <DeniedActions key={refused.id} runId={refused.id} denied={refused.denied!} token={token} disabled={!reachable} onSnapshotRefresh={onSnapshotRefresh} />}
