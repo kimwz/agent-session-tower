@@ -1,6 +1,6 @@
 import type { Provider, Run, RunApprovalResponse, Session } from '../../shared/types.js';
 import type { AttachmentStore, StoredAttachment } from '../stores/attachments.js';
-import type { OpenPipe, SpawnProcess } from '../turns/pipe.js';
+import type { OpenPipe, PipeReader, SpawnProcess } from '../turns/pipe.js';
 import type { ClaudeTasks } from './claude-tasks.js';
 import type { LimitPassed } from './claude-turn-state.js';
 import type { CodexBridgeOptions, CodexBridgeRun } from './codex-bridge.js';
@@ -74,13 +74,23 @@ export interface LiveTurn {
    */
   outlives?(): boolean;
   /**
-   * Whether another worker can take it over now. A Claude turn: its request is on its way to Claude, or there; until then
-   * its run is started again. One the Codex app has: no stop or insert waits here for the app's answer.
+   * Whether another worker can go on with the turn. One of the host's: its request is on its way, or there; before that its
+   * run is started again there (see JournaledTurn). One the Codex app has: no stop or insert waits here for the app's answer.
    */
   readonly prompted?: boolean;
   /** Once this has settled, the turn changes nothing any more, here or for its process, until `resume`. */
   pause?(): Promise<void>;
   resume?(): void;
+}
+
+/** A turn that was made from its journal (see `foldTurn`): it lives, for the runs it has copies of, once it goes on. */
+export interface RestoredTurn extends LiveTurn, Pick<PipeReader, 'take'> {
+  /** The runs its process has served, the last one last. */
+  readonly runIds: readonly string[];
+  /** Whether the provider takes each message that went into the turn, by its run. */
+  readonly deliveries: ReadonlyMap<string, Promise<unknown>>;
+  /** From here it lives again, with its process's pipe. `config`: where its private configuration is, if its provider has one. */
+  goOn(host: TurnHost, open: OpenPipe, runs: (id: string) => Run | undefined, config?: string): void;
 }
 
 /** Where a turn's process runs, decided before its tools are composed: they may have to be reached somewhere else there. */
@@ -91,7 +101,7 @@ export interface TurnOptions {
   env?: NodeJS.ProcessEnv;
   /** The launch shims put first in every turn's PATH (see turn-env.ts). */
   launchMarks?: LaunchMarks;
-  /** How Claude's process is started and used where no turn host has it (see directPipe). */
+  /** How a turn's process is started and used where no turn host has it (see directPipe). */
   openPipe?: OpenPipe;
   spawnProcess?: SpawnProcess;
   /** How the master's Claude sign-in is checked before its turn (tests replace it). */
@@ -144,8 +154,8 @@ export interface TurnHost {
    * through `exited`, for the last run it served.
    */
   answered(run: Run, error?: string, limit?: LimitStop): void;
-  /** Where the run's process is to run; undefined while that cannot be said, and the run waits. */
-  placeFor(run: Run): Promise<TurnPlace | undefined>;
+  /** Where the run's process is to run. `longestLine`: if its provider writes longer ones than Claude's. */
+  placeFor(run: Run, longestLine?: number): Promise<TurnPlace>;
   runTools(run: Run, session: Session, toolPort?: number): RunTools;
   executable(provider: Provider): Promise<string | undefined>;
   getSession(id: string): Session | undefined;

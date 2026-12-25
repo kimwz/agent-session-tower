@@ -153,7 +153,7 @@ for (const wrapUp of [false,true]) test(`actual ${wrapUp ? 'update wrap-up globa
     spawnProcess: () => { throw new Error('Fixture forbids native launch'); },openCodexStdio: async config => {
       starts++; output = config.onOutput; endTarget = () => { config.onFinished({ status: 'completed' }); finish(); };
       return ({
-      start: async () => { config.onStarted?.('fixture'); },done,close: finish,cancel: async () => { config.onFinished({ status: 'cancelled' }); finish(); },
+      start: async () => { config.onStarted?.('fixture', new Date().toISOString()); },done,close: finish,cancel: async () => { config.onFinished({ status: 'cancelled' }); finish(); },
       respondToApproval: async () => {},canSteer: () => true,steer: async () => { inserts++; } }); } });
   await manager.start();
   const parent = await manager.enqueue(session.id,'Parent');
@@ -218,7 +218,7 @@ test('actual SQLite output reply loss preserves a running ordinary turn after a 
       let finish!: () => void;
       const done = new Promise<void>(resolve => { finish = resolve; });
       turns.push({ output: config.onOutput,end: () => { config.onFinished({ status: 'completed' }); finish(); } });
-      return { start: async () => { config.onStarted?.('fixture'); },done,close: finish,
+      return { start: async () => { config.onStarted?.('fixture', new Date().toISOString()); },done,close: finish,
         cancel: async () => { config.onFinished({ status: 'cancelled' }); finish(); },
         respondToApproval: async () => {},canSteer: () => true,steer: async () => { inserts++; } };
     } });
@@ -279,7 +279,7 @@ for (const outcome of ['saved','unknown','known-failure'] as const) test(`actual
         try { await config.onSession(nativeId); }
         catch (error) { config.onFinished({ status: 'error',error: String(error) }); finish(); throw error; }
         if (cancelled) return;
-        submissions++; config.onStarted?.('fixture');
+        submissions++; config.onStarted?.('fixture', new Date().toISOString());
       };
       return { start: async () => {},done,close: finish,cancel: async () => { cancelled = true; config.onFinished({ status: 'cancelled' }); finish(); },respondToApproval: async () => {} };
     } });
@@ -395,7 +395,7 @@ for (const provider of ['codex','claude'] as const) for (const outcome of ['rece
           try { await config.onSession('10000000-0000-4000-8000-000000000099'); }
           catch (error) { config.onFinished({ status: 'error',error: String(error) }); finish(); throw error; }
           if (cancels) return;
-          submissions++; config.onStarted?.('fixture');
+          submissions++; config.onStarted?.('fixture', new Date().toISOString());
         };
         end = () => { config.onOutput(' final output'); config.onFinished({ status: 'completed' }); finish(); };
         return { start: async () => {},done,close: finish,cancel: async () => { cancels++; config.onFinished({ status: 'cancelled' }); finish(); },respondToApproval: async () => {} };
@@ -451,7 +451,7 @@ test('actual target termination before handover and compensation loss never laun
   const manager = new RunManager({ stateDir: f.stateDir,storage: client,getSession: () => session,refreshSessions: async () => {},findExecutable: async () => '/fixture/codex',
     spawnProcess: () => { throw new Error('Native launch forbidden'); },openCodexStdio: async config => {
       starts++; end = () => { config.onFinished({ status: 'completed' }); finish(); };
-      return { start: async () => { config.onStarted?.('fixture'); },done,close: finish,cancel: async () => { config.onFinished({ status: 'cancelled' }); finish(); },
+      return { start: async () => { config.onStarted?.('fixture', new Date().toISOString()); },done,close: finish,cancel: async () => { config.onFinished({ status: 'cancelled' }); finish(); },
         respondToApproval: async () => {},canSteer: () => true,steer: async () => { inserts++; } };
     } });
   await manager.start();

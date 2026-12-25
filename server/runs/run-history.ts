@@ -278,8 +278,9 @@ export function restoreRuns(saved: readonly unknown[], kept: ReadonlyMap<string,
       run.finishedAt = new Date().toISOString();
       if (run.handedToApp) run.error = HANDED_TO_APP_NOT_RESTARTED;
       delete run.handedToApp;
-    } else if (run.status === 'queued' && options.afterRetiredStage) {
-      // Releases up to 1.190.0 sent the prompt while the start was still being staged, so a stage they left may be one.
+    } else if (run.status === 'queued' && options.afterRetiredStage && !again) {
+      // Releases up to 1.190.0 sent the prompt while the start was still being staged, so a stage they left may be one;
+      // not of a run that was surely never sent.
       run.status = 'cancelled';
       run.error = RETIRED_STAGE_NOT_STARTED;
       run.finishedAt = new Date().toISOString();

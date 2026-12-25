@@ -107,7 +107,7 @@ async function fixture(workerClosed = false, withRetention = false, retentionUna
     spawnProcess: () => { throw new Error('Native provider launch is forbidden in this fixture.'); },
     openCodexStdio: async options => {
       codex = options;
-      return { done, start: async () => { await options.onSession(id); starts++; options.onStarted?.('fixture-turn'); }, respondToApproval: async () => {},
+      return { done, start: async () => { await options.onSession(id); starts++; options.onStarted?.('fixture-turn', new Date().toISOString()); }, respondToApproval: async () => {},
         cancel: async () => { cancels++; options.onFinished({ status: 'cancelled' }); resolveDone(); },
         close: () => resolveDone(),
       };
@@ -693,8 +693,8 @@ test('a page follows Slack through summaries and single conversations, during a 
   }
   // The regular poll brings engine state when Slack changed, now that following Slack no longer does.
   const poll = async (revision?: number) => (JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [], instance, revision })).body) as { snapshot?: { revision: number } }).snapshot;
-  const { revision } = (await poll())!;
-  assert.equal(await poll(revision), undefined);
+  // What this worker's own start still changes comes first.
+  const revision = await until(async () => { const { revision } = (await poll())!; return await poll(revision) === undefined && revision; });
   events.emit('change');
   assert.ok((await poll(revision))!.revision > revision);
   assert.deepEqual(await client.slackOverview(), slackStatus, 'a page from before the update still gets everything');
@@ -1290,6 +1290,26 @@ test('the turns told of a change of workers are those the last one left running,
   await until(() => next);
   await assert.rejects(look(), { disposition: 'not-admitted' });
   assert.match(String(said.mock.calls[0]?.arguments[0]), /Running turns left to it: 0,/);
+});
+
+test('answers of the next worker that come together tell of the change once', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const said = t.mock.method(console, 'log', () => {});
+  let next: unknown;
+  const worker = await changeover(t, f, nonce => { void startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, handoffNonce: nonce }).then(value => { next = value; }); });
+  const client = await f.connect(60_000);
+  const internals = client as unknown as { call(method: string): Promise<unknown>; handoffFrom(instance: string): Promise<unknown> };
+  await client.requestHandoff(true);
+  worker.release();
+  await until(() => next);
+  // Both read what the last worker recorded before either takes the next one for it.
+  const read = internals.handoffFrom.bind(internals);
+  let reads = 0, open!: () => void;
+  const both = new Promise<void>(resolve => { open = resolve; });
+  t.mock.method(internals, 'handoffFrom', async (instance: string) => { const record = await read(instance); if (++reads === 2) open(); await both; return record; });
+  await Promise.allSettled([internals.call('snapshot'), internals.call('snapshot')]);
+  assert.deepEqual([reads, said.mock.callCount()], [2, 1]);
+  await internals.call('snapshot');
 });
 
 test('a request meant for the last worker is sent to the next one also when the web met that one before the refusal came', async t => {

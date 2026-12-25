@@ -40,6 +40,8 @@ export class Queue {
   private automationLimit = Infinity;
   /** While a new worker has waited too long for a quiet moment, goals end at their next turn so it can take over. */
   goalsHeld = false;
+  /** That worker waits also for the turns that would go on without this one. */
+  everyTurnAwaited = false;
 
   /** `ready`: false until everything a launch asks for is in place. */
   constructor(private readonly parts: QueueParts, public ready: boolean) {}
@@ -152,11 +154,12 @@ export class Queue {
 
   /**
    * A goal's turns can go on for hours; each turn end is where they give way. Whatever is waiting for this conversation
-   * runs next and, being a Codex run on the same goal, carries it on.
+   * runs next and, being a Codex run on the same goal, carries it on. A turn that goes on without this worker gives way
+   * to a new one only where that waits for every turn.
    */
   goalMayContinue(run: Run): boolean {
-    const { table, drain } = this.parts;
-    return !table.stopping && !drain.active && !this.goalsHeld && !automated(run)
+    const { table, live, drain } = this.parts;
+    return !table.stopping && (!this.everyTurnAwaited && live.get(run.id)?.outlives?.() || !drain.active && !this.goalsHeld) && !automated(run)
       && !table.all().some(other => other.id !== run.id && other.sessionId === run.sessionId && other.status === 'queued' && due(other) && !other.steering && !other.permissionNotice);
   }
 

@@ -47,6 +47,8 @@ export class Outcomes {
       if (!this.table.stopping) this.table.wake();
       return;
     }
+    // Saved with the outcome, so no later worker tells this end again. Of one that was lost nobody has seen the end yet.
+    if (run.turn && !this.live.lingering.has(run.id)) run.turn = { ...run.turn, ended: true };
     if (exit.kind === 'claude') this.claudeEnded(run, exit.summary);
     else this.codexEnded(exit);
     // What waits for the conversation starts once its native history says the turn is over.
@@ -67,8 +69,6 @@ export class Outcomes {
 
   private claudeEnded(run: Run, exit: ClaudeExitSummary): void {
     this.over(run);
-    // Saved with the outcome, so no later worker tells this end again. Of one that was lost nobody has seen the end yet.
-    if (run.turn && !this.live.lingering.has(run.id)) run.turn = { ...run.turn, ended: true };
     // The process is gone: nothing it ran keeps its conversation busy any more, whatever set the wait last.
     delete run.backgroundWait;
     const left = exit.outstanding > 0 || exit.noticePending;

@@ -64,6 +64,7 @@ export class UpdateDrain {
   end(): void {
     if (!this.state?.active) return;
     this.state.active = false;
+    this.table.uncarry();
     this.table.changed();
     this.table.wake();
   }

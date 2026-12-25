@@ -20,7 +20,7 @@ const SPREAD_MS = 120_000;
 /** The longest limit is a week; a later time is not one that waiting lifts, or not one to trust. */
 const MAX_WAIT_MS = 8 * 24 * 60 * 60 * 1000;
 /** Codex answers at once or is not worth waiting for: the turn has already ended. */
-const CODEX_LIMITS_TIMEOUT_MS = 5000;
+export const CODEX_LIMITS_TIMEOUT_MS = 5000;
 
 export const LIMIT_WAIT = 'The usage limit was reached. Tower continues this once the limit resets.';
 const LIMIT_NOTICE = `${TOWER_NOTICE} The previous turn in this conversation ended because the usage limit was reached. Continue the unfinished work now. First check the conversation, files and running processes to see what was already done; do not repeat actions with outside effects (deploys, pushes, sent messages) without checking their result. If the work is already complete, say so briefly and stop.`;
@@ -94,14 +94,18 @@ export function codexResetTime(answer: unknown): number | undefined {
   return others.length ? Math.max(...others) : undefined;
 }
 
+/** How the limit stopped a turn, by the app server's answer; without one the time stays unknown. */
+export function codexLimit(answer: unknown, progressed: boolean): LimitStop {
+  const resetsAt = codexResetTime(answer);
+  return { ...(resetsAt !== undefined ? { resetsAt } : {}), progressed };
+}
+
 /** Asks the app server a turn just ended in, once, before it closes; no answer in time leaves the time unknown. */
 export async function readCodexLimit(request: () => Promise<unknown>, progressed: boolean, timeoutMs = CODEX_LIMITS_TIMEOUT_MS): Promise<LimitStop> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeoutMs); });
-  try {
-    const resetsAt = codexResetTime(await Promise.race([request(), timeout]));
-    return { ...(resetsAt !== undefined ? { resetsAt } : {}), progressed };
-  } catch { return { progressed }; }
+  try { return codexLimit(await Promise.race([request(), timeout]), progressed); }
+  catch { return { progressed }; }
   finally { clearTimeout(timer); }
 }
 

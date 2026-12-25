@@ -111,6 +111,9 @@ export class WorkerHandover {
   /** Whether the next worker starts from restored settings; also when the restore's own request never got here. */
   private restores(): boolean { return this.asked?.restore === true || !this.forced && this.options.restoreWaits?.() === true; }
 
+  /** Also turns that would go on without this worker are waited for, as `free` has it. */
+  private awaitsEveryTurn(): boolean { return this.storageHeld() || this.restores(); }
+
   /** Nothing is under way that would end, or be lost, with this worker. */
   private quiet(): boolean { return !this.host.pending() && this.free(); }
   /** The same but for requests, which are answered in a moment. */
@@ -133,6 +136,7 @@ export class WorkerHandover {
     // It also turns true by time alone, which would reach no page: they get the worker's state only after a change.
     const heldUp = this.heldUp();
     if (heldUp !== this.toldHeldUp) { this.toldHeldUp = heldUp; this.host.changed(); }
+    this.options.runs.awaitEveryTurn(this.awaitsEveryTurn());
     const quiet = this.quiet();
     // Also before the next try: a turn started meanwhile gets its commands.
     if (!quiet) this.holdBack(asked);
@@ -183,7 +187,7 @@ export class WorkerHandover {
       await this.options.settle?.();
       if (!this.free()) throw new NotNow();
       again.push(() => { void this.options.runs.serveTools(this.host.toolPort()).catch(error => { console.error('The turn host was not told that this worker serves the tools again:', error); }); });
-      // One limit for both waits: so long the turns go without their tools for a handover that does not happen.
+      // One limit for every wait on the host and the requests: so long the turns go without their tools for a handover that does not happen.
       const until = performance.now() + SETTLE_MS;
       await this.options.runs.serveTools(null);
       // Requests are still taken: a tool call may need one for its own answer.
@@ -197,7 +201,7 @@ export class WorkerHandover {
       // A review or a cleanup begun meanwhile takes minutes, which the services would wait for with the turns paused.
       if (!this.quiet()) throw new NotNow();
       again.push(() => this.options.runs.resumeTurns());
-      await this.options.runs.pauseTurns();
+      await this.options.runs.pauseTurns(Math.max(0, until - performance.now()));
       await this.options.quiesce?.();
       if (!this.quiet()) throw new NotNow();
       await writeHandoff(this.host.runtime, { previous: this.host.instance, successor: nonce, version: APP_VERSION, clean: true, at: new Date().toISOString(), turns: this.running().map(run => run.id), ...(this.storageHeld() ? { storageTransition: true } : {}) });

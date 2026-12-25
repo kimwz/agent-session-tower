@@ -85,13 +85,13 @@ export function TowerVersionsBadge({ versions, shellFolders }: { versions: Tower
   const { turnHost } = versions;
   const all: Row[] = [
     { key: 'web', name: t('화면 서버'), hint: t('이 페이지와 API를 보냅니다.'), value: versions.web },
-    { key: 'worker', name: t('실행 워커'), hint: t('에이전트 작업과 트리거를 실행합니다.'), moves: t('Codex 턴처럼 함께 끝나는 작업이 없을 때 v{0}(으)로 바뀝니다. Claude 턴은 멈추지 않고 이어집니다.', { 0: versions.web }), value: versions.worker },
+    { key: 'worker', name: t('실행 워커'), hint: t('에이전트 작업과 트리거를 실행합니다.'), moves: t('앱에 보낸 Codex 메시지나 명령처럼 함께 끝나는 작업이 없을 때 v{0}(으)로 바뀝니다. 진행 중인 턴은 멈추지 않고 이어집니다.', { 0: versions.web }), value: versions.worker },
     { key: 'terminalHost', name: t('터미널 호스트'),
       hint: versions.terminalHostCurrent && waits(versions.web, versions.terminalHost) ? t('이 버전에 필요한 기능을 갖추고 있어 다시 시작하지 않아도 됩니다.') : t('열어 둔 터미널을 유지합니다.'),
       moves: t('이 컴퓨터의 열린 터미널을 모두 닫으면 v{0}(으)로 바뀝니다.', { 0: versions.web }) + openShells, value: versions.terminalHost },
     // Whatever release it came with, it serves this one, and it ends with its last turn: it never waits to be replaced.
     { key: 'turnHost', name: t('턴 호스트'), value: turnHost && turnHost.version,
-      hint: turnHost ? t('실행 워커가 바뀌어도 Claude 턴을 이어 갑니다. 턴 {0}개, 메모리 {1}MB, 기록 {2}MB.', { 0: turnHost.turns, 1: Math.round(turnHost.memory / 1024 / 1024), 2: Math.round(turnHost.journals / 1024 / 1024) }) : t('실행 워커가 바뀌어도 Claude 턴을 이어 갑니다.') },
+      hint: turnHost ? t('실행 워커가 바뀌어도 턴을 이어 갑니다. 턴 {0}개, 메모리 {1}MB, 기록 {2}MB.', { 0: turnHost.turns, 1: Math.round(turnHost.memory / 1024 / 1024), 2: Math.round(turnHost.journals / 1024 / 1024) }) : t('실행 워커가 바뀌어도 턴을 이어 갑니다.') },
     { key: 'master', name: t('마스터 호스트'), hint: t('마스터 에이전트 대화를 맡습니다.'), moves: t('다시 시작할 때 v{0}(으)로 바뀝니다.', { 0: versions.web }), value: versions.master },
   ];
   const rows = all.filter(row => row.value !== undefined);

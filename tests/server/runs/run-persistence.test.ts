@@ -349,6 +349,9 @@ test('restoreRuns after a retired runs stage starts no queued run by itself: eac
   assert.deepEqual(held.runs.map(run => [run.id, run.status, run.error]), [['carried', 'cancelled', RETIRED_STAGE_NOT_STARTED], ['update', 'cancelled', RETIRED_STAGE_NOT_STARTED],
     ['wakeup', 'cancelled', RETIRED_STAGE_NOT_STARTED], ['permission', 'cancelled', RETIRED_STAGE_NOT_STARTED], ['done', 'completed', undefined]]);
   assert.deepEqual(held.carried, [], 'nothing is carried into a start');
+  // Of which a turn host says that it was never sent, the write cannot have been the start.
+  const unsent = restoreRuns(saved, new Map(), now, { afterRetiredStage: true, as: () => new Map([['wakeup', 'unsent']]) });
+  assert.deepEqual(unsent.runs.flatMap(run => run.status === 'queued' ? [run.id] : []), ['wakeup']);
 });
 
 test('a saved run has the markers a restore reads and leaves live fields out', () => {

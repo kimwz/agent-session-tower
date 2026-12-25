@@ -48,7 +48,7 @@ interface RunnerOptions extends TurnOptions {
   stateDir?: string;
   /** Only the execution worker owns this common storage SDK. */
   storage?: StorageClient;
-  /** Claude turns run in this host, and outlive this worker; without one, or where it cannot be had, they end with it. */
+  /** Turns run in this host, and outlive this worker; without one, or where it cannot be had, they end with it. */
   turnHost?: TurnHostClient;
   findExecutable?: (provider: Provider) => Promise<string | undefined>;
   maxConcurrent?: number;
@@ -130,11 +130,11 @@ export class RunManager extends EventEmitter {
       stopping: () => table.stopping, updating: () => drain.active, goalMayContinue: run => this.queue.goalMayContinue(run),
       prepareLaunch: run => gate.look(run), refusedAtLaunch: run => gate.refused(run),
       exited: exit => { outcomes.exited(exit); hosted.over(exit.run); }, answered: (run, error, limit) => outcomes.answered(run, error, limit),
-      placeFor: run => hosted.placeFor(run),
+      placeFor: (run, longestLine) => hosted.placeFor(run, longestLine),
       runTools: (run, session, toolPort) => { const tools = options.resolveRunTools?.(run, session, toolPort) ?? NO_RUN_TOOLS; notices.composed(run, tools); return tools; },
       executable, getSession: id => view.session(id), writtenElsewhere: session => live.writtenElsewhere(session), masterSession: session => view.master(session),
     };
-    const hosted: HostedTurns = this.hosted = new HostedTurns({ client: options.turnHost, direct: options.openPipe ?? directPipe(options.spawnProcess), table, live, inserts, notices, host, options, tools: () => options.resolveRunTools });
+    const hosted: HostedTurns = this.hosted = new HostedTurns({ client: options.turnHost, direct: longestLine => options.openPipe ?? directPipe(options.spawnProcess, longestLine), table, live, inserts, notices, host, options, tools: () => options.resolveRunTools });
     this.inApp = new AppTurns(host, { table, live, inserts });
     this.queue = new Queue({ table, live, view, retention, permissions, drain, gate, inserts, notices, refreshSessions, maxConcurrent: options.maxConcurrent, host }, !options.holdUntilReady);
   }
@@ -161,6 +161,8 @@ export class RunManager extends EventEmitter {
     await this.hosted.attach(waiting);
     // Without a worker to load the automations later, the retained runs are whatever they report from now on.
     await this.table.start(!this.queue.ready, this.hosted, this.inApp);
+    // Whoever hears that this worker is ready takes what it shows for the state of things: an approval must not be missing.
+    await this.hosted.caughtUp();
     if (this.queue.ready) this.hosted.openTools();
     this.queue.start(this.options.pollMs ?? 1500);
     this.resumeAttachmentCleanup();
@@ -250,8 +252,9 @@ export class RunManager extends EventEmitter {
     const run = this.table.find(runId);
     const turn = this.live.get(runId);
     // A run that ended at its answer while its process was kept for background work: Stop ends that work. The run
-    // keeps its outcome.
-    if (FINISHED.has(run.status)) { await turn?.stop(); return; }
+    // keeps its outcome. Answered once the turn host has it, so that no worker's end undoes it; the save of a run that
+    // is stopped waits for that by itself.
+    if (FINISHED.has(run.status)) { await turn?.stop(); await this.hosted.recorded(); return; }
     if (run.steering) throw new RunError('An inserted instruction belongs to the active turn. Stop the active turn instead.', 'conflict');
     // Stopped by the owner, not by the update's deadline: the update does not bring the work back.
     if (!reason) { run.ownerStopped = true; this.table.changed(run); }
@@ -285,17 +288,14 @@ export class RunManager extends EventEmitter {
     const turn = this.live.get(runId);
     if (!turn?.approveDenied || !this.denials(run).some(denial => denial.id === denialId && denial.retry === 'open')) throw retryClosed();
     try { await turn.approveDenied(denialId); }
-    // Its one use is gone either way, so the page is told.
+    // Its one use is gone either way, so the page is told; that Codex took it, the turn tells.
     catch (error) { this.table.changed(run); throw error; }
-    // Gone when a goal's next turn began meanwhile.
-    if (run.denied) run.denied = run.denied.map(denial => denial.id === denialId ? { ...denial, retry: 'approved' as const } : denial);
-    this.table.changed(run);
     return this.view.get(runId)!;
   }
 
   /** The owner stops one background task of the run's Claude process, also once another run took the process over. Whose request this is, the web decides (`ownerPage`). */
   async stopTask(runId: string, taskId: string): Promise<void> { await this.tasksOf(runId).stop(taskId); }
-  /** The end of such a task's log, for the owner's page alone: it is kept nowhere. */
+  /** The end of such a task's log, for the owner's page alone: kept nowhere but in the turn's journal, which goes with the process. */
   async taskOutput(runId: string, taskId: string): Promise<TaskOutput> { return this.tasksOf(runId).output(taskId); }
   private tasksOf(runId: string): ClaudeTasks {
     const tasks = this.live.get(this.live.served(runId))?.tasks;
@@ -334,6 +334,8 @@ export class RunManager extends EventEmitter {
   /** Called about once a second while a forced update waits: wrap-up requests, the deadline. */
   driveUpdateDrain(now = Date.now()): void { this.drain.drive(now); }
   holdGoalFollowing(held: boolean): void { this.queue.goalsHeld = held; }
+  /** Whether a new worker waits also for the turns that would go on without this one, whose goals then give way like the others'. */
+  awaitEveryTurn(awaited: boolean): void { this.queue.everyTurnAwaited = awaited; }
   holdProvider(provider: Provider): (() => void) | undefined { return this.queue.holdProvider(provider); }
   hasWorkWithin(withinMs: number): boolean { return this.queue.hasWorkWithin(withinMs); }
   /** Whether the run's turn goes on whatever becomes of this worker: from its start in the turn host until its process is gone, also when the run ended before it; or from when the Codex app has it (see LiveTurn.outlives). */
@@ -343,8 +345,8 @@ export class RunManager extends EventEmitter {
     return this.live.entries().some(([, turn]) => !turn.outlives?.() || !turn.prompted) || this.live.preparing.size + this.table.admitting.size + this.notices.sending + this.permissions.deciding > 0
       || this.queue.busy || Boolean(this.table.pendingAdmission());
   }
-  /** From here the turns that outlive this worker change nothing here and send nothing, until `resumeTurns`; rejects when the end of one could not be told. */
-  pauseTurns(): Promise<void> { return this.hosted.pause(); }
+  /** From here the turns that outlive this worker change nothing here and send nothing, until `resumeTurns`; rejects when the end of one could not be told, or the host does not answer within `ms`. */
+  pauseTurns(ms?: number): Promise<void> { return this.hosted.pause(ms); }
   resumeTurns(): void { this.hosted.resume(); }
   /** Where the tool calls of those turns go; null holds them for the next worker. */
   serveTools(port: number | null): Promise<void> { return this.hosted.serveTools(port); }

@@ -15,7 +15,7 @@ export class LiveTurns {
   readonly preparing = new Set<string>();
   /** A run whose Claude process went on to serve another run, while that process lives. */
   private readonly handedOver = new Map<string, string>();
-  /** Conversations, by run, in which a process may still write that nothing here reaches any more (see HostedTurns.linger). */
+  /** Conversations, by run, that wait for the end of a process no turn has any more, which may still write in them (see HostedTurns). */
   readonly lingering = new Map<string, string>();
   /** When the last turn seen to its end here ended, by conversation. */
   private readonly endedAt = new Map<string, number>();

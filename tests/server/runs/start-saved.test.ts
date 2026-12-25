@@ -102,7 +102,7 @@ async function queued(t: TestContext, through: Through, start: Start | undefined
         await opening;
         try { const session = config.onSession(NATIVE); ready = true; await session; } catch (error) { end({ status: 'error', error: (error as Error).message }); return; }
         if (over) return;
-        await prompted(); config.onStarted?.('turn'); end({ status: 'completed' });
+        await prompted(); config.onStarted?.('turn', new Date().toISOString()); end({ status: 'completed' });
       } };
     } });
   await manager.start(); manager.markReady();

@@ -26,10 +26,10 @@ class FakeProcess extends EventEmitter {
 /** What a turn is told by its pipe, in order; an entry without its time. */
 type Heard = JournalItem | { broke: string };
 const unexpected = { unstarted: () => assert.fail('It is here.'), replaced: () => assert.fail('Nobody else has it.') };
-async function opened(child = new FakeProcess()): Promise<{ child: FakeProcess; pipe: TurnPipe; heard: Heard[]; step: (key: string, ...step: StepPart[]) => Promise<void> }> {
+async function opened(child = new FakeProcess(), maxLine?: number): Promise<{ child: FakeProcess; pipe: TurnPipe; heard: Heard[]; step: (key: string, ...step: StepPart[]) => Promise<void> }> {
   const heard: Heard[] = [];
   let entries = 0;
-  const pipe = directPipe(() => child as unknown as ChildProcessWithoutNullStreams)({
+  const pipe = directPipe(() => child as unknown as ChildProcessWithoutNullStreams, maxLine)({
     take: ({ n, at: _at, ...item }) => { assert.equal(n, ++entries, 'entries are numbered one by one'); heard.push(item); },
     broke: message => heard.push({ broke: message }), ...unexpected });
   await pipe.start(SPEC);
@@ -49,6 +49,16 @@ test('lines come whole however the process writes them, and one that never ends 
   assert.deepEqual(heard.splice(0), [{ out: 'x'.repeat(1000), cut: true }]);
   child.stdout.write('x'.repeat(MAX_LINE + 1)); child.stdout.write('its end\nnext\n'); await settle();
   assert.deepEqual(heard, [{ out: 'next' }]);
+});
+
+test('how long a line may be is its reader\'s to say, and one that comes in many pieces is whole', async () => {
+  const { child, heard } = await opened(new FakeProcess(), MAX_LINE + 10);
+  const image = 'x'.repeat(MAX_LINE + 9);
+  for (let start = 0; start < image.length; start += 65_536) child.stdout.write(image.slice(start, start + 65_536));
+  child.stdout.write('y\nnext\nla'); child.stdout.write('st\n'); await settle();
+  assert.deepEqual(heard.splice(0), [{ out: `${image}y` }, { out: 'next' }, { out: 'last' }]);
+  child.stdout.write(`${image}yz`); await settle();
+  assert.deepEqual(heard, [{ out: 'x'.repeat(1000), cut: true }]);
 });
 
 test('the lines of a step leave in order, and one the process does not take is told by its place', async () => {

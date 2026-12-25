@@ -15,7 +15,7 @@ interface Options {
   revision?: number;
   hostEntry?: string;
   startupTimeoutMs?: number;
-  /** How long a call goes on trying while the host runs and does not answer. */
+  /** How long a call goes on trying from the first time that the host runs and does not answer; six times as long for a step. */
   patienceMs?: number;
 }
 
@@ -23,8 +23,8 @@ interface Options {
 export interface Attached { toolPort: number }
 
 /**
- * The worker's side of the turn host. Every call may be sent again, and is, until the host answers, has ended or
- * `patienceMs` is over: the host starts a process and takes a step only once. What fails then says whether the host may
+ * The worker's side of the turn host. Every call may be sent again, and is, until the host answers, has ended or did
+ * not answer for `patienceMs`: the host starts a process and takes a step only once. What fails then says whether the host may
  * have taken it all the same (`uncertain`) or surely has not (`not-admitted`). `hostAbsent` tells that no host runs:
  * its journals are lost, and its processes lost their pipes. Most end by that, but one may go on for a while, in a
  * group of its own. A `gone` failure means that another worker has the turns now.
@@ -135,18 +135,20 @@ export class TurnHostClient {
   /** Lets go of the host, which goes on with everything it holds. */
   dispose(): void { this.host.dispose(); }
 
-  private deadline() { return performance.now() + (this.options.patienceMs ?? 20_000); }
+  /** From a failure, not from when it was asked: the computer may have slept since then. */
+  private deadline(times = 1) { return performance.now() + times * (this.options.patienceMs ?? 20_000); }
   private mayAskAgain(error: unknown, until: number) { return !this.host.closed && !hostAbsent(error) && performance.now() < until; }
 
   private async call<T>(method: string, args?: unknown[]): Promise<T> { return (await this.ask(method, args)).result as T; }
   private async ask(method: string, args: unknown[] = []): Promise<TurnHostReply> {
-    const until = this.deadline();
-    for (let sent = false; ; await pause()) {
+    for (let sent = false, until: number | undefined; ; await pause()) {
       const outcome = () => ({ disposition: sent ? 'uncertain' : 'not-admitted' } as const);
       let reply: TurnHostReply;
       try { reply = await this.exchange(method, args); }
       catch (error) {
         sent ||= (error as HostFailure).sent === true;
+        // A step given up ends its turn, and asking again does it no second time.
+        until ??= this.deadline(method === 'record' ? 6 : 1);
         if (this.mayAskAgain(error, until)) continue;
         throw Object.assign(error as Error, outcome());
       }

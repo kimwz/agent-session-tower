@@ -8,45 +8,56 @@ export interface Fault { kind: 'timeout' | 'exited' | 'lost' | 'invalid'; messag
 /** Codex answered the request with an error; any other rejection leaves open whether it was carried out. */
 export class RequestRefused extends Error {}
 
+/** Who waits for an answer. It is told in the very step that brings the answer, before the next message is read. */
+export interface Waiter<T = any> { resolve(value: T): void; reject(error: Error): void }
+
 interface ClientOptions {
   /** A fault in the caller's words, for whoever reads its errors. */
   explain?(fault: Fault): string;
   timeoutMs?: number;
+  /** Does `act` after `ms`, unless what it answers is called first: how a caller that keeps its own time keeps that of its requests. */
+  later?(name: string, ms: number, act: () => void): () => void;
 }
+const byTimer: NonNullable<ClientOptions['later']> = (_name, ms, act) => { const timer = setTimeout(act, ms); timer.unref(); return () => clearTimeout(timer); };
 
 /** The client side of Codex's app server protocol, one JSON message at a time; the transport and its end are the caller's. */
 export class AppServerClient {
   /** Sees notifications and server requests in the order they came. Without it, both are passed over. */
   onMethod?: (frame: ServerFrame) => void;
-  /** The connection failed: everything that waited has been rejected with this error. Not called after `close`. */
+  /** The connection failed: right after this, everything that waits is rejected with the error. Not called after `close`. */
   onLost?: (error: Error) => void;
   /** Why it ended. */
   ended?: Error;
   private sequence = 0;
-  private readonly pending = new Map<string, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  private readonly pending = new Map<string, Waiter & { inTime(): void }>();
 
   constructor(private readonly send: (message: string) => void, private readonly options: ClientOptions = {}) {}
 
-  async initialize(clientInfo: { name: string; title?: string; version: string }): Promise<void> {
-    await this.request('initialize', { clientInfo, capabilities: { experimentalApi: true, requestAttestation: false } });
-    if (!this.ended) this.send(JSON.stringify({ method: 'initialized' }));
+  initialize(clientInfo: { name: string; title?: string; version: string }): Promise<void> {
+    return new Promise((resolve, reject) => { this.greet(clientInfo, { resolve, reject }); });
+  }
+  /** As `initialize`, for a waiter. */
+  greet(clientInfo: { name: string; title?: string; version: string }, waiter: Waiter<void>): void {
+    this.ask('initialize', { clientInfo, capabilities: { experimentalApi: true, requestAttestation: false } },
+      { resolve: () => { this.send(JSON.stringify({ method: 'initialized' })); waiter.resolve(); }, reject: error => waiter.reject(error) });
   }
 
   /** `fatal`: no answer in time gives up the whole connection, not only this request. */
   request<T = any>(method: string, params: object, fatal = true): Promise<T> {
-    if (this.ended) return Promise.reject(this.ended);
+    return new Promise<T>((resolve, reject) => { this.ask(method, params, { resolve, reject }, { fatal }); });
+  }
+  /** As `request`, for a waiter. */
+  ask(method: string, params: object, { resolve, reject }: Waiter, { fatal = true, withinMs = this.options.timeoutMs ?? 15_000 } = {}): void {
+    if (this.ended) { reject(this.ended); return; }
     // Text, as Codex numbers its own requests.
-    const id = `tower-${++this.sequence}`, limit = this.options.timeoutMs ?? 15_000;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const fault: Fault = { kind: 'timeout', method, message: `Codex did not acknowledge ${method} within ${limit / 1000} seconds.` };
-        if (fatal) this.fail(fault);
-        else { this.pending.delete(id); reject(this.error(fault)); }
-      }, limit);
-      timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
-      this.send(JSON.stringify({ id, method, params }));
+    const id = `tower-${++this.sequence}`;
+    const inTime = (this.options.later ?? byTimer)(id, withinMs, () => {
+      const fault: Fault = { kind: 'timeout', method, message: `Codex did not acknowledge ${method} within ${withinMs / 1000} seconds.` };
+      if (fatal) this.fail(fault);
+      else { this.pending.delete(id); reject(this.error(fault)); }
     });
+    this.pending.set(id, { resolve, reject, inTime });
+    this.send(JSON.stringify({ id, method, params }));
   }
 
   respond(id: RequestId, answer: { result: unknown } | { error: { code: number; message: string } }): void {
@@ -62,7 +73,7 @@ export class AppServerClient {
       if (typeof frame.method === 'string') { this.onMethod?.(frame); return; }
       const request = this.pending.get(frame.id);
       if (!request) return;
-      this.pending.delete(frame.id); clearTimeout(request.timer);
+      this.pending.delete(frame.id); request.inTime();
       if (frame.error) request.reject(new RequestRefused(String(frame.error.message || 'Codex request failed.')));
       else if (Object.hasOwn(frame, 'result')) request.resolve(frame.result);
       else request.reject(this.error({ kind: 'invalid', message: 'Codex sent a response without a result.' }));
@@ -72,16 +83,18 @@ export class AppServerClient {
   fail(fault: Fault): void {
     if (this.ended) return;
     const error = this.error(fault);
-    this.close(error);
-    this.onLost?.(error);
+    this.close(error, () => this.onLost?.(error));
   }
 
-  /** Rejects what waits, and every later request, with `error`. */
-  close(error: Error): void {
+  /** Rejects what waits, and every later request, with `error`, once `first` was told. */
+  close(error: Error, first?: () => void): void {
     if (this.ended) return;
     this.ended = error;
-    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }
+    const waiting = [...this.pending.values()];
     this.pending.clear();
+    for (const { inTime } of waiting) inTime();
+    first?.();
+    for (const { reject } of waiting) reject(error);
   }
 
   private error(fault: Fault): Error { return new Error(this.options.explain?.(fault) ?? fault.message); }
