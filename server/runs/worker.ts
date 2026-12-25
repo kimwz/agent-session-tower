@@ -42,7 +42,7 @@ import { RunManager, type RunAdmission } from './manager.js';
 import { inMasterFolder, withoutMasterFolder } from './subscription.js';
 import { parseRunOrigin, parseRunSenderMaster, PUBLIC_TRIGGER_PREFIX } from './origin.js';
 import { autoUpdateEnabled, ToolUpdates } from '../updates/tools.js';
-import { defaultStateDir } from '../state-dir.js';
+import { isDefaultStateDir } from '../state-dir.js';
 import { join, resolve } from 'node:path';
 import { parseSuccessor, readHandoffCarry, spawnSuccessor, writeHandoff, type SuccessorCommand } from './handoff.js';
 import { REMOTE_FOLDER_REFUSED, TriggerService } from '../triggers/service.js';
@@ -1094,7 +1094,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const restoring = await takeWorkerRestore(stateDir, settingsOwner).catch(error => { console.error(`A waiting restore was not applied: ${error instanceof Error ? error.message : String(error)}`); return undefined; });
   // Only the Tower on the account's own state folder keeps its Claude Code and Codex current, so two never update one install.
   // It is there even with automatic updates off: an install a previous worker left running is still waited for.
-  const tools = resolve(stateDir) === resolve(defaultStateDir()) ? new ToolUpdates({ stateDir, env: process.env,
+  const tools = isDefaultStateDir(stateDir) ? new ToolUpdates({ stateDir, env: process.env,
     // npm replaces files as it goes: then no session of that CLI may be working anywhere, in Tower's terminals included.
     hold: (provider, quiet) => quiet && sessions.list().some(session => session.provider === provider && session.status === 'working') ? undefined : runs.holdProvider(provider) }) : undefined;
   let initializedAutoPrompts: AutoPromptManager | undefined;
@@ -1277,9 +1277,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       projects: () => (visible.snapshot().groups ?? []).map(group => group.cwd),
       history: async (session, limit) => (await sessions.detail(runs.nativeSessionId(session.id), undefined, limit))?.messages,
       model: async (request, options) => { await requireEffects(); return runAutoPromptModel(request, { stateDir, beforeSpawn:requireEffects, ...(options?.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) }); },
-      advise: resolve(stateDir) === resolve(defaultStateDir()), seed: resolve(stateDir) === resolve(defaultStateDir()),
+      advise: isDefaultStateDir(stateDir), seed: isDefaultStateDir(stateDir),
       // Only the Tower on the account's own state folder points the agents' global instructions at itself.
-      ...(resolve(stateDir) === resolve(defaultStateDir()) ? { installGuidance: async () => { await installAgentGuidance({ stateDir, claudeHome: process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), codexHome: process.env.CODEX_HOME || join(homedir(), '.codex') }); } } : {}) });
+      ...(isDefaultStateDir(stateDir) ? { installGuidance: async () => { await installAgentGuidance({ stateDir, claudeHome: process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), codexHome: process.env.CODEX_HOME || join(homedir(), '.codex') }); } } : {}) });
     // Skills never keep the worker from starting.
     await startupGate();
     registerStorageHold(() => { skills.pause(); }, () => { skills.resume(); }, () => skills.inFlight());
@@ -1401,7 +1401,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
     const stopTelling = () => { stopping = true; for (const timer of runWaits) clearTimeout(timer); runWaits.clear(); };
     if(!database) throw new TowerError('unavailable','Permission SDK owner is unavailable.');
     const permissions: PermissionService = new PermissionService({ stateDir, repository: permissionRepository, effectGate: requireEffects,
-      requestGate: async request => { await closedSessions.start(); permissionAdmission(request); }, requestAdmission: permissionAdmission, session: id => runs.getSession(id), globalCodex: resolve(stateDir) === resolve(defaultStateDir()),
+      requestGate: async request => { await closedSessions.start(); permissionAdmission(request); }, requestAdmission: permissionAdmission, session: id => runs.getSession(id), globalCodex: isDefaultStateDir(stateDir),
       decision: async (request, prompt, options) => runs.permissionDecision(request, prompt, { ...options, closed: await closedNow(request.sessionId) }),
       // Told to the work that asked, with its authority and review; a run no longer known is told as the owner's, as before.
       resume: async (request, prompt) => { await runs.enqueue(request.sessionId, prompt, {}, noticeAdmission(request.runId ? runs.list().find(item => item.id === request.runId) : undefined)); },
