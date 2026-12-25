@@ -13,18 +13,20 @@ import { SessionContextIcon } from '../sessions/SessionContextIcon';
 import { CompactButton, CompactionStatus, compactBlock, useSessionCompaction } from './SessionCompaction';
 import { ResumeCommandButton } from '../sessions/ResumeCommandButton';
 import { resumeCommand } from '../sessions/resume-command';
-import { absoluteTime, api, copyText, providerLabels, statusLabels } from '../common/lib';
+import { sendAction } from '../common/change';
+import { absoluteTime, api, copyText, providerLabels, sessionState, statusLabels } from '../common/lib';
 import { appendNewerPage, mergeLatestPage, pageAround, prependOlderPage, type ChatHistory, type ChatPlace } from './chat-history';
 import { ChatTranscript } from './ChatTranscript';
 import { PinnedPrompt } from './PinnedPrompt';
 import { SessionTasks } from './SessionTasks';
+import { TerminalWaitNote } from './TerminalWaitNote';
 import { WorktreeCleanupNote } from './WorktreeCleanupNote';
 import { DeniedActions, refusedTurn } from './DeniedActions';
 import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from './RunControl';
 import { DraftAttachments } from './ChatAttachments';
 import { addDraftFiles, prepareDraftAttachments } from './chat-attachments';
 import { MAX_ATTACHMENTS } from '../../../shared/attachments';
-import { confirmSend, draftFromRun, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, type ChatDraft } from './chat-drafts';
+import { confirmSend, finishComposerSend, restoreComposerEffort, getComposerState, sendingHeaders, setComposerDraft, setComposerError, startComposerSend, subscribeComposer, writeAgain, type ChatDraft } from './chat-drafts';
 import { RestoredDraft } from './RestoredDraft';
 import { matchChatRuns } from './chat-runs';
 import { withAsked } from './chat-questions';
@@ -284,7 +286,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const cancelRun = useCallback(async (id: string) => {
     if (!token || !attached) return;
     setCancelling(id); setSendError('');
-    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/cancel`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); onSnapshotRefresh(); }
+    try { await sendAction('runs.cancel', id, token); onSnapshotRefresh(); }
     catch (error) { setSendError(error instanceof Error ? error.message : t("작업을 중지하지 못했습니다.")); }
     finally { setCancelling(''); }
   }, [attached, onSnapshotRefresh, setSendError, token]);
@@ -293,7 +295,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     const requestedSession = sessionRef.current;
     setSteering(id); setSendError('');
     try {
-      await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/steer`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction('runs.steer', id, token);
       onSnapshotRefresh();
     } catch (error) {
       if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("요청을 끼워넣지 못했습니다."));
@@ -304,7 +306,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     if (!token || !reachable) return;
     const requestedSession = sessionRef.current;
     setResuming(id); setSendError('');
-    try { await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/resume`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' }); }
+    try { await sendAction('runs.resume', id, token); }
     catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("작업을 이어가지 못했습니다.")); }
     finally { setResuming(''); onSnapshotRefresh(); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
@@ -313,15 +315,14 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     const requestedSession = sessionRef.current;
     setDismissing(id); setSendError('');
     try {
-      await api(pathFor(id, local => `/api/runs/${encodeURIComponent(local)}/dismiss`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction('runs.dismiss', id, token);
       onSnapshotRefresh();
     } catch (error) { if (sessionRef.current === requestedSession) setSendError(error instanceof Error ? error.message : t("실패 내역을 지우지 못했습니다.")); }
     finally { setDismissing(''); }
   }, [reachable, onSnapshotRefresh, setSendError, token]);
   const retryPrompt = useCallback((run: Run) => {
     if (getComposerState(sessionId).stage) return;
-    const next = draftFromRun(run);
-    setComposerDraft(sessionId, next); setComposerError(sessionId, ''); composer.current?.focus();
+    writeAgain(sessionId, run); composer.current?.focus();
   }, [sessionId]);
 
   let composerHint: ReactNode = <><kbd>⌘</kbd><kbd>Enter</kbd><span>{t("전송")}</span></>;
@@ -349,7 +350,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       <div className="chat-context-row">
         {/* A judged outcome says more than the plain finished status, so it takes the status's place. */}
         {current && (current.status !== 'working' && current.outcome ? <SessionOutcomeBadge outcome={current.outcome} disabled={!reachable || !token} onAcknowledge={onAcknowledgeOutcome} onError={setSendError} />
-          : <span className={`status-badge ${current.status}`} title={translateMessage(current.statusReason)}><i />{statusLabels[current.status]}</span>)}
+          : <span className={`status-badge ${current.waiting ? 'waiting' : current.status}`} title={translateMessage(current.statusReason)}><i />{current.waiting ? sessionState(current).label : statusLabels[current.status]}</span>)}
         <button className="chat-project" onClick={() => setShowMetadata(!showMetadata)} aria-expanded={showMetadata}><Folder size={12} /><span className="folder-tail" title={(current?.cwd && localPart(current.cwd)) || current?.project || t("세션 정보")}><bdi dir="ltr">{current?.project || t("세션 정보")}</bdi></span><ChevronDown size={12} className={showMetadata ? 'rotate' : ''} /></button>
         {current?.cwd && <WorkspaceActions key={current.cwd} cwd={current.cwd} token={token} disabled={!connected || (host ? !host.workspace : false)} note={host?.workspaceNote} machine={host?.name} />}
         <SessionFamilyNav sessions={allSessions} selectedId={sessionId} onNavigate={onNavigate} />
@@ -385,6 +386,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}
       {controlRuns.length > 0 && <div ref={runControls} className={`run-controls${approvalKey ? ' has-approvals' : ''}`} aria-label={t("진행 중이거나 실패한 요청")}>{foldDeliveredSteers(controlRuns).map(run => isRunGroup(run) ? <DeliveredSteers key={`delivered:${run[0]!.id}`} runs={run} /> : <RunControl key={run.id} run={run} onCancel={cancelRun} onRetry={retryPrompt} onDismiss={dismissRun} onSteer={steerRun} steering={steering === run.id} onResume={resumeRun} resuming={resuming === run.id} cancelling={cancelling === run.id} dismissing={dismissing === run.id} disabled={!attached || !token || !!cancelling || !!dismissing || !!steering || !!resuming} workDisabled={!reachable} retryDisabled={disabled || sending} showPrompt={!runProjection.matchedRunIds.has(run.id)} token={token} onSnapshotRefresh={onSnapshotRefresh} />)}</div>}
+      {current?.waiting && <TerminalWaitNote waiting={current.waiting} machine={host?.name} />}
       {current && <SessionTasks key={current.id} tasks={current.tasks} />}
       <form className={`composer ${disabled ? 'disabled' : ''} ${dragging ? 'composer-dragging' : ''}`} onSubmit={event => { event.preventDefault(); void sendPrompt(); }}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = disabled || sending ? 'none' : 'copy'; if (!disabled && !sending) setDragging(true); } }}

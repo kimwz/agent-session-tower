@@ -23,7 +23,7 @@ test('remote chunks bind canonical sessions and controller ownership and recheck
   const router = createRemoteRouter({ attachmentStores: stores, attachmentUploads: uploads, exclusions, mutationsPerMinute: 8, backend: {
     coordinators: () => new Set(), session: id => ['codex:canonical', 'codex:alias'].includes(id) ? session : undefined,
     snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: '' }),
-    enqueue: async () => { throw new Error('unused'); }, detail: async () => undefined, subscribe: () => () => {}, cancel: async () => {},
+    enqueue: async () => { throw new Error('unused'); }, detail: async () => undefined, subscribe: () => () => {},
   } });
   const server = createServer((req, res) => { void router.handle(req, res, { controllerId: String(req.headers['x-fixture-controller'] ?? 'controller-a') }); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

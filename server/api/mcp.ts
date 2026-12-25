@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { OPERATIONS, type OperationName } from '../../shared/api/operations.js';
 import type { Run, RunDelegation } from '../../shared/types.js';
 import { GITHUB_SESSION_TOOLS } from '../triggers/github-coordinator.js';
-import { SLACK_SESSION_TOOLS } from '../slack/mcp-bridge.js';
+import { SLACK_SESSION_TOOLS } from '../slack/channel.js';
 import { SESSION_TOOL_OPERATIONS } from './session-tools.js';
 import type { TowerApi } from './tower-api.js';
 import { TowerError } from '../../shared/errors.js';

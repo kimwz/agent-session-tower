@@ -69,14 +69,17 @@ test('session creation, closure and reopen HTTP routes authenticate, validate, a
   const changed = () => { changes++; listeners.forEach(listener => listener()); };
   const run: Run = { id: 'fixture-run', sessionId: session.id, prompt: 'first', status: 'queued', createdAt: session.createdAt, output: '' };
   const snapshot = (): Snapshot => ({ sessions: [store.apply(session)], runs: [run], providers: [], scanning: false, hostname: 'fixture', version: '0.1.0', updatedAt: session.updatedAt });
+  const setClosed = async (id: string, closed: boolean) => { if (id !== session.id) return undefined; const result = await store.set(session, closed); changed(); return result; };
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(dir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: {
     snapshot, detail: async () => ({ session: store.apply(session), messages: [], hasMore: false }),
-    setClosed: async (id, closed) => { if (id !== session.id) return undefined; const result = await store.set(session, closed); changed(); return result; },
-    acknowledgeOutcome: async id => id === session.id ? { ...store.apply(session), outcome: 'done' } : undefined,
+    actions: {
+      'sessions.close': ([id]) => setClosed(id, true), 'sessions.reopen': ([id]) => setClosed(id, false),
+      'sessions.acknowledge': async ([id]) => id === session.id ? { ...store.apply(session), outcome: 'done' } : undefined,
+      'runs.cancel': async () => { throw new Error('Closing must not stop a native process'); },
+    },
     createSession: async input => { assert.ok(input.provider); created.push({ ...input, provider: input.provider }); return { session, run }; },
     enqueue: async () => { throw new Error('Session actions must not resume a conversation'); },
-    cancel: async () => { throw new Error('Closing must not stop a native process'); },
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

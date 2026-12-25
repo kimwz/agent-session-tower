@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { questionStates, settledQuestions, withAsked } from '../../../client/src/chat/chat-questions.js';
+import { questionStates, sendAnswer, settledQuestions, withAsked } from '../../../client/src/chat/chat-questions.js';
 import type { AgentQuestion, ChatMessage, Run } from '../../../shared/types.js';
 import { answerText, answersNothing } from '../../../shared/questions.js';
 
@@ -127,4 +127,24 @@ test('an answer on its way locks its question, and one Tower took does until the
   const messages = [asking('call_1', 1, [colour, size])];
   assert.deepEqual(states(messages, [], { sent: { 'call_1:0': 'answer' }, sending: new Set(['s\ncall_1:1', 'other\ncall_1:0']) }), { 'call_1:0': {}, 'call_1:1': { sending: true } });
   assert.deepEqual(states(messages, [run('answer', { prompt: 'Something else' })], { sent: { 'call_1:0': 'answer' } }), {}, 'the list decides');
+});
+
+test('an answer sent again after its answer was lost is the same request, on this computer as on another', async t => {
+  const ids: string[] = [];
+  let lost = true;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    ids.push((init.headers as Record<string, string>)['X-Tower-Request-Id']);
+    if (lost) throw new TypeError('Failed to fetch');
+    return Response.json({ run: run('answer') });
+  });
+  for (const sessionId of ['claude:1', `@${'b'.repeat(32)}/claude:1`]) {
+    ids.length = 0; lost = true;
+    const send = () => sendAnswer(sessionId, 'call_1#0', colour, 'Red', 'token', () => {});
+    await assert.rejects(send());
+    lost = false;
+    await send();
+    await send();
+    assert.match(ids[0], /^[0-9a-f-]{36}$/, sessionId);
+    assert.deepEqual([ids[1] === ids[0], ids[2] === ids[0]], [true, false], sessionId);
+  }
 });

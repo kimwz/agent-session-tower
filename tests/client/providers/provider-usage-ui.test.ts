@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accountLabel, usageAheadOfTime, usageElapsedPercent, usagePercent, usageUnavailableReason, usageWindowLabel, usageWindows } from '../../../client/src/providers/provider-usage.js';
+import { accountLabel, loginEnd, usageAheadOfTime, usageElapsedPercent, usagePercent, usageUnavailableReason, usageWindowLabel, usageWindows } from '../../../client/src/providers/provider-usage.js';
 import { clearHostPosition, HOST_HEIGHT } from '../../../client/src/graph/graph-layout.js';
 import { setLanguage } from '../../../client/src/i18n/i18n.js';
 import type { ProviderUsage } from '../../../shared/types.js';
@@ -65,5 +65,18 @@ test('the account label joins the masked email and a readable plan', () => {
   assert.equal(accountLabel({ email: 'ka***@example.com' }), 'ka***@example.com');
   assert.equal(accountLabel({}), undefined);
   assert.equal(accountLabel(), undefined);
+  setLanguage('ko');
+});
+
+test('the day a sign-in ends is always said, and stands out from a week before', () => {
+  const now = new Date(2027, 0, 1, 12).getTime(), on = (day: number) => new Date(2027, 0, day, 9).toISOString();
+  setLanguage('ko');
+  assert.deepEqual(loginEnd(on(15), now), { text: '로그인 1월 15일까지', near: false });
+  assert.deepEqual(loginEnd(on(8), now), { text: '로그인 1월 8일까지', near: true });
+  assert.deepEqual(loginEnd(new Date(now).toISOString(), now), { text: '로그인이 1월 1일에 끝났습니다. 다시 로그인하세요.', near: true });
+  assert.equal(loginEnd(undefined, now), undefined, 'an older computer, Codex and a token from the environment state no day');
+  assert.equal(loginEnd('soon', now), undefined);
+  setLanguage('en');
+  assert.deepEqual(loginEnd(on(15), now), { text: 'Signed in until Jan 15', near: false });
   setLanguage('ko');
 });

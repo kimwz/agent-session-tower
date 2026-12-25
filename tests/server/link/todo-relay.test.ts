@@ -53,7 +53,7 @@ async function host(t: TestContext) {
   const relay = new TodoRelay({ nodes, store, answer: (nodeId, request, piece) => answerHandedWork({ todos, store, attach: async (...input) => (await files.attachPieces(...input)).file }, nodeId, request, piece) });
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'computer-a', version: 'test', updatedAt: now };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: stateDir, nodes, master: { callerSecret: MASTER, handle: async () => false }, backend: {
-    snapshot: () => snapshot, detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); },
+    snapshot: () => snapshot, detail: async () => undefined, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); },
     todos: { ...todos, handOver: (...input) => relay.handOver(...input) } } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -94,7 +94,7 @@ async function computer(t: TestContext, a: Host, name: string, { features = ['re
   const requests = new HostTodoRequests({ run: id => runs.find(run => run.id === id), excluded: async path => exclusions.excludesNow(path), answerMs });
   const router = createRemoteRouter({ exclusions, backend: {
     snapshot: () => ({ sessions: [session], runs: [], providers: [], groups: [], scanning: false, hostname: name, version: 'test', updatedAt: now }),
-    subscribe: () => () => {}, cancel: async () => {}, coordinators: () => new Set(), session: id => id === session.id ? session : undefined, detail: async () => ({ session, messages: [], hasMore: false }),
+    subscribe: () => () => {}, coordinators: () => new Set(), session: id => id === session.id ? session : undefined, detail: async () => ({ session, messages: [], hasMore: false }),
     enqueue: async (sessionId, prompt, _attachments, context?: RequestContext) => {
       const run: Run = { id: randomUUID(), sessionId, prompt, status: 'running', createdAt: now, output: '', origin: context!.origin, ...(context!.hostTodo ? { hostTodo: context!.hostTodo } : {}) };
       runs.push(run);

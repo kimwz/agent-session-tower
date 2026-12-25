@@ -25,7 +25,7 @@ test('Auto Prompt uses the existing remote, origin and mutation protections befo
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir,
     auth, remote: { origins }, backend: {
       snapshot: () => ({ sessions: [], runs: [], providers: [], autoPrompts: [job], scanning: false, hostname: 'test', version: 'test', updatedAt: now }),
-      detail: async () => undefined, enqueue: async () => { throw new Error('Not used'); }, cancel: async () => {}, subscribe: () => () => {},
+      detail: async () => undefined, enqueue: async () => { throw new Error('Not used'); }, subscribe: () => () => {},
       startAutoPrompt: async input => { assert.ok(input.provider); submissions.push({ ...input, provider: input.provider }); return job; },
       getAutoPrompt: value => value === id ? job : undefined,
       cancelAutoPrompt: async value => {
@@ -93,7 +93,7 @@ test('an unavailable Auto Prompt backend returns a clear error without attemptin
   const dir = await mkdtemp(join(tmpdir(), 'tower-auto-prompt-unavailable-'));
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: now }),
-    detail: async () => undefined, enqueue: async () => { throw new Error('Must not dispatch'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => { throw new Error('Must not dispatch'); }, subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;

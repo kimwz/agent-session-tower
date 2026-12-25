@@ -32,8 +32,8 @@ export function ownerMessage(run: Run): boolean {
     && (!run.origin || run.origin.kind === 'owner') && ![TOWER_NOTICE, REPORT_MARK, MASTER_MESSAGE_MARK].some(mark => run.prompt.startsWith(mark));
 }
 
-/** A run as anything outside the worker sees it: without its hidden instructions. */
-export function shown(run: Run): Run { const { instructions: _hidden, ...rest } = run; return { ...rest }; }
+/** A run as anything outside the worker sees it: without its hidden instructions and the ID of the request that made it. */
+export function shown(run: Run): Run { const { instructions: _hidden, request: _request, ...rest } = run; return { ...rest }; }
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 /** Why a turn ended before its provider got the prompt (see TurnHost.runSaved). */
 export const startNotSaved = (error: unknown, what = 'start of this turn'): string => `Cannot save the ${what}, so no message was submitted: ${errorMessage(error)}`;

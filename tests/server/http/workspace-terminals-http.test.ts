@@ -24,7 +24,7 @@ test('remote terminal HTTP authenticates streams and mutations while allowing in
   const workspaceTerminals = new WorkspaceTerminals({ spawnPty: (_shell, _args, options) => { spawns++; assert.ok(options.cwd.endsWith('space \' " $(never) project')); return pty; } });
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(dir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, workspaceTerminals,
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
@@ -82,7 +82,7 @@ test('credential changes end an open remote terminal stream and reject its old s
   const workspaceTerminals = new WorkspaceTerminals({ spawnPty: () => pty });
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(dir);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, workspaceTerminals,
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); auth.close(); await auth.flush(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
@@ -125,7 +125,7 @@ test('this Tower lists the shells in a folder, naming the computer that opened o
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, workspaceTerminals,
     links: { identity: { key: '', cert: '', pin: '', id: '', fingerprint: '' }, hostname: () => 'fixture', exclusions: undefined as never, controller: undefined as never,
       node: { list: () => [{ id: 'controllerabc', name: 'Studio Mac', fingerprint: '', state: 'paired', status: 'connected' }] } as never },
-    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {} },
+    backend: { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {} },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });

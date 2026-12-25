@@ -21,7 +21,7 @@ test('this Tower’s own pages manage the remote-sharing exclusion list', async 
   const { auth, origins, cookie, fetch } = await createRemoteAuthFixture(dir);
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, exclusions, backend: {
-    snapshot: () => snapshot, detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); },
+    snapshot: () => snapshot, detail: async () => undefined, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -48,7 +48,7 @@ test('a message refused while the worker is being replaced tells the page it is 
   const dir = await mkdtemp(join(tmpdir(), 'tower-disposition-http-'));
   const snapshot: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
-    snapshot: () => snapshot, detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {},
+    snapshot: () => snapshot, detail: async () => undefined, subscribe: () => () => {},
     enqueue: async (_id, prompt) => { throw prompt === 'to an older worker' ? workerUpdatePending() : Object.assign(new Error('Tower is replacing its execution worker right now.'), { statusCode: 503, disposition: 'handoff' }); },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

@@ -14,7 +14,7 @@ test('HTTP and successive SSE snapshots omit accumulated output while retaining 
   const source: Snapshot = { sessions: [session], runs: [run], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: session.updatedAt };
   let publish!: () => void;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: '/tmp', backend: {
-    snapshot: () => source, detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: listener => { publish = listener; return () => {}; },
+    snapshot: () => source, detail: async () => undefined, enqueue: async () => run, subscribe: listener => { publish = listener; return () => {}; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
@@ -63,7 +63,7 @@ test('SSE sends nothing for unchanged content, patches to pages that ask, and co
   let publish!: () => void;
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: '/tmp', backend: {
     snapshot: () => ({ sessions, runs: [run], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: new Date().toISOString() }),
-    detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: listener => { publish = listener; return () => {}; },
+    detail: async () => undefined, enqueue: async () => run, subscribe: listener => { publish = listener; return () => {}; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });

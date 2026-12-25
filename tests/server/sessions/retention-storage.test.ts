@@ -207,7 +207,7 @@ test('actual SQLite corrupt and I/O command errors activate existing intake hold
     assert.equal(manager.list().length, 0); assert.equal(effects, 0);
     const { server, dispose } = createMonitorServer({ port: 0, clientDir: stateDir, backend: {
       snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'fixture', updatedAt: new Date().toISOString() }),
-      detail: async () => undefined, enqueue: (id, prompt) => manager.enqueue(id, prompt), cancel: async () => {}, subscribe: () => () => {}, storageStatus: () => health,
+      detail: async () => undefined, enqueue: (id, prompt) => manager.enqueue(id, prompt), subscribe: () => () => {}, storageStatus: () => health,
     } });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     try {

@@ -27,6 +27,7 @@ import { ProvidersContext } from '../common/providers-context';
 import { AreaBoundary, DialogBoundary } from '../common/AreaBoundary';
 import { lazyPart } from '../common/lazy-part';
 import { FailedChat } from '../chat/FailedChat';
+import { sendAction } from '../common/change';
 import { api, providerLabels, recoverRefusedConnection, sessionTitle, sortSessions } from '../common/lib';
 import { listShows } from '../../../shared/session-activity';
 import { getMainSessionId, getMainSessions } from '../../../shared/session-family';
@@ -52,7 +53,7 @@ import { connectSnapshotStream, NodeSnapshotStore, SnapshotStore, type SnapshotC
 import { putAway, sameScope, scopeParams } from '../../../shared/session-scope';
 import { archivedPending, pageScope } from './page-scope';
 import { combinedView, hostOf, hostProblem, workspaceNote } from '../remote/hosts';
-import { localPart, nodeOf, nodePath, pathFor, scopedId, splitScopedId } from '../remote/scope';
+import { localPart, nodeOf, nodePath, scopedId, splitScopedId } from '../remote/scope';
 import type { MasterFilter } from '../../../shared/master';
 import { PageSwitch, type TowerPage } from '../todo/PageSwitch';
 import { isTodoPage, pageSearch } from '../todo/todo-url';
@@ -485,7 +486,7 @@ function TowerApp() {
     const closing = !putAway(selectedMainSession);
     setChangingClosed(true);
     try {
-      await api(pathFor(selectedMainSession.id, id => `/api/sessions/${encodeURIComponent(id)}/${closing ? 'close' : 'reopen'}`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+      await sendAction(closing ? 'sessions.close' : 'sessions.reopen', selectedMainSession.id, token);
       snapshots.provisional(previous => previous ? { ...previous, sessions: previous.sessions.map(session => session.id === selectedMainSession.id ? { ...session, closed: closing, archiveRequested: undefined } : session) } : previous);
       if (closing) closeChat();
       else setShowClosed(false);
@@ -494,7 +495,7 @@ function TowerApp() {
   }, [changingClosed, closeChat, connection, refresh, selectedMainSession, snapshots, token]);
   const acknowledgeOutcomeOf = useCallback(async (id: string) => {
     if (!token || connection !== 'connected') return;
-    await api(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/acknowledge`), { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: '{}' });
+    await sendAction('sessions.acknowledge', id, token);
     snapshots.provisional(previous => previous ? { ...previous, sessions: previous.sessions.map(session => session.id === id && (session.outcome === 'needsOwner' || session.outcome === 'blocked') ? { ...session, outcome: 'done' } : session) } : previous);
     refresh();
   }, [connection, refresh, snapshots, token]);

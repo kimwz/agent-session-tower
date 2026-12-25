@@ -1,4 +1,6 @@
 import type { ProviderAccount, ProviderUsage, UsageWindow } from '../../../shared/types';
+import { loginStage } from '../../../shared/login-end';
+import { calendarDay } from '../common/lib';
 import { translate as t } from '../i18n/i18n';
 
 export function usageWindows(usage?: ProviderUsage): UsageWindow[] {
@@ -10,6 +12,13 @@ export function usageWindows(usage?: ProviderUsage): UsageWindow[] {
 export function accountLabel(account?: ProviderAccount): string | undefined {
   const plan = account?.plan === 'api_key' ? t('API 키') : account?.plan?.split('_').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
   return [account?.email, plan].filter(Boolean).join(' · ') || undefined;
+}
+/** Until when the account is signed in; `near` from a week before, when the owner is told of it too. */
+export function loginEnd(endsAt: string | undefined, now: number): { text: string; near: boolean } | undefined {
+  const day = calendarDay(endsAt ?? '');
+  if (!day) return undefined;
+  const stage = loginStage(endsAt, now);
+  return { text: stage === 'ended' ? t('로그인이 {0}에 끝났습니다. 다시 로그인하세요.', { 0: day }) : t('로그인 {0}까지', { 0: day }), near: stage !== undefined };
 }
 export function usageWindowLabel(window: UsageWindow): string {
   if (window.id === 'seven_day_sonnet') return t('주간 · Sonnet');

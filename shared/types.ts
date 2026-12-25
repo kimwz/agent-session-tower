@@ -48,6 +48,11 @@ export interface Session {
   contextUsage?: SessionContextUsage;
   status: SessionStatus;
   statusReason: string;
+  /**
+   * A terminal session that waits on its owner, since when (first seen; the same for as long as it waits). Its status stays
+   * `working`: the turn goes on once they answer there. A turn Tower runs has approval cards and questions instead.
+   */
+  waiting?: { for: 'approval' | 'answer'; since: string };
   createdAt: string;
   updatedAt: string;
   lastRequestAt?: string;
@@ -155,6 +160,8 @@ export interface ProviderHealth {
   usage?: ProviderUsage;
   /** The signed-in account, for this computer's own screen only: never sent to a remote controller. */
   account?: ProviderAccount;
+  /** When the stored Claude sign-in ends and must be made again (not its access token, which renews itself); Codex states none. */
+  loginEndsAt?: string;
   models?: ModelOption[];
   defaultModel?: string;
   /** Effort levels for models outside the catalog, such as a session's observed full model ID. */
@@ -304,6 +311,11 @@ export interface Run {
   /** The reviewer a trigger or Slack thread started with. Tower's own turns always use the automatic one. */
   codexApprovalsReviewer?: CodexApprovalsReviewer;
   autoPromptId?: string;
+  /**
+   * The page's own request this run was made for: its ID, a fingerprint of what it asked, and whether that may have
+   * reached the provider (server/runs/own-requests.ts). The worker keeps it; pages never receive it.
+   */
+  request?: { id: string; content: string; handed?: true };
   contextUsage?: SessionContextUsage & { model: string; updatedAt: string };
   approvals?: RunApproval[];
   /** Actions refused in this run without the owner being asked, oldest first; only the latest are kept. */

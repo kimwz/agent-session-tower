@@ -13,7 +13,7 @@ test('authenticated master HTTP requests get the role automatically, while ordin
   const source: Snapshot = { sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' };
   const masterSecret = 'a'.repeat(64);
   const app = createMonitorServer({ port: 0, clientDir: directory, master: { callerSecret: masterSecret, handle: async () => false }, backend: {
-    snapshot: () => source, detail: async () => undefined, subscribe: () => () => {}, cancel: async () => {},
+    snapshot: () => source, detail: async () => undefined, subscribe: () => () => {},
     createSession: async input => { calls.push({ path: 'create', input }); return { session: { id: run.sessionId } as Session, run }; },
     startAutoPrompt: async input => { calls.push({ path: 'auto', input }); return { id: input.requestId } as never; },
     api: async (operation, input) => { calls.push({ path: operation, input }); return {}; },
@@ -45,7 +45,7 @@ test('only the master host may say an approval still waits on the owner', async 
   const notifications = { overview: () => ({ publicKey: 'k', devices: [] }), subscribe: async () => ({ publicKey: 'k', devices: [] }), update: async () => ({ publicKey: 'k', devices: [] }), remove: async () => ({ publicKey: 'k', devices: [] }), test: async () => ({ publicKey: 'k', devices: [] }),
     approvalNotice: (body: Record<string, unknown>) => { notices.push(body); return { ok: true as const }; } };
   const app = createMonitorServer({ port: 0, clientDir: directory, notifications, master: { callerSecret: masterSecret, handle: async () => false }, backend: {
-    snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' }), detail: async () => undefined, subscribe: () => () => {}, cancel: async () => {}, enqueue: async () => { throw new Error('unused'); } } });
+    snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'fixture', version: 'test', updatedAt: '' }), detail: async () => undefined, subscribe: () => () => {}, enqueue: async () => { throw new Error('unused'); } } });
   await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { app.dispose(); app.server.closeAllConnections(); await new Promise<void>(resolve => app.server.close(() => resolve())); await rm(directory, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;

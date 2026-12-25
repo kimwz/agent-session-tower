@@ -3,7 +3,7 @@ import { mkdir, open } from 'node:fs/promises';
 import { writePrivateJson } from './private-json.js';
 import { isAbsolute, join } from 'node:path';
 import type { ProjectGroup, ProjectGroupPatch } from '../../shared/types.js';
-import { normalizeSessionTitle } from './session-titles.js';
+import { normalizeSessionTitle } from '../../shared/session-title.js';
 import { TowerError } from '../../shared/errors.js';
 
 const invalid = (message: string) => new TowerError('invalid', message);

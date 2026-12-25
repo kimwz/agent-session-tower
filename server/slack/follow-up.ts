@@ -6,11 +6,6 @@
 import type { DecisionEngine } from '../decisions/engine.js';
 import type { SlackMessage } from '../../shared/slack.js';
 
-/**
- * A message continues the conversation when it is at least this likely to be for the owner. A message followed by
- * mistake costs one coordinator turn that finds nothing to do; one missed is left for the owner to notice in Slack.
- */
-export const FOLLOW_UP_ADDRESSED = 0.5;
 const RECENT_MESSAGES = 12;
 
 export interface SlackFollowUpInput {
