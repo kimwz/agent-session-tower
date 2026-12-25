@@ -9,9 +9,10 @@ import { Readable, Writable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { CapabilityRegistry, handleMcpRequest } from '../../../server/api/mcp.js';
 import { startSlackMcp } from '../../../server/slack/mcp-bridge.js';
+import { SLACK_SESSION_TOOLS } from '../../../server/slack/channel.js';
 import { SlackService } from '../../../server/slack/service.js';
 import { SlackApiError } from '../../../server/slack/client.js';
-import { GitHubCoordinator, issueMention } from '../../../server/triggers/github-coordinator.js';
+import { GitHubCoordinator, GITHUB_SESSION_TOOLS, issueMention } from '../../../server/triggers/github-coordinator.js';
 import { until } from '../../helpers/until.js';
 import type { RunAdmission } from '../../../server/runs/manager.js';
 import type { SlackMention, SlackMessage, SlackRule } from '../../../shared/slack.js';
@@ -142,9 +143,9 @@ async function open(t: TestContext, kind: Kind, language: 'ko' | 'en' = 'ko') {
     ? [{ user: 'U3', ts: '1.0', text: 'The build is red' }, { user: 'U2', ts: '1.1', text, files: [{ id: 'F1', name: 'log.txt', mimetype: 'text/plain', size: 2048 }] }, { user: 'U3', ts: '1.2', text: 'It says slack_tools in Slack (슬랙)' }]
     : [{ user: 'reporter', ts: 'issue', text: `${text}\n\nIt crashes.` }, { user: 'teammate', ts: '5', text: 'It says slack_tools in Slack (슬랙)' }];
   /** A conversation whose first turn is over. */
-  const begin = async (id: string, options: { text?: string; rules?: SlackRule[]; approvals?: 'auto' | 'owner'; review?: 'comment' | 'any' } = {}) => {
+  const begin = async (id: string, options: { text?: string; thread?: SlackMessage[]; rules?: SlackRule[]; approvals?: 'auto' | 'owner'; review?: 'comment' | 'any' } = {}) => {
     const text = options.text ?? 'Please review';
-    if (!(state.thread instanceof Error)) state.thread = thread(text);
+    if (!(state.thread instanceof Error)) state.thread = options.thread ?? thread(text);
     const request = mention(id, text, options.review);
     const item = await automation.ingest(request, options.rules ?? RULES, kind === 'github' ? options.approvals ?? 'auto' : undefined);
     await automation.tick();
@@ -248,14 +249,16 @@ for (const kind of ['slack', 'github'] as const) {
       if (owner) golden.add(`${title}: reported`, await conversation.tool('tower_task_complete', { requestId: task.requestId, runId: side.jobs.get(task.requestId)!.runId, outcome: 'succeeded', evidence: 'The run', text: 'Done' }));
     }
 
-    // Later messages in the thread, as the engine hands them over.
+    // Later messages in the thread. Tower brings a GitHub conversation none.
     const followed = await side.begin('followed');
-    const later = (ts: string, text: string, mentioned: boolean) => automation.followUp({ channel: followed.mention.channel, threadTs: followed.mention.threadTs, user: 'U2', ts, text, mentioned });
-    assert.equal(await later('8.1', 'Can I merge? slack_tools in Slack', true), true);
-    await automation.tick(); recorded('a later message');
-    assert.equal(await later('8.2', 'And now?', true), true); assert.equal(await later('8.3', 'Is it done?', false), true);
-    await automation.tick(); recorded('later messages');
-    golden.add('later messages: record', followed.current().followUps);
+    if (kind === 'slack') {
+      const later = (ts: string, text: string, mentioned: boolean) => automation.followUp({ channel: followed.mention.channel, threadTs: followed.mention.threadTs, user: 'U2', ts, text, mentioned });
+      assert.equal(await later('8.1', 'Can I merge? slack_tools in Slack', true), true);
+      await automation.tick(); recorded('a later message');
+      assert.equal(await later('8.2', 'And now?', true), true); assert.equal(await later('8.3', 'Is it done?', false), true);
+      await automation.tick(); recorded('later messages');
+      golden.add('later messages: record', followed.current().followUps);
+    }
 
     // What the tools answer and refuse.
     const tools = await side.begin('tools');
@@ -296,6 +299,33 @@ for (const kind of ['slack', 'github'] as const) {
     await golden.check();
   });
 }
+
+test('an agent is told of reactions and later messages only what its channel does', async t => {
+  for (const [kind, tools] of [['slack', SLACK_SESSION_TOOLS], ['github', GITHUB_SESSION_TOOLS]] as const) {
+    const side = await open(t, kind);
+    const conversation = await side.begin('first');
+    const { requestId } = await conversation.tool('tower_auto_prompt', { requestKey: 'work', ruleId: 'review', prompt: 'Look at octo/app.' }) as { requestId: string };
+    side.finish(requestId, { output: 'Looks fine.' }); await side.automation.tick();
+    const told = [...side.turns.map(turn => turn.instructions), (await conversation.chat('무엇을 찾았나요?')).instructions!];
+    assert.equal(told.length, 3);
+    const marksLater = 'ts' in tools.find(tool => tool.name === `${kind}_react`)!.inputSchema.properties;
+    for (const text of told) assert.equal(/\bts\b/.test(text), marksLater, `${kind}: a reaction on a later message`);
+    assert.equal(/Tower brings later messages in this thread/.test(told[0]!), kind === 'slack');
+    assert.equal(/Tower does not bring later messages/.test(told[0]!), kind === 'github');
+  }
+});
+
+test('a GitHub request names people as GitHub does and shows its issue once, as it reads now', async t => {
+  const side = await open(t, 'github');
+  const asked = async (id: string, options: Parameters<Side['begin']>[1]) => { const { current } = await side.begin(id, options); return side.turns.find(turn => turn.admission.autoPromptId === current().id)?.prompt; };
+  const issue = (text: string): SlackMessage => ({ user: 'reporter', ts: 'issue', text }), comment: SlackMessage = { user: 'teammate', ts: '5', text: 'On main too' };
+  assert.equal(await asked('alone', { thread: [issue('Please review\n\nIt crashes.')] }), 'GitHub request from @reporter in octo/app:\nPlease review\n\nIt crashes.');
+  assert.equal(await asked('grown', { thread: [issue('Please review\n\nIt crashes. Since 1.2.'), comment] }), 'GitHub request from @reporter in octo/app:\nPlease review\n\nIt crashes. Since 1.2.\n\nThread:\n@teammate (5): On main too');
+  assert.equal(await asked('edited', { thread: [issue('Never mind\n\nFixed.'), comment] }), 'GitHub request from @reporter in octo/app:\nPlease review\n\nIt crashes.\n\nThread:\n@reporter (issue): Never mind\n\nFixed.\n@teammate (5): On main too', 'what was asked is not lost');
+  assert.match(await asked('review', { review: 'any' }) ?? '', /^GitHub request from @reporter in octo\/app:\nPlease review\n\nIt crashes\.\n\nPull request https:[^\n]*\n\nThread:\n@teammate \(5\)/);
+  // Shown twice, it would not fit a turn.
+  assert.ok((await asked('long', { text: 'x'.repeat(20_000) }))!.length < 32_000);
+});
 
 test('the other language, and approvals the owner keeps, change only what they should', async t => {
   const golden = new Golden('variants.txt');

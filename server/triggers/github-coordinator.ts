@@ -17,10 +17,15 @@ import { GitHubError, type GitHubFetch, type GitHubIssue } from './github.js';
 import type { Coordination } from './handover.js';
 
 const NAMES = '(?:깃허브|깃헙|GitHub)';
+/** The issue itself among its comments. */
+const ISSUE_TS = 'issue';
 export const GITHUB_CHANNEL: CoordinatorChannel = {
   key: 'github', label: 'GitHub', korean: '깃허브',
   names: { any: NAMES, english: NAMES, notify: NAMES },
   validReaction: name => GITHUB_REACTIONS.includes(name),
+  person: login => `@${login}`,
+  requestTs: ISSUE_TS,
+  followsThread: false,
   mentionGuide: 'To mention someone in the issue, write @login.',
   openReplies: false,
 };
@@ -130,7 +135,7 @@ export class GitHubCoordinator extends EventEmitter {
           const pr = pull.body as { html_url?: string; head?: { label?: string; sha?: string }; base?: { ref?: string }; changed_files?: number; additions?: number; deletions?: number };
           opening = `${opening}\n\nPull request ${pr.html_url ?? ''}: ${pr.head?.label ?? '?'} (${pr.head?.sha ?? '?'}) into ${pr.base?.ref ?? '?'}, ${pr.changed_files ?? '?'} files, +${pr.additions ?? '?'} -${pr.deletions ?? '?'}`;
         }
-        const messages: SlackMessage[] = [{ user: item.user?.login || mention.user, ts: 'issue', text: opening.slice(0, 40_000) }];
+        const messages: SlackMessage[] = [{ user: item.user?.login || mention.user, ts: ISSUE_TS, text: opening.slice(0, 40_000) }];
         // The coordinator decides from the whole conversation: a partial read starts nothing.
         const read = async (path: string, what: string, add: (entry: Record<string, unknown>) => SlackMessage) => {
           for (let page = 1; ; page++) {

@@ -980,7 +980,7 @@ test('the same coordinator serves another channel under its own name, tools and 
   const f = await fixture(t);
   const names = '(?:깃허브|GitHub)';
   const channel: CoordinatorChannel = { key: 'github', label: 'GitHub', korean: '깃허브', names: { any: names, english: names, notify: names }, validReaction: name => ['+1', 'eyes', 'rocket'].includes(name),
-    mentionGuide: 'To mention someone, write @login.', openReplies: false };
+    person: user => `@${user}`, followsThread: false, mentionGuide: 'To mention someone, write @login.', openReplies: false };
   let prompt = '';
   const reacted: string[] = [];
   const options: ConversationOptions = { ...f.options, channel, startConversation: async (_workflow, text, instructions) => { prompt = `${instructions}\n${text}`; return { sessionId: 'gh-session', runId: 'run' }; },

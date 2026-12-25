@@ -14,6 +14,12 @@ export interface CoordinatorChannel {
   names: { any: string; english: string; notify: string };
   /** Reaction names the channel accepts. */
   validReaction(name: string): boolean;
+  /** How a message shown to the agent names a participant. */
+  person(user: string): string;
+  /** The thread message that is the request itself, when it is not at the request's own `ts`. */
+  requestTs?: string;
+  /** Tower brings later messages in the thread back to the conversation, whose reactions can then go on them (`ts`). */
+  followsThread: boolean;
   /** How a reply mentions a participant. */
   mentionGuide: string;
   /** The coordinator may reply without the owner's authorization, unless the owner asked it not to send. */
@@ -28,8 +34,8 @@ export function languageInstruction({ label }: Pick<CoordinatorChannel, 'label'>
 }
 
 /** The channel's standing guidance, given with each turn it applies to. */
-export function coordinatorPolicy({ key, label, mentionGuide, openReplies }: CoordinatorChannel) {
-  const react = `${key}_react needs no reply authorization: add the reactions a rule or the owner asks for (such as progress marks) right away, on the request message, or with ts on a later message that asked.`;
+export function coordinatorPolicy({ key, label, followsThread, mentionGuide, openReplies }: CoordinatorChannel) {
+  const react = `${key}_react needs no reply authorization: add the reactions a rule or the owner asks for (such as progress marks) right away, on the request message${followsThread ? ', or with ts on a later message that asked' : ''}.`;
   return {
     delegation: `When delegating repository work, give the project agent a concise goal, relevant task facts, target repository, actual authorized scope, explicit owner constraints, and expected outcome. Preserve owner requirements such as read-only work or requested acceptance criteria. Name the repository in the prompt (owner/repo or its link): Tower finds its folder on this computer, or clones it when there is none, so never ask the owner to pick a folder. Delegated work marked neverStarted did not run: read the error (and routerReason, the router's own words for you and the owner, not for the thread), and delegate the same work again only after what it names has changed (the prompt now names the repository, access was granted), or once for a network failure; the same request fails the same way. Otherwise tell the owner exactly what the error asks for. Let the project agent inspect its local context and instructions, plan, implement, and verify the work. Do not invent implementation steps, commands, or checklists. Keep this coordinator’s ${label} sending policy, reply approvals, and parent conversation mechanics out of delegated prompts unless they are themselves the requested project task. Before delegating a request that may follow up or repeat earlier work (the same game, customer, incident, PR, or error), check with sessions_search, using a few distinctive words over the last weeks, whether earlier sessions already worked on it; if so, read their conclusions and give the project agent those session ids and findings, so it verifies and builds on them instead of starting over.`,
     // Slack replies need no owner authorization (issue #17): the coordinator could post through delegated work anyway.

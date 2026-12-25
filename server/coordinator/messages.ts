@@ -1,5 +1,6 @@
 /** How the coordinator shows a channel's messages and the files on them to its conversation. */
 import type { SlackFile, SlackMention, SlackMessage } from '../../shared/slack.js';
+import type { CoordinatorChannel } from './policy.js';
 
 /** A file and the message it came with. */
 export interface SlackFileRef { file: SlackFile; user: string; ts: string }
@@ -15,11 +16,13 @@ export function fileLines(files?: readonly SlackFile[]): string {
 }
 
 /** The mention and its thread as the conversation shows them: who wrote what, oldest first. Untrusted content. */
-export function requestText(label: string, mention: SlackMention, thread: SlackMessage[], files = true): string {
-  const earlier = thread.filter(message => message.ts !== mention.ts);
+export function requestText({ label, person, requestTs }: Pick<CoordinatorChannel, 'label' | 'person' | 'requestTs'>, mention: SlackMention, thread: SlackMessage[], files = true): string {
+  // Shown once, as it reads now. When it no longer says what was asked, both are shown.
+  const request = requestTs ? thread.find(message => message.ts === requestTs && message.text.startsWith(mention.text)) : undefined;
+  const earlier = thread.filter(message => message !== request && message.ts !== mention.ts);
   const lines = (message?: SlackMessage) => files ? fileLines(message?.files) : '';
-  return [`${label} request from <@${mention.user}> in ${mention.channel}:`, mention.text + lines(thread.find(message => message.ts === mention.ts)),
-    ...(earlier.length ? ['', 'Thread:', ...earlier.map(message => `<@${message.user}> (${message.ts}): ${message.text}${lines(message)}`)] : [])].join('\n');
+  return [`${label} request from ${person(mention.user)} in ${mention.channel}:`, (request?.text ?? mention.text) + lines(request ?? thread.find(message => message.ts === mention.ts)),
+    ...(earlier.length ? ['', 'Thread:', ...earlier.map(message => `${person(message.user)} (${message.ts}): ${message.text}${lines(message)}`)] : [])].join('\n');
 }
 /** The files on these messages, in the order given. */
 export const fileRefs = (messages: SlackMessage[]): SlackFileRef[] => messages.flatMap(message => (message.files ?? []).map(file => ({ file, user: message.user, ts: message.ts })));
