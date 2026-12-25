@@ -251,6 +251,16 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       if (timer === 'followUp') followUpTimer = handle; else waitTimer = handle;
     };
     /**
+     * The process serves this run no more. Agents may still be asking in it: nobody can answer them there, and
+     * unanswered they would hold back the requests of the next run in this process.
+     */
+    const leave = (served: Run) => {
+      current = undefined; replies = undefined;
+      const unanswered = served.approvals ?? [];
+      delete served.approvals;
+      for (const approval of unanswered) denyUnasked(approval.id);
+    };
+    /**
      * Ends the current run at its answer while the process keeps running background work no run waits for any more.
      * The run keeps `backgroundWait` while its process is kept, so its conversation counts as in use (retention).
      */
@@ -261,12 +271,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       tasks.detach();
       // A notice Tower handed over and Claude has not taken yet is now for a turn no run waits for.
       noticeId = undefined;
-      current = undefined; replies = undefined;
-      // A failed turn's agents may still be asking: nobody can answer them there, and unanswered they would hold back
-      // the requests of the next turn in this process.
-      const unanswered = served.approvals ?? [];
-      delete served.approvals;
-      for (const approval of unanswered) denyUnasked(approval.id);
+      leave(served);
       const count = tasks.detachedCount;
       if (count) served.backgroundWait = { since: new Date().toISOString(), tasks: count, work: tasks.detachedWorkCount };
       else delete served.backgroundWait;
@@ -413,7 +418,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
     /** The adopted run's message never reached Claude: the process is kept for its background work again. */
     owned.disown = (next, previous) => {
       if (current !== next || turnActive) return false;
-      current = undefined; last = previous; replies = undefined;
+      leave(next); last = previous;
       owned.finishInput?.();
       return true;
     };

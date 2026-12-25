@@ -59,6 +59,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if (script.unacknowledgedReply) { sendAll([...(script.onMessage ?? []), { type: 'result', is_error: false, result: 'finished without replay' }]); return; }
   sendAll(script.onMessage ?? []);
+  if (script.neverTaken) return;
   setTimeout(() => sendAll([{ type: 'user', isReplay: true, uuid: message.uuid, parent_tool_use_id: null, message: message.message },
     ...(script.reply ?? []), { type: 'result', is_error: false, result: 'reply done' }]), script.replyDelay ?? 0);
 // Claude Code does not end while a background command runs, even with its input closed (lingerOnClose).
@@ -413,16 +414,35 @@ test('a failed turn whose server keeps running ends as an error and keeps the pr
   assert.deepEqual((await entries()).map(entry => entry.user ?? 'end'), ['Start the sample server', 'Try again']);
 });
 
+/** Nine Bash requests at once: one more than the owner is shown, so the last waits for its turn. */
+const asks = Array.from({ length: 9 }, (_, index) => ({ type: 'control_request', request_id: `ask-${index}`, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: `echo ${index}` }, tool_use_id: `use-${index}` } }));
+const allRefused = async (entries: () => Promise<{ answered?: string; behavior?: string }[]>) => {
+  const answers = await until(async () => { const all = (await entries()).filter(entry => entry.answered); return all.length === asks.length ? all : undefined; });
+  assert.deepEqual(answers.map(entry => `${entry.answered} ${entry.behavior}`).sort(), asks.map(ask => `${ask.request_id} deny`));
+};
+
 test("a failed turn's open permission requests are refused, also those still waiting to be shown, so none holds back the next turn's", async t => {
-  const asks = Array.from({ length: 9 }, (_, index) => ({ type: 'control_request', request_id: `ask-${index}`, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: `echo ${index}` }, tool_use_id: `use-${index}` } }));
   const { manager, entries, cleanup } = await fixture({ first: [...service('server-1'), ...asks, { ...result, is_error: true, errors: ['Model overloaded'] }],
     noResult: true, lingerOnClose: true });
   t.after(cleanup);
   const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
   assert.equal((await settled(manager, first.id)).status, 'error');
   assert.equal(find(manager, first.id).approvals, undefined, 'nothing is left that nobody can answer');
-  const answers = await until(async () => { const all = (await entries()).filter(entry => entry.answered); return all.length === asks.length ? all : undefined; });
-  assert.deepEqual(answers.map(entry => `${entry.answered} ${entry.behavior}`).sort(), asks.map(ask => `${ask.request_id} deny`));
+  await allRefused(entries);
+});
+
+test('requests asked for a run whose message Claude never took are refused with it', async t => {
+  const { manager, entries, cleanup } = await fixture({ first: [...service('server-1'), says('The server is up.')], onMessage: asks, neverTaken: true });
+  t.after(cleanup);
+  const first = await manager.enqueue(SESSION, 'Start the sample server', {}, { origin: { kind: 'owner' } });
+  await settled(manager, first.id);
+  fakeClock(t);
+  const next = await manager.enqueue(SESSION, 'Try again', {}, { origin: { kind: 'owner' } });
+  await until(() => find(manager, next.id).approvals?.length === 8);
+  t.mock.timers.tick(15_000);
+  assert.match((await settled(manager, next.id)).error ?? '', /Delivery could not be confirmed/);
+  assert.equal(find(manager, next.id).approvals, undefined);
+  await allRefused(entries);
 });
 
 test("an owner's turn ends at its answer while a server it started keeps running, and the next messages are runs of their own", async t => {
