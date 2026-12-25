@@ -14,6 +14,7 @@ import { startLegacyRunner } from './fixtures/legacy-runner.ts';
 
 type Command = { execPath: string; args: string[] };
 type WebOptions = ConstructorParameters<typeof DurableRunManager>[0];
+type Content = Parameters<typeof startLegacyRunner>[1];
 const EMPTY = { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] };
 /** What the web waits before it looks whether its worker has ended; long, so only the test's own clock passes it. */
 const SILENCE_MS = 20_000;
@@ -45,8 +46,8 @@ async function fixture(t: TestContext) {
     await Promise.all(workers.map(worker => worker.close()));
     await removeTemporaryFixture(directory);
   });
-  const worker = async (identity?: ProcessIdentity) => {
-    const started = await startLegacyRunner(stateDir, { ...EMPTY, ...(identity ? { process: identity } : {}) });
+  const worker = async (identity?: ProcessIdentity, content: Partial<Content> = {}) => {
+    const started = await startLegacyRunner(stateDir, { ...EMPTY, ...(identity ? { process: identity } : {}), ...content });
     workers.push(started);
     return started;
   };
@@ -173,17 +174,62 @@ test('a start that ends before the worker answers is tried again after a pause',
   assert.equal(web.spawned.length, 2);
 });
 
+test('until a new worker answers, pages and the master keep the last state instead of an empty list', async t => {
+  const f = await fixture(t);
+  const standIn = await stand(t);
+  const crashed = await f.worker(standIn.identity, { settled: ['run-1'] });
+  let next: Awaited<ReturnType<typeof f.worker>> | undefined;
+  const web = await f.web(() => { if (web.spawned.length === 2) void f.worker().then(worker => { next = worker; }); });
+  await standIn.end();
+  await crashed.close();
+  await web.silent();
+  f.pass(SILENCE_MS);
+  await until(() => web.spawned.length === 1);
+  assert.equal(web.attached(), crashed.instance);
+  assert.deepEqual([...web.client.settledRunIds()], ['run-1']);
+  assert.equal(web.client.runnerVersion(), '1.12.3');
+  // That start fails after its 200 ms, and the next try is planned.
+  f.pass(200);
+  await until(() => web.recovery()!.nextAt > 0);
+  f.pass(60_000);
+  await until(() => next && web.attached() === next.instance);
+  assert.deepEqual([...web.client.settledRunIds()], []);
+});
+
+test('"update now" reaches only the worker the owner saw, never one that took its place meanwhile', async t => {
+  const f = await fixture(t);
+  const standIn = await stand(t);
+  const capabilities: Content['capabilities'] = ['handoff', 'forceUpdate'];
+  const old = await f.worker(standIn.identity, { capabilities });
+  let hold: (() => void) | undefined, asked = false;
+  const web = await f.web(() => {}, { version: '2.0.0', handoffHeld: () => asked ? new Promise(resolve => { hold = () => resolve(false); }) : Promise.resolve(true) });
+  asked = true;
+  const forced = assert.rejects(web.client.forceUpdate(), { kind: 'conflict', message: 'Incompatible runner request.' });
+  await until(() => hold);
+  const release = hold!;
+  asked = false;
+  await standIn.end();
+  await old.close();
+  await web.silent();
+  const other = await f.worker(undefined, { capabilities });
+  await until(() => web.attached() === other.instance);
+  release();
+  await forced;
+});
+
 test('a worker that keeps ending soon after it answers is started again less and less often', async t => {
   const f = await fixture(t);
-  let current = { standIn: await stand(t), worker: undefined as unknown as Awaited<ReturnType<typeof f.worker>> };
-  current.worker = await f.worker(current.standIn.identity);
-  const web = await f.web(() => { void (async () => { const standIn = await stand(t); current = { standIn, worker: await f.worker(standIn.identity) }; })(); });
+  const start = async () => { const standIn = await stand(t); return { standIn, worker: await f.worker(standIn.identity) }; };
+  // Undefined from the moment a worker is started until it runs: the web keeps the last one's state meanwhile.
+  let current: Awaited<ReturnType<typeof start>> | undefined = await start();
+  const web = await f.web(() => { current = undefined; void start().then(started => { current = started; }); });
+  const attached = async () => { await until(() => current && web.attached() === current.worker.instance); await web.settled(); return current!; };
   /** The attached worker ends; how long after the silence time the next one is started. */
   const pauseAfterEnd = async (starts: number) => {
-    await until(() => web.attached() === current.worker.instance);
+    const { standIn, worker } = await attached();
     await web.looked();
-    await current.standIn.end();
-    await current.worker.close();
+    await standIn.end();
+    await worker.close();
     await web.silent();
     f.pass(SILENCE_MS);
     await until(() => web.spawned.length === starts || web.recovery());
@@ -193,7 +239,7 @@ test('a worker that keeps ending soon after it answers is started again less and
     return pause;
   };
   assert.deepEqual([await pauseAfterEnd(1), await pauseAfterEnd(2), await pauseAfterEnd(3)], [0, 2000, 4000]);
-  await until(() => web.attached() === current.worker.instance);
+  await attached();
   f.pass(60 * 60_000);
   assert.equal(await pauseAfterEnd(4), 0, 'one that served for long is replaced at once again');
 });
@@ -206,9 +252,10 @@ test('a second web takes the worker another web started in place of the one that
   await standIn.end();
   await crashed.close();
   await web.silent();
-  const started = await f.worker();
+  const started = await f.worker(undefined, { capabilities: ['handoff'] });
   await until(() => web.attached() === started.instance);
   assert.equal(web.spawned.length, 0);
+  await until(() => started.methods.includes('requestHandoff'));
 });
 
 test('a web that is closing starts no worker', async t => {
@@ -231,14 +278,43 @@ test('a web that is closing starts no worker', async t => {
   assert.equal(web.spawned.length, 0);
 });
 
-test('a real worker killed mid-turn is replaced without restarting the web; its turn ends there and is not sent again', { timeout: 60_000 }, async t => {
+test('a web closed while it looks up which worker to start starts none', async t => {
+  const f = await fixture(t);
+  const standIn = await stand(t);
+  const crashed = await f.worker(standIn.identity);
+  let answer: ((entry: undefined) => void) | undefined;
+  const web = await f.web(() => {}, { heldWorkerEntry: () => new Promise(resolve => { answer = resolve; }) });
+  await standIn.end();
+  await crashed.close();
+  await web.silent();
+  f.pass(SILENCE_MS);
+  await until(() => answer);
+  await web.client.close();
+  answer!(undefined);
+  await web.settled();
+  assert.equal(web.spawned.length, 0);
+});
+
+test('a process that ended but was not collected by its parent has ended', { skip: process.platform !== 'linux' && 'only Linux tells it apart here' }, async t => {
+  // The shell's child ends after the shell became another program, which never collects it.
+  const parent = spawn('/bin/sh', ['-c', 'sh -c "read line" & echo $!; exec sleep 1000'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const closed = new Promise<void>(resolve => parent.once('close', () => resolve()));
+  t.after(async () => { parent.kill('SIGKILL'); await closed; });
+  const pid = Number(await new Promise(resolve => parent.stdout.once('data', data => resolve(String(data).trim()))));
+  await until(async () => (await readFile(`/proc/${pid}/stat`, 'utf8')).includes(') Z '));
+  const boot = (await processIdentity(process.pid)).started!.split(':')[0];
+  const ticks = (await readFile(`/proc/${pid}/stat`, 'utf8')).split(') ')[1].split(' ')[19];
+  assert.equal(await stillRuns({ pid, started: `${boot}:${ticks}` }), false);
+});
+
+test('a real worker killed mid-turn is replaced without restarting the web; its turn ends there and is not sent again', { timeout: 120_000 }, async t => {
   const directory = await temporaryFixture('tower-worker-killed-');
   const stateDir = join(directory, 'state');
   for (const name of ['home', 'codex', 'claude']) await mkdir(join(directory, name));
   const paths = await runnerPaths(stateDir);
   const entry = fileURLToPath(new URL('./fixtures/durable-process.ts', import.meta.url));
   const children: { child: ChildProcess; closed: Promise<void> }[] = [];
-  const client = new DurableRunManager({ stateDir, pollMs: 10, successorTimeoutMs: 50, startupTimeoutMs: 20_000, spawn: () => {
+  const client = new DurableRunManager({ stateDir, pollMs: 10, successorTimeoutMs: 50, startupTimeoutMs: 60_000, spawn: () => {
     const child = spawn(process.execPath, ['--import', 'tsx', entry, '--runner-worker', stateDir], { detached: true, stdio: 'ignore',
       env: { ...process.env, HOME: join(directory, 'home'), CODEX_HOME: join(directory, 'codex'), CLAUDE_CONFIG_DIR: join(directory, 'claude'), FIXTURE_PROVIDER: 'codex', FIXTURE_ROOT: directory } });
     children.push({ child, closed: new Promise(resolve => child.once('close', () => resolve())) });

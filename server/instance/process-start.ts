@@ -6,13 +6,15 @@ const run = promisify(execFile);
 
 /**
  * When a process started, as the system tells it. A pid taken by another process later, as happens after a restart,
- * starts at another time; undefined when the system cannot say.
+ * starts at another time, and one that has ended never answers with its own; undefined when the system cannot say.
  */
 export async function processStart(pid: number): Promise<string | undefined> {
   if (process.platform === 'linux') {
     // Clock ticks since boot, after the command name (which may hold spaces or parentheses), within this boot.
     const [stat, boot] = await Promise.all([readFile(`/proc/${pid}/stat`, 'utf8').catch(() => ''), readFile('/proc/sys/kernel/random/boot_id', 'utf8').catch(() => '')]);
-    const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' '), ticks = fields[19];
+    // Ended, but nobody has collected it yet (a container whose first process does not): it keeps its pid and start time.
+    if (fields[0] === 'Z') return 'ended';
     // Both parts or nothing: a value missing one would not match the same process read again.
     return ticks && boot.trim() ? `${boot.trim()}:${ticks}` : undefined;
   }

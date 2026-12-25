@@ -66,6 +66,8 @@ export class DurableRunManager extends EventEmitter {
   private closedIds = new Set<string>();
   private archiveRequestedIds = new Set<string>();
   private unreachableSince?: number;
+  /** The attached worker, once proven gone: whichever worker answers next takes its place. Its last state stays shown until then. */
+  private gone?: string;
   /** Set once the silent worker is proven gone (handed off, or its process ended); retried with backoff until a worker answers. */
   private recovery?: { nextAt: number; delay: number };
   /** The last worker started that way, and the pause before the next one if it ends soon as well. */
@@ -115,6 +117,7 @@ export class DurableRunManager extends EventEmitter {
     let held: string | undefined;
     try { held = await this.options.heldWorkerEntry?.(); }
     catch (error) { console.error('Previous worker could not be verified; current worker must start behind its storage gate:', error); }
+    if (this.closed) throw new TowerError('unavailable', 'This web is closing.');
     const command = held ? { execPath: process.execPath, args: [held, '--runner-worker', this.paths!.stateDir] } : this.workerCommand();
     let spawnError: Error | undefined;
     if (this.options.spawn) this.options.spawn(command);
@@ -165,12 +168,13 @@ export class DurableRunManager extends EventEmitter {
    */
   async forceUpdate(deadlineMs = FORCE_UPDATE_DEADLINE_MS): Promise<{ deadline: string }> {
     const own = this.options.version ?? APP_VERSION;
-    const worker = this.snapshot?.version;
+    const { version: worker, instance } = this.snapshot ?? {};
     if (!this.snapshot || !worker || worker === own || newerVersion(worker, own)) throw new TowerError('conflict', 'The execution worker already runs this version.');
     if (!this.supports('forceUpdate')) throw new TowerError('conflict', 'This execution worker predates updating on request; it switches at its next quiet moment.');
     // While a service update is still being verified, the web may yet go back to the version the worker runs.
     await this.refuseWhileHeld('Tower is still verifying this update. Try again in a few minutes.');
-    return await this.call('forceHandoff', [this.workerCommand(), { deadlineMs }]) as { deadline: string };
+    // Meant for that worker only: one that took its place meanwhile refuses it, and its turns go on.
+    return await this.call('forceHandoff', [this.workerCommand(), { deadlineMs }], instance) as { deadline: string };
   }
 
   /** While a forced update waits for running turns to wrap up. */
@@ -181,7 +185,7 @@ export class DurableRunManager extends EventEmitter {
     catch (error) {
       if ((error as { incompatible?: boolean }).incompatible) {
         // Another web replaced the worker after it ended: attach to that one, as a restarted web would.
-        if (await this.workerEnded()) this.forgetWorker();
+        if (await this.workerEnded()) this.letGo();
         return;
       }
       if (statusOf(error) !== 503) return;
@@ -194,7 +198,7 @@ export class DurableRunManager extends EventEmitter {
         || !(await this.handoffFrom(this.snapshot.instance)) && !(await this.workerEnded())) return;
       const again = this.restarted && Date.now() - this.restarted.at < WORKER_SETTLED_MS ? this.restarted.delay : undefined;
       this.recovery = { nextAt: again ? Date.now() + again : 0, delay: again ?? 1000 };
-      this.forgetWorker();
+      this.letGo();
     }
     const recovery = this.recovery;
     if (this.closed || Date.now() < recovery.nextAt) return;
@@ -209,10 +213,9 @@ export class DurableRunManager extends EventEmitter {
     return worker !== undefined && !(await stillRuns(worker));
   }
 
-  /** From here it is exactly a web restart: attach to whichever worker holds the lock, and ask an outdated one to hand off. */
-  private forgetWorker(): void {
-    this.snapshot = undefined;
-    this.closedIds.clear(); this.archiveRequestedIds.clear();
+  /** From here it is like a web restart: attach to whichever worker holds the lock, and ask an outdated one to hand off. */
+  private letGo(): void {
+    this.gone = this.snapshot?.instance;
     this.handoffDue = true;
   }
 
@@ -514,9 +517,9 @@ export class DurableRunManager extends EventEmitter {
     });
   }
 
-  private async call(method: string, args: unknown[] = []): Promise<unknown> {
+  private async call(method: string, args: unknown[] = [], instance = this.snapshot?.instance): Promise<unknown> {
     const token = await this.credential();
-    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance: this.snapshot?.instance, revision: this.snapshot?.revision });
+    const body = JSON.stringify({ protocol: RUNNER_PROTOCOL, method, args, instance, revision: this.snapshot?.revision });
     const reply = await new Promise<RunnerReply>((resolve, reject) => {
       const req = request({ socketPath: this.paths!.socket, method: 'POST', path: '/rpc', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => {
         const chunks: Buffer[] = []; let size = 0;
@@ -537,9 +540,9 @@ export class DurableRunManager extends EventEmitter {
     if (reply.protocol !== RUNNER_PROTOCOL || reply.stateDir !== this.paths!.stateDir) throw incompatible();
     let adopted = false;
     if (this.snapshot && reply.instance !== this.snapshot.instance) {
-      // Only the successor that the attached worker recorded and started may replace it.
-      const record = await this.handoffFrom(this.snapshot.instance);
-      if (!record || !reply.snapshot || reply.snapshot.instance !== reply.instance || reply.snapshot.handoff !== record.successor) throw incompatible();
+      // Only the successor that the attached worker recorded and started may replace it, or any once that worker is gone.
+      const gone = this.gone === this.snapshot.instance, record = gone ? undefined : await this.handoffFrom(this.snapshot.instance);
+      if (!reply.snapshot || reply.snapshot.instance !== reply.instance || !gone && (!record || reply.snapshot.handoff !== record.successor)) throw incompatible();
       this.snapshot = undefined;
       this.closedIds.clear(); this.archiveRequestedIds.clear();
       adopted = true;

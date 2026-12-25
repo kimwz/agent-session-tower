@@ -10,14 +10,14 @@ const PAUSE_MS = 1_000;
 const PAUSE_FACTOR = 20;
 /** After the last old receipt, or a batch that failed. */
 const PASS_INTERVAL_MS = 3_600_000;
-/** While the worker hands over or holds its storage. */
+/** While the worker hands over or its storage is held. */
 const HELD_INTERVAL_MS = 30_000;
 /** A worker that just started has better things to do. */
 const FIRST_PASS_DELAY_MS = 60_000;
 
 export interface ReceiptCleanupOptions {
   storage: Pick<StorageClient, 'unsettledWrite' | 'pruneReceipts'> & { status(): { pending: number } };
-  /** Whether the worker may write now: false, or a refusal, while it hands over or holds its storage. */
+  /** Whether the worker may write now: false, or a refusal, while its storage is held. */
   ready: () => Promise<boolean>;
   now?: () => number;
   onError: (error: unknown) => void;
@@ -34,6 +34,8 @@ export interface ReceiptCleanupOptions {
 export class ReceiptCleanup {
   #timer?: NodeJS.Timeout;
   #stopped = false;
+  #held = false;
+  #batch: Promise<unknown> = Promise.resolve();
   constructor(private readonly options: ReceiptCleanupOptions) {}
 
   start(delayMs = FIRST_PASS_DELAY_MS): void {
@@ -48,17 +50,26 @@ export class ReceiptCleanup {
     clearTimeout(this.#timer);
   }
 
+  /** The worker prepares its handoff: no batch is sent any more, and one already sent has ended once this settles. */
+  async hold(): Promise<void> {
+    this.#held = true;
+    await this.#batch;
+  }
+  release(): void { this.#held = false; }
+
   /** One batch when it may run now. Answers how long to wait before the next step. */
   async step(): Promise<number> {
     const { storage, ready, now = Date.now, onError } = this.options;
     // best-effort: a refusal is the held storage's own report; here it only postpones the batch
-    if (!await ready().catch(() => false)) return HELD_INTERVAL_MS;
+    if (!await ready().catch(() => false) || this.#held) return HELD_INTERVAL_MS;
     // Nothing is awaited from here to the request, so what was just asked still holds when it is sent.
     if (this.#stopped || storage.unsettledWrite) return PASS_INTERVAL_MS;
     if (storage.status().pending) return PAUSE_MS;
     const started = performance.now();
     try {
-      const { more } = await storage.pruneReceipts({ before: new Date(now() - RECEIPT_RETENTION_MS), limit: BATCH_ROWS, budgetMs: BATCH_BUDGET_MS });
+      const batch = storage.pruneReceipts({ before: new Date(now() - RECEIPT_RETENTION_MS), limit: BATCH_ROWS, budgetMs: BATCH_BUDGET_MS });
+      this.#batch = batch.catch(() => {}); // best-effort: reported below; here only its end matters
+      const { more } = await batch;
       return more ? Math.max(PAUSE_MS, PAUSE_FACTOR * (performance.now() - started)) : PASS_INTERVAL_MS;
     } catch (error) {
       onError(error);

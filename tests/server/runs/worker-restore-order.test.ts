@@ -45,5 +45,5 @@ test('all seven authorities precede restore and effects; the storage opens with 
   // Old receipts go only once every domain has read its own unresolved writes, and never past a handoff or a hold.
   assert.ok(at('permissionRepository.load()') < at('receiptCleanup.start()'));
   assert.ok(at('startupComplete = true;') < at('receiptCleanup.start()'));
-  assert.match(source, /ready: async \(\) => \{ if \(paused\) return false; await requireEffects\(\); return !paused && !runs\.pendingAdmission\(\); \}/);
+  assert.match(source, /ready: async \(\) => \{ if \(paused\) return false; await requireEffects\(\); return !paused; \}/);
 });

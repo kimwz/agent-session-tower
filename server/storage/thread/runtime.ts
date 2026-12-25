@@ -376,8 +376,8 @@ export function runStorageThread(domains: readonly StorageDomain[]): void {
 
   /**
    * Removes receipts committed before `before`, the oldest first: rowid order is the order they were written in, so no
-   * index is needed. One transaction of at most `limit` rows that takes no further row once `budgetMs` has passed, so
-   * neither a slow disk nor a cold cache keeps the commands behind it waiting. It leaves no receipt of its own.
+   * index is needed. One transaction that reads at most `limit` rows and removes no further one once `budgetMs` has
+   * passed, so the commands behind it wait only briefly. It leaves no receipt of its own.
    */
   function doPruneReceipts({ before, limit, budgetMs, ownerEpoch }: Extract<ThreadRequest, { op: 'prune-receipts' }>): PruneResult {
     const current = open();
@@ -385,10 +385,11 @@ export function runStorageThread(domains: readonly StorageDomain[]): void {
       const deadline = performance.now() + budgetMs;
       const rows = current.db.prepare('SELECT rowid AS id, committed_at AS at FROM operation_receipts ORDER BY rowid LIMIT ?').all(limit) as { id: number; at: string }[];
       const remove = current.db.prepare('DELETE FROM operation_receipts WHERE rowid = ?');
+      const now = new Date().toISOString();
       let deleted = 0;
       for (const { id, at } of rows) {
-        // Skipped, not a reason to stop: a clock that once ran ahead must not keep every later receipt.
-        if (at >= before) continue;
+        // One dated in the future comes from a clock that ran ahead. It goes too, or enough of them would hide the old ones behind.
+        if (at >= before && at <= now) continue;
         remove.run(id);
         deleted++;
         if (performance.now() >= deadline) return { deleted, more: true };

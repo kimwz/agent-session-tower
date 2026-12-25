@@ -220,7 +220,7 @@ test('a serving worker removes receipts older than a week, none while a permissi
   await poll(worker, 'removed old receipts', async () => aged() === 0 || undefined);
   assert.ok(recent() >= seeded, 'receipts of the last week stay');
 
-  const steps = async () => (await readFile(join(state, 'fixture-receipt-steps'), 'utf8')).length;
+  const steps = async () => (await readFile(join(state, 'fixture-receipt-steps'), 'utf8').catch(() => '')).length;
   const stepsMore = async (count: number) => { const from = await steps(); await poll(worker, `${count} more clean-up steps`, async () => await steps() >= from + count || undefined); };
   // What the permission store keeps while it does not know how its commit ended. One step may already be past the check.
   const intent = join(state, 'storage-permissions-pending.json');

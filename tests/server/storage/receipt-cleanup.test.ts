@@ -55,12 +55,15 @@ test('a batch removes only receipts older than the given time, the oldest first 
   assert.deepEqual(await client.receipt('old-0'), { found: false });
 });
 
-test('a receipt dated by a clock that ran ahead does not keep the older ones behind it', async t => {
+test('receipts dated by a clock that ran ahead never hide the old ones behind them, however many they are', async t => {
   const { dir, client } = await prepared(t);
-  const ahead = addReceipts(dir, 'ahead', 1, -400);
+  // The thread tells the future by the real clock.
+  addReceipts(dir, 'ahead', 3, (NOW - Date.now()) / DAY - 400);
   addReceipts(dir, 'old', 3, 30);
-  assert.deepEqual(await client.pruneReceipts({ ...weekAgo, limit: 10 }), { deleted: 3, more: false });
-  assert.deepEqual(receipts(dir), ahead);
+  const young = addReceipts(dir, 'young', 1, 6);
+  assert.deepEqual(await client.pruneReceipts({ ...weekAgo, limit: 3 }), { deleted: 3, more: true });
+  assert.deepEqual(await client.pruneReceipts({ ...weekAgo, limit: 3 }), { deleted: 3, more: true });
+  assert.deepEqual(receipts(dir), young);
 });
 
 test('a batch whose time is over stops there and says there is more', async t => {
@@ -143,6 +146,26 @@ test('nothing is removed while the worker hands over or holds its storage, a wri
   await cleaner(client).step();
   assert.equal((await client.receipt('lost')).found, true);
   assert.deepEqual(receipts(dir).slice(0, 5), [...old, 'slow', 'lost']);
+});
+
+test('once the worker prepares its handoff no batch is sent, and the one underway has ended', async () => {
+  let end!: () => void, batches = 0;
+  const cleanup = cleaner({ unsettledWrite: false, status: () => ({ state: 'ready', pending: 0 }), pruneReceipts: () => { batches++; return new Promise(resolve => { end = () => resolve({ deleted: 1, more: true }); }); } });
+  const step = cleanup.step();
+  await settle(() => batches === 1);
+  let held = false;
+  const hold = cleanup.hold().then(() => { held = true; });
+  await settle();
+  assert.equal(held, false, 'the batch is still in the storage thread');
+  end();
+  await Promise.all([hold, step]);
+  await cleanup.step();
+  assert.equal(batches, 1);
+  cleanup.release();
+  const next = cleanup.step();
+  await settle(() => batches === 2);
+  end();
+  await next;
 });
 
 test('a batch that fails is reported and left to the next pass', async () => {

@@ -662,7 +662,9 @@ export class StorageClient {
       pending.reject(new StorageCommandError({ phase: pending.phase, code: error.code, message: error.message, disposition, retryable: error.retryable, commandId: pending.commandId }));
       // A domain format refusal is local. SQLite corruption or failed I/O makes
       // the shared connection unsafe: reuse the worker's existing intake hold.
-      if (['corrupt', 'not-a-database', 'io-error', 'no-space', 'read-only'].includes(error.code)) {
+      // Except a clean-up that found no room and was rolled back: nobody needs it, so it holds nothing back.
+      const spared = pending.request.op === 'prune-receipts' && error.code === 'no-space' && disposition === 'not-committed';
+      if (!spared && ['corrupt', 'not-a-database', 'io-error', 'no-space', 'read-only'].includes(error.code)) {
         this.#threadFailed(failureOf(pending.phase, error.code, error.message, error.retryable));
         return;
       }
