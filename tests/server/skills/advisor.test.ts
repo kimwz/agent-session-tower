@@ -72,6 +72,15 @@ test('the advisor reads only finished sessions the owner worked in here, and onl
     message('user', 'This session is being continued from a previous conversation that ran out of context.', 1), message('user', 'Real request', 0)]).map(item => item.text), ['Real request']);
 });
 
+test('the reply the advisor reads is what the agent said last, not a question it asked on the way', async t => {
+  const f = await fixture(t, () => reflection({ action: 'none' }));
+  f.sessions.push(session('own', f.project));
+  f.histories.set('claude:own', [message('user', 'Design it first, have Codex review the design, then implement and cross review.', 40), message('assistant', 'The design is ready.', 36),
+    { ...message('assistant', 'Which colour?', 35), questions: [{ title: 'Which colour?' }] }]);
+  await f.tick();
+  assert.match(f.calls[0].prompt, /The agent's last reply began:\nThe design is ready\./);
+});
+
 test('a way of working seen in two sessions becomes a proposal the owner can accept, and a dismissed one never returns', async t => {
   let answer = reflection();
   const f = await fixture(t, () => answer);

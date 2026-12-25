@@ -1,7 +1,8 @@
-import { useCallback, useContext, useEffect, useState } from 'react';
+import { useContext, useState } from 'react';
 import type { RetentionOverview } from '../../../shared/retention';
-import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
+import { sendChange, useChange } from '../common/change';
 import { api } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { SettingsFrameContext } from '../settings/SettingsPane';
 
 function deferredLabel(reason: string): string {
@@ -22,9 +23,9 @@ function observationLabel(issue: string): string {
 
 /** Policy status is separate from the encrypted settings backup, which omits native history. */
 export function RetentionPanel({ token }: { token: string }) {
-  const [overview, setOverview] = useState<RetentionOverview & { targets?: { id: string; title: string }[] }>();
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const { active } = useContext(SettingsFrameContext);
+  const { value: overview, error: unread, during } = useRead<RetentionOverview & { targets?: { id: string; title: string }[] }>('/api/retention', { on: active });
+  const { busy: changing, error, run, say } = useChange(), busy = Boolean(changing);
   const [sessionId, setSessionId] = useState('');
   const [manifest, setManifest] = useState('');
   const [files, setFiles] = useState<{ name: string; nativeId: string }[]>([]);
@@ -33,32 +34,20 @@ export function RetentionPanel({ token }: { token: string }) {
   const [bundleId, setBundleId] = useState('');
   const [cwd, setCwd] = useState('');
   const [path, setPath] = useState('');
-  const { active } = useContext(SettingsFrameContext);
-  const load = useCallback(async () => { setOverview(await api<RetentionOverview>('/api/retention')); }, []);
-  useEffect(() => { if (active) void load().catch(error => setError(String(error))); }, [active, load]);
-  async function act(action: string, id?: string) {
-    if (busy) return;
-    setBusy(true); setError('');
-    try {
-      await api(`/api/retention/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token },
-        body: JSON.stringify({ ...(id ? { id } : {}), ...(['export', 'import'].includes(action) ? { cwd, path } : {}) }) });
-      await load();
-    } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
-  }
+  const act = (action: string, id?: string) => run(() => during(() => sendChange(`/api/retention/${action}`, token, { ...(id ? { id } : {}), ...(['export', 'import'].includes(action) ? { cwd, path } : {}) })));
   async function inspect(id: string) {
-    setError('');
+    say({});
     try {
       const value = await api<{ files: { name: string; nativeId: string }[] }>(`/api/retention/bundles/${encodeURIComponent(id)}`);
       setManifest(JSON.stringify(value, null, 2)); setFiles(value.files); setInspectedBundle(id); setContent('');
     }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
+    catch (error) { say({ error: error instanceof Error ? error.message : String(error) }); }
   }
   const blocked = !overview || Object.values(overview.providers).some(provider => provider.status === 'blocked');
   return <section className="retention-policy" aria-label="세션 보관 정책">
     <h3>세션 보관 정책</h3>
     <p className="auth-hint">프로젝트별 부모 최근 20개 · 하위는 마지막 작업 종료 후 7일. 실행·대기 작업은 보호합니다. 종료가 확인된 기존 하위 기록에도 마지막 작업 후 7일 기준을 적용하며, 종료 미확정 기록은 연속 비활성 관찰이 필요합니다.</p>
-    {error && <p className="auth-error" role="alert">{error}</p>}
+    {(error || unread) && <p className="auth-error" role="alert">{error || unread!.message}</p>}
     {overview && <>
       {blocked && <p className="auth-hint" role="status">일부 제공자 작업을 보류합니다. 아래 제공자 상태와 개별 이전 결과를 확인하세요.</p>}
       <p>후보 {overview.candidates} · 판정 보류 {overview.deferred} · 보관 그룹 {overview.archived} · 실제 보관 세션 {overview.archivedMembers || 0} · 원문 백업 오류 {overview.backupFailures || 0} · 제공자 보류 {overview.blockedProvider} · 백업만 {overview.backupOnly} · 실패 {overview.failures}</p>
@@ -86,7 +75,7 @@ export function RetentionPanel({ token }: { token: string }) {
       {files.map(file => <button key={file.name} type="button" onClick={() => {
         void api<{ text: string; truncated: boolean }>(`/api/retention/bundles/${encodeURIComponent(inspectedBundle)}/files/${file.name}`)
           .then(value => setContent(value.text + (value.truncated ? '\n… 미리보기 한도를 넘어 일부만 표시합니다.' : '')))
-          .catch(error => setError(error instanceof Error ? error.message : String(error)));
+          .catch(error => say({ error: error instanceof Error ? error.message : String(error) }));
       }}>원문 열람 ({file.nativeId})</button>)}
       {content && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{content}</pre>}
       <p className="auth-hint">Codex 원본 보관은 native DB·원본을 유지합니다. JSONL 내보내기는 대화 원문이며 DB 없이 완전한 native 복원을 보장하는 백업이 아닙니다. 별도 세션 백업은 위 설정 백업에 포함되지 않습니다. 내보내기·가져오기는 Tower에 등록된 작업 폴더 안의 별도 번들 디렉터리를 사용합니다.</p>

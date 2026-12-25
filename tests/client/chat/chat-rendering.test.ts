@@ -103,6 +103,14 @@ test('conversation prose separates compact groups while session metadata remains
   assert.equal((html.match(/<summary/g) || []).length, 2);
 });
 
+test('a search marks the message it opened, a question of the agent too', () => {
+  const at = '2026-12-20T00:00:00.000Z', messages: ChatMessage[] = [{ id: 'm1', role: 'assistant', text: 'Starting', timestamp: at },
+    { id: 'q1', callId: 'q1', role: 'assistant', text: 'Which colour?', timestamp: at, questions: [{ title: 'Which colour?' }] }];
+  const marked = (foundId: string) => renderToStaticMarkup(createElement(ChatTranscript, { messages, foundId })).split('<article').slice(1).map(html => /^ class="chat-message[^"]* found"/.test(html));
+  assert.deepEqual(marked('m1'), [true, false]);
+  assert.deepEqual(marked('q1'), [false, true]);
+});
+
 test('a singleton tool has the same collapsed summary without rendering its original content', () => {
   const message: ChatMessage = { id: 'single', role: 'tool', toolName: 'PRIVATE_TOOL', text: 'PRIVATE_SINGLETON_CONTENT', timestamp: '2026-09-15T00:00:00.000Z' };
   const html = renderToStaticMarkup(createElement(ChatTranscript, { messages: [message] }));

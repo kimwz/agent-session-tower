@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AutoPromptJob, Run, Session, SessionDetail } from '../../shared/types.js';
 import type { WorkerStorageStatus } from '../../shared/storage.js';
 import type { TriggerOverview } from '../../shared/triggers.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
 import type { ProcessIdentity } from '../instance/process-start.js';
+import { privateFolder } from '../ipc/host.js';
 
 export const RUNNER_PROTOCOL = 1;
 export const MAX_RPC_BYTES = 40 * 1024 * 1024;
@@ -21,7 +22,7 @@ export const OLD_WORKER_OPERATIONS: ReadonlySet<string> = new Set(['snapshot', '
  * Optional operations this worker build serves. A web asks only about those newer than `MIN_WORKER_VERSION`; the rest
  * stay listed for an older web that an undone update leaves on this worker, which checks each one before it calls.
  */
-export const RUNNER_CAPABILITIES = ['heartbeatAdmission', 'sessionHistory', 'origins', 'handoff', 'triggers', 'toolCapabilities', 'remoteOrigins', 'remoteTriggers', 'publicAgents', 'autoPromptTargets', 'steerTargets', 'subscriptionOnly', 'skills', 'towerSkills', 'skillTargets', 'forceUpdate', 'backup', 'models', 'delegation', 'masterWorker', 'secrets', 'attachmentReferences', 'workerClosed', 'retention', 'compaction', 'storage', 'secretSharing', 'secretExclusions', 'secretValueView', 'managedSettings', 'secretMachines', 'masterOrigin', 'slackSummary', 'sessionSearch'] as const;
+export const RUNNER_CAPABILITIES = ['heartbeatAdmission', 'sessionHistory', 'origins', 'handoff', 'triggers', 'toolCapabilities', 'remoteOrigins', 'remoteTriggers', 'publicAgents', 'autoPromptTargets', 'steerTargets', 'subscriptionOnly', 'skills', 'towerSkills', 'skillTargets', 'forceUpdate', 'backup', 'models', 'delegation', 'masterWorker', 'secrets', 'attachmentReferences', 'workerClosed', 'retention', 'compaction', 'storage', 'secretSharing', 'secretExclusions', 'secretValueView', 'managedSettings', 'secretMachines', 'masterOrigin', 'slackSummary', 'sessionSearch', 'deniedRetry', 'limitResume'] as const;
 export type RunnerCapability = typeof RUNNER_CAPABILITIES[number];
 /** One page of a native conversation, read by the worker that already indexes native history. */
 export type SessionHistoryPage = Pick<SessionDetail, 'messages' | 'hasMore' | 'nextBefore' | 'nextAfter' | 'previousUser' | 'skipped'>;
@@ -90,10 +91,6 @@ export async function runnerPaths(stateDir: string) {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const canonical = await realpath(stateDir);
   const directory = runnerDirectoryForCanonicalState(canonical);
-  await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error; });
-  const info = await lstat(directory);
-  if (!info.isDirectory() || info.isSymbolicLink() || (process.getuid && info.uid !== process.getuid()) || (info.mode & 0o077)) {
-    throw new Error('Runner socket directory must be owned by this user with mode 0700.');
-  }
+  await privateFolder(directory);
   return { stateDir: canonical, directory, socket: join(directory, 'rpc.sock'), token: join(directory, 'token'), runtime: join(canonical, 'runner-runtime') };
 }

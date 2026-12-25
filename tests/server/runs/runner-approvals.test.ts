@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { restoreRuns } from '../../../server/runs/run-history.js';
 import { RunManager, fixtureDocuments } from './sql-fixture.js';
-import type { RunApproval, RunApprovalResponse, Session } from '../../../shared/types.js';
+import type { Run, RunApproval, RunApprovalResponse, Session } from '../../../shared/types.js';
 import { until } from '../../helpers/until.ts';
 
 const ID = '40000000-0000-4000-8000-000000000001';
@@ -25,12 +25,16 @@ createInterface({input:process.stdin}).on('line',line=>{
  if(value.type==='user'){
   send({type:'system',subtype:'init',session_id:'${ID}'});
   send({type:'control_request',request_id:'permission-1',request:{subtype:'can_use_tool',tool_name:process.env.FIXTURE_MODE==='questions'?'AskUserQuestion':'Bash',tool_use_id:'tool-1',input:process.env.FIXTURE_MODE==='questions'?{questions:[{question:'Get game code?',header:'Game code',options:[{label:'Clone',description:'Read source'},{label:'Admin',description:'Find bundle'}],multiSelect:false}]}:{command:'gh --version'},description:'Read CLI version'}});
+  if(process.env.FIXTURE_MODE==='auto-denied'){
+   send({type:'assistant',session_id:'${ID}',parent_tool_use_id:null,message:{id:'m1',content:[{type:'tool_use',id:'tool-0',name:'Bash',input:{command:'curl example.com'}}]}});
+   send({type:'system',subtype:'permission_denied',session_id:'${ID}',tool_name:'Bash',tool_use_id:'tool-0',decision_reason_type:'classifier',decision_reason:'Sends data outside',message:'told to the model'});
+  }
   if(process.env.FIXTURE_MODE==='finish-pending')send({type:'result',is_error:false,result:'Finished without executing the pending tool'});
  }
  if(value.type==='control_response'){
   appendFileSync(process.env.REPLIES,JSON.stringify(value)+'\\n');
   const denied=value.response.response.behavior==='deny';
-  send({type:'result',is_error:false,result:denied?'Declined':'Tool permitted',permission_denials:denied?[{tool_name:'Bash'}]:[]});
+  send({type:'result',is_error:false,result:denied?'Declined':'Tool permitted',permission_denials:[...(process.env.FIXTURE_MODE==='auto-denied'?[{tool_name:'Bash',tool_use_id:'tool-0',tool_input:{command:'curl example.com'}}]:[]),...(denied?[{tool_name:'Bash',tool_use_id:'tool-1',tool_input:{command:'gh --version'}}]:[])]});
  }
 });
 `);
@@ -69,6 +73,19 @@ test('a denied tool call does not fail a turn that Claude still completed', asyn
   await f.manager.respondToApproval(f.accepted.id, 'permission-1', 'deny');
   const finished = await until(() => f.manager.list().find(run => run.id === f.accepted.id && run.status === 'completed'));
   assert.equal(finished.error, undefined); assert.match(finished.output, /Declined/); assert.equal(finished.approvals, undefined);
+});
+
+test('what Claude refused by itself is listed and saved with the run; what the owner denied is not', async t => {
+  const f = await fixture(t, 'auto-denied');
+  const pending = await until(() => f.manager.list().find(run => run.approvals?.length && run.denied?.length));
+  assert.deepEqual(pending.denied?.map(({ at, ...denial }) => denial), [{ id: 'tool-0', tool: 'Bash', detail: 'curl example.com', reason: 'Sends data outside', auto: true }]);
+  await f.manager.respondToApproval(f.accepted.id, 'permission-1', 'deny');
+  const finished = await until(() => f.manager.list().find(run => run.id === f.accepted.id && run.status === 'completed'));
+  assert.deepEqual(finished.denied?.map(denial => denial.id), ['tool-0'], 'the owner knows what they denied');
+  await (f.manager as unknown as { flush(): Promise<void> }).flush();
+  assert.deepEqual((JSON.parse(JSON.stringify((await fixtureDocuments(f.manager)).runs)) as Run[])[0]!.denied, finished.denied);
+  // Claude offers no way to approve a refused call afterwards.
+  await assert.rejects(f.manager.approveDenied(f.accepted.id, 'tool-0'), { kind: 'conflict' });
 });
 
 test('cancel and restart cannot revive or answer a pending permission request', async t => {
@@ -176,4 +193,66 @@ test('the owner’s answers are kept per conversation with the question; allow a
   assert.equal(kept[0].answer, JSON.stringify(answer));
   assert.ok(Date.parse(kept[0].at));
   assert.deepEqual(f.manager.ownerAnswers('claude:other'), []);
+});
+
+test('a Codex refusal offers its one retry only while the adapter still can, and saves the refusal but never the offer', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tower-denied-runner-'));
+  const session: Session = { id: `codex:${ID}`, nativeId: ID, provider: 'codex', title: 'Denied', cwd: directory, project: 'fixture', status: 'idle', statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 0, isSubagent: false, resumable: true };
+  const at = '2026-12-25T00:00:00.000Z';
+  const open = new Set(['r1', 'r2']); const approved: string[] = [];
+  let resolveDone!: () => void, finish!: () => void;
+  const done = new Promise<void>(resolve => { resolveDone = resolve; });
+  const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 20,
+    findExecutable: async () => '/fixture/codex', openCodexStdio: async options => ({ done,
+      start: async () => { await options.onSession(ID); options.onStarted?.('turn'); for (const id of ['r1', 'r2', 'listed-only']) options.onDenied?.({ id, tool: 'Codex command', detail: `touch /${id}`, reason: 'Not asked for.', auto: true, at });
+        options.onDenied?.({ id: 'r1', tool: 'Codex command', at }); finish = () => { open.clear(); options.onFinished({ status: 'completed' }); resolveDone(); }; },
+      canApproveDenied: id => open.has(id), approveDenied: async id => { open.delete(id); if (id === 'r2') throw Object.assign(new Error('Codex did not accept the retry: no'), { statusCode: 409 }); approved.push(id); },
+      respondToApproval: async () => {}, cancel: async () => {}, close: () => resolveDone(),
+    }),
+  });
+  await manager.start(); t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
+  const accepted = await manager.enqueue(session.id, 'Work');
+  const retries = () => manager.list()[0]!.denied?.map(denial => [denial.id, denial.retry]);
+  await until(() => manager.list()[0]?.denied?.length === 3);
+  assert.deepEqual(retries(), [['r1', 'open'], ['r2', 'open'], ['listed-only', undefined]]);
+  const saved = async () => { await (manager as unknown as { flush(): Promise<void> }).flush(); return (JSON.parse(JSON.stringify((await fixtureDocuments(manager)).runs)) as Run[])[0]!.denied!.map(denial => denial.retry); };
+  assert.deepEqual(await saved(), [undefined, undefined, undefined]);
+  for (const id of ['listed-only', 'unknown']) await assert.rejects(manager.approveDenied(accepted.id, id), { kind: 'conflict' });
+  await assert.rejects(manager.approveDenied('no-such-run', 'r1'), { kind: 'not-found' });
+  assert.equal((await manager.approveDenied(accepted.id, 'r1')).denied![0]!.retry, 'approved');
+  await assert.rejects(manager.approveDenied(accepted.id, 'r1'), { kind: 'conflict' });
+  await assert.rejects(manager.approveDenied(accepted.id, 'r2'), /did not accept/);
+  assert.deepEqual(approved, ['r1']);
+  assert.deepEqual(retries(), [['r1', 'approved'], ['r2', undefined], ['listed-only', undefined]]);
+  assert.deepEqual(await saved(), ['approved', undefined, undefined]);
+  open.add('listed-only'); finish();
+  await until(() => manager.list()[0]!.status === 'completed');
+  open.add('listed-only');
+  assert.deepEqual(retries()!.at(-1), ['listed-only', undefined], 'an ended run offers nothing');
+  await assert.rejects(manager.approveDenied(accepted.id, 'listed-only'), { kind: 'conflict' });
+});
+
+test('the next turn of a Codex goal starts the same run without the refusals of the one before, and says so', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tower-denied-goal-'));
+  const session: Session = { id: `codex:${ID}`, nativeId: ID, provider: 'codex', title: 'Goal', cwd: directory, project: 'fixture', status: 'idle', statusReason: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastMessage: '', messageCount: 0, isSubagent: false, resumable: true };
+  let adapter!: Parameters<NonNullable<ConstructorParameters<typeof RunManager>[0]['openCodexStdio']>>[0], resolveDone!: () => void;
+  const done = new Promise<void>(resolve => { resolveDone = resolve; });
+  const deny = (id: string) => adapter.onDenied!({ id, tool: 'Codex command', detail: `touch /${id}`, auto: true, at: '2026-12-25T00:00:00.000Z' });
+  let changes = 0;
+  const manager = new RunManager({ stateDir: directory, getSession: id => id === session.id ? session : undefined, refreshSessions: async () => {}, pollMs: 20, findExecutable: async () => '/fixture/codex',
+    openCodexStdio: async options => { adapter = options; return { done, start: async () => { await options.onSession(ID); options.onStarted?.('turn'); deny('first'); },
+      // The answer comes back once the goal has already gone on.
+      canApproveDenied: () => true, approveDenied: async () => { options.onContinued!(); },
+      respondToApproval: async () => {}, cancel: async () => {}, close: () => resolveDone() }; } });
+  await manager.start(); t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
+  const accepted = await manager.enqueue(session.id, 'Work');
+  await until(() => manager.list()[0]?.denied?.length === 1);
+  assert.equal((await manager.approveDenied(accepted.id, 'first')).denied, undefined);
+  await assert.rejects(manager.approveDenied(accepted.id, 'first'), { kind: 'conflict' });
+  deny('second');
+  assert.deepEqual(manager.list()[0]!.denied!.map(denial => denial.id), ['second']);
+  manager.on('change', () => { changes++; });
+  adapter.onContinued!();
+  assert.equal('denied' in manager.list()[0]!, false); assert.equal(manager.list()[0]!.status, 'running');
+  assert.equal(changes, 1, 'the page is told'); adapter.onContinued!(); assert.equal(changes, 1, 'but not when there was nothing to clear');
 });

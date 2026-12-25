@@ -11,13 +11,14 @@ import { sendLinkLogin, sendLinkReopen } from './link-reopen.js';
 import { isReopenableLink } from '../../shared/reopenable-links.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWebAsset } from './web-assets.js';
-import { normalizeSessionTitle } from '../stores/session-titles.js';
 import { claudeAccountRequest, claudeAccountRoute, type ClaudeAccountRoutes } from './claude-account-routes.js';
-import { CLAUDE_ACCOUNTS_CHECKED } from '../../shared/link.js';
-import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, approvalResponse, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
+import { CLAUDE_ACCOUNTS_CHECKED, OWNER_PAGE_CHECKED } from '../../shared/link.js';
+import { ACTIONS, actionAt } from '../../shared/api/actions.js';
+import { runAction, type ActionHandlers } from './actions.js';
+import { attachmentUploadRoute, uploadAppendPath, uploadProgressPath, ATTACHMENT_BODY_BYTES, errorAnswer, errorStatus, parseAutoPrompt, parseAutoPromptSuggestion, parseCreateSession, parseMessage, readJson, UUID } from './requests.js';
 import type { SkillBundle, SkillDetail, SkillImportPlan, SkillOverview, SkillSummary } from '../../shared/skills.js';
 import { MAX_SKILL_BUNDLE_BYTES } from '../../shared/skills.js';
-import type { RequestContext } from './request-context.js';
+import { REQUEST_ID_HEADER, type RequestContext } from './request-context.js';
 import { CALLER_CAPABILITY_HEADER } from '../runs/session-mcp.js';
 import type { RemoteExclusionStore } from '../remote/exclusions.js';
 import { handleLinkRoute, type LinkRoutes } from '../link/routes.js';
@@ -93,18 +94,16 @@ export interface Backend {
   detail(id: string, before?: number, limit?: number, after?: number): Promise<SessionDetail | undefined>;
   /** The owner's search of what this computer's conversations say. */
   sessionSearch?(input: SessionSearchRequest): Promise<SessionSearchPage>;
-  setTitle?(id: string, title: string): Promise<Session | undefined>;
-  setClosed?(id: string, closed: boolean): Promise<Session | undefined>;
   retention?(action: string, value?: string, extra?: string): Promise<unknown>;
-  /** Marks the conversation's current last turn, judged as needing the owner or broken off, as done. */
-  acknowledgeOutcome?(id: string): Promise<Session | undefined>;
   setGroup?(patch: ProjectGroupPatch): Promise<ProjectGroup>;
   /** The owner's todo list, kept on this computer only. */
   todos?: TodoBackend;
   repositoryAction?(cwd: string, action: RepositoryAction): Promise<RepositoryStatus>;
   createSession?(input: NewSessionInput, context?: RequestContext): Promise<{ session: Session; run: Run }>;
-  /** The conversation compacted into a new session of the same model and effort; `get` is its latest compaction. */
-  compaction?(action: 'start' | 'get' | 'cancel', id: string, context?: RequestContext): Promise<SessionCompaction | null>;
+  /** What a page does to one conversation or run (shared/api/actions.ts); one that is missing answers that it cannot be done here. */
+  actions?: ActionHandlers;
+  /** The conversation's latest compaction into a new session. */
+  compaction?(id: string): Promise<SessionCompaction | null>;
   startAutoPrompt?(input: AutoPromptInput, context?: RequestContext): Promise<AutoPromptJob>;
   getAutoPrompt?(id: string): AutoPromptJob | undefined;
   cancelAutoPrompt?(id: string): Promise<AutoPromptJob>;
@@ -113,11 +112,6 @@ export interface Backend {
   session?(id: string): Session | undefined;
   /** Coordinator conversations (Slack, GitHub) that stay on this machine. Undefined while unknown. */
   coordinators?(): ReadonlySet<string> | undefined;
-  cancel(id: string): Promise<void>;
-  /** `targetRunId` inserts only into that turn, or refuses. */
-  steerRun?(id: string, options?: { targetRunId?: string }): Promise<Run>;
-  respondToApproval?(runId: string, approvalId: string, response: RunApprovalResponse): Promise<Run>;
-  dismiss?(id: string): Promise<void>;
   subscribe(listener: () => void): () => void;
 }
 export interface HttpOptions {
@@ -460,6 +454,11 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         }
         return { callerCapability: capability, ...sender };
       };
+      /** For what starts work: with the ID the page gave the request, so sending it again does not run it twice. */
+      const startContext = (): RequestContext | undefined => {
+        const id = req.headers[REQUEST_ID_HEADER];
+        return typeof id === 'string' && UUID.test(id) ? { ...callerContext(), requestId: id.toLowerCase() } : callerContext();
+      };
       if (req.method === 'POST') {
         const header = req.headers[REQUEST_TOKEN_HEADER.toLowerCase()];
         if (typeof header !== 'string' || !/^[a-f0-9]{64}$/.test(header) || !timingSafeEqual(Buffer.from(header), Buffer.from(token))) {
@@ -746,10 +745,17 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const scope = scopeFromParams(url.searchParams);
         return json(res, 200, scope ? scopedViews(snapshot())(scope) : snapshot());
       }
-      // The owner's compact button, here or for a joined computer's conversation: an agent's turn or the master never
-      // starts or stops one (checked before a joined computer's request is passed on, which would carry no caller).
-      if (req.method === 'POST' && /^\/api\/(nodes\/[a-f0-9]{32}\/)?sessions\/[^/]+\/compaction(\/cancel)?$/.test(path)
-        && agentAsking) return json(res, 403, { error: '세션 압축은 소유자만 할 수 있습니다.' });
+      // The owner's own page, decided as for the secret vault's screens: a page (it names its origin) of the signed-in
+      // owner, or of this computer where no sign-in is asked, and nothing that names the master, a local agent, a calling
+      // turn or the todo tools' key, whether or not it proves it.
+      const ownerPage = Boolean(origin) && (identity.local || Boolean(auth?.session(sessionId, identity.ip))) && req.headers['x-tower-master'] === undefined
+        && req.headers['x-tower-agent'] === undefined && req.headers[CALLER_CAPABILITY_HEADER.toLowerCase()] === undefined && !/^\s*TodoKey\b/i.test(req.headers.authorization ?? '');
+      // What a page does to one conversation or run, here or on a joined computer. Who may is decided before a joined
+      // computer's request is passed on, which would carry no caller.
+      const nodeRoute = url.pathname.match(/^\/api\/nodes\/([a-f0-9]{32})\/(.+)$/);
+      const asked = req.method === 'POST' ? actionAt(nodeRoute ? `/api/${nodeRoute[2]}` : url.pathname) : undefined;
+      const { who, refused } = asked ? ACTIONS[asked.name] : {};
+      if (who === 'owner' ? agentAsking : who === 'owner-page' && !ownerPage) return json(res, 403, { error: refused });
       if ((path === '/api/retention' || path.startsWith('/api/retention/')) && agentAsking) return json(res, 403, { error: '세션 보관 관리는 소유자만 할 수 있습니다.' });
       if (req.method === 'GET' && path === '/api/retention') {
         if (!backend.retention) return json(res, 503, { error: '세션 보관 정책을 사용할 수 없습니다.' });
@@ -883,11 +889,7 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
           return json(res, 200, { job: await backend.cancelAutoPrompt(id) });
         }
       }
-      // Starting an issue master is the owner's own act, decided as for the secret vault's screens: a page (it names its
-      // origin) of the signed-in owner, or of this computer where no sign-in is asked, and nothing that names the master,
-      // a local agent, a calling turn or the todo tools' key, whether or not it proves it.
-      const ownerPage = Boolean(origin) && (identity.local || Boolean(auth?.session(sessionId, identity.ip))) && req.headers['x-tower-master'] === undefined
-        && req.headers['x-tower-agent'] === undefined && req.headers[CALLER_CAPABILITY_HEADER.toLowerCase()] === undefined && !/^\s*TodoKey\b/i.test(req.headers.authorization ?? '');
+      // Starting an issue master is the owner's own act.
       if (await todoRoute(req, res, url, path, backend.todos, json, ownerPage)) return;
       // A browser names no origin on its own GET requests, so reading the list is gated without one. A sign-in code typed
       // elsewhere travels only over HTTPS, as the vault's values do.
@@ -949,7 +951,6 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       // Joining, trusting, removing and updating computers is the owner's own act, never an outside MCP client's.
       if (remoteAgent && req.method === 'POST' && (path === '/api/link' || path.startsWith('/api/link/'))) return json(res, 403, { error: '컴퓨터 연결 관리는 소유자만 할 수 있습니다.' });
       if (links && await handleLinkRoute(req, res, path, links, json)) return;
-      const nodeRoute = url.pathname.match(/^\/api\/nodes\/([a-f0-9]{32})\/(.+)$/);
       if (nodes && nodeRoute) {
         if (nodeRoute[2] === 'view' && req.method === 'POST') {
           // How this Tower shows another computer's folder stays here.
@@ -961,6 +962,8 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!nodes.known(nodeRoute[1])) return json(res, 404, { error: '연결된 컴퓨터가 아닙니다.' });
         // Only this server says a request passed the owner check; whatever the browser sent under that name is dropped first.
         delete req.headers[CLAUDE_ACCOUNTS_CHECKED];
+        delete req.headers[OWNER_PAGE_CHECKED];
+        if (who === 'owner-page') req.headers[OWNER_PAGE_CHECKED] = '1';
         if (claudeAccountRequest(req.method, `/api/${nodeRoute[2]}`) !== undefined) {
           if (!accountsAllowed) return json(res, 403, { error: 'Claude 계정 관리는 소유자의 화면에서만 할 수 있습니다.' });
           req.headers[CLAUDE_ACCOUNTS_CHECKED] = '1';
@@ -1044,17 +1047,14 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const body = await readJson(req);
         const input = parseCreateSession(masterCall ? { ...body, modelRole: 'master.worker' } : body);
         if (!backend.createSession) return json(res, 503, { error: '새 세션을 생성할 수 없습니다.' });
-        const result = await backend.createSession(input, callerContext());
+        const result = await backend.createSession(input, startContext());
         issueOf(taskId => backend.todos?.issueSession?.(taskId, result.session.id));
         return json(res, 202, { ...result, session: publicSession(result.session) });
       }
-      const compactionMatch = path.match(/^\/api\/sessions\/([^/]+)\/compaction(\/cancel)?$/);
-      if (compactionMatch && (req.method === 'POST' || (req.method === 'GET' && !compactionMatch[2]))) {
-        if (!backend.compaction) return json(res, 503, { error: '세션을 압축할 수 없습니다.' });
-        if (req.method === 'GET') return json(res, 200, { compaction: await backend.compaction('get', compactionMatch[1]) });
-        if (Object.keys(await readJson(req)).length) return json(res, 400, { error: '압축 요청의 본문은 비워 두세요.' });
-        const compaction = await backend.compaction(compactionMatch[2] ? 'cancel' : 'start', compactionMatch[1]);
-        return json(res, compactionMatch[2] ? 200 : 202, { compaction });
+      const compactionMatch = path.match(/^\/api\/sessions\/([^/]+)\/compaction$/);
+      if (req.method === 'GET' && compactionMatch) {
+        if (!backend.compaction) return json(res, 503, { error: ACTIONS['sessions.compact'].unavailable });
+        return json(res, 200, { compaction: await backend.compaction(compactionMatch[1]) });
       }
       if (req.method === 'GET' && path === '/api/session-search') {
         // Agents have `sessions.search`, which answers in their own shape and with their own budget.
@@ -1077,34 +1077,10 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         if (!detail) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
         return json(res, 200, { ...withChatImages(detail), session: publicSession(detail.session) });
       }
-      const titleMatch = path.match(/^\/api\/sessions\/([^/]+)\/title$/);
-      if (req.method === 'POST' && titleMatch) {
-        const title = normalizeSessionTitle((await readJson(req)).title);
-        if (!backend.setTitle) return json(res, 503, { error: '제목을 저장할 수 없습니다.' });
-        const session = await backend.setTitle(titleMatch[1], title);
-        if (!session) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
-        return json(res, 200, { session: publicSession(session) });
-      }
-      const closedMatch = path.match(/^\/api\/sessions\/([^/]+)\/(close|reopen)$/);
-      if (req.method === 'POST' && closedMatch) {
-        await readJson(req);
-        if (!backend.setClosed) return json(res, 503, { error: '세션 표시 상태를 저장할 수 없습니다.' });
-        const session = await backend.setClosed(closedMatch[1], closedMatch[2] === 'close');
-        if (!session) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
-        return json(res, 200, { session: publicSession(session) });
-      }
-      const acknowledgeMatch = path.match(/^\/api\/sessions\/([^/]+)\/acknowledge$/);
-      if (req.method === 'POST' && acknowledgeMatch) {
-        await readJson(req);
-        if (!backend.acknowledgeOutcome) return json(res, 503, { error: '세션 상태를 저장할 수 없습니다.' });
-        const session = await backend.acknowledgeOutcome(acknowledgeMatch[1]);
-        if (!session) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
-        return json(res, 200, { session: publicSession(session) });
-      }
       const messageMatch = path.match(/^\/api\/sessions\/([^/]+)\/messages$/);
       if (req.method === 'POST' && messageMatch) {
         const message = parseMessage(await readJson(req, ATTACHMENT_BODY_BYTES));
-        let context = callerContext();
+        let context = startContext();
         const heartbeatHeader = req.headers[MASTER_HEARTBEAT_HEADER.toLowerCase()];
         if (heartbeatHeader !== undefined) {
           if (!masterCall || typeof heartbeatHeader !== 'string' || Buffer.byteLength(heartbeatHeader) > 8192) throw new TowerError('forbidden', 'Heartbeat admission requires the authenticated master.');
@@ -1115,35 +1091,11 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
         const run = await backend.enqueue(messageMatch[1], message.prompt, message.attachments, context);
         return json(res, 202, { run });
       }
-      // Provider request IDs are opaque and may contain an encoded slash.
-      const approvalMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/approvals\/([^/]+)$/);
-      if (req.method === 'POST' && approvalMatch) {
-        const body = await readJson(req);
-        const response = approvalResponse(body);
-        if (response === undefined) return json(res, 400, { error: '승인 응답 형식이 올바르지 않습니다. 실행 내용은 변경할 수 없습니다.' });
-        if (!backend.respondToApproval) return json(res, 503, { error: '이 실행기의 승인 요청을 처리할 수 없습니다.' });
-        const run = await backend.respondToApproval(decodeURIComponent(approvalMatch[1]), decodeURIComponent(approvalMatch[2]), response);
-        return json(res, 200, { run });
-      }
-      const steerMatch = path.match(/^\/api\/runs\/([^/]+)\/steer$/);
-      if (req.method === 'POST' && steerMatch) {
-        const body = await readJson(req);
-        if (Object.keys(body).length) return json(res, 400, { error: '끼워넣기 요청의 내용은 변경할 수 없습니다.' });
-        if (!backend.steerRun) return json(res, 503, { error: '이 실행기는 요청 끼워넣기를 지원하지 않습니다.' });
-        return json(res, 200, { run: await backend.steerRun(decodeURIComponent(steerMatch[1])) });
-      }
-      const cancelMatch = path.match(/^\/api\/runs\/([^/]+)\/cancel$/);
-      if (req.method === 'POST' && cancelMatch) {
-        await readJson(req);
-        await backend.cancel(cancelMatch[1]);
-        return json(res, 200, { ok: true });
-      }
-      const dismissMatch = path.match(/^\/api\/runs\/([^/]+)\/dismiss$/);
-      if (req.method === 'POST' && dismissMatch) {
-        await readJson(req);
-        if (!backend.dismiss) return json(res, 503, { error: '실패 기록을 지울 수 없습니다.' });
-        await backend.dismiss(dismissMatch[1]);
-        return json(res, 200, { ok: true });
+      if (asked && !nodeRoute) {
+        const { done } = await runAction(backend.actions ?? {}, asked.name, asked.ids, req);
+        const { answer, status = 200 } = ACTIONS[asked.name];
+        if (answer === 'session' && !done) return json(res, 404, { error: '세션을 찾을 수 없습니다. 원본 기록이 이동되었을 수 있습니다.' });
+        return json(res, status, { [answer]: answer === 'session' ? publicSession(done as Session) : answer === 'ok' || done });
       }
       if (path.startsWith('/api/')) return json(res, 404, { error: 'API 경로를 찾을 수 없습니다.' });
       if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: '허용되지 않은 요청입니다.' });

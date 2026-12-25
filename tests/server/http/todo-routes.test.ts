@@ -20,7 +20,7 @@ test('the todo routes take the page token and JSON, check every change, and have
   let changes = 0;
   const snapshot = (): Snapshot => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString(), todoRevision: store.revision() });
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
-    snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
     todos: {
       overview: () => store.overview(), detail: id => store.detail(id), completed: input => store.completed(input), search: (query, input) => store.search(query, input),
       apply: (request, by) => { changes++; return store.apply(request, by); },
@@ -108,7 +108,7 @@ test('attachments upload in pieces apart from the change budget, and come back a
   await files.start();
   const snapshot = (): Snapshot => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString(), todoRevision: store.revision() });
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
-    snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
     todos: {
       overview: () => store.overview(), detail: id => store.detail(id), completed: input => store.completed(input), search: (query, input) => store.search(query, input),
       apply: (request, by) => store.apply(request, by), files,
@@ -211,7 +211,7 @@ test('an attachment link opened from another site opens again from Tower; embeds
   const { auth, origins, cookie } = await createRemoteAuthFixture(join(dir, 'auth'));
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: '' }),
-    detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => { throw new Error('unused'); }, subscribe: () => () => {},
     todos: {
       overview: () => store.overview(), detail: id => store.detail(id), completed: input => store.completed(input), search: (query, input) => store.search(query, input),
       apply: (request, by) => store.apply(request, by), files,

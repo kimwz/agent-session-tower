@@ -96,10 +96,11 @@ export async function callWorkerTools(stateDir: string, capability: string | und
  * Sends one tool request to this computer's Tower web with a standing key (`TodoKey`), for tools whose data the web
  * keeps (the todos). The web is looked for through the state directory's lock on every request, so a restart that
  * moved it is followed. A request is never sent twice: only a refused connection tries the next candidate, and an
- * answer lost after sending is reported as uncertain.
+ * answer lost after sending is reported as uncertain. `live` is asked right before sending: a turn stopped while the web
+ * was looked for sends nothing.
  */
 export async function callWebTools(stateDir: string, path: string, key: string, body: Record<string, unknown>,
-  ports: () => Promise<number[]> = async () => (await lockOwners(stateDir)).map(owner => owner.port)): Promise<unknown> {
+  ports: () => Promise<number[]> = async () => (await lockOwners(stateDir)).map(owner => owner.port), live: () => boolean = () => true): Promise<unknown> {
   const payload = JSON.stringify(body);
   const uncertain = () => new Error('Tower did not finish answering. The change may or may not have been made; read the todos before trying again.');
   const send = (port: number) => new Promise<{ status: number; reply: { result?: unknown; error?: { message?: string } } }>((resolve, reject) => {
@@ -122,6 +123,7 @@ export async function callWebTools(stateDir: string, path: string, key: string, 
   });
   let refused = false;
   for (const port of [...new Set(await ports().catch(() => [] as number[]))]) {
+    if (!live()) throw new Error('The turn that asked was stopped. Nothing was sent.');
     let answer: Awaited<ReturnType<typeof send>>;
     try { answer = await send(port); }
     catch (error) { if ((error as { unreached?: boolean }).unreached) continue; throw error; }

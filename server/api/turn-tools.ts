@@ -55,15 +55,15 @@ export function turnTools({ stateDir, context, ask }: TurnToolsOptions): { open(
       if (own) return capability.kind !== own.kind ? undefined : { name: own.name,
         listTools: async () => ((await ask(credential, { method: 'tools/list' })) as { tools: unknown[] }).tools,
         callTool: (name, args) => ask(credential, { method: 'tools/call', name, arguments: args }) };
-      if (server === TODO_TOOLS_SERVER) return capability.kind === 'todo-tools' ? todoBridge(stateDir, capability.slackThread) : undefined;
+      const live = () => context.capabilities.usable(credential) !== undefined;
+      if (server === TODO_TOOLS_SERVER) return capability.kind === 'todo-tools' ? todoBridge(stateDir, capability.slackThread, undefined, live) : undefined;
       if (server === MASTER_TOOLS_SERVER && capability.kind === 'master-tools') return masterBridge(master, { instance: capability.instance });
       // Every turn here holds a reporting credential for its own commands; it opens these only for a turn that has them.
       const run = capability.kind === 'caller-run' ? context.run(capability.runId) : undefined;
       // The master host asks this worker at each call what the heartbeat covers.
       if (server === MASTER_TOOLS_SERVER && run?.heartbeat?.targets?.length) return masterBridge(master, { heartbeat: credential });
       if (server === OWNER_TOOLS_SERVER && run?.towerTools === 'attached') {
-        const caller = { credential, live: () => context.capabilities.usable(credential) !== undefined };
-        return ownerBridge({ call: (name, args) => (owner ??= new OwnerTools(stateDir)).call(name, args, caller) });
+        return ownerBridge({ call: (name, args) => (owner ??= new OwnerTools(stateDir)).call(name, args, { credential, live }) });
       }
       return undefined;
     },

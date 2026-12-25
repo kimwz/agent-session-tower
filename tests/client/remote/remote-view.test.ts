@@ -6,6 +6,7 @@ import { localPart, nodeHeaders, nodeOf, nodePath, pathFor, refusedBeforeRunning
 import { claudeAccountsPath, combinedView, hostProblem, hostState, workspaceNote } from '../../../client/src/remote/hosts.js';
 import { localOnlyAddress, RemoteContent } from '../../../client/src/remote/remote-content.js';
 import { Markdown } from '../../../client/src/chat/Markdown.js';
+import { withoutResumed } from '../../../client/src/chat/RunControl.js';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { graphProjectId, graphProjectKey } from '../../../client/src/graph/graph-layout.js';
@@ -104,6 +105,16 @@ test('hand-placed folders of a computer not heard from yet keep their places, an
   assert.deepEqual(saved.layout.hosts, { [B]: { x: 900, y: -40 } });
 });
 
+test('a joined computer’s runs name each other by the IDs this page gives them', () => {
+  const base = { sessionId: 'codex:a', prompt: 'fix it', createdAt: '', output: '' };
+  const named = scopeSnapshot(B, snapshot([], { runs: [
+    { ...base, id: 'limited', status: 'error', error: 'limit' },
+    { ...base, id: 'inserted', status: 'error', error: 'limit', steering: { targetRunId: 'limited', state: 'delivered', requestedAt: '', deliveredAt: '' } },
+    { ...base, id: 'next', status: 'queued', scheduled: { at: '', afterRunId: 'limited', resume: 'limit' } }] }));
+  assert.deepEqual([named.runs[1].steering?.targetRunId, named.runs[2].scheduled?.afterRunId], [named.runs[0].id, named.runs[0].id]);
+  assert.deepEqual(withoutResumed(named.runs).map(run => run.id), [named.runs[2].id], 'the failure whose work goes on is not shown there either');
+});
+
 test('links from another computer to its own local addresses are recognized so they are not opened here', () => {
   for (const href of ['http://localhost:3000/', 'http://127.0.0.1:8080', 'http://[::1]:5173/', 'http://192.168.0.12/', 'http://10.1.2.3', 'http://172.20.0.1', 'http://169.254.1.1', 'http://studio.local:3000', 'http://100.101.1.2', 'http://[fd00::1]/'])
     assert.equal(localOnlyAddress(href), true, href);
@@ -121,7 +132,7 @@ test('another computer’s conversation shows its local links as text and keeps 
   assert.match(render(undefined), /<a href="http:\/\/localhost:3000"/, 'this computer’s own links open as before');
 });
 
-test('a request to another computer keeps its ID until it is settled, and changed content is a new request', () => {
+test('a request keeps its ID until it is settled, and changed content is a new request', () => {
   const id = (headers: Record<string, string>) => headers['X-Tower-Request-Id'];
   const first = id(nodeHeaders(B, {}, 'message:x', '{"prompt":"a"}'));
   assert.equal(id(nodeHeaders(B, {}, 'message:x', '{"prompt":"a"}')), first, 'sending it again after an unknown outcome is the same request');
@@ -141,7 +152,11 @@ test('a request to another computer keeps its ID until it is settled, and change
   const refused = id(nodeHeaders(B, {}, 'message:z', 'same'));
   settleRequest(B, 'message:z', { status: 400 });
   assert.notEqual(id(nodeHeaders(B, {}, 'message:z', 'same')), refused, 'a plain refusal never ran');
-  assert.deepEqual(nodeHeaders(undefined, { a: '1' }, 'message:x', 'x'), { a: '1' }, 'this computer needs no request ID');
+  const here = id(nodeHeaders(undefined, { a: '1' }, 'message:x', 'x'));
+  assert.equal(id(nodeHeaders(undefined, {}, 'message:x', 'x')), here, 'this computer’s own too');
+  settleRequest(undefined, 'message:x', { status: 409, disposition: 'uncertain' });
+  assert.notEqual(id(nodeHeaders(undefined, {}, 'message:x', 'x')), here, 'which can be sent anew as soon as the owner is told to look');
+  assert.deepEqual(nodeHeaders(undefined, { a: '1' }), { a: '1' }, 'what is asked here without a name needs no ID');
   assert.equal(refusedBeforeRunning({ status: 503, disposition: 'not-admitted' }), true);
   assert.equal(refusedBeforeRunning({ status: 409 }), true);
   assert.equal(refusedBeforeRunning({ status: 409, disposition: 'uncertain' }), false, 'the ledger says it may have run');

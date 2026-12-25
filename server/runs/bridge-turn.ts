@@ -1,7 +1,9 @@
 import type { Run, Session } from '../../shared/types.js';
 import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import type { CodexBridgeRun } from './codex-bridge.js';
+import { recordDenial } from './denials.js';
 import { ownerOrigin } from './origin.js';
+import { addAsked } from './questions.js';
 import { FINISHED, startNotSaved } from './run-records.js';
 import type { Prepared, TurnExit, TurnHost } from './turn-host.js';
 
@@ -29,7 +31,7 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
   const bridge = await host.options.openCodexBridge({
     // The desktop app shows every block it is sent: a turn goes there only without instructions it must have, and without
     // its notes.
-    threadId: session.nativeId, runId: run.id, prompt: attachmentPrompt(run.prompt, attachments),
+    threadId: session.nativeId, cwd: session.cwd, runId: run.id, prompt: attachmentPrompt(run.prompt, attachments),
     ...(ownerOrigin(run.origin) ? { approvalsReviewer: 'auto_review' as const } : {}),
     ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}),
     ...(attachments.length ? { imagePaths: imagePaths(attachments) } : {}),
@@ -40,6 +42,8 @@ export async function prepareBridgeTurn(host: TurnHost, run: Run, session: Sessi
       host.changed(run);
     },
     onOutput: text => { if (!FINISHED.has(run.status)) host.append(run, text); },
+    onDenied: denial => { if (!FINISHED.has(run.status) && recordDenial(run, denial)) host.changed(run); },
+    onQuestions: (id, questions) => { if (!FINISHED.has(run.status) && addAsked(run, id, questions)) host.changed(run); },
     onFinished: result => end({ kind: 'bridge', run, session, result, started, heldForUpdate }),
   });
   if (!bridge) return { kind: 'unsupported' };

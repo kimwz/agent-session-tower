@@ -434,6 +434,19 @@ async function rpc(socketPath: string, token: string, body: unknown): Promise<{ 
   });
 }
 
+test('a message sent to a worker that is closing was not taken, so it may be sent again', async t => {
+  let ended!: () => void;
+  const storageClosed = new Promise<void>(resolve => { ended = resolve; });
+  const f = await fixture(false, false, undefined, undefined, async () => ({ closeStorage: () => storageClosed }));
+  t.after(async () => { ended(); await f.cleanup(); });
+  const client = await f.connect();
+  const closing = f.host.close();
+  await assert.rejects(client.enqueue(f.session.id, 'Sent while it closes'), { statusCode: 503, disposition: 'not-admitted' });
+  assert.equal(f.starts(), 0);
+  assert.deepEqual(f.runs.list(), []);
+  ended(); await closing;
+});
+
 test('runner rejects unauthenticated cancellation and lifecycle method dispatch', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const client = await f.connect();
@@ -696,6 +709,21 @@ test('behind a worker from before Slack summaries the web process makes the summ
   await assert.rejects(client.slackWorkflow('missing'), { kind: 'not-found' });
   assert.equal(await client.slackChange('settings', { language: 'ko' }), undefined, 'its whole answer goes no further');
   assert.deepEqual([...new Set(legacy.methods.filter(method => method !== 'snapshot'))], ['requestHandoff', 'slackOverview', 'slackMutate']);
+});
+
+test('of the sessions a worker reports, those that wait in a terminal can be asked for alone; an older worker reports none', async t => {
+  const directory = await temporaryFixture('tower-terminal-waits-');
+  const stateDir = join(directory, 'state');
+  const session = (id: string, more: Partial<Session> = {}): Session => ({ id: `claude:${id}`, nativeId: id, provider: 'claude', title: id, cwd: '/work', project: 'work', status: 'working', statusReason: '',
+    createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:00:00.000Z', lastMessage: '', messageCount: 1, isSubagent: false, resumable: true, ...more });
+  const wait = { for: 'approval', since: '2026-12-25T00:00:00.000Z' } as const;
+  const runner = await startLegacyRunner(stateDir, { runs: [], sessions: [session('older'), session('waits', { waiting: wait })], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await runner.close(); await removeTemporaryFixture(directory); await rm(runner.directory, { recursive: true, force: true }); });
+  assert.deepEqual(client.waitingSessions(), [], 'before the first answer');
+  await client.start();
+  assert.equal(client.sessionList().length, 2);
+  assert.deepEqual(client.waitingSessions().map(item => [item.id, item.waiting]), [['claude:waits', wait]]);
 });
 
 test('only the owner’s own message can approve a Slack send; agent work and correlation IDs never can', async t => {
@@ -2183,4 +2211,40 @@ test('official reopen finishes the worker closure write before releasing the sec
   await client.setClosed(f.session.id, false);
   assert.deepEqual(reopened, [f.session.id]);
   assert.equal(f.starts(), 0, 'official reopening creates no provider work');
+});
+
+test('the owner’s approval of one retry reaches the worker as asked', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const asked: string[][] = [];
+  f.runs.approveDenied = async (id, denialId) => { asked.push([id, denialId]); throw new TowerError('conflict', 'Already used.'); };
+  const client = await f.connect();
+  assert.equal(client.supports('deniedRetry'), true);
+  await assert.rejects(client.approveDenied('run', 'review'), { kind: 'conflict', message: 'Already used.' });
+  assert.deepEqual(asked, [['run', 'review']]);
+});
+
+test('a waiting limit continuation starts now through the worker, by run or by provider', async t => {
+  const calls: string[] = [];
+  const f = await fixture(false, false, undefined, undefined, async ({ runs }) => {
+    runs.resumeLimited = async id => { calls.push(`run ${id}`); return { id, sessionId: 's', prompt: '', status: 'queued', createdAt: '', output: '' }; };
+    runs.resumeProviderLimits = async provider => { calls.push(`provider ${provider}`); return 2; };
+    return {};
+  });
+  t.after(f.cleanup);
+  const client = await f.connect();
+  assert.equal(client.supports('limitResume'), true);
+  assert.equal((await client.resumeLimited('waiting')).id, 'waiting');
+  assert.equal(await client.resumeProviderLimits('claude'), 2);
+  assert.deepEqual(calls, ['run waiting', 'provider claude']);
+});
+
+test('behind a worker from before limit continuations there is nothing to bring forward, and it is never asked', async t => {
+  const directory = await temporaryFixture('tower-legacy-limit-');
+  const legacy = await startLegacyRunner(join(directory, 'state'), { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] }, {}, MIN_WORKER_VERSION);
+  const client = new DurableRunManager({ stateDir: join(directory, 'state'), pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  assert.equal(await client.resumeProviderLimits('claude'), 0, 'switching the account goes on as before');
+  await assert.rejects(client.resumeLimited('run'), { kind: 'unavailable' });
+  assert.equal(legacy.methods.includes('resumeLimited'), false);
 });

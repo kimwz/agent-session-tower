@@ -285,7 +285,7 @@ test('owner HTTP secret API requires sign-in and page token; generic remote rout
     assert.equal(operation, 'control');
     return runtime.control(String(args[0]), args[1] as Record<string, unknown>, args[2]);
   } };
-  const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, cancel: async () => {}, subscribe: () => () => {}, secrets: (action, input) => ownerSecretControl(undefined, worker, action, input) };
+  const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, subscribe: () => () => {}, secrets: (action, input) => ownerSecretControl(undefined, worker, action, input) };
   const monitor = createMonitorServer({ port: 0, clientDir: stateDir, auth: auth.auth, remote: { origins: auth.origins }, backend, master: { callerSecret: masterSecret, handle: async () => false } });
   t.after(async () => { monitor.dispose(); monitor.server.closeAllConnections(); if (monitor.server.listening) await new Promise<void>(resolve => monitor.server.close(() => resolve())); });
   await new Promise<void>((resolve, reject) => { monitor.server.once('error', reject); monitor.server.listen(0, '127.0.0.1', resolve); }); const base = `http://127.0.0.1:${(monitor.server.address() as AddressInfo).port}`;
@@ -356,7 +356,7 @@ test('owner HTTP secret API requires sign-in and page token; generic remote rout
 test('every secret route refuses the master, local agents and run capabilities before the worker is asked', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'tower-secret-http-callers-')); t.after(() => rm(stateDir, { recursive: true, force: true }));
   const auth = await createRemoteAuthFixture(stateDir); const masterSecret = 'c'.repeat(64); const calls: string[] = [];
-  const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, cancel: async () => {}, subscribe: () => () => {},
+  const backend: Backend = { snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => { throw new Error('No native provider may run in this fixture'); }, subscribe: () => () => {},
     secrets: async action => { calls.push(action); return {}; } };
   const monitor = createMonitorServer({ port: 0, clientDir: stateDir, auth: auth.auth, remote: { origins: auth.origins }, backend, master: { callerSecret: masterSecret, handle: async () => false } });
   t.after(async () => { monitor.dispose(); monitor.server.closeAllConnections(); if (monitor.server.listening) await new Promise<void>(resolve => monitor.server.close(() => resolve())); });

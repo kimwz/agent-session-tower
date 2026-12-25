@@ -5,7 +5,9 @@ import type { ChatMessage, Provider } from '../../../shared/types';
 import { isTaskNotification, taskNotice, TASK_NOTICE } from '../../../shared/task-notification';
 import { groupConsecutiveTools, type ToolGroup } from './chat-tool-groups';
 import { ChatImages } from './ChatImages';
+import { settledQuestions } from './chat-questions';
 import { Message } from './Message';
+import { QuestionCard } from './QuestionCard';
 import type { ChatRunMatch } from './chat-runs';
 
 export const ToolMessageGroup = memo(function ToolMessageGroup({ group }: { group: ToolGroup }) {
@@ -33,6 +35,8 @@ export function readableNotice(message: ChatMessage, provider?: Provider): ChatM
 
 /** `foundId` is the message a search opened the conversation at. */
 export const ChatTranscript = memo(function ChatTranscript({ messages, runMatches, provider, foundId }: { messages: readonly ChatMessage[]; runMatches?: ReadonlyMap<string, ChatRunMatch>; provider?: Provider; foundId?: string }) {
-  const entries = useMemo(() => groupConsecutiveTools(messages.map(message => readableNotice(message, provider))), [messages, provider]);
-  return <>{entries.map(entry => entry.kind === 'tools' ? <ToolMessageGroup key={`tools:${entry.id}`} group={entry} /> : <Message key={`message:${entry.message.id}`} message={entry.message} runMatch={runMatches?.get(entry.message.id)} found={entry.message.id === foundId} />)}</>;
+  const entries = useMemo(() => groupConsecutiveTools(settledQuestions(messages).map(message => readableNotice(message, provider))), [messages, provider]);
+  return <>{entries.map(entry => entry.kind === 'tools' ? <ToolMessageGroup key={`tools:${entry.id}`} group={entry} />
+    : entry.message.questions ? <QuestionCard key={`message:${entry.message.id}`} message={entry.message} questions={entry.message.questions} found={entry.message.id === foundId} />
+    : <Message key={`message:${entry.message.id}`} message={entry.message} runMatch={runMatches?.get(entry.message.id)} found={entry.message.id === foundId} />)}</>;
 });

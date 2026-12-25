@@ -52,6 +52,8 @@ export interface AutoUpdateStatus {
 }
 /** Whether a CLI new work needs is signed in on a joined computer; `missing` also when it is not installed there. */
 export type LoginState = 'ok' | 'missing' | 'unknown';
+/** What one reading of a CLI said of its sign-in, and when it was made by that computer's clock. */
+export interface LoginReading { state: LoginState; readAt: string }
 /** What a joined computer reports about itself: structured facts only, never paths or log text. */
 export interface NodeReport {
   versions: { web: string; worker?: string; terminalHost?: string };
@@ -62,6 +64,8 @@ export interface NodeReport {
   autoUpdate?: AutoUpdateStatus;
   /** Whether Claude Code, Codex and gh are signed in there, for new work; never an account or token. */
   logins?: { claude: LoginState; codex: LoginState; gh: LoginState };
+  /** Its last reading of Codex, by which the controlling Tower counts how long Codex has been signed out there. */
+  codexLogin?: LoginReading;
   /** The settings of the Tower it follows that it applied last ("호스트 설정 따르기"). */
   managed?: ManagedApplied;
 }
@@ -103,7 +107,7 @@ export interface LinkOverview {
   errors?: string[];
 }
 /** A change a controlling computer made on this one, as this computer's owner reads it. */
-export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title' | 'close' | 'reopen' | 'acknowledge' | 'approval' | 'steer' | 'cancel' | 'dismiss' | 'auto-prompt'
+export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title' | 'close' | 'reopen' | 'acknowledge' | 'approval' | 'steer' | 'resume' | 'cancel' | 'dismiss' | 'auto-prompt'
   | 'auto-prompt-cancel' | 'compact' | 'compact-cancel' | 'repository' | 'folder-name' | 'file' | 'directory' | 'terminal-open' | 'terminal-close' | 'trigger'
   /** Its saved Claude accounts: `switch`, `remove` or `add` (a sign-in started) in `detail`. */
   | 'claude-account';
@@ -112,6 +116,8 @@ export type RemoteAction = 'joined' | 'update' | 'session' | 'message' | 'title'
  * serves account requests only with it, so a controller from before that check (1.183 and older) cannot pass them on.
  */
 export const CLAUDE_ACCOUNTS_CHECKED = 'x-tower-claude-accounts-owner';
+/** The same mark for an action only the owner's own page may ask of a joined computer (`who: 'owner-page'`, api/actions.ts). */
+export const OWNER_PAGE_CHECKED = 'x-tower-owner-page';
 
 export interface RemoteChange {
   at: string; controllerId: string; action: RemoteAction;
@@ -125,7 +131,7 @@ export interface RemoteChange {
   name?: string;
   /**
    * What was done: pull or push; what was done to a trigger (as in its change history); allow, deny, answered,
-   * accept, decline or cancel for an approval; the version asked for by an update.
+   * accept, decline, cancel or retry (of a refused action) for an approval; the version asked for by an update.
    */
   detail?: string;
 }

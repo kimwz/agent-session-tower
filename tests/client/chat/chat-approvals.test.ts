@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RunControl } from '../../../client/src/chat/RunControl.js';
 import { RunApprovalCard } from '../../../client/src/chat/RunApprovalCard.js';
-import { approvalDecisionState, formApprovalContent, reconcileApprovalDecisions, safeApprovalUrl, submitApprovalDecision } from '../../../client/src/chat/chat-approvals.js';
+import { approvalDecisionState, approveDeniedRetry, formApprovalContent, reconcileApprovalDecisions, safeApprovalUrl, submitApprovalDecision } from '../../../client/src/chat/chat-approvals.js';
 import { ApiError } from '../../../client/src/common/lib.js';
 import { setLanguage } from '../../../client/src/i18n/i18n.js';
 import type { Run, RunApproval, RunApprovalResponse } from '../../../shared/types.js';
@@ -243,4 +243,27 @@ test('Claude multi-select questions render checkboxes with descriptions and an o
   assert.equal((html.match(/type="checkbox"/g) || []).length, 3);
   assert.doesNotMatch(html, /type="radio"|한 번 허용|Allow once/);
   assert.match(html, /Read source/); assert.match(html, /Which sources/);
+});
+
+test('the card says first why Claude asks, in plain text, and is as before when it does not say', () => {
+  const render = (reason?: RunApproval['reason']) => renderToStaticMarkup(createElement(RunApprovalCard, { runId: 'run', approval: { ...approval, ...(reason ? { reason } : {}) }, token: 'token', onSnapshotRefresh: noop }));
+  const html = render({ text: 'Path is <i>outside</i> **here**', type: 'workingDir', path: '/etc/hosts' });
+  assert.match(html, /묻는 이유/); assert.match(html, /작업 폴더 밖/); assert.match(html, /Path is &lt;i&gt;outside&lt;\/i&gt; \*\*here\*\*/); assert.match(html, /\/etc\/hosts/);
+  assert.ok(html.indexOf('묻는 이유') < html.indexOf('Run **native command**'), 'above what it does');
+  assert.doesNotMatch(render({ type: 'workingDir', path: approval.input.cwd as string }), /작업 폴더 밖 <code>/, 'a path the details already show is not said twice');
+  assert.match(render({ type: 'subcommandResults' }), /명령의 일부에 승인이 필요/);
+  const plain = render();
+  assert.equal(render({ type: 'something-new' }), plain); assert.doesNotMatch(plain, /묻는 이유/);
+  setLanguage('en');
+  assert.match(render({ type: 'classifier', text: 'Unclear' }), /Why it asks.*Auto mode classifier.*Unclear/s);
+});
+
+test('the owner’s one retry goes to the run and refusal it was offered for, on its own computer', async t => {
+  const calls: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => { calls.push(`${init?.method} ${String(input)} ${String(init?.body)}`); return new Response(JSON.stringify({ run }), { status: 200, headers: { 'content-type': 'application/json' } }); }) as typeof fetch;
+  t.after(() => { globalThis.fetch = original; });
+  await approveDeniedRetry('run', 'review/1', 'token');
+  await approveDeniedRetry(`@${'a'.repeat(32)}/run`, 'r2', 'token');
+  assert.deepEqual(calls, ['POST /api/runs/run/denials/review%2F1/approve {}', `POST /api/nodes/${'a'.repeat(32)}/runs/run/denials/r2/approve {}`]);
 });

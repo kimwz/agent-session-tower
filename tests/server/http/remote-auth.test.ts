@@ -55,7 +55,7 @@ test('remote form login, permanent IP blocks, local account management, and stre
     snapshot: () => { reads++; return snapshot; },
     detail: async id => { reads++; return id === session.id ? { session, messages: [], hasMore: false } : undefined; },
     enqueue: async (_id, prompt) => { enqueued++; return { ...run, prompt }; },
-    cancel: async () => {}, subscribe: () => () => {},
+    subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;

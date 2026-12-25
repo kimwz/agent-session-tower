@@ -3,6 +3,7 @@ import { MASTER_PANELS, type MasterDirectiveResult, type MasterFilter, type Mast
 import { NODE_ID, TOWER_TOOLS, TowerTools, truncate, type TowerToolsOptions } from '../tower-tools/tools.js';
 import { apiTarget } from '../tower-tools/api-target.js';
 import { masterWorkerModel, parseModelSettings } from '../../shared/models.js';
+import { actionAt } from '../../shared/api/actions.js';
 import { TowerError } from '../../shared/errors.js';
 import { MASTER_REPLY_TOOL, SESSION_MESSAGE_TOOL, SESSION_START_TOOL } from '../runs/subscription.js';
 
@@ -126,10 +127,10 @@ export class MasterTools extends TowerTools {
     if (name === 'tower_api' && args.method === 'POST') {
       try {
         const target = apiTarget(String(args.method), String(args.path), typeof args.node === 'string' ? args.node : undefined);
-        const answering = /^\/api\/runs\/([^/]+)\/approvals\/([^/]+)$/.exec(target.local);
-        if (answering) {
+        const asked = actionAt(target.local);
+        if (asked?.name === 'runs.answerApproval') {
           const refused = this.master.approvalGate
-            ? await this.master.approvalGate({ ...(target.node ? { node: target.node } : {}), runId: decodeURIComponent(answering[1]!), approvalId: decodeURIComponent(answering[2]!), body: args.body })
+            ? await this.master.approvalGate({ ...(target.node ? { node: target.node } : {}), runId: asked.ids[0]!, approvalId: asked.ids[1]!, body: args.body })
             : '이 마스터를 아직 찾지 못해 승인에 답하지 않았습니다. 잠시 뒤 다시 시도하세요.';
           if (refused) return { error: refused };
         }

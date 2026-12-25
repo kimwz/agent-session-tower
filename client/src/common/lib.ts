@@ -8,14 +8,19 @@ export const statusLabels: Record<SessionStatus, string> = {
   get completed() { return t('완료'); },
   get error() { return t('중단·오류'); },
 };
-/** A continuation the agent scheduled is not a finished conversation: it resumes on its own. */
-export function sessionState(session: Pick<Session, 'status' | 'scheduledAt'>): { key: SessionStatus | 'scheduled'; label: string } {
+/**
+ * A continuation the agent scheduled is not a finished conversation: it resumes on its own. One that waits on its owner in
+ * a terminal is not over either, and does nothing until they answer there.
+ */
+export function sessionState(session: Pick<Session, 'status' | 'scheduledAt' | 'waiting'>): { key: SessionStatus | 'scheduled' | 'waiting'; label: string } {
+  if (session.waiting) return { key: 'waiting', label: session.waiting.for === 'approval' ? t('승인 대기') : t('응답 대기') };
   if (session.scheduledAt && session.status !== 'working') return { key: 'scheduled', label: scheduledLabel(session.scheduledAt) };
   return { key: session.status, label: statusLabels[session.status] };
 }
 /** Past its time, a continuation is waiting for the conversation to be free. */
-export function scheduledLabel(at: string, now = Date.now()) {
-  return Date.parse(at) <= now ? t('이어서 진행 대기 중') : t('{0}에 이어서 진행', { 0: clockTime(at) });
+export function scheduledLabel(at: string, now = Date.now(), limit = false) {
+  if (Date.parse(at) <= now) return t('이어서 진행 대기 중');
+  return limit ? t('한도가 풀리면 이어감 · {0}', { 0: clockTime(at) }) : t('{0}에 이어서 진행', { 0: clockTime(at) });
 }
 export function clockTime(value: string) {
   const date = new Date(value);
@@ -30,11 +35,16 @@ export function relativeTime(value: string, now = Date.now()) {
   if (elapsed < 3_600_000) return t("{0}분 전", { 0: Math.floor(elapsed / 60_000) });
   if (elapsed < 86_400_000) return t("{0}시간 전", { 0: Math.floor(elapsed / 3_600_000) });
   if (elapsed < 604_800_000) return t("{0}일 전", { 0: Math.floor(elapsed / 86_400_000) });
-  return new Date(value).toLocaleDateString(locale(), { month: 'short', day: 'numeric' });
+  return calendarDay(value);
 }
 export function absoluteTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString(locale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+/** The day alone, as `1월 15일`. */
+export function calendarDay(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString(locale(), { month: 'short', day: 'numeric' });
 }
 export function sessionTitle(session: Session) {
   if (session.customTitle) return session.customTitle;

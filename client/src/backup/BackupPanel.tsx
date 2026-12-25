@@ -1,20 +1,18 @@
-import { useCallback, useContext, useEffect, useState, type FormEvent } from 'react';
+import { useContext, useState, type FormEvent } from 'react';
 import { CloudUpload, Download, FileUp, LoaderCircle, RefreshCw, RotateCcw } from 'lucide-react';
 import { REQUEST_TOKEN_HEADER } from '../../../shared/app-identity';
 import { BACKUP_EXTENSION, MIN_BACKUP_PASSPHRASE, type BackupOverview, type BackupPart, type BackupPreview, type RemoteBackup, type RestoreReport } from '../../../shared/backup';
-import { api, ApiError } from '../common/lib';
+import { sendChange, useChange } from '../common/change';
+import { ApiError } from '../common/lib';
+import { useRead } from '../common/use-read';
 import { locale, translateMessage, useI18n } from '../i18n/i18n';
 import { openSettings } from '../settings/settings-open';
 import { SettingsFrameContext, SettingsPane } from '../settings/SettingsPane';
 import { RetentionPanel } from './RetentionPanel';
 
-const headers = (token: string) => ({ 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
-const post = <T,>(path: string, token: string, body: unknown = {}) => api<T>(path, { method: 'POST', headers: headers(token), body: JSON.stringify(body) });
-
-/** Asks for a file and saves what the server sends under the name it gives. */
 /** Downloads the file the server answers with; answers its notice (X-Tower-Backup-Notice), if any. */
 async function saveFile(path: string, token: string, body: unknown): Promise<string | null> {
-  const response = await fetch(path, { method: 'POST', headers: headers(token), body: JSON.stringify(body) });
+  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token }, body: JSON.stringify(body) });
   if (!response.ok) {
     let message = `${response.status}`;
     try { message = (await response.json()).error || message; } catch { /* not JSON */ }
@@ -38,80 +36,60 @@ const formOf = (overview: BackupOverview): RemoteForm => ({ enabled: overview.se
 /** Everything Tower is set up with on this computer, as one encrypted file: made now or on a schedule, and restored. */
 export function BackupPanel({ token }: { token: string }) {
   const { t } = useI18n();
-  const [overview, setOverview] = useState<BackupOverview | null>(null);
-  const [form, setForm] = useState<RemoteForm | null>(null);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState('');
+  const { active } = useContext(SettingsFrameContext);
+  // While the worker's part waits, the report is looked at again until it is applied.
+  const { value: overview, error: unread, loading, during, renew } = useRead<BackupOverview>('/api/backup', { on: active, every: value => value?.restore?.status === 'waiting-worker' || value?.restore?.status === 'waiting-secrets' ? 5000 : undefined });
+  const { busy, error, notice, run } = useChange();
+  /** The automatic backup as edited here, until it is saved or a restore brings another. */
+  const [edited, setEdited] = useState<RemoteForm | null>(null);
+  const form = edited ?? (overview && formOf(overview));
+  /** Saved whole, so only what was read last is changed and saved: a restore may have brought another meanwhile. */
+  const locked = Boolean(busy) || loading || Boolean(unread);
   const [exportPass, setExportPass] = useState(['', '']);
   const [file, setFile] = useState<File | null>(null);
   const [restorePass, setRestorePass] = useState('');
   const [preview, setPreview] = useState<BackupPreview | null>(null);
   const [remote, setRemote] = useState<RemoteBackup[] | null>(null);
-  const load = useCallback(async () => {
-    const next = await api<BackupOverview>('/api/backup');
-    setOverview(next);
-    setForm(current => current ?? formOf(next));
-  }, []);
-  const { active } = useContext(SettingsFrameContext);
-  useEffect(() => { if (active) void load().catch(error => setError(error instanceof Error ? error.message : String(error))); }, [load, active]);
-  // While the worker's part waits, the report is looked at again until it is applied.
-  const waiting = overview?.restore?.status === 'waiting-worker' || overview?.restore?.status === 'waiting-secrets';
-  useEffect(() => {
-    if (!active || !waiting) return;
-    const timer = setInterval(() => void load().catch(() => {}), 5000);
-    return () => clearInterval(timer);
-  }, [active, waiting, load]);
-
-  async function act(name: string, action: () => Promise<void>, done: string | (() => string) = '') {
-    if (busy) return;
-    setBusy(name); setError(''); setNotice('');
-    try { await action(); const message = typeof done === 'function' ? done() : done; if (message) setNotice(message); }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(''); }
-  }
-
   const exportReady = exportPass[0].length >= MIN_BACKUP_PASSPHRASE && exportPass[0] === exportPass[1];
   const exportBackup = (event: FormEvent) => {
     event.preventDefault();
     let notice: string | null = null;
-    if (exportReady) void act('export', async () => { notice = await saveFile('/api/backup/export', token, { passphrase: exportPass[0] }); setExportPass(['', '']); },
+    if (exportReady) void run(async () => { notice = await saveFile('/api/backup/export', token, { passphrase: exportPass[0] }); setExportPass(['', '']); },
       () => [t('백업 파일을 내려받았습니다. 암호를 잊으면 복원할 수 없습니다.'),
         ...(notice === 'todo-attachments-omitted' ? [t('내보낸 파일에는 첨부 본문이 들어가지 않습니다. 자동 백업 저장소에 남아 있으면 복원할 때 받아 옵니다.')] : []),
-        ...(notice === 'todos-omitted' ? [t('할 일 저장소를 읽지 못해 내보낸 파일에 할 일이 들어가지 않았습니다.')] : [])].join(' '));
+        ...(notice === 'todos-omitted' ? [t('할 일 저장소를 읽지 못해 내보낸 파일에 할 일이 들어가지 않았습니다.')] : [])].join(' '), 'export');
   };
   const checkBackup = (event: FormEvent) => {
     event.preventDefault();
-    if (file && restorePass) void act('check', async () => { setPreview(null); setPreview(await post<BackupPreview>('/api/backup/restore/check', token, { file: await file.text(), passphrase: restorePass })); });
+    if (file && restorePass) void run(async () => { setPreview(null); setPreview(await sendChange<BackupPreview>('/api/backup/restore/check', token, { file: await file.text(), passphrase: restorePass })); }, '', 'check');
   };
-  const applyBackup = () => preview && void act('apply', async () => {
-    const report = await post<RestoreReport>('/api/backup/restore/apply', token, { id: preview.id });
+  const applyBackup = () => preview && void run(async () => {
+    await during(() => sendChange<RestoreReport>('/api/backup/restore/apply', token, { id: preview.id }), restore => overview && { ...overview, restore });
     setPreview(null); setFile(null); setRestorePass('');
-    setOverview(current => current && { ...current, restore: report });
+    await renew();
     // The restore may have brought other automatic backup settings: the form and the list start over from them.
-    const next = await api<BackupOverview>('/api/backup');
-    setOverview(next); setForm(formOf(next)); setRemote(null);
-  });
+    setEdited(null); setRemote(null);
+  }, '', 'apply');
   const saveRemote = (event: FormEvent) => {
     event.preventDefault();
-    if (form) void act('save', async () => {
-      const next = await post<BackupOverview>('/api/backup/settings', token, { enabled: form.enabled, intervalHours: Number(form.intervalHours), keep: Number(form.keep),
+    if (form) void run(async () => {
+      await during(() => sendChange<BackupOverview>('/api/backup/settings', token, { enabled: form.enabled, intervalHours: Number(form.intervalHours), keep: Number(form.keep),
         ...(form.passphrase ? { passphrase: form.passphrase } : {}),
-        remote: { endpoint: form.endpoint, bucket: form.bucket, prefix: form.prefix, region: form.region, accessKeyId: form.accessKeyId, ...(form.secretAccessKey ? { secretAccessKey: form.secretAccessKey } : {}) } });
-      setOverview(next); setForm(formOf(next));
-    }, t('자동 백업 설정을 저장했습니다.'));
+        remote: { endpoint: form.endpoint, bucket: form.bucket, prefix: form.prefix, region: form.region, accessKeyId: form.accessKeyId, ...(form.secretAccessKey ? { secretAccessKey: form.secretAccessKey } : {}) } }), next => next);
+      setEdited(null);
+    }, t('자동 백업 설정을 저장했습니다.'), 'save');
   };
-  const listRemote = () => act('list', async () => { setRemote((await post<{ backups: RemoteBackup[] }>('/api/backup/remote', token)).backups); });
+  const listRemote = () => run(async () => { setRemote((await sendChange<{ backups: RemoteBackup[] }>('/api/backup/remote', token)).backups); }, '', 'list');
   const date = (at?: string) => at ? new Date(at).toLocaleString(locale(), { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
-  const field = (key: keyof RemoteForm) => ({ value: String(form?.[key] ?? ''), disabled: Boolean(busy), onChange: (event: { target: { value: string } }) => setForm(current => current && { ...current, [key]: event.target.value }) });
+  const field = (key: keyof RemoteForm) => ({ value: String(form?.[key] ?? ''), disabled: locked, onChange: (event: { target: { value: string } }) => { if (form) setEdited({ ...form, [key]: event.target.value }); } });
   const spin = (name: string) => busy === name ? <LoaderCircle className="spin" size={14} /> : null;
 
   return <SettingsPane title={t('백업')} scope="auth-panel backup-scope" description={t('이 컴퓨터의 Tower 설정을 암호화한 파일로 내보내고 복원')}>
     <RetentionPanel token={token} />
     <p className="auth-hint">{t('트리거, 권한 규칙, Slack, 공개 에이전트, 스킬과 지침, 빠른 판단, 폴더 그룹, 마스터 음성 설정을 한 파일에 담습니다. 세션과 대화 기록, 원격 컴퓨터 연결, 알림 기기, 원격 로그인 계정은 담지 않습니다. 파일에는 토큰과 API 키가 들어 있어 항상 암호화합니다.')}</p>
-    {error && <p className="auth-error" role="alert">{translateMessage(error)}</p>}
+    {(error || unread) && <p className="auth-error" role="alert">{translateMessage(error || unread!.message)}</p>}
     {notice && <p className="notification-notice" role="status">{notice}</p>}
-    {!overview ? !error && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
+    {!overview ? !unread && <LoaderCircle className="spin" aria-label={t('연결 중')} /> : <>
       <section><h3>{t('내보내기')}</h3>
         <form className="backup-form" onSubmit={exportBackup}>
           <label>{t('암호')}<input type="password" autoComplete="new-password" value={exportPass[0]} disabled={Boolean(busy)} onChange={event => setExportPass([event.target.value, exportPass[1]])} /></label>
@@ -133,12 +111,12 @@ export function BackupPanel({ token }: { token: string }) {
           <ul>{preview.parts.map(part => <li key={part}>{t(PART_LABELS[part])}{part === 'skills' ? ` · ${t('{0}개', { 0: preview.skills })}` : ''}{part === 'todos' && preview.todoFilesFetched ? ` · ${t('첨부 본문은 파일에 없고, 자동 백업 저장소에 남아 있으면 받아 옵니다')}` : ''}</li>)}</ul>
           <button className="primary-button" disabled={Boolean(busy)} onClick={applyBackup}>{spin('apply') ?? <RotateCcw size={14} />}{t('이 백업으로 복원')}</button>
         </div>}
-        {overview.restore && <RestoreStatus report={overview.restore} busy={Boolean(busy)} onCancel={() => void act('cancel', async () => { await post('/api/backup/restore/cancel', token, { id: overview.restore!.id }); await load(); })} />}
+        {overview.restore && <RestoreStatus report={overview.restore} busy={Boolean(busy)} onCancel={() => void run(() => during(() => sendChange('/api/backup/restore/cancel', token, { id: overview.restore!.id })), '', 'cancel')} />}
       </section>
       {form && <section><h3>{t('자동 백업')}</h3>
         <p className="auth-hint">{t('Cloudflare R2 같은 S3 호환 저장소에 주기적으로 암호화한 백업을 올립니다. 이 컴퓨터가 올린 백업 중 오래된 것은 보관 개수만 남기고 지웁니다.')}</p>
         <form className="backup-form" onSubmit={saveRemote}>
-          <label className="settings-row"><span>{t('자동 백업')}</span><input type="checkbox" role="switch" className="settings-switch" checked={form.enabled} disabled={Boolean(busy)} onChange={event => setForm({ ...form, enabled: event.target.checked })} /></label>
+          <label className="settings-row"><span>{t('자동 백업')}</span><input type="checkbox" role="switch" className="settings-switch" checked={form.enabled} disabled={locked} onChange={event => setEdited({ ...form, enabled: event.target.checked })} /></label>
           <label>{t('엔드포인트')}<input type="url" placeholder="https://<account>.r2.cloudflarestorage.com" spellCheck={false} {...field('endpoint')} /></label>
           <label>{t('버킷')}<input spellCheck={false} {...field('bucket')} /></label>
           <label>{t('경로 접두어')}<input spellCheck={false} {...field('prefix')} /></label>
@@ -150,10 +128,10 @@ export function BackupPanel({ token }: { token: string }) {
           <label>{t('보관 개수')}<input type="number" min={1} max={100} {...field('keep')} /></label>
           <small>{t('비밀 키와 암호는 이 컴퓨터의 상태 폴더에만 저장되고 화면에 다시 표시되지 않습니다.')}</small>
           <div className="backup-actions">
-            <button className="primary-button" type="submit" disabled={Boolean(busy)}>{spin('save')}{t('저장')}</button>
-            <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet} onClick={() => void act('test', () => post('/api/backup/test', token), t('저장소에 쓰고 지울 수 있습니다.'))}>{spin('test')}{t('연결 테스트')}</button>
+            <button className="primary-button" type="submit" disabled={locked}>{spin('save')}{t('저장')}</button>
+            <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet} onClick={() => void run(() => sendChange('/api/backup/test', token), t('저장소에 쓰고 지울 수 있습니다.'), 'test')}>{spin('test')}{t('연결 테스트')}</button>
             <button className="secondary-button" type="button" disabled={Boolean(busy) || !overview.settings.remote.secretSet || !overview.settings.passphraseSet}
-              onClick={() => void act('run', async () => { await post('/api/backup/run', token); await load(); }, t('백업을 올렸습니다.'))}>{spin('run') ?? <CloudUpload size={14} />}{t('지금 백업')}</button>
+              onClick={() => void run(() => during(() => sendChange('/api/backup/run', token)), t('백업을 올렸습니다.'), 'run')}>{spin('run') ?? <CloudUpload size={14} />}{t('지금 백업')}</button>
           </div>
         </form>
         <p className="auth-hint">
@@ -164,7 +142,7 @@ export function BackupPanel({ token }: { token: string }) {
         <h3>{t('저장된 백업')}<button className="icon-button decision-refresh" title={t('새로고침')} aria-label={t('새로고침')} disabled={Boolean(busy) || !overview.settings.remote.secretSet} onClick={() => void listRemote()}><RefreshCw size={14} /></button></h3>
         {remote === null ? <p className="auth-empty">{t('새로고침을 누르면 저장소의 백업을 봅니다.')}</p> : remote.length ? <ul className="backup-list">{remote.map(item => <li key={item.key}>
           <div><strong>{item.key.slice(item.key.lastIndexOf('/') + 1)}</strong><small>{date(item.modifiedAt)} · {(item.size / 1024).toFixed(0)} KB</small></div>
-          <button className="icon-button" title={t('내려받기')} aria-label={t('{0} 내려받기', { 0: item.key })} disabled={Boolean(busy)} onClick={() => void act('download', async () => { await saveFile('/api/backup/remote/download', token, { key: item.key }); })}><Download size={15} /></button>
+          <button className="icon-button" title={t('내려받기')} aria-label={t('{0} 내려받기', { 0: item.key })} disabled={Boolean(busy)} onClick={() => void run(() => saveFile('/api/backup/remote/download', token, { key: item.key }), '', 'download')}><Download size={15} /></button>
         </li>)}</ul> : <p className="auth-empty">{t('저장소에 백업이 없습니다.')}</p>}
       </section>}
     </>}

@@ -1,11 +1,12 @@
 import { parseExecLaunch, promptDigest, type ExecLaunch } from './exec-lineage.js';
 import { isTaskNotification, taskNotice, TASK_NOTICE } from '../../shared/task-notification.js';
 import { isCommandOutput, isLocalCommand } from '../../shared/local-command.js';
+import { agentQuestions, QUESTION_TOOL, questionsText } from '../../shared/questions.js';
 import type { Stats } from 'node:fs';
 import { transcriptChunks } from './transcript-file.js';
 import { narrationText } from './claude-narration.js';
 import { basename, dirname, isAbsolute } from 'node:path';
-import type { ChatMessage, Provider, Session } from '../../shared/types.js';
+import type { AgentQuestion, ChatMessage, Provider, Session } from '../../shared/types.js';
 import type { ProcessSnapshot } from './processes.js';
 import { validEffort } from '../providers/models.js';
 import { claudeContextUsage, claudeInputTokens, contextCapacity as contextWindow, contextTokens as tokenCount, modelContextWindow } from './context.js';
@@ -115,6 +116,13 @@ function printJson(value: unknown): string {
   return text(JSON.stringify(value ?? {}, null, 2));
 }
 
+/** What a recorded call asks, if it is one that asks. */
+function recordedQuestions(call: Json): AgentQuestion[] | undefined {
+  if (call.type !== 'function_call' || call.name !== QUESTION_TOOL || typeof call.call_id !== 'string' || !call.call_id) return undefined;
+  // best-effort: a call that cannot be read is shown as the tool call it is, as recorded.
+  try { return agentQuestions(JSON.parse(call.arguments)?.questions); } catch { return undefined; }
+}
+
 /**
  * Parse only messages people can see, excluding internal reasoning and prompt scaffolding. A `full` read (compaction)
  * keeps all of what the person, the agent and notices said, where pages cap it, and also returns Tower's hidden
@@ -142,6 +150,9 @@ export function parseMessages(provider: Provider, row: Json, byteOffset = 0, fal
       return [{ id, role: value.role, text: content, timestamp }, ...hidden];
     }
     if (['function_call', 'custom_tool_call', 'local_shell_call'].includes(value.type)) {
+      const questions = recordedQuestions(value);
+      // The live message of the same questions has the call's ID for its own.
+      if (questions) return [{ id: value.call_id, callId: value.call_id, role: 'assistant', text: questionsText(questions), timestamp, questions }];
       const name = value.name || (value.type === 'local_shell_call' ? 'shell' : 'tool');
       return [{ id, role: 'tool', toolName: name, text: printJson(value.arguments ?? value.input ?? value.action), timestamp, ...(value.call_id ? { callId: String(value.call_id) } : {}) }];
     }
@@ -382,7 +393,8 @@ function consume(state: RecordState, row: Json, offset: number, ordinal: number)
     if (message.role === 'user' && !state.titleSet) {
       s.title = compact(message.text, 100); state.titleSet = true;
     }
-    if (['user', 'assistant'].includes(message.role)) s.lastMessage = compact(message.text);
+    // The list keeps showing what was last said: a question asked on the way is not where the conversation stands.
+    if (['user', 'assistant'].includes(message.role) && !message.questions) s.lastMessage = compact(message.text);
     // Copied out, so a kept request never holds the whole (possibly very long) message in memory.
     if (message.role === 'user') state.recentRequests = [Buffer.from(compact(message.text, RECENT_REQUEST_CHARS)).toString(), ...(state.recentRequests ?? [])].slice(0, RECENT_REQUESTS);
   }
@@ -462,6 +474,9 @@ export async function appendFile(state: RecordState, end?: number): Promise<numb
   return position;
 }
 
+/** What Claude Code's registry says a session waits for, when it is the owner's word; any other value (`dialog open`) is not told. */
+const WAITS = new Map<string | undefined, NonNullable<Session['waiting']>['for']>([['permission prompt', 'approval'], ['sandbox request', 'approval'], ['worker request', 'approval'], ['input needed', 'answer']]);
+
 /** Brings the session's status up to its processes and the clock, and says whether that changed anything of it. */
 export function applyStatus(state: RecordState, processes: ProcessSnapshot, now: number): boolean {
   const s = state.session;
@@ -477,9 +492,24 @@ function setStatus(state: RecordState, processes: ProcessSnapshot, now: number):
   s.activeProcess = active;
   const fresh = state.activityAt > 0 && now - state.activityAt < FRESH_MS;
   if (registry?.name && !state.titleSet) s.title = compact(registry.name, 120);
+  const before = s.waiting;
+  delete s.waiting;
   if (state.archived) {
     s.status = state.activity === 'completed' ? 'completed' : 'error';
     s.statusReason = state.activity === 'completed' ? 'Archived after the last task finished' : 'Archived without a completed last task';
+    return;
+  }
+  // A prompt stays open whatever is recorded meanwhile (another tool's result, or the main answer's end while a subagent
+  // asks), so until the registry is read again its word stands even against newer records.
+  // `claude -p` says it waits too, but no terminal answers it: whoever started it does (Tower with its approval cards).
+  const wait = registry?.status === 'waiting' && !registry.entrypoint?.startsWith('sdk') ? WAITS.get(registry.waitingFor) : undefined;
+  if (wait) {
+    s.status = 'working';
+    s.statusReason = wait === 'approval' ? 'Claude process is waiting for an approval in its terminal' : 'Claude process is waiting for an answer in its terminal';
+    // The registry's own time tells one prompt from the next, also when what came between was never seen, and is the same
+    // after a new worker reads it. Without one (or ahead of the clock) it is the first sight of this kind of wait.
+    const changed = registry!.statusUpdatedAt;
+    s.waiting = { for: wait, since: changed && changed <= now ? new Date(changed).toISOString() : before?.for === wait ? before.since : new Date(now).toISOString() };
     return;
   }
   // Process discovery is cached. An older idle registry cannot override a newly started

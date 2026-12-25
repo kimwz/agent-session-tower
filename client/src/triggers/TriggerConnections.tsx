@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { CircleDot, Globe, KeyRound, Slack, Trash2 } from 'lucide-react';
 import type { GitHubCheck, TriggerSecret, TriggerSettings, TriggerSummary } from '../../../shared/triggers';
+import { useChange } from '../common/change';
+import { useRead } from '../common/use-read';
 import { translateMessage, useI18n } from '../i18n/i18n';
 import { towerOperation } from './trigger-helpers';
 
@@ -40,30 +42,25 @@ export function TriggerConnections({ token, slack, onOpenSlack }: { token: strin
 
 function TriggerSecrets({ token }: { token: string }) {
   const { t } = useI18n();
-  const [secrets, setSecrets] = useState<TriggerSecret[] | null>(null);
+  const { value: secrets, error: unread, during } = useRead<TriggerSecret[]>('trigger secrets', { read: async signal => (await towerOperation<{ secrets: TriggerSecret[] }>(token, 'secrets.list', {}, undefined, signal)).secrets });
+  const { busy: changing, error, run } = useChange(), busy = Boolean(changing);
+  const act = (work: () => Promise<unknown>) => run(() => during(work));
   const [draft, setDraft] = useState({ name: '', origin: '', value: '' });
-  const [status, setStatus] = useState('');
   const [confirm, setConfirm] = useState('');
-  const load = useCallback(() => towerOperation<{ secrets: TriggerSecret[] }>(token, 'secrets.list').then(result => setSecrets(result.secrets), cause => setStatus(String(cause))), [token]);
-  useEffect(() => { void load(); }, [load]);
-  const act = async (work: () => Promise<unknown>) => {
-    try { await work(); setStatus(''); await load(); return true; }
-    catch (cause) { setStatus(cause instanceof Error ? cause.message : String(cause)); return false; }
-  };
   return <Card icon={<KeyRound size={16} />} title={t('API 키와 토큰')}>
     <p>{t('HTTP 헤더에 넣을 API 키나 GitHub 토큰을 저장합니다. 정한 주소(origin)에만, 내가 고른 트리거에서만 보내며 에이전트는 값을 볼 수 없습니다.')}</p>
     {secrets?.length ? <ol className="slack-activity">{secrets.map(secret => <li key={secret.id}>
       <strong>{secret.name}</strong><span>{secret.origin} · {t('트리거 {0}개에서 사용', { 0: secret.triggerIds.length })}</span>
-      {confirm === secret.id ? <button type="button" className="slack-danger" onBlur={() => setConfirm('')} onClick={() => { setConfirm(''); void act(() => towerOperation(token, 'secrets.delete', { id: secret.id })); }}>{t('삭제 확인')}</button>
+      {confirm === secret.id ? <button type="button" className="slack-danger" disabled={busy} onBlur={() => setConfirm('')} onClick={() => { setConfirm(''); void act(() => towerOperation(token, 'secrets.delete', { id: secret.id })); }}>{t('삭제 확인')}</button>
         : <button type="button" className="secondary-button" onClick={() => setConfirm(secret.id)}><Trash2 size={13} />{t('삭제')}</button>}
     </li>)}</ol> : secrets && <p className="trigger-note">{t('저장한 비밀이 없습니다.')}</p>}
     <form className="trigger-secret-form" onSubmit={event => { event.preventDefault(); void act(() => towerOperation(token, 'secrets.create', { secret: draft })).then(ok => { if (ok) setDraft({ name: '', origin: '', value: '' }); }); }}>
-      <label>{t('이름')}<input required maxLength={100} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
-      <label>{t('보낼 주소 (origin)')}<input required type="url" placeholder="https://api.github.com" value={draft.origin} onChange={event => setDraft({ ...draft, origin: event.target.value })} /></label>
-      <label>{t('값')}<input required type="password" autoComplete="off" maxLength={4000} placeholder="Bearer …" value={draft.value} onChange={event => setDraft({ ...draft, value: event.target.value })} /></label>
-      <div className="slack-actions"><button className="secondary-button"><KeyRound size={13} />{t('비밀 저장')}</button></div>
+      <label>{t('이름')}<input required maxLength={100} disabled={busy} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
+      <label>{t('보낼 주소 (origin)')}<input required type="url" placeholder="https://api.github.com" disabled={busy} value={draft.origin} onChange={event => setDraft({ ...draft, origin: event.target.value })} /></label>
+      <label>{t('값')}<input required type="password" autoComplete="off" maxLength={4000} placeholder="Bearer …" disabled={busy} value={draft.value} onChange={event => setDraft({ ...draft, value: event.target.value })} /></label>
+      <div className="slack-actions"><button className="secondary-button" disabled={busy}><KeyRound size={13} />{t('비밀 저장')}</button></div>
     </form>
-    {status && <p role="alert" className="slack-error">{translateMessage(status)}</p>}
+    {(error || unread) && <p role="alert" className="slack-error">{translateMessage(error || unread!.message)}</p>}
   </Card>;
 }
 

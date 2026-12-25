@@ -3,7 +3,7 @@ import { memo, useEffect, useMemo, useRef } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { Session } from '../../../shared/types';
 import { getSessionFamily } from '../../../shared/session-family';
-import { sessionTitle, statusLabels } from '../common/lib';
+import { sessionState, sessionTitle } from '../common/lib';
 
 let pendingNavigationFocus: string | undefined;
 
@@ -25,7 +25,7 @@ export const SessionFamilyNav = memo(function SessionFamilyNav({ sessions, selec
   return <nav className="session-family-nav" aria-label={t("서브에이전트 탐색")}>
     <GitBranch size={12} /><span>{t("서브")}{' '}{family.members.length - 1}</span>
     <select ref={selection} aria-label={t("에이전트 대화 선택")} value={selectedId} onChange={event => { pendingNavigationFocus = event.target.value; onNavigate(event.target.value); }}>
-      {family.members.map((member, index) => <option key={member.id} value={member.id}>{index === 0 ? t("부모 대화") : sessionTitle(member)}{member.status === 'working' ? ` · ${statusLabels[member.status]}` : ''}</option>)}
+      {family.members.map((member, index) => <option key={member.id} value={member.id}>{index === 0 ? t("부모 대화") : sessionTitle(member)}{member.status === 'working' ? ` · ${sessionState(member).label}` : ''}</option>)}
     </select>
   </nav>;
 });

@@ -4,6 +4,8 @@ import { attachmentPrompt, imagePaths } from '../stores/attachments.js';
 import { codexReviewer } from './approval-policy.js';
 import { codexMcpServers } from './codex-mcp.js';
 import { openCodexStdioRun, type CodexStdioRun } from './codex-stdio.js';
+import { recordDenial } from './denials.js';
+import { addAsked } from './questions.js';
 import { ReplyLog } from './replies.js';
 import { FINISHED, RunError, startNotSaved } from './run-records.js';
 import { UUID } from './saved-state.js';
@@ -61,7 +63,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
     ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}),
     prompt: attachmentPrompt(resumption ?? run.prompt, attachments),
     ...(!master ? { continueGoal: () => host.goalMayContinue(run) } : {}),
-    ...(resumption !== undefined ? { resumeGoal: true } : {}),
+    ...(resumption !== undefined ? { resumeGoal: true } : {}), ...(run.scheduled?.resume === 'limit' && !master ? { afterLimit: true } : {}),
     ...(run.instructions?.text ? { instructions: run.instructions.text } : {}),
     imagePaths: imagePaths(attachments),
     onSession: async id => {
@@ -82,6 +84,7 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
     },
     onOutput: text => { if (!FINISHED.has(run.status)) host.append(run, text); },
     ...(codexReplies ? { onReply: (id: string, text: string, done: boolean) => { if (!FINISHED.has(run.status) && codexReplies.add(id, text, done)) host.notifyOutput(run); } } : {}),
+    onQuestions: (id, questions) => { if (!FINISHED.has(run.status) && addAsked(run, id, questions)) host.changed(run); },
     onApproval: approval => { if (run.status === 'running') { run.approvals = [...(run.approvals || []), approval]; host.changed(run); } },
     onApprovalCancelled: id => {
       if (!run.approvals?.some(approval => approval.id === id)) return;
@@ -89,6 +92,8 @@ export async function prepareCodexTurn(host: TurnHost, run: Run, session: Sessio
       if (!run.approvals.length) delete run.approvals;
       host.changed(run);
     },
+    onDenied: denial => { if (!FINISHED.has(run.status) && recordDenial(run, denial)) host.changed(run); },
+    onContinued: () => { if (!FINISHED.has(run.status) && run.denied) { delete run.denied; host.changed(run); } },
     // The adapter reports completion only after its native child has closed.
     onFinished: result => { if (registered) end({ kind: 'codex', run, session, result, started }); },
   });

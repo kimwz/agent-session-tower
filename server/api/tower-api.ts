@@ -2,7 +2,7 @@ import { permissionProtected } from '../permissions/protection.js';
 import { masterRefOf } from '../runs/subscription.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { FOLLOWED_OPERATIONS, OPERATIONS, REMOTE_PAGE_OPERATIONS, isOperationName, type OperationName } from '../../shared/api/operations.js';
+import { OPERATIONS, isOperationName, joinedReach, type OperationName } from '../../shared/api/operations.js';
 import type { TriggerActor, TriggerEvent, TriggerInput } from '../../shared/triggers.js';
 import type { AutoPromptJob, AutoPromptInput, ChatMessage, Run, RunOrigin, Session, SessionDetail } from '../../shared/types.js';
 import type { SlackWorkflow } from '../../shared/slack.js';
@@ -54,11 +54,6 @@ export interface TowerServices {
 /** What this computer holds, read at once, so the look taken after judges exactly what an answer shows. */
 interface Held { kept: KeptTriggers; sessions: Session[] }
 
-/**
- * Operations a controlling computer may use, for the owner there or an agent in a turn started there. Secrets,
- * trigger limits, HTTP tests and GitHub replies stay with this computer's own Tower.
- */
-const REMOTE_OPERATIONS: ReadonlySet<string> = new Set([...REMOTE_PAGE_OPERATIONS, 'sessions.list', 'sessions.read', 'sessions.search', 'projects.list', 'runs.list', 'autoPrompt.submit', 'autoPrompt.get', 'models.get']);
 const OPERATION_NAMES = Object.keys(OPERATIONS) as OperationName[];
 
 /**
@@ -69,8 +64,9 @@ const OPERATION_NAMES = Object.keys(OPERATIONS) as OperationName[];
  */
 export function operationReach(name: OperationName, actor: Pick<TriggerActor, 'controllerId'>, followedHost: string | undefined): 'local' | 'shared' | undefined {
   if (!actor.controllerId) return 'local';
-  if (FOLLOWED_OPERATIONS.has(name) && followedHostOrigin(actor, followedHost)) return 'local';
-  return REMOTE_OPERATIONS.has(name) ? 'shared' : undefined;
+  const joined = joinedReach(name);
+  if (joined === 'host') return followedHostOrigin(actor, followedHost) ? 'local' : undefined;
+  return joined && 'shared';
 }
 interface RequestRecord { at: number; fingerprint: string; status: 'pending' | 'done'; result?: unknown }
 
@@ -115,7 +111,7 @@ export class TowerApi {
   private async answer(name: OperationName, input: unknown, actor: TriggerActor, reach: 'local' | 'shared' | undefined, requestKey?: string, context?: CallContext): Promise<unknown> {
     const operation = OPERATIONS[name];
     if ('ownerOnly' in operation && operation.ownerOnly && actor.kind !== 'owner') throw failure('Only the owner can do this in Tower.', 'forbidden');
-    if (!reach) throw failure(FOLLOWED_OPERATIONS.has(name) ? NOT_FOLLOWED : 'This is done in Tower on that computer itself.', 'forbidden');
+    if (!reach) throw failure(joinedReach(name) === 'host' ? NOT_FOLLOWED : 'This is done in Tower on that computer itself.', 'forbidden');
     if (actor.kind === 'agent' && !('agent' in operation && operation.agent)) throw failure('Agents cannot use this Tower operation.', 'forbidden');
     // The authenticated master also has run-scoped Tower MCP tools, outside its page-tool adapter.
     if (name === 'autoPrompt.submit' && actor.kind === 'agent' && !actor.controllerId && actor.runId && actor.sessionId
@@ -158,7 +154,11 @@ export class TowerApi {
     let result: unknown;
     // Operations fail before changing anything (validation, a refused save), so a failure frees the key, unless
     // the failure says something may already have happened outside Tower (a sent POST): then the key stays taken.
-    try { result = await this.perform(name, parsed.data as Record<string, any>, actor, reach, context); }
+    try {
+      // The claim above was waited for: a turn stopped meanwhile changes nothing.
+      context?.validate?.();
+      result = await this.perform(name, parsed.data as Record<string, any>, actor, reach, context);
+    }
     catch (error) {
       if (!(error as { uncertain?: boolean }).uncertain && (error as { disposition?: string }).disposition !== 'uncertain') { requests.delete(key); await this.save().catch(() => {}); }
       throw error;

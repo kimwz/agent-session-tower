@@ -29,12 +29,12 @@ test('tool approvals require authentication, reject modified inputs, and preserv
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir,
     auth, remote: { origins }, backend: {
       snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
-      detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: () => () => {},
-      respondToApproval: async (runId, approvalId, decision) => {
+      detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {},
+      actions: { 'runs.answerApproval': async ([runId, approvalId], decision) => {
         if (runId !== run.id || !pending.delete(approvalId)) throw Object.assign(new Error('Approval is no longer pending.'), { statusCode: 409 });
         decisions.push({ runId, approvalId, decision });
         return { ...run, status: 'running' };
-      },
+      } },
     },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -72,6 +72,29 @@ test('tool approvals require authentication, reject modified inputs, and preserv
   }
 });
 
+test('the ID a page gives a message or a new session goes with it, and one that is no ID is left out', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-http-request-id-'));
+  const ids: Array<string | undefined> = [];
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
+    snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
+    detail: async () => undefined, subscribe: () => () => {},
+    enqueue: async (_id, _prompt, _attachments, context) => { ids.push(context?.requestId); return run; },
+    createSession: async (_input, context) => { ids.push(context?.requestId); return { session, run }; },
+  } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { token } = await (await fetch(`${base}/api/bootstrap`)).json();
+  const id = '01a2ab64-71a1-7972-b2ff-d312d75d473f';
+  for (const [path, body] of [[`sessions/${encodeURIComponent(session.id)}/messages`, { prompt: 'Continue' }], ['sessions', { provider: 'codex', cwd: '/tmp/project', prompt: 'Begin' }]] as const) {
+    for (const given of [undefined, id, id.toUpperCase(), 'not-an-id', `${id}0`]) {
+      const answer = await fetch(`${base}/api/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Monitor-Token': token, ...(given ? { 'X-Tower-Request-Id': given } : {}) }, body: JSON.stringify(body) });
+      assert.equal(answer.status, 202);
+    }
+    assert.deepEqual(ids.splice(0), [undefined, id, id, undefined, undefined], path);
+  }
+});
+
 test('local HTTP service protects session data and task mutations, and streams real snapshots', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'monitor-http-'));
   await writeFile(join(dir, 'index.html'), '<!doctype html><title>Agent Session Tower</title>');
@@ -84,7 +107,7 @@ test('local HTTP service protects session data and task mutations, and streams r
     enqueue: async (_id, prompt, request) => { enqueued++; return { ...run, prompt, ...(request?.model ? { model: request.model } : {}) }; },
     createSession: async input => { created++; return { session, run: { ...run, prompt: input.prompt, ...(input.model ? { model: input.model } : {}),
       ...(input.codexApprovalsReviewer ? { codexApprovalsReviewer: input.codexApprovalsReviewer } : {}) } }; },
-    cancel: async () => {}, subscribe: () => () => {},
+    subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
@@ -213,7 +236,7 @@ test('attachment uploads and downloads retain authentication, size limits, safe 
         const accepted = { ...run, id: `run-${runs.length}`, sessionId: id, prompt, attachments: prepared.attachments };
         runs.push(accepted); return accepted;
       },
-      cancel: async () => {}, subscribe: () => () => {},
+      subscribe: () => () => {},
     },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -263,12 +286,12 @@ test('steering requires authentication and preserves queued content and backend 
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir,
     auth, remote: { origins }, backend: {
       snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
-      detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: () => () => {},
-      steerRun: async id => {
+      detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {},
+      actions: { 'runs.steer': async ([id]) => {
         calls.push(id);
         if (id !== 'queued-request') throw Object.assign(new Error('No active turn.'), { statusCode: 409 });
         return { ...run, steering: { targetRunId: 'active-run', state: 'delivered', requestedAt: run.createdAt } };
-      },
+      } },
     },
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -288,12 +311,36 @@ test('steering requires authentication and preserves queued content and backend 
   assert.equal((await fetch(`${base}/api/runs/stale/steer`, { method: 'POST', headers, body: '{}' })).status, 409);
 });
 
+test('starting a run that waits for a usage limit now takes the page token', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tower-http-resume-'));
+  const calls: string[] = [];
+  let backend = { snapshot: () => ({ sessions: [], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
+    detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {} } as Parameters<typeof createMonitorServer>[0]['backend'];
+  backend = { ...backend, actions: { 'runs.resume': async ([id]) => {
+    calls.push(id);
+    if (id !== 'limited') throw Object.assign(new Error('This task does not wait for a usage limit any more.'), { statusCode: 409 });
+    return { ...run, id, status: 'queued', scheduled: { at: run.createdAt, afterRunId: 'before', resume: 'limit' } };
+  } } };
+  const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { token } = await (await fetch(`${base}/api/bootstrap`)).json();
+  const post = (id: string, headers: Record<string, string> = { 'X-Agent-Monitor-Token': token }) => fetch(`${base}/api/runs/${id}/resume`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' });
+  assert.equal((await post('limited', {})).status, 403);
+  assert.deepEqual(calls, []);
+  const answer = await post('limited');
+  assert.equal(answer.status, 200);
+  assert.equal((await answer.json()).run.id, 'limited');
+  assert.equal((await post('gone')).status, 409);
+});
+
 test('request bodies cannot choose who a run belongs to', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'monitor-http-origin-'));
   const received: unknown[][] = [];
   const snapshot: Snapshot = { sessions: [session], providers: [], runs: [], scanning: false, updatedAt: new Date().toISOString(), hostname: 'test', version: '0.1.0' };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
-    snapshot: () => snapshot, detail: async () => undefined, cancel: async () => {}, subscribe: () => () => {},
+    snapshot: () => snapshot, detail: async () => undefined, subscribe: () => () => {},
     enqueue: async (...args) => { received.push(['enqueue', ...args]); return run; },
     createSession: async (...args) => { received.push(['create', ...args]); return { session, run }; },
     startAutoPrompt: async (...args) => { received.push(['autoPrompt', ...args]); throw new Error('unreachable'); },
@@ -316,7 +363,7 @@ test('Tower operations are posted by name with the page token and reach the work
   const calls: unknown[][] = [];
   const snapshot: Snapshot = { sessions: [], providers: [], runs: [], scanning: false, updatedAt: new Date().toISOString(), hostname: 'test', version: '0.1.0' };
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, backend: {
-    snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: () => () => {},
+    snapshot: () => snapshot, detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {},
     api: async (operation, input) => { calls.push([operation, input]); return { ok: operation }; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -341,7 +388,7 @@ test('the owner can move a background-service Tower to a version or the latest r
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, service: true,
     towerUpdate: async version => { asked.push(version); return { status: 202, body: { update: { version: version ?? '1.40.0' } } }; },
     backend: { snapshot: () => ({ sessions: [], providers: [], runs: [], scanning: false, updatedAt: new Date().toISOString(), hostname: 'test', version: '1.39.0' }),
-      detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: () => () => {} } });
+      detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {} } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
@@ -363,7 +410,7 @@ test('a tunnel serving a public URL reaches the login page, never the local owne
   const { origins } = networkAccess('127.0.0.1', 0, {}, ['https://tower.example.com']);
   const { server, dispose } = createMonitorServer({ port: 0, clientDir: dir, auth, remote: { origins }, backend: {
     snapshot: () => ({ sessions: [session], runs: [], providers: [], scanning: false, hostname: 'test', version: 'test', updatedAt: new Date().toISOString() }),
-    detail: async () => undefined, enqueue: async () => run, cancel: async () => {}, subscribe: () => () => {},
+    detail: async () => undefined, enqueue: async () => run, subscribe: () => () => {},
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;

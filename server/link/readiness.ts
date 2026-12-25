@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import type { LoginState } from '../../shared/link.js';
+import type { LoginReading, LoginState } from '../../shared/link.js';
 import type { ProviderHealth } from '../../shared/types.js';
+import type { ProviderReading } from '../providers/capabilities.js';
 import { findExecutable } from '../providers/discovery.js';
 
 /**
@@ -10,9 +11,20 @@ import { findExecutable } from '../providers/discovery.js';
 
 /** A provider's CLI, from what Tower already reads of it here (its account and usage): missing also when it is not installed. */
 export function providerLogin(health: ProviderHealth | undefined): LoginState {
-  if (!health?.available || health.usage?.reason === 'not_signed_in') return 'missing';
+  if (!health?.available) return 'missing';
+  // An API key has no sign-in to lose, however its quota is refused.
+  if (health.account?.plan === 'api_key') return 'ok';
+  if (health.usage?.reason === 'not_signed_in') return 'missing';
   if (health.account || health.usage?.windows.length || health.usage?.status === 'available') return 'ok';
   return 'unknown';
+}
+
+/**
+ * What one reading of a CLI says of its sign-in, to count how long it has been out. One that could not get through says
+ * nothing, even where the account is still named: it neither ends a sign-in nor brings one back.
+ */
+export function loginReading(reading: ProviderReading | undefined): LoginReading | undefined {
+  return reading && { state: reading.health.usage?.status === 'error' ? 'unknown' : providerLogin(reading.health), readAt: new Date(reading.at).toISOString() };
 }
 
 /** `gh auth status` by its exit code alone: its output names the account and part of the token, and is never read. */

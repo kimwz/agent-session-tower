@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AutoPromptJob, Run, Session, Snapshot } from '../../../shared/types.js';
 import type { ExclusionMatcher } from '../../../server/remote/exclusions.js';
-import { remotePage, remoteSnapshot, remoteWorkingSnapshot, type RemoteScope } from '../../../server/remote/visibility.js';
+import { remotePage, remoteSnapshot, remoteWorkingSnapshot, unsharedSessions, type RemoteScope } from '../../../server/remote/visibility.js';
 
 const now = '2026-09-24T00:00:00.000Z';
 const session = (id: string, cwd: string, extra: Partial<Session> = {}): Session => ({ id, nativeId: id.split(':')[1], provider: 'codex', title: id, cwd, project: 'p',
@@ -75,6 +75,27 @@ test('providers are summarized: counts follow what is visible, and local paths a
   assert.equal(remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').providers[0].usage?.reason, 'rate_limited');
 });
 
+test('that a terminal session there waits on the owner reaches the controller, which shows it and tells them', () => {
+  const snapshot = base();
+  snapshot.sessions[0].waiting = { for: 'approval', since: now };
+  const view = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').sessions;
+  assert.deepEqual(view.find(session => session.id === snapshot.sessions[0].id)?.waiting, { for: 'approval', since: now });
+});
+
+test('the sessions no controller gets to see are known here, so this computer can speak for them itself', () => {
+  const { sessions } = base(), of = (...ids: string[]) => sessions.filter(item => ids.includes(item.id));
+  assert.deepEqual([...unsharedSessions(of('codex:open', 'codex:secret', 'codex:coordinator'), sessions, scope(['codex:coordinator']))], ['codex:secret', 'codex:coordinator']);
+  assert.deepEqual([...unsharedSessions(of('codex:open'), sessions, undefined)], ['codex:open'], 'without a scope nothing is served to a controller');
+});
+
+test('of a sign-in only the day it ends reaches the controller, which tells the owner in time', () => {
+  const snapshot = base();
+  Object.assign(snapshot.providers[0], { loginEndsAt: '2026-10-25T00:00:00.000Z', loginAccount: 'fingerprint', loginToken: 'token' });
+  const [provider] = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').providers;
+  assert.equal(provider.loginEndsAt, '2026-10-25T00:00:00.000Z');
+  assert.doesNotMatch(JSON.stringify(provider), /fingerprint|token|account/);
+});
+
 test('repository status for an excluded folder is dropped, and raw git errors never leave the machine', () => {
   const view = remoteSnapshot(base(), scope(), 'controller-a1b2c3d4e5f6');
   assert.deepEqual(view.repositories?.map(item => item.cwd), ['/work/open']);
@@ -129,4 +150,23 @@ test('a conversation page keeps the mark on Claude\'s narration, so the controll
   const page = remotePage({ session: { id: 'claude:a' } as Session, hasMore: false,
     messages: [{ id: 'm', role: 'assistant', text: 'Waiting for both workers.', timestamp: '2026-11-13T00:00:00.000Z', summary: true }] });
   assert.equal(page.messages[0].summary, true);
+});
+
+test('why an approval is asked and what was refused reach the controller, and neither appears for a run that has none', () => {
+  const reason = { text: 'Path is outside', type: 'workingDir' };
+  const denied = [{ id: 'r1', tool: 'Codex command', detail: 'touch /x', reason: 'No.', auto: true as const, at: now, retry: 'open' as const }];
+  const snapshot = { ...base(), runs: [run('r-asks', 'codex:open', { status: 'running', approvals: [{ id: 'a', toolName: 'Read', input: {}, reason }], denied }), run('r-old', 'codex:open')] };
+  const view = remoteSnapshot(snapshot, scope(), 'controller-a1b2c3d4e5f6').runs;
+  assert.deepEqual(view[0].approvals![0].reason, reason); assert.deepEqual(view[0].denied, denied);
+  assert.equal('denied' in view[1], false);
+});
+
+test('questions reach the controller with the page they are on and with the run that asked them', () => {
+  const questions = [{ title: 'Which colour?', options: ['Red', 'Blue'] }];
+  const page = remotePage({ session: { id: 'codex:a' } as Session, hasMore: false,
+    messages: [{ id: 'call_1', callId: 'call_1', role: 'assistant', text: 'Which colour?', timestamp: now, questions }, { id: 'fco_1:result', callId: 'call_1', role: 'tool', toolName: 'result', text: '{"accepted":true}', timestamp: now }] });
+  assert.deepEqual(page.messages[0].questions, questions);
+  assert.deepEqual(page.messages.map(message => message.callId), ['call_1', 'call_1'], 'the receipt of a question is told by the ID they share');
+  const asked = [{ id: 'call_1', askedAt: now, questions }];
+  assert.deepEqual(remoteSnapshot({ ...base(), runs: [run('r-open', 'codex:open', { asked })] }, scope()).runs[0].asked, asked);
 });

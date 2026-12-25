@@ -4,7 +4,8 @@ import { createServer, request } from 'node:http';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AutoPromptJob, Run, Session, Snapshot } from '../../../shared/types.js';
+import { OWNER_PAGE_CHECKED } from '../../../shared/link.js';
+import type { AutoPromptJob, Run, Session, SessionCompaction, Snapshot } from '../../../shared/types.js';
 import type { Backend } from '../../../server/http/server.js';
 import type { RequestContext } from '../../../server/http/request-context.js';
 import { RemoteExclusionStore } from '../../../server/remote/exclusions.js';
@@ -47,6 +48,10 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
   const snapshot = (): Snapshot => ({ sessions, runs, providers: [], autoPrompts: jobs, groups: [{ cwd: open, title: 'Open', pinned: true }, { cwd: secret, title: 'Secret', pinned: true }],
     ...(options.repositories ? { repositories: [repository(open), repository(join(open, 'nested'), secret)] } : {}), scanning: false, hostname: 'machine-b', version: 'test', updatedAt: now });
   const lookup = (id: string) => sessions.find(item => item.id === id || `${item.provider}:${item.nativeId}` === id);
+  const compaction = async (action: 'start' | 'get' | 'cancel', id: string, context?: RequestContext): Promise<SessionCompaction> => {
+    calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
+    return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
+  };
   const backend: Backend = {
     snapshot, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     detail: async (id, ...page) => { pages.push(page); await options.beforeDetail?.(); const found = lookup(id); return found ? { session: found, messages: [{ id: 'm', role: 'user', text: `hello from ${found.cwd}`, timestamp: now }], hasMore: false, ...(page[2] !== undefined ? { nextAfter: page[2] + 1 } : {}), ...(options.historySkipped !== undefined ? { skipped: options.historySkipped } : {}) } : undefined; },
@@ -69,12 +74,15 @@ async function fixture(t: TestContext, options: { coordinators?: string[] | null
     getAutoPrompt: id => jobs.find(job => job.id === id),
     cancelAutoPrompt: async id => { await options.beforeCancel?.(); return { ...jobs.find(job => job.id === id)!, status: 'cancelled' }; },
     setGroup: async patch => { calls.push({ method: 'setGroup', args: [patch] }); return { cwd: patch.cwd, title: patch.title ?? '', pinned: true, hidden: true }; },
-    cancel: async id => { calls.push({ method: 'cancel', args: [id] }); },
-    compaction: async (action, id, context) => {
-      calls.push({ method: 'compaction', args: [action, id, ...(context ? [context] : [])] });
-      return { id: 'compaction-1', sessionId: id, state: action === 'cancel' ? 'cancelled' : 'reading', createdAt: now, updatedAt: now };
+    compaction: id => compaction('get', id),
+    actions: {
+      'runs.cancel': async ([id]) => { calls.push({ method: 'cancel', args: [id] }); },
+      'sessions.compact': ([id], _, context) => compaction('start', id, context),
+      'sessions.cancelCompaction': ([id], _, context) => compaction('cancel', id, context),
+      'runs.retryDenied': async ([id, denialId]) => { calls.push({ method: 'approveDenied', args: [id, denialId] }); return { ...runs.find(run => run.id === id)!, denied: [{ id: denialId, tool: 'Codex command', at: now, retry: 'approved' }] }; },
+      'runs.resume': async ([id]) => { calls.push({ method: 'resumeRun', args: [id] }); return { ...runs.find(run => run.id === id)!, scheduled: { at: now, afterRunId: 'before', resume: 'limit' } }; },
+      'runs.steer': async ([id], steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     },
-    steerRun: async (id, steerOptions) => { calls.push({ method: 'steerRun', args: [id, steerOptions] }); return { ...runs.find(run => run.id === id)!, steering: { targetRunId: 'turn', state: 'sending', requestedAt: now } }; },
     api: async (operation, input, context) => {
       calls.push({ method: 'api', args: [operation, input, context] });
       if (operation === 'permissions.overview') { await options.beforeProtection?.(); return options.protection ?? { requests: [] }; }
@@ -173,6 +181,28 @@ test('a controller inserts a message into the one turn it judged it against, and
   }
   assert.equal((await f.call('/api/runs/run-secret/steer', { body: { targetRunId: 'turn-1' } })).status, 404);
   assert.equal(f.calls.length, 2);
+});
+
+test('a retry of a refused action crosses the link only as a controller’s owner approved it, for a shared run, and is recorded', async t => {
+  const f = await fixture(t);
+  const approve = (id: string, headers: Record<string, string> = { [OWNER_PAGE_CHECKED]: '1' }, body: unknown = {}) => f.call(`/api/runs/${id}/denials/r1/approve`, { body, headers });
+  assert.equal((await approve('run-open', {})).status, 403, 'an agent there, or a Tower without the owner check');
+  assert.equal((await approve('run-secret')).status, 404);
+  assert.equal((await approve('run-open', undefined, { other: 1 })).status, 400);
+  assert.deepEqual(f.calls.filter(call => call.method === 'approveDenied'), []); assert.deepEqual(f.changes(), []);
+  const answer = await approve('run-open');
+  assert.equal(answer.status, 200); assert.equal(answer.json.run.denied[0].retry, 'approved');
+  assert.deepEqual(f.changes(), [{ controllerId: CONTROLLER, action: 'approval', session: 'codex:open', target: f.open, detail: 'retry' }]);
+});
+
+test('a controller starts work that waits for a usage limit here now, only in what it may see, and it is recorded', async t => {
+  const f = await fixture(t);
+  const answer = await f.call('/api/runs/run-open/resume', { body: {} });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json.run.scheduled, { at: answer.json.run.scheduled.at, afterRunId: 'before', resume: 'limit' }, 'the other page sees what it waits for');
+  assert.equal((await f.call('/api/runs/run-secret/resume', { body: {} })).status, 404);
+  assert.deepEqual(f.calls.map(call => [call.method, call.args]), [['resumeRun', ['run-open']]]);
+  assert.deepEqual(f.changes().map(change => change.action), ['resume']);
 });
 
 test('a controlling computer uses this computer’s trigger operations as itself, and each change once', async t => {

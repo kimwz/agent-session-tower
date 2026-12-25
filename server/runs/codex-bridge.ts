@@ -3,12 +3,18 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { AppServerClient, RequestRefused, type Fault, type ServerFrame } from '../providers/codex-app-server.js';
 import { requestedEffort, requestedModel } from '../providers/models.js';
+import { codexDenial } from './denials.js';
+import { codexProgressed, codexUsageLimit, readCodexLimit, type LimitStop } from './limit-resume.js';
 import { SteeringError, type SteeringInput } from './steering.js';
 import { APP_TITLE, APP_VERSION, LEGACY_APP_NAME } from '../../shared/app-identity.js';
+import type { RunDenial } from '../../shared/types.js';
 
-/** `withdrawn`: the submission left the app's queue before its turn started, so it can be sent again later. */
-type Result = { status: 'completed' | 'error' | 'cancelled'; error?: string; withdrawn?: boolean };
-type Item = { id: string; type: string; clientId?: string | null; text?: string; command?: string; aggregatedOutput?: string; changes?: { path: string }[] };
+/**
+ * `withdrawn`: the submission left the app's queue before its turn started, so it can be sent again later. `limit`: the
+ * usage limit ended the turn.
+ */
+type Result = { status: 'completed' | 'error' | 'cancelled'; error?: string; withdrawn?: boolean; limit?: LimitStop };
+type Item = { id: string; type: string; clientId?: string | null; text?: string; questions?: unknown; command?: string; aggregatedOutput?: string; changes?: { path: string }[] };
 type Turn = { id: string; status: 'completed' | 'interrupted' | 'failed' | 'inProgress'; items?: Item[]; error?: { message?: string } | null };
 type Params = { threadId?: string; turnId?: string; itemId?: string; delta?: string; item?: Item; turn?: Turn };
 type Page<T> = { data: T[]; nextCursor?: string | null };
@@ -16,6 +22,8 @@ type Page<T> = { data: T[]; nextCursor?: string | null };
 export interface CodexBridgeOptions {
   codexHome: string;
   threadId: string;
+  /** The conversation's folder. */
+  cwd: string;
   runId: string;
   prompt: string;
   imagePaths?: readonly string[];
@@ -25,6 +33,10 @@ export interface CodexBridgeOptions {
   approvalsReviewer?: 'auto_review';
   onStarted(turnId: string): void;
   onOutput(text: string): void;
+  /** Codex's own reviewer refused an action. No retry is offered here: the app owns the turn. */
+  onDenied?(denial: RunDenial): void;
+  /** A completed message asks the owner something while the turn goes on; `questions` is as Codex sent it. */
+  onQuestions?(id: string, questions: unknown): void;
   onFinished(result: Result): void;
 }
 export interface CodexBridgeRun {
@@ -98,6 +110,9 @@ class BridgeRun implements CodexBridgeRun {
   private resolveTurnKnown!: () => void;
   private settled = false;
   private result?: Result;
+  /** How the turn ended while the app is asked when its usage limit resets; the run ends with it whatever comes. */
+  private ending?: Result;
+  private progressed = false;
   private startPromise?: Promise<void>;
   private cancelPromise?: Promise<void>;
   private cancelRequested = false;
@@ -122,7 +137,7 @@ class BridgeRun implements CodexBridgeRun {
     this.turnKnown = new Promise(resolve => { this.resolveTurnKnown = resolve; });
     // Server requests (including approvals) remain owned by the existing app.
     rpc.onMethod = frame => { if (frame.id === undefined) this.notice(frame); };
-    rpc.onLost = error => this.finish({ status: 'error', error: message(error) });
+    rpc.onLost = error => this.finish(this.ending ?? { status: 'error', error: message(error) });
   }
 
   start(): Promise<void> {
@@ -135,7 +150,7 @@ class BridgeRun implements CodexBridgeRun {
   }
 
   canSteer(): boolean {
-    return !this.settled && !this.cancelRequested && !this.steeringPending && !!this.turnId;
+    return !this.settled && !this.ending && !this.cancelRequested && !this.steeringPending && !!this.turnId;
   }
 
   async steer(input: SteeringInput): Promise<void> {
@@ -193,6 +208,8 @@ class BridgeRun implements CodexBridgeRun {
   cancel(): Promise<void> {
     if (this.cancelPromise) return this.cancelPromise;
     if (this.settled) return this.result?.status === 'error' ? Promise.reject(new Error(this.result.error)) : Promise.resolve();
+    // The turn is over already: only when its limit resets was still asked for.
+    if (this.ending) { this.finish(this.ending); return Promise.resolve(); }
     this.cancelRequested = true;
     return this.cancelPromise = this.confirmCancellation();
   }
@@ -356,8 +373,10 @@ class BridgeRun implements CodexBridgeRun {
     if (turnId !== this.turnId) return;
     if (method === 'item/agentMessage/delta' && params.itemId && typeof params.delta === 'string') {
       this.output.set(params.itemId, (this.output.get(params.itemId) || '') + params.delta);
+      this.progressed ||= Boolean(params.delta.trim());
       this.options.onOutput(params.delta);
     } else if (method === 'item/completed' && params.item) this.itemComplete(params.item);
+    else if (method === 'item/autoApprovalReview/completed') { const denial = codexDenial({ ...params }, new Date().toISOString(), this.options.cwd); if (denial) this.options.onDenied?.(denial); }
     else if (method === 'turn/completed' && params.turn) this.acceptTurn(params.turn);
   }
 
@@ -379,20 +398,27 @@ class BridgeRun implements CodexBridgeRun {
     // queue/start can return the preceding turn's snapshot before the queued
     // input starts. Only its persisted client ID proves ownership of a new turn.
     if (turn.items?.some(item => item.type === 'userMessage' && item.clientId === this.options.runId)) this.bindTurn(turn.id);
-    if (this.settled || this.turnId !== turn.id) return;
+    if (this.settled || this.ending || this.turnId !== turn.id) return;
     if (turn.status !== 'inProgress') for (const item of turn.items || []) this.itemComplete(item);
     if (turn.status === 'completed') this.finish({ status: 'completed' });
     else if (turn.status === 'interrupted') this.finish({ status: 'cancelled' });
-    else if (turn.status === 'failed') this.finish({ status: 'error', error: turn.error?.message || 'Codex 작업이 실패했습니다.' });
+    else if (turn.status === 'failed') {
+      const result: Result = { status: 'error', error: turn.error?.message || 'Codex 작업이 실패했습니다.' };
+      if (!codexUsageLimit(turn) || this.cancelRequested) { this.finish(result); return; }
+      this.ending = result;
+      void readCodexLimit(() => this.rpc.request('account/rateLimits/read', {}, false), this.progressed).then(limit => this.finish({ ...result, limit }));
+    }
   }
 
   private itemComplete(item: Item): void {
     if (this.settled || this.completedItems.has(item.id)) return;
     this.completedItems.add(item.id);
+    this.progressed ||= codexProgressed(item);
     if (item.type === 'agentMessage' && typeof item.text === 'string') {
       const streamed = this.output.get(item.id) || '';
       this.options.onOutput((item.text.startsWith(streamed) ? item.text.slice(streamed.length) : `\n${item.text}`) + '\n\n');
       this.output.delete(item.id);
+      if (item.questions) this.options.onQuestions?.(item.id, item.questions);
     } else if (item.type === 'commandExecution') this.options.onOutput(`$ ${item.command || ''}\n${(item.aggregatedOutput || '').slice(-4000)}\n`);
     else if (item.type === 'fileChange') this.options.onOutput(`Updated ${(item.changes || []).map(change => change.path).join(', ') || 'workspace files'}\n`);
   }

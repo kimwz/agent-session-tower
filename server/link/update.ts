@@ -1,14 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { link, readdir, readFile, realpath, rm, stat, statfs, utimes, writeFile } from 'node:fs/promises';
-import { isSea } from 'node:sea';
 import { sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { UpdateFailure, UpdateStage, UpdateStatus } from '../../shared/link.js';
 import { writePrivateJson } from '../stores/private-json.js';
 import { observeProcess } from './process-owner.js';
 import { processStart } from '../instance/process-start.js';
+import { thisBuild } from '../ipc/launch.js';
 import { HoldError, observeHold, removeHold, writeHold, type HoldGeneration } from './storage-hold.js';
 import { TransitionLockError } from './storage-transition-lock.js';
 import { currentVersion, entryPoint, installVersion, newerVersion, pointUpdate, RELEASE_WAIT_MS, restartService, runtimePaths, versionDirectory } from './service.js';
@@ -363,14 +362,12 @@ export async function diskFree(stateDir: string): Promise<number | undefined> {
 
 /** Starts the helper as its own process group, so restarting the service does not stop it. It keeps its own log. */
 export function spawnUpdateHelper(stateDir: string, version: string, port: number, resume = false): void {
-  const entry = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url));
-  const own = ['--update-helper', stateDir, version, String(port), ...resume ? ['--resume'] : []];
-  const args = isSea() ? own : [...process.execArgv.filter(arg => !/^--inspect(?:-brk|-port|-publish-uid)?(?:=|$)/.test(arg)), entry, ...own];
+  const { command, args } = thisBuild();
   const { log } = updatePaths(stateDir);
   mkdirSync(runtimePaths(stateDir).logs, { recursive: true, mode: 0o700 });
   const output = openSync(log, 'a', 0o600);
   try {
-    const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', output, output], env: process.env });
+    const child = spawn(command, [...args, '--update-helper', stateDir, version, String(port), ...resume ? ['--resume'] : []], { detached: true, stdio: ['ignore', output, output], env: process.env });
     child.on('error', error => console.error(`The update could not start: ${error.message}`));
     child.unref();
   } finally { closeSync(output); }

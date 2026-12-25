@@ -102,8 +102,10 @@ test('dismiss HTTP authenticates, validates, commits before SSE, and preserves l
     snapshot,
     detail: async () => ({ session, messages: [], hasMore: false }),
     enqueue: async () => { throw new Error('Dismiss must not enqueue'); },
-    cancel: async () => { throw new Error('Dismiss must not cancel'); },
-    dismiss: async id => { await store.dismiss(id, raw.find(run => run.id === id)); broadcasts++; listeners.forEach(listener => listener()); },
+    actions: {
+      'runs.cancel': async () => { throw new Error('Dismiss must not cancel'); },
+      'runs.dismiss': async ([id]) => { await store.dismiss(id, raw.find(run => run.id === id)); broadcasts++; listeners.forEach(listener => listener()); },
+    },
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

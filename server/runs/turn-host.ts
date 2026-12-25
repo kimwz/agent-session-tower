@@ -4,6 +4,7 @@ import type { AttachmentStore } from '../stores/attachments.js';
 import type { ClaudeControl } from './claude-control.js';
 import type { CodexBridgeOptions, CodexBridgeRun } from './codex-bridge.js';
 import type { CodexStdioOptions, CodexStdioResult, CodexStdioRun } from './codex-stdio.js';
+import type { LimitStop } from './limit-resume.js';
 import type { RunTools } from './session-mcp.js';
 import type { CreatedSessionRegistry } from './session-registry.js';
 import type { checkClaudeSubscription } from './subscription.js';
@@ -79,9 +80,10 @@ export interface TurnHost {
   exited(exit: TurnExit): void;
   /**
    * A Claude run ended at its answer while its process stays for background work no run waits for (`error` when it
-   * stopped waiting at the limit). The process's own end is still reported through `exited`, for the last run it served.
+   * stopped waiting at the limit, `limit` when the usage limit ended its turn). The process's own end is still reported
+   * through `exited`, for the last run it served.
    */
-  answered(run: Run, owned: OwnedProcess, error?: string): void;
+  answered(run: Run, owned: OwnedProcess, error?: string, limit?: LimitStop): void;
   runTools(run: Run, session: Session): RunTools;
   executable(provider: Provider): Promise<string | undefined>;
   getSession(id: string): Session | undefined;
@@ -114,6 +116,8 @@ export interface ClaudeExitSummary {
   pendingApproval: boolean; pendingSteer: boolean;
   /** A wakeup the turn scheduled. */
   wakeup?: Wakeup;
+  /** The usage limit ended the turn. */
+  limit?: LimitStop;
 }
 
 export type TurnExit =

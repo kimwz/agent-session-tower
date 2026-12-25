@@ -4,7 +4,8 @@ import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { matchChatRuns } from '../../../client/src/chat/chat-runs.js';
 import { ChatTranscript } from '../../../client/src/chat/ChatTranscript.js';
-import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl } from '../../../client/src/chat/RunControl.js';
+import { DeliveredSteers, foldDeliveredSteers, isRunGroup, RunControl, withoutResumed } from '../../../client/src/chat/RunControl.js';
+import { clockTime } from '../../../client/src/common/lib.js';
 import type { Attachment, ChatMessage, Run } from '../../../shared/types.js';
 
 const at = (milliseconds: number) => new Date(Date.UTC(2026, 8, 15) + milliseconds).toISOString();
@@ -253,4 +254,36 @@ test('two or more messages delivered into the running turn fold into one line wi
   const open = renderToStaticMarkup(createElement(DeliveredSteers, { runs: [first, second, third], initiallyOpen: true }));
   assert.match(open, /aria-expanded="true"/);
   assert.deepEqual([...open.matchAll(/<li[^>]*>([^<]*)<\/li>/g)].map(match => match[1]), ['FIRST_INSERT', 'SECOND_INSERT', 'THIRD_INSERT']);
+});
+
+test('work a usage limit ended shows when it goes on, with resume now and cancel, in place of its failure', () => {
+  const limited = run('limited', { status: 'error', error: 'provider words' });
+  const waits = run('next', { status: 'queued', scheduled: { at: new Date(Date.now() + 3_600_000).toISOString(), afterRunId: 'limited', resume: 'limit' } });
+  assert.deepEqual(withoutResumed([limited, waits]).map(item => item.id), ['next']);
+  assert.deepEqual(withoutResumed([limited, { ...waits, status: 'completed' }]).map(item => item.id), ['next'], 'and once it went on');
+  assert.deepEqual(withoutResumed([limited, { ...waits, status: 'cancelled' }]).map(item => item.id), ['limited', 'next'], 'taken back: the failure stands');
+  assert.deepEqual(withoutResumed([limited, { ...waits, scheduled: { ...waits.scheduled!, resume: 'update' } }]).length, 2);
+  const props = { onCancel: () => {}, onRetry: () => {}, cancelling: false, onResume: () => {} };
+  const steering = { targetRunId: 'limited', state: 'delivered' as const, requestedAt: at(0), deliveredAt: at(1) };
+  const inserted = run('inserted', { status: 'error', error: 'provider words', steering });
+  assert.deepEqual(withoutResumed([limited, inserted, waits]).map(item => item.id), ['next'], 'what was inserted into it goes on with it');
+  assert.deepEqual(withoutResumed([{ ...inserted, steering: { ...steering, state: 'uncertain' } }, waits]).map(item => item.id), ['inserted', 'next'], 'a message that may not have arrived does not');
+  const [kept] = withoutResumed([{ ...limited, backgroundWait: { since: at(0), tasks: 1 } }, waits]);
+  const server = renderToStaticMarkup(createElement(RunControl, { ...props, run: kept }));
+  assert.match(server, /백그라운드 작업 실행 중/); assert.match(server, /백그라운드 작업 중지/); assert.doesNotMatch(server, /provider words|요청 실패|다시 작성/);
+  const html = renderToStaticMarkup(createElement(RunControl, { ...props, run: waits }));
+  assert.match(html, /한도가 풀리면 이어감 · /); assert.match(html, new RegExp(clockTime(waits.scheduled!.at)));
+  assert.match(html, /지금 이어가기/); assert.match(html, /예약 취소/); assert.match(html, /확인해 주세요/);
+  const notice = renderToStaticMarkup(createElement(RunControl, { ...props, run: { ...waits, prompt: '[Agent Session Tower] The previous turn ended.' } }));
+  assert.doesNotMatch(notice, /Agent Session Tower/, 'Tower\'s words to the agent are not the owner\'s request');
+  const due = renderToStaticMarkup(createElement(RunControl, { ...props, run: { ...waits, scheduled: { ...waits.scheduled!, at: at(0) } } }));
+  assert.doesNotMatch(due, /지금 이어가기|한도가 풀리면/); assert.match(due, /이어서 진행 대기 중/);
+  const update = renderToStaticMarkup(createElement(RunControl, { ...props, run: { ...waits, scheduled: { ...waits.scheduled!, resume: 'update' } } }));
+  assert.doesNotMatch(update, /지금 이어가기|한도가 풀리면/); assert.match(update, /에 이어서 진행/);
+});
+
+test('Tower\'s own line in a failure is in the reader\'s language, the provider\'s stays as written', () => {
+  const html = renderToStaticMarkup(createElement(RunControl, { onCancel: () => {}, onRetry: () => {}, cancelling: false,
+    run: run('gave-up', { status: 'error', error: 'provider words\nThe usage limit ended this work 5 times in a row without any progress, so Tower does not continue it by itself any more. Send an instruction to continue.' }) }));
+  assert.match(html, /provider words\n진행 없이 5번 연속으로 사용 한도에 걸려/);
 });

@@ -1,118 +1,95 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startSlackMonitorPoll } from '../../../client/src/slack/slack-monitor-poll.js';
+import { createElement as h } from 'react';
+import { summarizeSlackStatus, type SlackPublicStatus, type SlackWorkflow } from '../../../shared/slack.js';
 import { slackChatSelection } from '../../../client/src/slack/slack-chat-selection.js';
-import { summarizeSlackStatus, type SlackPublicStatus, type SlackStatusSummary, type SlackWorkflow } from '../../../shared/slack.js';
-import { hookFixture } from './hook-fixture.js';
+import { livePage, refused } from '../../helpers/live-page.js';
 
-type Hooks = {
-  SLACK_CHANGED_EVENT: string;
-  useSlackMonitor(connected: boolean, token?: string): { slack: SlackStatusSummary | null; error: string; loadError: string; refresh(): Promise<void> };
-  useSlackWorkflow(id: string | undefined, connected: boolean): { workflow: SlackWorkflow | null; error: string; refresh(): Promise<void> };
-};
-const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const page = await livePage();
+const [{ useSlackMonitor, useSlackWorkflow }, { slackChanged }] = await Promise.all([import('../../../client/src/slack/use-slack-monitor.js'), import('../../../client/src/slack/slack-reads.js')]);
+test.afterEach(() => page.render(null));
 
-/** Run the real hooks' effects against deterministic HTTP fixtures, without a browser or native provider. */
-function fixture(languageFailure = false) {
-  const pending: Array<{ resolve(value: unknown): void; reject(cause: Error): void }> = [];
-  const calls: string[] = [];
-  const window = new EventTarget();
-  const reader = (path: string) => () => { calls.push(path); return new Promise((resolve, reject) => pending.push({ resolve, reject })); };
-  const f = hookFixture<Hooks>('use-slack-monitor.ts', {
-    './slack-monitor-poll': { startSlackMonitorPoll },
-    '../i18n/i18n': { useI18n: () => ({ language: 'ko' }), translate: (value: string) => value },
-    './slack-reads': { readSlackSummary: reader('summary'), slackWorkflowReader: (id: string) => reader(id),
-      slackPost: (action: string) => { calls.push(action); return languageFailure ? Promise.reject(new Error('language failed')) : Promise.resolve(); } },
-  }, { window });
-  return {
-    calls, pending, draws: f.draws, dispose: f.dispose,
-    changed: () => { window.dispatchEvent(new Event(f.exports.SLACK_CHANGED_EVENT)); },
-    render: (connected: boolean, token = '') => f.render(() => f.exports.useSlackMonitor(connected, token)),
-    open: (id: string | undefined, connected = true) => f.render(() => f.exports.useSlackWorkflow(id, connected)),
-  };
-}
+let slack!: ReturnType<typeof useSlackMonitor>, open!: ReturnType<typeof useSlackWorkflow>, draws = 0;
+function Monitor({ connected, token }: { connected: boolean; token?: string }) { draws++; slack = useSlackMonitor(connected, token); return null; }
+const shown = () => open.workflow as SlackWorkflow | null;
+function Open({ id, connected = true }: { id?: string; connected?: boolean }) { open = useSlackWorkflow(id, connected); return null; }
 const whole: SlackPublicStatus = { connected: false, enabled: false, status: 'off', rules: [], events: [{ id: 'workflow', mode: 'conversation', sessionId: 'coordinator',
   mention: { id: 'mention', teamId: 'test', channel: 'test', user: 'test', ts: '1', threadTs: '1', text: '' }, status: 'completed', createdAt: '', updatedAt: '', rules: [] }] };
 const overview = summarizeSlackStatus(whole);
+/** The server's 304 with the tag it sent, or a value the first time. */
+const tagged = (value: unknown, tag?: string) => tag === '"one"' ? { ok: false, status: 304, json: async () => undefined } as Response : { ok: true, status: 200, headers: new Headers({ ETag: '"one"' }), json: async () => value } as Response;
 
-test('first overview stays missing until its response; language errors do not become visibility errors', async () => {
-  const f = fixture(true);
-  try {
-    assert.equal(f.render(false).slack, null);
-    assert.equal(f.render(true, 'token').slack, null);
-    await flush();
-    const pending = f.render(true, 'token');
-    assert.equal(pending.slack, null);
-    assert.equal(pending.error, 'language failed');
-    assert.equal(pending.loadError, '');
-    f.pending[0].resolve(overview); await flush();
-    const loaded = f.render(true, 'token');
-    assert.equal(loaded.slack, overview, 'disabled Slack is a successful empty-account overview');
-    assert.equal(loaded.loadError, '');
-    assert.deepEqual(f.calls, ['summary', 'settings']);
-  } finally { f.dispose(); }
+test('first overview stays missing until its response; language errors do not become visibility errors', async t => {
+  let answer: unknown = refused('offline');
+  const { asked, pass } = page.serve(t, ({ method }) => method === 'POST' ? refused('language failed') : answer);
+  await page.render(h(Monitor, { connected: false }));
+  assert.equal(slack.slack, null);
+  assert.equal(asked.length, 0);
+  await page.render(h(Monitor, { connected: true, token: 'token' })); await page.settle();
+  assert.equal(slack.slack, null);
+  assert.equal(slack.error, 'language failed');
+  assert.equal(slack.loadError, 'offline');
+  answer = overview;
+  await pass(3000);
+  assert.equal(slack.slack, overview, 'disabled Slack is a successful empty-account overview');
+  assert.equal(slack.loadError, '');
+  assert.deepEqual(asked.map(item => item.path), ['/api/slack/summary', '/api/slack/settings?view=none', '/api/slack/summary']);
 });
 
-test('reconnect and failed reload retain coordinator selection and the last successful visibility data', async () => {
-  const f = fixture();
-  try {
-    f.render(true); f.pending[0].resolve(overview); await flush();
-    const loaded = f.render(true);
-    assert.equal(slackChatSelection(loaded.slack!.events, undefined, 'coordinator').mentionId, 'workflow');
-    assert.equal(f.render(false).slack, overview);
-    assert.equal(f.render(true).slack, overview);
-    f.pending[1].reject(new Error('temporarily offline')); await flush();
-    const stale = f.render(true);
-    assert.equal(stale.slack, overview);
-    assert.equal(stale.loadError, 'temporarily offline');
-    assert.equal(slackChatSelection(stale.slack!.events, undefined, 'coordinator').mentionId, 'workflow');
-  } finally { f.dispose(); }
+test('reconnect and failed reload retain coordinator selection and the last successful visibility data', async t => {
+  let answer: unknown = overview;
+  page.serve(t, () => answer);
+  await page.render(h(Monitor, { connected: true })); await page.settle();
+  assert.equal(slackChatSelection(slack.slack!.events, undefined, 'coordinator').mentionId, 'workflow');
+  await page.render(h(Monitor, { connected: false }));
+  assert.equal(slack.slack, overview);
+  answer = refused('temporarily offline');
+  await page.render(h(Monitor, { connected: true })); await page.settle();
+  assert.equal(slack.slack, overview);
+  assert.equal(slack.loadError, 'temporarily offline');
+  assert.equal(slackChatSelection(slack.slack!.events, undefined, 'coordinator').mentionId, 'workflow');
 });
 
-test('a failed first overview can be retried without requesting a session snapshot', async () => {
-  const f = fixture();
-  try {
-    f.render(true); f.pending[0].reject(new Error('offline')); await flush();
-    const failed = f.render(true);
-    assert.equal(failed.slack, null);
-    assert.equal(failed.loadError, 'offline');
-    const retry = failed.refresh();
-    f.pending[1].resolve(overview); await retry;
-    assert.equal(f.render(true).slack, overview);
-    assert.deepEqual(f.calls, ['summary', 'summary']);
-  } finally { f.dispose(); }
+test('a failed first overview can be retried without requesting a session snapshot', async t => {
+  let answer: unknown = refused('offline');
+  const { asked } = page.serve(t, () => answer);
+  await page.render(h(Monitor, { connected: true })); await page.settle();
+  assert.equal(slack.slack, null);
+  assert.equal(slack.loadError, 'offline');
+  answer = overview;
+  await page.settle(() => { void slack.refresh(); });
+  assert.equal(slack.slack, overview);
+  assert.deepEqual(asked.map(item => item.path), ['/api/slack/summary', '/api/slack/summary']);
 });
 
-test('an unchanged list draws nothing again', async () => {
-  const f = fixture();
-  try {
-    f.render(true); f.pending[0].resolve(overview); await flush();
-    const loaded = f.render(true), draws = f.draws();
-    const again = loaded.refresh(); f.pending[1].resolve(overview); await again;
-    assert.equal(f.draws(), draws);
-    assert.equal(f.render(true).slack, overview);
-  } finally { f.dispose(); }
+test('an unchanged list draws nothing again', async t => {
+  const { asked, pass } = page.serve(t, ({ headers }) => tagged(overview, headers['If-None-Match']));
+  await page.render(h(Monitor, { connected: true })); await page.settle();
+  assert.equal(slack.slack, overview);
+  const before = draws;
+  await pass(9000);
+  assert.equal(asked.length, 4);
+  assert.equal(draws, before);
 });
 
-test('an open conversation is read by itself, again after a change made here, and never shown for another one', async () => {
-  const f = fixture();
-  const record = (id: string): SlackWorkflow => ({ ...whole.events[0], id });
-  try {
-    assert.equal(f.open(undefined).workflow, null);
-    assert.deepEqual(f.calls, [], 'with nothing open nothing is read');
-    assert.equal(f.open('a').workflow, null);
-    f.pending[0].resolve(record('a')); await flush();
-    assert.equal(f.open('a').workflow?.id, 'a');
-    f.changed();
-    assert.deepEqual(f.calls, ['a', 'a']);
-    f.pending[1].reject(new Error('offline')); await flush();
-    const stale = f.open('a');
-    assert.equal(stale.workflow?.id, 'a'); assert.equal(stale.error, 'offline', 'the last record stays beside the reason');
-    assert.equal(f.open('a', false).workflow?.id, 'a', 'also across a disconnect');
-    const other = f.open('b');
-    assert.equal(other.workflow, null); assert.equal(other.error, '');
-    f.pending.at(-1)!.resolve(record('b')); await flush();
-    assert.equal(f.open('b').workflow?.id, 'b');
-    assert.equal(f.open(undefined).workflow, null);
-  } finally { f.dispose(); }
+test('an open conversation is read by itself, again after a change made here, and never shown for another one', async t => {
+  let fail = false;
+  const record = (id: string): SlackWorkflow => ({ ...whole.events[0]!, id });
+  const { asked } = page.serve(t, ({ path }) => fail ? refused('offline') : record(path.at(-1)!));
+  await page.render(h(Open)); await page.settle();
+  assert.equal(shown(), null);
+  assert.equal(asked.length, 0, 'with nothing open nothing is read');
+  await page.render(h(Open, { id: 'a' })); await page.settle();
+  assert.equal(shown()?.id, 'a');
+  fail = true;
+  await page.settle(() => slackChanged());
+  assert.deepEqual(asked.map(item => item.path), ['/api/slack/event?id=a', '/api/slack/event?id=a']);
+  assert.equal(shown()?.id, 'a'); assert.equal(open.error, 'offline', 'the last record stays beside the reason');
+  await page.render(h(Open, { id: 'a', connected: false }));
+  assert.equal(shown()?.id, 'a', 'also across a disconnect');
+  fail = false;
+  await page.settle(() => { void page.render(h(Open, { id: 'b' })); });
+  assert.equal(shown()?.id, 'b'); assert.equal(open.error, '');
+  await page.render(h(Open));
+  assert.equal(shown(), null);
 });

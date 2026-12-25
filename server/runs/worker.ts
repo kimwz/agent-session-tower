@@ -2,7 +2,7 @@ import { collectAutomationSettings, restoreAutomationSettings, guardSlackConnect
 import type { WorkerSqlSettings } from '../backup/payload.js';
 import { RemoteRepository } from '../remote/storage-repository.js';
 import { AutoPromptRepository } from '../auto-prompt/storage-repository.js';
-import { WorkflowRepository } from '../slack/storage-repository.js';
+import { WorkflowRepository } from '../coordinator/storage-repository.js';
 import { privateFile } from '../storage/paths.js';
 import { PermissionsRepository } from '../permissions/storage-repository.js';
 import { OPERATIONS, type OperationName } from '../../shared/api/operations.js';
@@ -14,12 +14,10 @@ import { settleRunsRetirements, unsettledRunsRetirements } from '../storage/stra
 import type { HeartbeatAdmission } from '../../shared/master.js';
 import { newWorkerSession } from '../models/worker.js';
 import { latestNativeUserMessage } from './native-user-message.js';
-import { heartbeatRunProtected, noticeAdmission } from './continuations.js';
+import { heartbeatRunProtected, noticeAdmission, noticeTiming } from './continuations.js';
 import { installLaunchShims, launchMarksDir } from '../sessions/launch-marks.js';
 import { finishedAutomationSessionIds } from '../../shared/automation-sessions.js';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmod, unlink, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { homedir, hostname } from 'node:os';
 import type { AutoPromptInput, NewSessionInput, MessageAttachments, Run, RunApprovalResponse, RunDelegation, Session, Snapshot } from '../../shared/types.js';
 import { APP_VERSION } from '../../shared/app-identity.js';
@@ -27,7 +25,9 @@ import { AutoPromptManager } from '../auto-prompt/manager.js';
 import { SlackService } from '../slack/service.js';
 import { takeWorkerRestore } from '../backup/restore-files.js';
 import { processIdentity } from '../instance/process-start.js';
-import { acquireStateLock, lockedPorts, MonitorAlreadyRunning } from '../instance/state-lock.js';
+import { acquireStateLock, lockedPorts } from '../instance/state-lock.js';
+import { localHost, readJson, sendReply } from '../ipc/host.js';
+import { hostLock, outliveWeb, thisBuild } from '../ipc/launch.js';
 import { getProviderHealth } from '../providers/discovery.js';
 import { trustWorkspace } from '../providers/workspace-trust.js';
 import { SessionService } from '../sessions/service.js';
@@ -40,6 +40,8 @@ import { SessionTitleStore } from '../stores/session-titles.js';
 import { WorktreeJanitor } from '../worktrees/janitor.js';
 import { openCodexBridgeRun } from './codex-bridge.js';
 import { RunManager, type RunAdmission } from './manager.js';
+import { OwnRequests } from './own-requests.js';
+import { shown } from './run-records.js';
 import { inMasterFolder, withoutMasterFolder } from './subscription.js';
 import { parseRunOrigin, parseRunSenderMaster, PUBLIC_TRIGGER_PREFIX } from './origin.js';
 import { autoUpdateEnabled, ToolUpdates } from '../updates/tools.js';
@@ -54,7 +56,7 @@ import { callerDelegation, CapabilityRegistry, handleMcpRequest } from '../api/m
 import { sessionToolsKey } from '../api/session-tools.js';
 import { DecisionService } from '../decisions/service.js';
 import { relatedSessionNotes } from '../sessions/related.js';
-import { runToolResolver, sessionBrowsers, thisBuild } from '../api/run-tools.js';
+import { runToolResolver, sessionBrowsers } from '../api/run-tools.js';
 import { heldByTurn, turnTools } from '../api/turn-tools.js';
 import { openToolEndpoint, type ToolEndpoint } from '../mcp/endpoint.js';
 import { browserNote } from '../browser/tools.js';
@@ -88,9 +90,8 @@ import { MAX_RUN_SECONDS, ruleGuards, type PermissionRequest } from '../../share
 import { skillHomes } from '../skills/files.js';
 import { runAutoPromptModel } from '../auto-prompt/native.js';
 import { modelRoleNotes } from '../models/notes.js';
-import { keepEndpoint } from './endpoint-keeper.js';
 import { FORCE_UPDATE_DEADLINE_MS, FORCE_UPDATE_GIVE_UP_MS, MAX_RPC_BYTES, RUNNER_CAPABILITIES, RUNNER_PROTOCOL, runnerPaths, type RunnerReply, type RunnerSnapshot, type SecretBlockNotice, type SessionHistoryPage } from './runner-protocol.js';
-import { TowerError, statusOf } from '../../shared/errors.js';
+import { TowerError } from '../../shared/errors.js';
 import { RetentionService } from '../sessions/retention/service.js';
 import { RetentionCycleLog } from '../sessions/retention/cycle-log.js';
 import { RetentionArchive } from '../sessions/retention/archive.js';
@@ -228,10 +229,10 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     if (options.autoPrompts) { context = await runnerContext(options); options.autoPrompts.updateContext(context); }
   } catch (error) { await Promise.all([options.runs.pauseAttachmentCleanup(), options.autoPrompts?.pauseAttachmentCleanup()]); await options.closeStorage?.(); await release(); throw error; }
   const instance = randomUUID();
-  const token = randomBytes(32).toString('hex');
   let revision = 1;
   let lastRequest = Date.now();
-  let pending = 0;
+  let toolCalls = 0;
+  const pending = () => host.pending() + toolCalls;
   let closing = false;
   /** `patient`: only asked so a new worker reads its settings again (a restore); it never holds new work back to force a quiet moment. */
   let handoff: { successor: SuccessorCommand; requestedAt: number; held?: boolean; retryAt?: number; patient?: boolean } | undefined;
@@ -269,6 +270,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     if (!options.ledger || !admitted.requestId) throw new TowerError('invalid', '원격 요청에는 요청 ID가 필요합니다.');
     return options.ledger.once(controllerId, operation, admitted.requestId, content, execute, record, replay);
   };
+  const ownRequests = new OwnRequests(id => options.runs.requested(id));
   const findRun = (id: string) => options.runs.get(id);
   /** The run a calling-turn credential serves now: the one its Claude process serves (see RunManager.servingRun). */
   const callerRun = (id: string) => options.runs.servingRun(id);
@@ -410,7 +412,12 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       }
       case 'create': {
         const admitted = admit(args[1]);
-        return remote(admitted, 'create', args[0], undefined, async () => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), admitted),
+        const create = async (once: RunAdmission) => options.runs.create(await newWorkerSession(options.stateDir, args[0] as NewSessionInput), once);
+        if (!admitted.origin?.controllerId) return ownRequests.once(admitted, ['create', args[0]], create, run => {
+          const session = options.runs.getSession(run.sessionId);
+          return session && { session, run: shown(run) };
+        });
+        return remote(admitted, 'create', args[0], undefined, () => create(admitted),
           value => ({ kind: 'session', sessionId: value.session.id, runId: value.run.id }),
           result => {
             if (result.kind !== 'session') return undefined;
@@ -426,15 +433,16 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         }
         // Only the owner's own message may carry Slack send approval; the origin decides, never a correlation ID.
         const owner = admitted.origin?.kind === 'owner' && !admitted.delegation;
-        const enqueueOwner = async () => {
+        const enqueueOwner = async (once: RunAdmission) => {
         const slackTurn = options.slack && owner ? await options.slack.ownerChat(args[0] as string, args[1] as string) : { prompt: args[1] as string };
         // The same holds in a GitHub coordinator conversation: only the owner's message can approve a comment.
         const turn = options.github && owner ? await options.github.ownerChat(args[0] as string, slackTurn.prompt) : slackTurn;
         // The receipts Tower adds reach the agent as instructions the conversation does not show, and never without them.
         const instructions = [slackTurn.instructions, turn === slackTurn ? undefined : turn.instructions].filter(Boolean).join('\n\n');
-        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...admitted, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
+        return await options.runs.enqueue(args[0] as string, turn.prompt, args[2] as MessageAttachments, { ...once, ...(instructions ? { instructions: { text: instructions, required: true } } : {}) });
         };
-        return options.slack && owner ? options.slack.withOwnerTurnAdmission(enqueueOwner) : enqueueOwner();
+        // Asked before the approval is read: once its run is saved, a message sent again approves nothing a second time.
+        return ownRequests.once(admitted, ['enqueue', args[0], args[1], args[2]], once => options.slack && owner ? options.slack.withOwnerTurnAdmission(() => enqueueOwner(once)) : enqueueOwner(once), shown);
       }
       case 'steer': {
         const target = (args[1] as { targetRunId?: unknown } | undefined)?.targetRunId;
@@ -442,7 +450,14 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         return options.runs.steer(args[0] as string, target === undefined ? {} : { targetRunId: target });
       }
       case 'cancel': return options.runs.cancel(args[0] as string);
+      case 'resumeLimited': {
+        const { runId, provider } = (args[0] ?? {}) as { runId?: unknown; provider?: unknown };
+        if (typeof runId === 'string' && runId) return options.runs.resumeLimited(runId);
+        if (provider !== 'claude' && provider !== 'codex') throw new TowerError('invalid', 'Invalid task.');
+        return options.runs.resumeProviderLimits(provider);
+      }
       case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
+      case 'approveDenied': return options.runs.approveDenied(args[0] as string, args[1] as string);
       case 'sessionHistory': return sessionHistory(options.sessions, args);
       case 'sessionSearch':
         if (!options.pageSearch) break;
@@ -581,7 +596,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     run: (runId: string) => options.runs.servingRun(runId) };
   /** One tool request answered with a credential: a turn's own (over the endpoint) or a tool server process's (over the socket). */
   const answerTool = async (credential: string, body: { method?: unknown; name?: unknown; arguments?: unknown }): Promise<unknown> => {
-    pending++; lastRequest = Date.now();
+    toolCalls++; lastRequest = Date.now();
     try {
       const storage = options.storage?.();
       if (storage && !storage.admissionOpen && body.method !== 'tools/list') {
@@ -589,56 +604,34 @@ export async function startRunnerHost(options: RunnerHostOptions) {
         if (!operation || OPERATIONS[operation].write || !storage.sessionsAvailable && operation.startsWith('sessions.')) throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
       }
       return await handleMcpRequest(mcp, credential, body) ?? null;
-    } finally { pending--; }
+    } finally { toolCalls--; }
   };
   const tools = turnTools({ stateDir: options.stateDir, context: mcp, ask: answerTool });
   let toolEndpoint: ToolEndpoint | undefined;
   const giveTools = (endpoint: ToolEndpoint) => options.runs.setRunToolResolver(runToolResolver({ stateDir: options.stateDir, runs: options.runs, endpoint, slack: options.slack, github: options.github, capabilities, secrets: options.secrets }));
-  const server = createServer(async (req, res) => {
+  const host = localHost<RunnerReply>({
+    label: 'Runner', files: paths, identity: { protocol: RUNNER_PROTOCOL, stateDir: paths.stateDir, instance }, maxBytes: MAX_RPC_BYTES, requestTimeoutMs: 65_000, refusing: () => closing,
     // A tool server process holds a capability, not the worker credential; it opens only /mcp.
-    const capability = req.headers.authorization?.match(/^Capability ([a-f\d]{64})$/)?.[1];
-    if (capability) {
-      if (closing || draining || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(closing || draining ? 503 : 404); res.end(); return; }
-      let reply: { result?: unknown; error?: { message: string } };
-      try {
-        const chunks: Buffer[] = []; let bytes = 0;
-        for await (const chunk of req) { bytes += chunk.length; if (bytes > 1_000_000) throw new Error('Tool request too large.'); chunks.push(chunk); }
-        reply = { result: await answerTool(capability, JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) };
-      } catch (error) { reply = { error: { message: error instanceof Error ? error.message : 'Tool failed.' } }; }
-      if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(reply)); }
-      return;
-    }
-    const supplied = Buffer.from(req.headers.authorization ?? '');
-    const expected = Buffer.from(`Bearer ${token}`);
-    if (closing || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
-      res.writeHead(403); res.end(); return;
-    }
-    if (req.method !== 'POST' || req.url !== '/rpc') { res.writeHead(404); res.end(); return; }
-    lastRequest = Date.now(); pending++;
-    const reply: RunnerReply = { protocol: RUNNER_PROTOCOL, stateDir: paths.stateDir, instance };
-    try {
-      const chunks: Buffer[] = []; let bytes = 0;
-      for await (const chunk of req) {
-        bytes += chunk.length;
-        if (bytes > MAX_RPC_BYTES) throw new TowerError('too-large', 'Runner request too large.');
-        chunks.push(chunk);
+    guest: async (req, res) => {
+      const capability = req.headers.authorization?.match(/^Capability ([a-f\d]{64})$/)?.[1];
+      if (!capability) return false;
+      if (closing || draining || req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(closing || draining ? 503 : 404); res.end(); return true; }
+      sendReply(res, await readJson(req, 1_000_000, 'Tool request too large.').then(body => answerTool(capability, body as Parameters<typeof answerTool>[1]))
+        .then(result => ({ result }), error => ({ error: { message: error instanceof Error ? error.message : 'Tool failed.' } })));
+      return true;
+    },
+    accepts: request => Array.isArray(request.args) && (!request.instance || request.instance === instance),
+    run: ({ method, args }) => { lastRequest = Date.now(); return dispatch(method, args as unknown[]); },
+    complete: (reply, request, failure) => {
+      if (reply.error) {
+        const value = failure as { disposition?: string; code?: unknown; commitDisposition?: 'committed' | 'not-committed' | 'unknown'; identity?: { commandId: string; sha256: string } };
+        // Only Tower's own named refusals travel; a system error's code (ENOENT) stays here.
+        const code = failure instanceof TowerError && typeof value.code === 'string' && /^[a-z][a-z-]{0,63}$/.test(value.code) ? value.code : undefined;
+        Object.assign(reply.error, { ...(value.disposition ? { disposition: value.disposition } : {}), ...(code ? { code } : {}), ...(value.identity ? { admission: value.identity } : {}), ...(value.commitDisposition ? { commitDisposition: value.commitDisposition } : {}) });
       }
-      const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { protocol?: number; method?: string; args?: unknown[]; instance?: string; revision?: number };
-      if (input.protocol !== RUNNER_PROTOCOL || typeof input.method !== 'string' || !Array.isArray(input.args) || (input.instance && input.instance !== instance)) {
-        throw new TowerError('conflict', 'Incompatible runner request.');
-      }
-      reply.result = await dispatch(input.method, input.args);
-      if (input.instance !== instance || (input.method === 'snapshot' ? input.revision !== revision : !readsOnly(input.method, input.args))) reply.snapshot = snapshot();
-    } catch (error) {
-      const value = error as { message?: string; disposition?: string; code?: unknown; commitDisposition?: 'committed' | 'not-committed' | 'unknown'; identity?: { commandId: string; sha256: string } };
-      // Only Tower's own named refusals travel; a system error's code (ENOENT) stays here.
-      const code = error instanceof TowerError && typeof value.code === 'string' && /^[a-z][a-z-]{0,63}$/.test(value.code) ? value.code : undefined;
-      reply.error = { message: value.message ?? 'Runner operation failed.', statusCode: statusOf(error) ?? 500, ...(value.disposition ? { disposition: value.disposition } : {}), ...(code ? { code } : {}), ...(value.identity ? { admission: value.identity } : {}), ...(value.commitDisposition ? { commitDisposition: value.commitDisposition } : {}) };
-      reply.snapshot = snapshot();
-    } finally { pending--; }
-    if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(reply)); }
+      if (reply.error || request.instance !== instance || (request.method === 'snapshot' ? request.revision !== revision : !readsOnly(request.method, request.args as unknown[]))) reply.snapshot = snapshot();
+    },
   });
-  server.requestTimeout = 65_000;
   options.runs.on('change', changed);
   options.sessions.on('change', changed);
   options.autoPrompts?.on('change', changed);
@@ -647,9 +640,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
   options.sessionTasks?.on('change', changed);
   options.slack?.on('change', changed);
   let stopChecks: (() => void) | undefined;
-  let stopKeeping: (() => Promise<void>) | undefined;
   // Status alone is not enough: a cancelled turn may still be closing its provider process.
-  const quiet = () => pending === 0 && !options.runs.busy() && !options.autoPrompts?.busy()
+  const quiet = () => pending() === 0 && !options.runs.busy() && !options.autoPrompts?.busy()
     && (options.storage && !options.storage().admissionOpen || !options.autoPrompts?.list().some(job => !['completed', 'error', 'cancelled'].includes(job.status)))
     // A forced update hands queued turns and the workflows waiting on them to the successor; otherwise a continuation
     // scheduled for later is saved and delivered by the successor, but nothing due soon or underway may be left behind.
@@ -712,15 +704,11 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       if (idle) await options.onIdle?.();
       // Keep the authenticated diagnosis and lock until the database has acknowledged close or actually exited.
       await options.closeStorage?.();
-      await stopKeeping?.();
       stopChecks?.();
       options.runs.off('change', changed); options.sessions.off('change', changed); options.autoPrompts?.off('change', changed); options.triggers?.off('change', changed); options.publicAgents?.off('change', changed);
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
+      await host.close();
       await toolEndpoint?.close();
       tools.close();
-      await unlink(paths.socket).catch(() => {});
-      await unlink(paths.token).catch(() => {});
       await release();
     } catch (error) {
       closing = false;
@@ -730,21 +718,16 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     }
   };
   try {
-    await unlink(paths.socket).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
-    await unlink(paths.token).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
-    await writeFile(paths.token, token, { flag: 'wx', mode: 0o600 });
     // Before this worker takes any run. One that cannot open it does not start, as without its socket: its turns would miss
     // their tools without a word, while every page shows that there is no worker.
     const endpoint = toolEndpoint = await openToolEndpoint(tools.open);
     giveTools(endpoint);
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(paths.socket, () => { server.off('error', reject); resolve(); }); });
-    await chmod(paths.socket, 0o600);
-    stopKeeping = keepEndpoint({ socket: paths.socket, token: paths.token, value: token });
+    await host.open();
     stopChecks = (options.scheduleChecks ?? everySecond)({
       handoff: () => handOff().catch(error => console.error('Worker handoff remains held:', error)),
       idle: () => {
         // A handoff past its quiet check owns shutdown until it hands off or resumes: the state stays locked meanwhile.
-        if (!options.onIdle || closing || draining || pending || Date.now() - lastRequest < (options.idleMs ?? 30_000)) return;
+        if (!options.onIdle || closing || draining || pending() || Date.now() - lastRequest < (options.idleMs ?? 30_000)) return;
         if (options.runs.list().some(run => run.status === 'running' || run.status === 'queued')) return;
         // A Claude process kept for background work (a dev server) after its run ended lives in this worker too.
         if (options.runs.keepsProcess()) return;
@@ -866,9 +849,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
   const handoffNonce = process.env.TOWER_HANDOFF && /^[a-f\d]{32}$/.test(process.env.TOWER_HANDOFF) ? process.env.TOWER_HANDOFF : undefined;
   delete process.env.TOWER_HANDOFF;
   let carry = handoffNonce ? await readHandoffCarry(process.stdin) : undefined;
-  let release: () => Promise<void>;
-  try { release = await acquireStateLock(paths.runtime, 0); }
-  catch (error) { carry?.fill(0); if (error instanceof MonitorAlreadyRunning) return; throw error; }
+  const release = await hostLock(paths.runtime).catch(error => { carry?.fill(0); throw error; });
+  if (!release) { carry?.fill(0); return; }
   const bundle = await captureStorageBundle();
   const build = storageBuildContext(bundle);
   let database: StorageClient | undefined;
@@ -1370,12 +1352,9 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       const run = request.runId ? runs.get(request.runId) : undefined;
       // Nobody left to tell, or the owner closed the conversation: nothing is sent, and it is not tried again.
       if (!run?.origin || !runs.getSession(request.sessionId) || await closedNow(request.sessionId)) { await permissions.markTold(request.id); return 'done'; }
-      // Sent only once the conversation has nothing running or waiting, so a close meanwhile is seen before it starts a turn.
-      const own = runs.list(request.sessionId);
-      if (own.some(item => item.status === 'running' || (item.status === 'queued' && !item.scheduled))) return 'later';
-      // A conversation that set itself a wakeup comes back on its own and reads the result then: a message now would
-      // replace that wakeup, so none is sent.
-      if (own.some(item => item.status === 'queued' && item.scheduled)) { await permissions.markTold(request.id); return 'done'; }
+      const timing = noticeTiming(runs.list(request.sessionId));
+      if (timing === 'later') return 'later';
+      if (timing === 'unneeded') { await permissions.markTold(request.id); return 'done'; }
       const result = now.run.status === 'failed' ? `실패: ${now.run.error ?? '알 수 없는 이유'}` : now.run.timedOut ? '시간 제한으로 중단됨' : `종료 코드 ${now.run.exitCode ?? now.run.signal ?? '?'}${now.run.error ? `, ${now.run.error}` : ''}`;
       await runs.enqueue(request.sessionId, `${TOWER_NOTICE} 한 번 실행을 요청한 명령이 끝났습니다 (${result}). permissions_runResult에 id "${request.id}"를 주면 출력을 받습니다.`, {},
         noticeAdmission(run));
@@ -1709,9 +1688,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       const restoredSkills = restoring.restore.skills ? await skills.restore(restoring.restore.skills).catch(error => ({ restored: [], skipped: [{ name: '스킬', reason: error instanceof Error ? error.message : String(error) }] })) : undefined;
       await restoring.finish({ parts: restoredSkills ? ['skills'] : [], errors: [], ...(restoredSkills ? { skills: restoredSkills } : {}) });
     })().catch(error => console.error(`The restore's outcome was not recorded: ${error instanceof Error ? error.message : String(error)}`)).finally(() => { restoringSkills = false; });
-    // A parent terminal or Tower shutdown must not interrupt provider work.
-    process.on('SIGINT', () => {});
-    process.on('SIGTERM', () => {});
+    outliveWeb();
   } catch (error) {
     if (error instanceof StorageCommandError || database?.status().state === 'unavailable' || runs.busy() || startupBusy.some(busy => busy())) {
       // A startup failure is not permission to terminate accepted work or hand its lock to a second writer.

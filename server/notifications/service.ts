@@ -1,19 +1,23 @@
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
+import type { AskedQuestions, Run, RunApproval, Session, Snapshot } from '../../shared/types.js';
+import { takeAnswered, answersNothing } from '../../shared/questions.js';
 import { DEFAULT_NOTIFICATION_EVENTS, type NotificationDevice, type NotificationEvents, type NotificationLanguage, type NotificationOverview, type NotificationPayload } from '../../shared/notifications.js';
 import { TowerError } from '../../shared/errors.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { generateVapidKeys, sendPush, type PushResult, type PushTarget, type VapidKeys } from './web-push.js';
 import type { TurnAttention, TurnAttentionInput } from './attention.js';
 import type { SecretBlockNotice } from '../runs/runner-protocol.js';
+import { waitsForLimit } from '../runs/limit-resume.js';
 import type { SecretShareNotice } from '../../shared/secrets.js';
+import type { LoginReading } from '../../shared/link.js';
+import { loginMessage, LoginWatch, savedLoginMarks, type LoginMark } from './logins.js';
 
 export type NotificationKind = keyof NotificationEvents;
-export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval }
+export interface NotificationEvent { key: string; kind: NotificationKind; at: number; run: Run; approval?: RunApproval; asked?: AskedQuestions }
 /** What a notification says happened; the page's words for it depend on the device language. */
-export type NotificationVariant = 'done' | 'failed' | 'needsOwner' | 'blocked' | 'question' | 'approval' | 'started';
+export type NotificationVariant = 'done' | 'failed' | 'limit' | 'needsOwner' | 'blocked' | 'question' | 'asked' | 'approval' | 'started';
 /** How the web process describes the work a notification is about. */
 export interface NotificationContext {
   runs(): readonly Run[];
@@ -37,11 +41,25 @@ export interface NotificationContext {
   followedHost?(): string | undefined;
   /** Secret requests of computers that follow this Tower (not shared with them, or this vault locked); each is announced once. */
   secretShares?(): readonly SecretShareNotice[];
+  /**
+   * This computer and every joined one within reach, as they are now. What waits on the owner there outside the turns
+   * Tower runs (a sign-in that ends, a terminal session that asks) is told here for all of them; a computer that follows
+   * a host leaves its own to it, but for what that host cannot see.
+   */
+  computers?(): readonly WatchedComputer[];
 }
+/** `id` is a joined computer's; this one has none. Of its sessions those that wait are enough. */
+export interface WatchedComputer { id?: string; name: string; snapshot: Pick<Snapshot, 'providers' | 'sessions' | 'groups'>;
+  /** The last reading of Codex itself, not a quota shown from before; none from a joined computer that predates saying so. */
+  codexLogin?: LoginReading;
+  /** Sessions among these that the Tower this computer follows does not get to see, such as in a folder kept out of sharing. */
+  unshared?: ReadonlySet<string> }
 /** A joined computer that follows this Tower, as its link mirrors it. */
 export interface FollowingComputer { id: string; name: string; snapshot: Snapshot }
 interface Device extends NotificationDevice { endpoint: string; keys: PushTarget['keys'] }
-interface Saved { vapid: VapidKeys; devices: Device[]; delivered?: { since: string; keys: string[] } }
+interface Saved { vapid: VapidKeys; devices: Device[]; delivered?: { since: string; keys: string[] };
+  /** What was told of each computer's sign-ins. Apart from `delivered`, whose keys go once enough newer ones came. */
+  logins?: Record<string, LoginMark> }
 
 const SUBJECT = 'https://github.com/kimwz/agent-session-tower';
 const MAX_DEVICES = 20;
@@ -53,6 +71,12 @@ const ARRIVAL_MS = 60_000;
 /** A judgment that takes longer than this is skipped and the turn announced as before. */
 const ATTENTION_MS = 6_000;
 const CLOSE_WAIT_MS = 2_000;
+/**
+ * A terminal session's owner is often at that terminal: they are told only once it has waited a minute. The registry that
+ * says so is read about every 8 seconds and takes a moment to arrive here, so a check right at the minute could tell of one
+ * answered before it; with a quarter of a minute more, what it sees was read after the minute.
+ */
+const TERMINAL_WAIT_MS = 75_000;
 const B64URL = /^[A-Za-z0-9_-]+$/;
 
 export const deviceId = (endpoint: string) => createHash('sha256').update(endpoint).digest('hex');
@@ -71,6 +95,7 @@ const merged = (run: Run) => run.steering?.state === 'delivered';
  * What to announce: turns you started that finished, each trigger event's first run as it starts, and every
  * approval or question a conversation waits on. Agent-started, Slack and trigger turns finishing are not announced;
  * cancelled turns were stopped by someone. A message inserted into a running turn is announced with that turn.
+ * A question an agent asked while it goes on is announced by its message, so once however many runs report it.
  */
 export function pendingEvents(runs: readonly Run[], cutoff: number, handled: ReadonlySet<string>, now = Date.now()): NotificationEvent[] {
   const events: NotificationEvent[] = [];
@@ -82,6 +107,8 @@ export function pendingEvents(runs: readonly Run[], cutoff: number, handled: Rea
     }
     // Whoever started it, only the owner can answer; approvals carry no time of their own, so they count as new now.
     if (run.status === 'running') for (const approval of run.approvals ?? []) events.push({ key: `wait:${run.id}:${approval.id}`, kind: 'runWaiting', at: now, run, approval });
+    // Runs keep their questions for as long as they are listed, which can outlast the marks of what was announced.
+    for (const asked of run.asked ?? []) if (Date.parse(asked.askedAt) > now - CATCH_UP_MS) events.push({ key: `asked:${run.sessionId}:${asked.id}`, kind: 'runWaiting', at: Date.parse(asked.askedAt), run, asked });
   }
   const seen = new Set(handled);
   return events.filter(event => event.at > cutoff).sort((a, b) => a.at - b.at)
@@ -103,6 +130,9 @@ export function followedUp(run: Run, runs: readonly Run[]): boolean {
     && (other.scheduled?.afterRunId === run.id || later(other)));
 }
 
+/** The continuation of a turn a usage limit ended, however it stands now. */
+const limitContinuation = (run: Run, runs: readonly Run[]) => runs.find(other => other.scheduled?.resume === 'limit' && other.scheduled.afterRunId === run.id);
+
 /** The request a turn works on: a scheduled continuation goes back to the turn that scheduled it, with messages inserted along the way. */
 export function turnRequest(run: Run, runs: readonly Run[]): string {
   const byId = new Map(runs.map(item => [item.id, item]));
@@ -119,6 +149,9 @@ export function turnRequest(run: Run, runs: readonly Run[]): string {
 
 const SCOPED = /^@([a-f0-9]{32})\/([\s\S]+)$/;
 const scoped = (computer: string, id: string) => `@${computer}/${id}`;
+/** A joined computer's folder as its own lists name it, and where it is. */
+const projectThere = (computer: Pick<WatchedComputer, 'name' | 'snapshot'>, session: Session): string =>
+  `${computer.snapshot.groups?.find(group => group.cwd === session.cwd)?.title || session.project} (${computer.name})`;
 
 /**
  * This Tower's runs and those of the computers that follow it as one view. A computer's runs and sessions take the ids
@@ -148,9 +181,7 @@ export function withFollowing(context: NotificationContext): NotificationContext
     },
     project: session => {
       const found = find(session.id);
-      if (!found) return context.project(session);
-      const project = found.computer.snapshot.groups?.find(group => group.cwd === session.cwd)?.title || session.project;
-      return `${project} (${found.computer.name})`;
+      return found ? projectThere(found.computer, session) : context.project(session);
     },
   };
 }
@@ -166,18 +197,36 @@ export function announced(run: Run, context: Pick<NotificationContext, 'followin
 }
 
 const clip = (value: string, length: number) => {
-  const text = value.replace(/<[^>]*>/g, ' ').replace(/[#*`>_\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const text = value.replace(/<[^>]*>/g, ' ').replace(/\[([^\]]+)\]\([^)\s]*\)/g, '$1').replace(/[#*`>_\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 };
 
 const TITLES: Record<NotificationVariant, [string, string]> = {
-  done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], needsOwner: ['확인 필요', 'Needs you'],
-  blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
+  done: ['작업 완료', 'Task finished'], failed: ['작업 실패', 'Task failed'], limit: ['사용 한도', 'Usage limit'], needsOwner: ['확인 필요', 'Needs you'],
+  blocked: ['진행 막힘', 'Blocked'], question: ['답변 필요', 'Question for you'], asked: ['답을 기다리는 질문', 'Question waiting for you'], approval: ['승인 필요', 'Approval needed'], started: ['트리거 시작', 'Trigger started'],
 };
+/** The line under the conversation's name. */
+const DETAIL_CHARS = 160;
+/** Of that line, what the reason keeps however long the description is. */
+const REASON_CHARS = 80;
+/** What an approval is about, then why it is asked. */
+function withReason(about: string, reason: string | undefined): string {
+  const what = clip(about, DETAIL_CHARS), link = ' — ';
+  const why = clip(reason ?? '', Math.max(REASON_CHARS, DETAIL_CHARS - link.length - what.length));
+  return why ? `${clip(what, DETAIL_CHARS - link.length - why.length)}${link}${why}` : what;
+}
+/** When a limited turn goes on, on this computer's clock; the day too when it is not the day the turn ended. */
+function resumesAt(run: Run, ended: number, runs: readonly Run[], ko: boolean): string {
+  const at = new Date(limitContinuation(run, runs)?.scheduled?.at ?? NaN);
+  if (Number.isNaN(at.getTime())) return ko ? '사용 한도로 멈췄습니다' : 'Stopped at the usage limit';
+  const day = at.toDateString() === new Date(ended).toDateString() ? {} : { month: 'short', day: 'numeric' } as const;
+  const time = at.toLocaleString(ko ? 'ko-KR' : 'en-US', { ...day, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return ko ? `사용 한도로 멈췄고 ${time}에 이어갑니다` : `Stopped at the usage limit; continues at ${time}`;
+}
 function waitingDetail(approval: RunApproval): string {
   const interaction = approval.interaction;
-  if (interaction?.type === 'questions') return interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / ');
-  return approval.description || approval.toolName;
+  if (interaction?.type === 'questions') return clip(interaction.questions.map(question => question.question || question.header).filter(Boolean).join(' / '), DETAIL_CHARS);
+  return withReason(approval.description || approval.toolName, approval.reason?.text);
 }
 
 export function notificationMessage(event: NotificationEvent, context: NotificationContext, language: NotificationLanguage, variant: NotificationVariant = defaultVariant(event)): NotificationPayload {
@@ -192,20 +241,27 @@ export function notificationMessage(event: NotificationEvent, context: Notificat
     const name = context.trigger(run.origin!.triggerId!) || (ko ? '트리거' : 'Trigger');
     return { title: `${status} · ${name}`, body: [project, clip(run.prompt, 140)].filter(Boolean).join(' — '), url, tag: event.key };
   }
-  const detail = clip(event.approval ? waitingDetail(event.approval) : run.status === 'error' ? run.error || '' : run.output, 160);
+  const detail = event.approval ? waitingDetail(event.approval) : variant === 'limit' ? resumesAt(run, event.at, context.runs(), ko) : clip(event.asked ? event.asked.questions.map(question => question.title).join(' / ') : run.status === 'error' ? run.error || '' : run.output, DETAIL_CHARS);
   // A push with a tag already showing replaces it silently: what waits on the owner keeps a tag of its own, so it is heard.
-  return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval ? event.key : `session:${session?.id ?? run.sessionId}` };
+  return { title: project ? `${project} · ${status}` : status, body: [conversation, detail].filter(Boolean).join('\n'), url, tag: event.approval || event.asked ? event.key : `session:${session?.id ?? run.sessionId}` };
 }
 /** A master did not settle an approval, or could not be told of it; the owner is told it still waits. */
-export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; question?: boolean }
+export interface ApprovalNotice { key: string; sessionId: string; title: string; detail: string; reason?: string; question?: boolean }
 export function approvalNoticeMessage(notice: ApprovalNotice, context: NotificationContext, language: NotificationLanguage): NotificationPayload {
   const session = context.session(notice.sessionId);
   const project = session ? context.project(session) : '';
   const ko = language === 'ko';
   const status = notice.question ? (ko ? '답변을 기다립니다' : 'Waiting for your answer') : (ko ? '승인을 기다립니다' : 'Waiting for your approval');
   return { title: project ? `${project} · ${status}` : status,
-    body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), clip(notice.detail, 160)].filter(Boolean).join('\n'),
+    body: [clip(session?.customTitle || session?.agentName || session?.title || notice.title, 80), withReason(notice.detail, notice.reason)].filter(Boolean).join('\n'),
     url: `/?session=${encodeURIComponent(session?.id ?? notice.sessionId)}`, tag: `approval-notice:${notice.key}` };
+}
+/** A session waiting in a terminal. What it wants to run is not said: only that terminal can answer, and shows it. */
+export function terminalWaitMessage(session: Session, project: string, tag: string, language: NotificationLanguage): NotificationPayload {
+  const ko = language === 'ko', approval = session.waiting?.for === 'approval';
+  const waits = ko ? `터미널에서 ${approval ? '승인을' : '답변을'} 기다리고 있습니다. 그 터미널에서 답하세요.` : `It waits for your ${approval ? 'approval' : 'answer'} in its terminal. Answer it there.`;
+  return { title: `${project} · ${TITLES[approval ? 'approval' : 'question'][ko ? 0 : 1]}`, body: [clip(session.customTitle || session.agentName || session.title, 80), waits].filter(Boolean).join('\n'),
+    url: `/?session=${encodeURIComponent(session.id)}`, tag };
 }
 /** A refused secret use: the conversation, why, and which secrets; it opens the conversation. */
 export function secretBlockMessage(block: SecretBlockNotice, context: NotificationContext, language: NotificationLanguage): NotificationPayload {
@@ -236,6 +292,7 @@ export function secretShareMessage(notice: SecretShareNotice, language: Notifica
 }
 function defaultVariant(event: NotificationEvent): NotificationVariant {
   if (event.kind === 'triggerStarted') return 'started';
+  if (event.asked) return 'asked';
   if (event.approval) return event.approval.interaction?.type === 'questions' ? 'question' : 'approval';
   return event.run.status === 'error' ? 'failed' : 'done';
 }
@@ -278,12 +335,15 @@ export class NotificationService {
   private cutoff = Date.now();
   private writes: Promise<void> = Promise.resolve();
   private timer?: ReturnType<typeof setTimeout>;
+  /** The next check, when nothing changes before then: a wait goes on in silence. */
+  private recheck?: ReturnType<typeof setTimeout>;
   private lastSave = 0;
   private closed = false;
   /** Past the shutdown grace: anything still going neither sends, records nor saves; the next start takes it up. */
   private stopped = false;
 
   private readonly context: NotificationContext;
+  private logins = new LoginWatch({});
 
   constructor(private readonly stateDir: string, context: NotificationContext, private readonly fetcher: typeof fetch = fetch, private readonly now = Date.now) {
     this.path = join(stateDir, 'notifications.json');
@@ -301,8 +361,9 @@ export class NotificationService {
     // New keys would leave every existing subscription unusable, so they come only with a fresh list.
     this.saved = validKeys
       // Devices saved before an event kind existed receive it, as a new device would.
-      ? { vapid: vapid!, devices: Array.isArray(saved!.devices) ? saved!.devices.filter(validDevice).map(device => ({ ...device, events: { ...DEFAULT_NOTIFICATION_EVENTS, ...device.events } })) : [], ...(saved!.delivered ? { delivered: saved!.delivered } : {}) }
+      ? { vapid: vapid!, devices: Array.isArray(saved!.devices) ? saved!.devices.filter(validDevice).map(device => ({ ...device, events: { ...DEFAULT_NOTIFICATION_EVENTS, ...device.events } })) : [], ...(saved!.delivered ? { delivered: saved!.delivered } : {}), logins: savedLoginMarks(saved!.logins) }
       : { vapid: generateVapidKeys(), devices: [] };
+    this.logins = new LoginWatch(this.saved.logins ??= {});
     const since = Date.parse(this.saved.delivered?.since ?? '');
     const now = this.now();
     this.cutoff = Number.isFinite(since) ? Math.max(since - ARRIVAL_MS, now - CATCH_UP_MS) : now;
@@ -330,15 +391,55 @@ export class NotificationService {
     for (const block of this.context.secretBlocks?.() ?? []) {
       if (block.at <= this.cutoff || handled.has(block.key)) continue;
       handled.add(block.key);
-      this.track(block.key, block.at, () => this.deliverBlock(block));
+      this.track(block.key, block.at, () => this.tellOwner(language => secretBlockMessage(block, this.context, language)));
     }
     for (const notice of this.context.secretShares?.() ?? []) {
       if (notice.at <= this.cutoff || handled.has(notice.key)) continue;
       handled.add(notice.key);
-      this.track(notice.key, notice.at, () => this.deliverShare(notice));
+      this.track(notice.key, notice.at, () => this.tellOwner(language => secretShareMessage(notice, language)));
     }
+    this.checkComputers();
     // The mark moves forward even when nothing happened, so a restart does not announce old work again.
     if (this.now() - this.lastSave > 60_000) void this.save().catch(error => console.error(`Notification state was not saved: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /** What stands on this and the joined computers, told once each. */
+  private checkComputers(): void {
+    const now = this.now(), computers = this.context.computers?.() ?? [];
+    // What the followed Tower tells of this computer is settled here without a push, so it is not told late should this one stop following.
+    const tell = async (computer: WatchedComputer, message: (language: NotificationLanguage) => NotificationPayload, unshared = false) => {
+      if (computer.id || unshared || !this.context.followedHost?.()) await this.tellOwner(message);
+    };
+    for (const notice of this.logins.due(computers, now)) {
+      if (this.judging.has(notice.key)) continue;
+      // Back to a saved account whose stage was told before another one was in use: nobody signed in again.
+      if (this.delivered.has(notice.key)) { this.logins.told(notice); continue; }
+      this.track(notice.key, now, async () => {
+        await tell(notice.computer, language => loginMessage(notice, language, now));
+        this.logins.told(notice);
+      });
+    }
+    let next = Infinity;
+    for (const computer of computers) for (const there of computer.snapshot.sessions) {
+      const since = Date.parse(there.waiting?.since ?? '');
+      if (!Number.isFinite(since) || there.isSubagent || there.launchedByAgent || there.master || there.closed || there.archiveRequested) continue;
+      const session = computer.id ? { ...there, id: scoped(computer.id, there.id) } : there;
+      const key = `waiting:${session.id}:${there.waiting!.since}`;
+      // Only the newest keys are kept; one that still waits is among them, or it would be told again.
+      if (this.delivered.delete(key)) this.delivered.add(key);
+      else if (this.judging.has(key)) continue;
+      else if (now - since < TERMINAL_WAIT_MS) next = Math.min(next, since + TERMINAL_WAIT_MS - now);
+      else this.track(key, now, () => tell(computer, language => terminalWaitMessage(session, computer.id ? projectThere(computer, session) : this.context.project(session), key, language), computer.unshared?.has(there.id)));
+    }
+    clearTimeout(this.recheck);
+    // A joined computer's clock may run ahead, so no longer than a wait lasts.
+    this.recheck = Number.isFinite(next) ? setTimeout(() => this.check(), Math.min(next, TERMINAL_WAIT_MS)) : undefined;
+    this.recheck?.unref?.();
+  }
+
+  /** What waits on the owner goes to the devices that want to hear of that. */
+  private async tellOwner(message: (language: NotificationLanguage) => NotificationPayload): Promise<void> {
+    await Promise.all(this.saved!.devices.filter(device => device.events.runWaiting).map(device => this.send(device, message(device.language))));
   }
 
   /** One event being handled: once it ends, sent or not, it is handled for good. */
@@ -355,12 +456,6 @@ export class NotificationService {
     this.processing.add(work);
   }
 
-  /** A refused secret use waits on the owner like an approval: devices that want those hear of it. */
-  private async deliverBlock(block: SecretBlockNotice): Promise<void> {
-    const devices = this.saved!.devices.filter(device => device.events.runWaiting);
-    await Promise.all(devices.map(device => this.send(device, secretBlockMessage(block, this.context, device.language))));
-  }
-
   /**
    * A master's word that an approval still waits on the owner: each is announced once, however often it is said, so a
    * master unsure whether it got through can say it again.
@@ -368,26 +463,18 @@ export class NotificationService {
   approvalNotice(body: Record<string, unknown>): { ok: true } {
     this.ready();
     const text = (value: unknown, max: number) => typeof value === 'string' && value && value.length <= max;
-    if (!text(body.key, 800) || !text(body.sessionId, 500) || !text(body.title, 500) || !text(body.detail, 4000) || (body.question !== undefined && body.question !== true)) throw new TowerError('invalid', '승인 알림 형식이 올바르지 않습니다.');
+    if (!text(body.key, 800) || !text(body.sessionId, 500) || !text(body.title, 500) || !text(body.detail, 4000) || (body.reason !== undefined && !text(body.reason, 4000)) || (body.question !== undefined && body.question !== true)) throw new TowerError('invalid', '승인 알림 형식이 올바르지 않습니다.');
     const notice = body as unknown as ApprovalNotice;
     const key = `approval-notice:${notice.key}`;
     if (this.closed || this.delivered.has(key) || this.judging.has(key)) return { ok: true };
-    this.track(key, this.now(), async () => {
-      await Promise.all(this.saved!.devices.filter(device => device.events.runWaiting).map(device => this.send(device, approvalNoticeMessage(notice, this.context, device.language))));
-    });
+    this.track(key, this.now(), () => this.tellOwner(language => approvalNoticeMessage(notice, this.context, language)));
     return { ok: true };
-  }
-
-  /** A secret request waits on the owner like an approval: devices that want those hear of it. */
-  private async deliverShare(notice: SecretShareNotice): Promise<void> {
-    const devices = this.saved!.devices.filter(device => device.events.runWaiting);
-    await Promise.all(devices.map(device => this.send(device, secretShareMessage(notice, device.language))));
   }
 
   /** Decides whether an event still deserves a push, then sends it to the devices that chose its kind. */
   private async handle(event: NotificationEvent): Promise<void> {
-    // The master's answers come in its own chat and voice: its turns ending are not announced.
-    if (event.kind === 'runCompleted' && this.context.session(event.run.sessionId)?.master) return;
+    // The master's words come in its own chat and voice: neither its turns ending nor its questions are announced.
+    if ((event.kind === 'runCompleted' || event.asked) && this.context.session(event.run.sessionId)?.master) return;
     const variant = await this.variant(event);
     if (variant && !this.stopped) await this.deliver(event, variant);
   }
@@ -401,6 +488,19 @@ export class NotificationService {
       return now?.status === 'running' && now.approvals?.some(item => item.id === approval.id) ? defaultVariant(event) : undefined;
     }
     const { run } = event;
+    if (event.asked) {
+      const runs = this.context.runs().filter(other => other.sessionId === run.sessionId);
+      const asked = new Map([event.asked, ...runs.flatMap(other => other.asked ?? [])].map(item => [item.id, item]));
+      let open = [...asked.values()].sort((a, b) => Date.parse(a.askedAt) - Date.parse(b.askedAt)).flatMap(({ id, askedAt, questions }) => questions.map(question => ({ id, askedAt, question })));
+      for (const answer of runs.filter(other => !answersNothing(other)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
+        const taken = new Set(takeAnswered(open.filter(item => item.askedAt <= answer.createdAt), answer.prompt).map(({ item }) => item));
+        open = open.filter(item => !taken.has(item));
+      }
+      return current()?.status !== 'cancelled' && open.some(item => item.id === event.asked!.id) ? 'asked' : undefined;
+    }
+    // Tower goes on with it by itself: the owner is told when, or nothing once it did, as that turn is announced in turn.
+    const next = run.status === 'error' ? limitContinuation(run, this.context.runs()) : undefined;
+    if (next) return waitsForLimit(next, this.now()) ? 'limit' : undefined;
     // A failure is always news, even when another message already waits.
     if (run.status === 'error') return 'failed';
     if (followedUp(run, this.context.runs())) return undefined;
@@ -482,6 +582,7 @@ export class NotificationService {
   async close(): Promise<void> {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
+    clearTimeout(this.recheck);
     // Shutting down waits a moment for pushes being decided or sent. Any still going stay unhandled in the saved
     // state, so the next start takes them up again rather than losing them.
     // The wait keeps the process alive: shutdown must not end before the state below is saved.

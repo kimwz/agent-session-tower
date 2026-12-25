@@ -50,6 +50,11 @@
   background:#233a31;
   border-color:#395b4b
 }
+.status-badge.waiting {
+  color:#f0c690;
+  background:#3a2d1c;
+  border-color:#6b5230
+}
 .status-badge.completed {
   color:#8ba9a0
 }
@@ -208,6 +213,133 @@
 .worktree-cleanup-path {
   color:#8da7cc;
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace
+}
+.denied-actions {
+  margin:14px auto 6px;
+  max-width:560px;
+  padding:7px 12px;
+  border:1px solid #26374f;
+  border-radius:8px;
+  color:#7f97b8;
+  font-size:11px;
+  line-height:1.5
+}
+.denied-actions>summary {
+  display:flex;
+  align-items:center;
+  gap:7px;
+  list-style:none;
+  cursor:pointer
+}
+.denied-actions>summary::-webkit-details-marker {
+  display:none
+}
+.denied-actions>summary:focus-visible {
+  outline:2px solid #76a4d3;
+  outline-offset:2px
+}
+.denied-actions>summary>svg {
+  flex-shrink:0
+}
+.denied-actions>summary>svg:last-child {
+  margin-left:auto;
+  transition:transform .15s
+}
+.denied-actions[open]>summary>svg:last-child {
+  transform:rotate(180deg)
+}
+.denied-actions small {
+  color:#6581a2;
+  font-size:10px
+}
+.denied-actions small.denied-actions-offer {
+  color:#ddbd83
+}
+.denied-actions>ol {
+  margin:7px 0 0;
+  padding:0;
+  max-height:320px;
+  overflow:auto;
+  overscroll-behavior:contain;
+  list-style:none
+}
+.denied-actions li {
+  padding:7px 0;
+  border-top:1px solid #1f2e44
+}
+.denied-action-heading {
+  display:flex;
+  align-items:baseline;
+  gap:7px
+}
+.denied-action-heading>strong {
+  min-width:0;
+  overflow-wrap:anywhere;
+  color:#b6c6e0;
+  font-weight:550
+}
+.denied-action-heading>span {
+  flex-shrink:0
+}
+.denied-action-heading>time {
+  flex-shrink:0;
+  margin-left:auto;
+  color:#6581a2;
+  font-size:10px
+}
+.denied-actions pre {
+  margin:4px 0;
+  padding:5px 8px;
+  max-height:96px;
+  overflow:auto;
+  border-radius:4px;
+  background:#171b22;
+  color:#d4dfef;
+  font:10px/1.6 var(--font-mono,monospace);
+  white-space:pre-wrap;
+  overflow-wrap:anywhere
+}
+.denied-actions li p {
+  margin:3px 0;
+  overflow-wrap:anywhere
+}
+.denied-actions li code {
+  color:#d4dfef;
+  font:10px/1.6 var(--font-mono,monospace)
+}
+.denied-action-retry {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:flex-end;
+  gap:6px;
+  margin-top:5px
+}
+.denied-action-retry>small {
+  flex:1 0 180px
+}
+.denied-action-retry>button {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  min-height:30px;
+  padding:5px 9px;
+  border:1px solid #62583f;
+  border-radius:4px;
+  color:#ded3ba;
+  font-size:10px;
+  white-space:nowrap
+}
+.denied-action-retry>button:hover:enabled {
+  filter:brightness(1.15)
+}
+.denied-action-retry>button:disabled {
+  opacity:.45;
+  cursor:default
+}
+.denied-action-retry>button:focus-visible {
+  outline:2px solid #e2c88f;
+  outline-offset:2px
 }
 .load-older {
   display:flex;
@@ -748,6 +880,24 @@
 .chat-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; }
 .chat-images .chat-image { min-width: 0; }
 
+/* A session that waits in a terminal, above the composer that cannot answer it. */
+.terminal-wait-note {
+  display:flex;
+  align-items:flex-start;
+  gap:7px;
+  margin:0 0 8px;
+  padding:7px 10px;
+  border:1px solid #6b5230;
+  border-radius:8px;
+  color:#f0c690;
+  background:#2a231a;
+  font-size:11px;
+  line-height:1.5
+}
+.terminal-wait-note>svg {
+  flex:none;
+  margin-top:2px
+}
 /* The task the conversation works on now, above the message box; opened, every task it worked on above it, newest lowest. */
 .session-tasks {
   margin-bottom:10px;
@@ -964,4 +1114,137 @@
   margin-top:9px;
   color:#6f87a7;
   font-size:10px
+}
+/* What the agent asks while it goes on working: a card in the conversation, answered with one tap. */
+.agent-question {
+  padding:13px 15px 14px;
+  border:1px solid #4a5f80;
+  border-left:3px solid #94b5f6;
+  border-radius:8px;
+  background:#172437;
+  color:#d5e1f2
+}
+.agent-question + .agent-question {
+  margin-top:9px
+}
+.agent-question.answered {
+  border-color:#2c3b50;
+  border-left-color:#4f6b8c;
+  background:#131d2b;
+  color:#a9b9cf
+}
+.agent-question-title {
+  overflow-wrap:anywhere
+}
+.agent-question-title .markdown {
+  color:inherit
+}
+.agent-question-options {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin-top:11px
+}
+.agent-question .agent-question-button {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-height:36px;
+  padding:7px 13px;
+  border:1px solid #5278a9;
+  border-radius:7px;
+  background:#213753;
+  color:#dce9fb;
+  font-size:calc(var(--chat-font-size, 14px) - 1px);
+  line-height:1.4;
+  text-align:left
+}
+.agent-question .agent-question-button>span {
+  min-width:0;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere
+}
+.agent-question .agent-question-button>svg {
+  flex-shrink:0
+}
+.agent-question .agent-question-button:hover:enabled {
+  border-color:#94b5f6;
+  background:#2c486c
+}
+.agent-question .agent-question-button:focus-visible,.agent-question-reply input:focus-visible {
+  outline:2px solid #94b5f6;
+  outline-offset:2px
+}
+.agent-question .agent-question-button:disabled {
+  border-color:#31435b;
+  background:transparent;
+  color:#7f92ac;
+  cursor:default
+}
+.agent-question .agent-question-button.chosen:disabled {
+  border-color:#5f8b80;
+  background:#1b332f;
+  color:#bfe6da;
+  opacity:1
+}
+.agent-question .agent-question-write {
+  min-height:30px;
+  margin:6px 0 -6px;
+  padding:4px 2px;
+  border-color:transparent;
+  background:transparent;
+  color:#94b5f6;
+  font-size:calc(var(--chat-font-size, 14px) - 2px)
+}
+.agent-question .agent-question-write:hover:enabled {
+  background:transparent;
+  text-decoration:underline
+}
+.agent-question-reply {
+  display:flex;
+  gap:8px;
+  margin-top:11px
+}
+.agent-question-reply input {
+  flex:1;
+  min-width:0;
+  min-height:36px;
+  padding:7px 11px;
+  border:1px solid #3b5270;
+  border-radius:7px;
+  background:#0f1826;
+  color:#d8e0ec;
+  font-size:calc(var(--chat-font-size, 14px) - 1px)
+}
+.agent-question-reply .agent-question-button {
+  flex-shrink:0
+}
+.agent-question-state {
+  display:flex;
+  align-items:center;
+  gap:5px;
+  margin:10px 0 0;
+  color:#8fb9ac;
+  font-size:11px;
+  line-height:1.5;
+  overflow-wrap:anywhere
+}
+.agent-question-state>svg {
+  flex-shrink:0
+}
+/* One option a line, each large enough for a thumb. */
+@media (max-width: 680px), (pointer: coarse) {
+  .agent-question-options {
+    flex-direction:column
+  }
+  .agent-question .agent-question-button {
+    min-height:44px
+  }
+  .agent-question .agent-question-write {
+    min-height:40px
+  }
+  .agent-question-reply input {
+    min-height:44px;
+    font-size:16px
+  }
 }

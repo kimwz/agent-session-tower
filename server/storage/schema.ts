@@ -1,6 +1,6 @@
 import { remoteSchema } from '../remote/storage-schema.js';
 import { autoPromptSchema } from '../auto-prompt/storage-schema.js';
-import { workflowsSchema } from '../slack/storage-schema.js';
+import { workflowsSchema } from '../coordinator/storage-schema.js';
 import { createHash } from 'node:crypto';
 import { permissionsSchema } from '../permissions/storage-schema.js';
 import { triggersSchema } from '../triggers/storage-schema.js';
