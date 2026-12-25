@@ -12,7 +12,7 @@ import { hostProblem, type Host } from '../remote/hosts';
 import { cachedPick, cachedPreset, useModelPreset } from '../models/model-settings';
 import { localPart, nodeOf, nodePath, scopeRun, scopeSession, settleRequest } from '../remote/scope';
 import { leftUnconfirmed } from '../remote/unconfirmed';
-import { keepSession, keptSession, sameStart, sessionDraftKey, startOf, type SentSession, type SessionTarget } from './new-session-draft';
+import { forgetStart, keepSession, keptSession, sameStart, sessionDraftKey, startOf, type SentSession, type SessionTarget } from './new-session-draft';
 
 /** A request prepared elsewhere for the user to review and send. */
 export interface SessionDraft {
@@ -79,7 +79,7 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
   const keep = (starting: SentSession | undefined) => { if (key) keepSession(key, session, starting); };
   useEffect(() => {
     keep(sent);
-    if (!title.trim() && !prompt.trim()) { setRestored(false); setSent(undefined); }
+    if (!title.trim() && !prompt.trim()) { setRestored(false); forgetStart(sent); setSent(undefined); }
   }, [title, prompt, target, sent]);
   const startOver = () => { setTitle(''); setPrompt(''); touched.current = false; setTarget(openingTarget()); setFolderError(''); setError(''); promptInput.current?.focus(); };
   const [submitting, setSubmitting] = useState(false);
@@ -118,15 +118,16 @@ export function NewSessionDialog({ providers: localProviders, hosts = [], projec
     setFolderError('');
     dialog.current?.focus();
     try {
-      const requestKey = key ?? 'prepared-session', start = startOf(requestKey, session, sent, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
+      const start = startOf(session, sent, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
       keep(start.sent);
       const result = await api<{ session: Session; run: Run }>(nodePath(machine, '/api/sessions'), { method: 'POST', headers: start.headers, body: start.body }).catch(error => {
-        settleRequest(machine, requestKey, error);
+        settleRequest(machine, start.key, error);
         const open = leftUnconfirmed(error, start.sent, sent);
         setSent(open); keep(open);
         throw error;
       });
-      settleRequest(machine, requestKey);
+      settleRequest(machine, start.key);
+      forgetStart(sent);
       if (key) dropDraft(key);
       onCreated(machine ? scopeSession(machine, result.session) : result.session, machine ? scopeRun(machine, result.run) : result.run);
       onClose();

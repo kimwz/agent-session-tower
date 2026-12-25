@@ -133,12 +133,13 @@ function unchanged(state: ComposerState): boolean {
 }
 /**
  * The conversation shows the request whose answer never came: it was accepted, so its copy leaves the composer before it
- * is sent a second time. A draft changed since stays.
+ * is sent a second time. A draft changed since stays, and so does one with files: another tab may have sent the same words
+ * with other files of the same name.
  */
 export function confirmSend(id: string, runs: readonly Run[]): void {
   const { unconfirmed: sent, ...current } = getComposerState(id);
-  if (!sent || current.stage) return;
-  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && sameFiles((run.attachments ?? []).map(file => file.name), sent.files)
+  if (!sent || sent.files.length || current.stage) return;
+  if (!runs.some(run => run.sessionId === id && requestFingerprint(run.prompt.trim()) === sent.text && !run.attachments?.length
     && (!sent.after || Date.parse(run.createdAt) > Date.parse(sent.after)))) return;
   settleRequest(nodeOf(id), messageKey(id));
   update(id, unchanged(getComposerState(id)) ? { draft: emptyDraft(current.draft.model, current.draft.effort), error: '' } : current);
