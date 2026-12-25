@@ -143,29 +143,21 @@
   font-size:9px;
   gap:5px
 }
-.header-actions>.icon-button {
-  width:25px
-}
-.sidebar-toggle {
-  width:28px;
-  height:28px
-}
+/* The first screen, not a drawer: it fills the page and scrolls as one, under the master's button. */
 .sidebar.open,.has-chat .sidebar.open {
-  display:flex;
   position:absolute;
-  left:0;
-  top:0;
-  bottom:0;
-  z-index:41;
-  width:282px;
-  box-shadow:10px 0 30px #00000040
+  inset:0;
+  width:100%;
+  border-right:0;
+  overflow-y:auto;
+  overscroll-behavior:contain
 }
-.sidebar-scrim,.has-chat .sidebar-scrim {
-  display:block;
-  position:fixed;
-  inset:59px 0 0;
-  background:#050a12aa;
-  z-index:40
+.sidebar .session-list {
+  flex:1 0 auto;
+  overflow:visible
+}
+.providers-health {
+  padding-left:84px
 }
 .has-chat .main-area {
   display:none
@@ -201,7 +193,7 @@
 }
 .composer textarea {
   min-height:72px;
-  font-size:13px
+  font-size:16px
 }
 .composer-note {
   font-size:8px
@@ -248,4 +240,13 @@
 }
 
 }
-
+/* A finger's size for the header's buttons, on a phone and on a large tablet. */
+@media (max-width:680px), (pointer:coarse) {
+  .app-header .icon-button {
+    width:40px;
+    height:40px
+  }
+  .header-actions .runner-outdated {
+    min-height:40px
+  }
+}

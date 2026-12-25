@@ -29,6 +29,7 @@ const NOT_FOR_AGENTS = new Map<string, string>([
   ...['on', 'off', 'presence', 'token', 'usage', 'request', 'activity', 'finished', 'played', 'progress', 'missed'].map(action => [`/api/master/voice/${action}`, 'the page\'s microphone and speaker'] as [string, string]),
   ['/api/nodes/{}/{}', 'the joined-computer prefix; every route takes it through node'],
   ...['settings','session','sharing','session-connect','session-disconnect','session-reallow','initialize','unlock','lock','password','create','remove','trust','untrust','preview','import','view-unlock','value','value-update','view-lock'].map(action => [`/api/secrets/${action}`, 'dedicated owner Vault input; agents use run-scoped reference-only secret MCP tools'] as [string, string]),
+  ['/api/runs/{}/take-back', 'puts a waiting message back into the owner\'s composer; agents have runs/{}/cancel'],
   ['/api/runs/{}/denials/{}/approve', 'overrules the provider\'s reviewer; only the owner\'s own page does'],
   ['/api/auth/credentials', 'the login password also opens the secret vault; only the owner\'s own page changes it'],
   ...['/api/remote-mcp', '/api/remote-mcp/create', '/api/remote-mcp/revoke'].map(route => [route, 'keys of the owner\'s outside MCP clients; only the owner\'s own page makes or revokes them'] as [string, string]),

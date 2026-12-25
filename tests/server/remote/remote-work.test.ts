@@ -53,6 +53,9 @@ test('remote turns get Tower’s tools like the owner’s own, but never a coord
   const owned = plain({ id: 'run', sessionId: 'codex:plain', origin: remote, prompt: 'x', status: 'queued', createdAt: '', output: '' }, { id: 'codex:plain' } as Session);
   assert.equal(owned.towerTools, 'attached', 'the owner at a controlling computer is the owner; what the tools show is filtered');
   assert.ok(owned.servers?.tower);
+  assert.deepEqual([owned.required, 'tower_host_todo' in owned.servers!], [false, false]);
+  const handed = plain({ id: 'run', sessionId: 'codex:plain', origin: remote, hostTodo: { assignment: v7('000000000001'), todo: 'issue' }, prompt: 'x', status: 'queued', createdAt: '', output: '' }, { id: 'codex:plain' } as Session);
+  assert.deepEqual([handed.required, 'tower_host_todo' in handed.servers!, handed.towerTools], [false, true, 'attached'], 'work for a todo there gets its tools, and goes on without them where they cannot be had');
 });
 
 test('a remote origin is kept with the run and the conversation across a restart', async t => {
@@ -115,6 +118,17 @@ test('the worker runs a retried remote message once and answers the retry with t
   assert.equal(f.runs.list().filter(run => run.prompt === 'hello').length, 1);
   await assert.rejects(f.client.enqueue(f.session.id, 'hello', {}, { origin: remote }), /요청 ID/);
   assert.deepEqual(f.client.coordinators(), new Set());
+});
+
+test('the worker keeps the todo a controller names for its work, and takes one from nobody else', async t => {
+  const f = await worker(t);
+  const hostTodo = { assignment: v7('000000000021'), todo: 'issue' };
+  const run = await f.client.enqueue(f.session.id, 'Fix it', {}, { origin: remote, requestId: v7('000000000021'), hostTodo: { ...hostTodo, runId: v7('000000000022') } });
+  assert.deepEqual(f.runs.list().find(item => item.id === run.id)?.hostTodo, hostTodo, 'which run it was given to is this computer\'s to say');
+  assert.equal(f.client.supports('hostTodo'), true);
+  await assert.rejects(f.client.enqueue(f.session.id, 'Mine', {}, { origin: { kind: 'owner' }, hostTodo }), /Only a controlling computer/);
+  await assert.rejects(f.client.enqueue(f.session.id, 'Bad', {}, { origin: remote, requestId: v7('000000000023'), hostTodo: { ...hostTodo, todo: '../issue' } }), /Only a controlling computer/);
+  assert.equal(f.runs.list().length, 1);
 });
 
 test("the worker runs a controller's compaction once per request ID, and never one of a coordinator conversation", async t => {

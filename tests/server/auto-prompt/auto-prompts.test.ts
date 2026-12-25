@@ -686,6 +686,18 @@ test('delegation survives routing and restart without changing authority or admi
   } finally { await restored.close(); }
 });
 
+test('a controlling Tower’s todo goes with the job to the run it starts, through a restart', async t => {
+  const f = await fixture(t);
+  const hostTodo = { assignment: randomUUID(), todo: 'issue' };
+  const job = await f.finished((await f.manager.submit(request(f.cwd), { hostTodo })).id);
+  assert.deepEqual(job.hostTodo, hostTodo);
+  assert.deepEqual(f.dispatches[0].internal?.hostTodo, hostTodo);
+  await f.manager.close();
+  const restored = new AutoPromptManager(f.options);
+  try { await restored.start(); assert.deepEqual(restored.get(job.id)?.hostTodo, hostTodo); }
+  finally { await restored.close(); }
+});
+
 test('a calling turn that expires during preparation leaves no accepted Auto Prompt', async t => {
   const f = await fixture(t);
   const input = request(f.cwd);

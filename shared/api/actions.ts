@@ -87,6 +87,8 @@ export const ACTIONS = {
   'sessions.cancelCompaction': action({ path: 'sessions/:id/compaction/cancel', ...COMPACTING, note: 'compact-cancel' }),
   'runs.cancel': action({ path: 'runs/:runId/cancel', body: ignored, answer: 'ok', unavailable: '작업을 중지할 수 없습니다.', note: 'cancel', text: '{} — stop a running request. Only when the owner asked to stop it.' }),
   'runs.steer': action({ path: 'runs/:runId/steer', body: (body): ReturnType<typeof steerTarget> => empty(STEER_REFUSED)(body), joinedBody: steerTarget, answer: 'run', unavailable: '이 실행기는 요청 끼워넣기를 지원하지 않습니다.', note: 'steer', text: '{} — insert a queued message into the running turn now.' }),
+  // Its words go back to the composer they were written in, so no agent has a use for it.
+  'runs.takeBack': action({ path: 'runs/:runId/take-back', body: ignored, answer: 'run', who: 'owner', refused: '대기 메시지는 소유자만 고칠 수 있습니다.', unavailable: '이 실행기는 대기 메시지 수정을 지원하지 않습니다.', note: 'take-back' }),
   'runs.resume': action({ path: 'runs/:runId/resume', body: ignored, answer: 'run', unavailable: '이 실행기는 한도 대기 작업을 지원하지 않습니다.', note: 'resume',
     text: '{} — a queued run with scheduled.resume "limit" waits for the provider\'s usage limit to reset (scheduled.at); start it now, only when the owner asked. Cancel takes it back.' }),
   'runs.dismiss': action({ path: 'runs/:runId/dismiss', body: ignored, answer: 'ok', unavailable: '실패 기록을 지울 수 없습니다.', note: 'dismiss', text: '{} — hide a failed run.' }),

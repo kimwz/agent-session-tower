@@ -70,7 +70,9 @@ export async function mountRoot() {
   }) as MiniNode & Record<string, any>;
   const html = document.appendChild(document.createElement('html')), body = html.appendChild(document.createElement('body'));
   Object.assign(document, { documentElement: html, body, activeElement: body });
-  const window = Object.assign(globalThis, { document, HTMLIFrameElement: class {}, HTMLElement: MiniNode, Node: MiniNode, IS_REACT_ACT_ENVIRONMENT: true, addEventListener() {}, removeEventListener() {} });
+  const window = Object.assign(globalThis, { document, HTMLIFrameElement: class {}, HTMLElement: MiniNode, Node: MiniNode, IS_REACT_ACT_ENVIRONMENT: true, addEventListener() {}, removeEventListener() {},
+    // No media query matches: a page of no particular width.
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
   Object.assign(globalThis, { window });
   const [{ createRoot }, { act }] = await Promise.all([import('react-dom/client'), import('react')]);
   const container = body.appendChild(document.createElement('div'));

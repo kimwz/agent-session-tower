@@ -281,6 +281,27 @@ test('Tower\'s own permission records, reports and notices are not the owner spe
   assert.equal((await h.answer(run, ENV_READ.id, { decision: 'allow' })).error, undefined);
 });
 
+test('a message cancelled before it started never reached the master: it neither releases a stop nor opens the gate', async t => {
+  const h = await harness(t);
+  const run = await h.handOut();
+  h.runs.push({ id: 'm-stopped', sessionId: MASTER, prompt: 'owner asks', status: 'cancelled', ownerStopped: true, finishedAt: h.stamp(), createdAt: h.stamp(), output: '', origin: { kind: 'owner' } });
+  await h.session.follow();
+  run.approvals = [ENV_READ];
+  await h.session.follow();
+  h.advance(1000);
+  const taken = h.owner('승인해');
+  Object.assign(taken, { status: 'cancelled', finishedAt: h.stamp() });
+  await h.session.follow();
+  assert.ok(h.session.heartbeatStopped());
+  assert.match((await h.answer(run, ENV_READ.id, { decision: 'allow' })).error ?? '', /소유자가 판단합니다/);
+
+  // One stopped after it began was heard.
+  taken.startedAt = h.stamp();
+  await h.session.follow();
+  assert.equal(h.session.heartbeatStopped(), false);
+  assert.equal((await h.answer(run, ENV_READ.id, { decision: 'allow' })).error, undefined);
+});
+
 test('a stop counts once, from when it was seen: earlier messages do not release it, and its turn ending later does not bring it back', async t => {
   const h = await harness(t);
   const stopped: Run = { id: 'm-turn', sessionId: MASTER, prompt: 'owner asks', status: 'running', createdAt: h.stamp(), output: '', origin: { kind: 'owner' } };

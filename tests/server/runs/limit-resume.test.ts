@@ -491,7 +491,7 @@ test('a permission the owner approves while the limit is waited for goes on with
 
 test('while an approved turn still runs, or after it failed, its work is told by the turn itself', async t => {
   const f = await fixture(t, [[], [], [], []]);
-  const followed = (id: string) => { const run = followedRun(f.manager.list(), id)!; return [run.status, run.error?.split('\n')[0]]; };
+  const followed = (id: string) => { const run = f.manager.followed(id)!; assert.deepEqual(run, followedRun(f.manager.list(), id)); return [run.status, run.error?.split('\n')[0]]; };
   const first = await f.manager.enqueue(SESSION, 'deploy it', {}, { origin: owner });
   await until(() => f.asked.length === 1);
   const approve = async (id: string, run: Run) => {

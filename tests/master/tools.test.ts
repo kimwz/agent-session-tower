@@ -150,11 +150,13 @@ test('the delegation tools are exactly their tower_api calls: followed and given
   assert.match(String((await tools.call('session_start', { prompt: 'x' }) as { error: string }).error), /cwd/);
   assert.match(String((await tools.call('session_message', { sessionId: '../x', prompt: 'x' }) as { error: string }).error), /올바르지|인코딩/);
   assert.equal(web.seen.filter(item => item.method === 'POST').length, 2, 'refused calls send nothing');
-  // An issue master's reporting header goes with its local call; a joined computer gets the node's path and no header.
+  // An issue master's reporting header goes with its local call; a joined computer gets the node's path and only the todo
+  // that master works on, which this Tower's web hands over with the work.
   await tools.call('session_message', { sessionId: 'codex:x', prompt: 'go' }, { 'X-Tower-Caller-Run': 'issue-run' });
   assert.equal(web.seen.at(-1)!.headers['x-tower-caller-run'], 'issue-run');
-  await tools.call('session_message', { sessionId: 'codex:x', prompt: 'go', node: 'c'.repeat(32) }, { 'X-Tower-Caller-Run': 'issue-run' });
+  await tools.call('session_message', { sessionId: 'codex:x', prompt: 'go', node: 'c'.repeat(32) }, { 'X-Tower-Caller-Run': 'issue-run', 'X-Tower-Issue': 'task-a' });
   assert.equal(web.seen.at(-1)!.path, `/api/nodes/${'c'.repeat(32)}/sessions/codex%3Ax/messages`);
-  assert.equal(web.seen.at(-1)!.headers['x-tower-caller-run'], undefined);
+  assert.deepEqual([web.seen.at(-1)!.headers['x-tower-caller-run'], web.seen.at(-1)!.headers['x-tower-issue']], [undefined, 'task-a']);
+  assert.match(String(web.seen.at(-1)!.headers['x-tower-request-id']), /^[a-f\d-]{36}$/, 'the work it hands over is known by this');
   assert.deepEqual(started.slice(-2).map(item => item.local), ['/api/sessions/codex:x/messages', '/api/sessions/codex:x/messages']);
 });

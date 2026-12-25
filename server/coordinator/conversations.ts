@@ -139,8 +139,8 @@ export class ConversationCoordinator extends EventEmitter {
   list(): SlackWorkflow[] { return structuredClone(this.items.map(item => this.asItStands(item))); }
   /** The same conversations for lists, made without copying their messages. */
   summaries(): SlackWorkflowSummary[] { return this.items.map(item => summarizeSlackWorkflow(this.asItStands(item))); }
-  /** Which conversations there are and their sessions, without copying them; one still waiting for its first session has none. */
-  conversations(): Array<Pick<SlackWorkflow, 'id' | 'sessionId'>> { return this.items.filter(item => item.mode === 'conversation').map(({ id, sessionId }) => ({ id, sessionId })); }
+  /** The conversations as they are saved, uncopied: only for reading here and now what each belongs to, never to hand out. */
+  workflows(): readonly Readonly<SlackWorkflow>[] { return this.items; }
   /** One conversation, as `list` has it. */
   workflow(id: string): SlackWorkflow | undefined {
     const item = this.items.find(item => item.id === id);
@@ -163,7 +163,7 @@ export class ConversationCoordinator extends EventEmitter {
   /** Anything already underway: a tick advancing an item, an admission, a tool call, or an unfinished workflow. */
   inFlight(): boolean {
     return Boolean(this.processing) || Boolean(this.marking) || this.admissions.size > 0 || this.toolOperations.size > 0
-      || this.list().some(item => !terminal.has(item.status) && !this.waiting(item) && !this.atLimit(item));
+      || this.items.some(item => { const now = this.asItStands(item); return !terminal.has(now.status) && !this.waiting(now) && !this.atLimit(now); });
   }
   /**
    * Nothing goes on for this workflow until a usage limit resets. That can take days, all of it is saved, and the next
