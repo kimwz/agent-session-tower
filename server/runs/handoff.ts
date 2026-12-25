@@ -8,7 +8,7 @@ import { TowerError } from '../../shared/errors.js';
 /** How to start the next execution worker. The web process names its own, newer build. */
 export interface SuccessorCommand { execPath: string; args: string[] }
 
-/** Written by a worker that stopped on its own after handing off; a web reattaches only with this proof. */
+/** Written by a worker that stopped on its own after handing off: with this proof a web takes its successor at once, without first proving that the worker's process ended. */
 export interface HandoffRecord { previous: string; successor: string; version: string; clean: true; at: string; storageTransition?: boolean }
 
 export function handoffPath(runtime: string): string { return join(runtime, 'handoff.json'); }

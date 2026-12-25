@@ -1201,7 +1201,7 @@ test('the web starts a worker itself when a handed-off successor never answers',
   assert.deepEqual(spawned[0].slice(-2), ['--runner-worker', f.paths.stateDir]);
 });
 
-test('a worker change without a recorded handoff still requires a restart', async t => {
+test('a worker change without a recorded handoff still requires a restart while the old worker’s process lives', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const client = await f.connect();
   await f.host.close();
