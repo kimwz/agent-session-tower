@@ -43,15 +43,16 @@ const CHUNK = 128 * 1024;
 /**
  * The content from `from` to `end` (or to the end), in chunks of at most 128 KiB, for one pass from start to end: a
  * compressed transcript is decompressed as it is read and never held whole, so a pass over hundreds of them, or one of
- * any size, stays small.
+ * any size, stays small. An aborted `signal` ends it with the signal's reason, also on the way to `from`.
  */
-export async function* transcriptChunks(path: string, from = 0, end?: number): AsyncGenerator<Buffer> {
+export async function* transcriptChunks(path: string, from = 0, end?: number, signal?: AbortSignal): AsyncGenerator<Buffer> {
   if (compressedTranscript(path)) {
     let position = 0;
-    const input = createReadStream(path), output = input.pipe(createZstdDecompress());
+    const input = createReadStream(path), output = input.pipe(createZstdDecompress({ chunkSize: CHUNK }));
     input.on('error', error => output.destroy(error));
     try {
       for await (const chunk of output as AsyncIterable<Buffer>) {
+        signal?.throwIfAborted();
         const data = chunk.subarray(Math.max(0, from - position), end === undefined ? chunk.length : Math.max(0, end - position));
         position += chunk.length;
         if (data.length) yield data;
@@ -64,6 +65,7 @@ export async function* transcriptChunks(path: string, from = 0, end?: number): A
   try {
     const last = end ?? (await file.stat()).size;
     for (let position = from; position < last;) {
+      signal?.throwIfAborted();
       const buffer = Buffer.allocUnsafe(Math.min(CHUNK, last - position));
       const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
       if (!bytesRead) return;
@@ -73,7 +75,7 @@ export async function* transcriptChunks(path: string, from = 0, end?: number): A
   } finally { await file.close(); }
 }
 
-/** For reads by position (a page from the end, a search going on): a compressed transcript is held whole, and kept. */
+/** For reads by position (a page from the end): a compressed transcript is held whole, and kept. */
 export async function openTranscript(path: string): Promise<TranscriptFile> {
   const handle = await open(path, 'r');
   if (!compressedTranscript(path)) {

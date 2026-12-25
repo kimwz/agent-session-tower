@@ -17,7 +17,8 @@ import { test } from 'node:test';
 import { DurableRunManager } from '../../../server/runs/durable-runner.js';
 import { TowerError } from '../../../shared/errors.js';
 import { RunManager, fixtureDocuments, importFixtureRetention, importFixtureTriggers, fixtureTriggerText, stopFixtureWriter, fixtureCommandError } from './sql-fixture.js';
-import { SessionService } from '../../../server/sessions/service.js';
+import { SessionService, type SessionSearch } from '../../../server/sessions/service.js';
+import { PAGE_SEARCH_BUDGET, PageSearch } from '../../../server/sessions/page-search.js';
 import { startRunnerHost as startWorker, type RunnerHostOptions } from '../../../server/runs/worker.js';
 import type { SlackService } from '../../../server/slack/service.js';
 import { RUNNER_PROTOCOL, runnerPaths } from '../../../server/runs/runner-protocol.js';
@@ -719,6 +720,44 @@ test('the worker serves native conversation pages without the native file path o
   assert.equal(reply.snapshot, undefined, 'reading history does not resend engine state');
   assert.doesNotMatch(JSON.stringify(reply), /private\/native/);
   assert.deepEqual(calls.at(-1), [f.session.nativeId, undefined, undefined], 'invalid page values fall back to defaults');
+});
+
+test('the worker searches what conversations say and reads on from a place in one, without resending engine state', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  await f.host.close();
+  const messages = [{ id: 'm2', role: 'user' as const, text: 'Later', timestamp: new Date().toISOString() }];
+  const calls: unknown[][] = [];
+  f.sessions.following = async (id, from, limit) => { calls.push([id, from, limit]); return { session: { ...f.session, filePath: '/private/native.jsonl' }, messages, hasMore: true, nextBefore: from, nextAfter: 90 }; };
+  const queries: SessionSearch[] = [];
+  const pageSearch = new PageSearch({ sessions: () => [f.session], search: async (_id, query) => { queries.push(query); return { count: 1, matches: [{ message: messages[0]!, cursor: 42 }], bytes: 1 }; } });
+  const host = await startRunnerHost({ stateDir: f.stateDir, sessions: f.sessions, runs: f.runs, pageSearch });
+  t.after(() => host.close());
+  const client = await f.connect();
+  assert.equal(client.supports('sessionSearch'), true);
+  const page = await client.sessionSearch({ query: 'later', screen: 'one' });
+  assert.deepEqual(page.sessions.map(item => [item.id, item.matches[0]!.messageId, item.matches[0]!.cursor]), [[f.session.id, 'm2', 42]]);
+  assert.equal(queries[0]!.maxBytes, PAGE_SEARCH_BUDGET.bytes);
+  assert.ok(queries[0]!.deadline! <= Date.now() + PAGE_SEARCH_BUDGET.ms);
+  await assert.rejects(client.sessionSearch({ query: '' }), { kind: 'invalid' });
+  assert.deepEqual(await nativeHistory(client).read(f.session.nativeId, undefined, 50, 42), { messages, hasMore: true, nextBefore: 42, nextAfter: 90 });
+  assert.deepEqual(calls, [[f.session.nativeId, 42, 50]]);
+  const token = await readFile(f.paths.token, 'utf8');
+  const { instance } = JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'snapshot', args: [] })).body) as { instance: string };
+  assert.equal(JSON.parse((await rpc(host.socketPath, token, { protocol: RUNNER_PROTOCOL, method: 'sessionSearch', args: [{ query: 'later' }], instance })).body).snapshot, undefined);
+});
+
+test('behind an older worker a search says it arrives with the worker’s update, and nothing is sent', async t => {
+  const directory = await temporaryFixture('tower-legacy-search-');
+  const stateDir = join(directory, 'state');
+  const legacy = await startLegacyRunner(stateDir, { runs: [], sessions: [], nativeIds: {}, settled: [], autoPrompts: [] });
+  const client = new DurableRunManager({ stateDir, pollMs: 10, workerEntry: '/nonexistent/must-not-spawn.js', startupTimeoutMs: 1000 });
+  t.after(async () => { await client.close(); await legacy.close(); await removeTemporaryFixture(directory); await rm(legacy.directory, { recursive: true, force: true }); });
+  await client.start();
+  assert.equal(client.supports('sessionSearch'), false);
+  await assert.rejects(client.sessionSearch({ query: 'webhook' }), { kind: 'unavailable', disposition: 'not-admitted', message: /실행 워커가 아직 새 버전으로 바뀌지 않아/ });
+  // It would answer with its newest page instead of the one after that place.
+  await assert.rejects(client.sessionHistory('native', undefined, 50, 42), { kind: 'unavailable', disposition: 'not-admitted' });
+  assert.deepEqual(legacy.methods.filter(method => method !== 'snapshot'), []);
 });
 
 test('a web process attached to a 1.12 worker reads conversations from its own index and never sends the missing operation', async t => {

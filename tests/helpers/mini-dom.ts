@@ -33,6 +33,10 @@ class MiniNode {
   removeEventListener() {}
   /** Of a select, as React chooses its value. */
   get options(): MiniNode[] { return this.childNodes.flatMap(child => child.nodeName === 'OPTION' ? [child] : child.options); }
+  /** Nothing is laid out, so nothing has a size or can be found by where it is. */
+  getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
   focus() {}
   showModal() {}
   close() {}

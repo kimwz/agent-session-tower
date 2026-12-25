@@ -14,7 +14,7 @@ import { CompactButton, CompactionStatus, compactBlock, useSessionCompaction } f
 import { ResumeCommandButton } from '../sessions/ResumeCommandButton';
 import { resumeCommand } from '../sessions/resume-command';
 import { absoluteTime, api, copyText, providerLabels, statusLabels } from '../common/lib';
-import { mergeLatestPage, prependOlderPage, type ChatHistory } from './chat-history';
+import { appendNewerPage, mergeLatestPage, pageAround, prependOlderPage, type ChatHistory, type ChatPlace } from './chat-history';
 import { ChatTranscript } from './ChatTranscript';
 import { PinnedPrompt } from './PinnedPrompt';
 import { SessionTasks } from './SessionTasks';
@@ -36,7 +36,9 @@ import { RemoteContent } from '../remote/remote-content';
 
 const emptyMessages: readonly ChatMessage[] = [];
 
-export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = [], provider, host, compactionReady = true, runs, token, connected, onClose, onNavigate, onSnapshotRefresh, onSessionUpdate, onSessionClose, onAcknowledgeOutcome, sessionClosed = false, changingClosed = false, readRevision = '', onRead, contextBanner, widthProperty }: { contextBanner?: ReactNode;
+export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = [], provider, host, compactionReady = true, runs, token, connected, onClose, onNavigate, onSnapshotRefresh, onSessionUpdate, onSessionClose, onAcknowledgeOutcome, sessionClosed = false, changingClosed = false, readRevision = '', onRead, contextBanner, widthProperty, place, onLeavePlace }: { contextBanner?: ReactNode;
+  /** The message a search opened this conversation at: it stays there, whatever is said meanwhile, until it is left for the latest. */
+  place?: ChatPlace; onLeavePlace?: () => void;
   /** The document root property that holds this panel's width for what makes room beside it (`useChatAppearance`). */
   widthProperty?: string | null; sessionId: string; session?: Session; allSessions: Session[];
   /** Folders Tower lists on every computer (scoped keys): the files a conversation names are opened from these. */
@@ -54,6 +56,9 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const [loadError, setLoadError] = useState('');
   const [retry, setRetry] = useState(0);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  /** The place this was opened at is not in the record any more. */
+  const [placeGone, setPlaceGone] = useState(false);
   const subscribe = useCallback((listener: () => void) => subscribeComposer(sessionId, listener), [sessionId]);
   const readComposer = useCallback(() => getComposerState(sessionId), [sessionId]);
   const composerState = useSyncExternalStore(subscribe, readComposer, readComposer);
@@ -77,40 +82,60 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const followRef = useRef(true);
   const sessionRef = useRef(sessionId);
   const latestRun = runs[0];
-  const refreshKey = `${session?.updatedAt}:${session?.messageCount}:${latestRun?.status}`;
+  // Held at a place, nothing said meanwhile is read.
+  const refreshKey = place ? '' : `${session?.updatedAt}:${session?.messageCount}:${latestRun?.status}`;
 
   useLayoutEffect(() => {
+    if (place || sessionRef.current !== sessionId) setPlaceGone(false);
     sessionRef.current = sessionId;
     setDetail(null); setLoading(true); setLoadError(''); setShowMetadata(false);
     setDragging(false);
-    followRef.current = true; setFollowing(true);
-  }, [sessionId]);
+    followRef.current = !place; setFollowing(!place);
+  }, [sessionId, place]);
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
+  const loadedView = useRef<ChatPlace | string | undefined>(undefined);
   // Messages that arrived while the connection was down, or a read that failed with it, are read again once it is back.
   const wasConnected = useRef(connected);
+  const heldRef = useRef(false);
+  heldRef.current = !!place && !!detail;
   useEffect(() => {
-    if (connected && !wasConnected.current) setRetry(value => value + 1);
+    if (connected && !wasConnected.current && !heldRef.current) setRetry(value => value + 1);
     wasConnected.current = connected;
   }, [connected]);
 
   useEffect(() => {
     const controller = new AbortController();
     let timeout: number | undefined;
+    const page = async (query: string) => scopeDetail(nodeOf(sessionId), await api<SessionDetail>(pathFor(sessionId, id => `/api/sessions/${encodeURIComponent(id)}?${query}`), { signal: controller.signal }));
     const read = () => {
-      void api<SessionDetail>(pathFor(sessionId, id => `/api/sessions/${encodeURIComponent(id)}?limit=100`), { signal: controller.signal }).then(next => {
+      const reading = place ? Promise.all([page(`limit=50&before=${place.cursor}`), page(`limit=50&after=${place.cursor}`)]).then(([before, after]) => pageAround(place, before, after)) : page('limit=100');
+      void reading.then(next => {
         if (controller.signal.aborted) return;
-        setDetail(previous => mergeLatestPage(previous, scopeDetail(nodeOf(sessionId), next)));
+        if (!next) { setPlaceGone(true); onLeavePlace?.(); return; }
+        loadedView.current = place ?? sessionId;
+        setDetail(previous => place ? next : mergeLatestPage(previous, next));
         setLoading(false); setLoadError('');
       }).catch(error => {
         if (controller.signal.aborted) return;
         setLoadError(error instanceof Error ? error.message : t("대화 기록을 읽지 못했습니다.")); setLoading(false);
       });
     };
-    timeout = window.setTimeout(read, detail?.session.id === sessionId ? 450 : 0);
+    // What is shown already waits a moment for changes to settle; another conversation or place is read at once.
+    timeout = window.setTimeout(read, loadedView.current === (place ?? sessionId) ? 450 : 0);
     return () => { window.clearTimeout(timeout); controller.abort(); };
-  }, [sessionId, refreshKey, retry]);
+  }, [sessionId, place, refreshKey, retry]);
+
+  // Once, when the message the conversation was opened at is there: a little below the top, clear of the pinned prompt.
+  const shownPlace = useRef<ChatPlace | undefined>(undefined);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!place || !detail || !element || shownPlace.current === place) return;
+    shownPlace.current = place;
+    const found = element.querySelector('.chat-message.found');
+    if (found) element.scrollTop += found.getBoundingClientRect().top - element.getBoundingClientRect().top - Math.min(90, element.clientHeight / 4);
+  }, [detail, place]);
 
   useLayoutEffect(() => {
     if (followRef.current && scroller.current && !loadingOlder) scroller.current.scrollTop = scroller.current.scrollHeight;
@@ -167,7 +192,10 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   const compactionSupported = host ? !!host.compaction : compactionReady;
   const compaction = useSessionCompaction(sessionId, token, reachable, compactionSupported, onNavigate);
   const compactBlocked = compactBlock(current, currentRuns, { reachable, token, supported: compactionSupported });
-  const scrollToBottom = useCallback(() => { followRef.current = true; setFollowing(true); scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' }); }, []);
+  const goToLatest = useCallback(() => {
+    if (place) { onLeavePlace?.(); return; }
+    followRef.current = true; setFollowing(true); scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
+  }, [place, onLeavePlace]);
 
   async function loadOlder() {
     if (!detail?.hasMore || detail.nextBefore === undefined || loadingOlder) return;
@@ -184,6 +212,17 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       requestAnimationFrame(() => { if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight - oldHeight + oldTop; });
     } catch (error) { setLoadError(error instanceof Error ? error.message : t("이전 대화를 불러오지 못했습니다.")); }
     finally { setLoadingOlder(false); }
+  }
+
+  async function loadNewer() {
+    const id = sessionId, from = detail?.nextAfter;
+    if (from === undefined || loadingNewer) return;
+    setLoadingNewer(true);
+    try {
+      const newer = scopeDetail(nodeOf(id), await api<SessionDetail>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}?limit=100&after=${from}`)));
+      if (sessionRef.current === id) setDetail(previous => appendNewerPage(previous, newer, from));
+    } catch (error) { setLoadError(error instanceof Error ? error.message : t("이후 대화를 불러오지 못했습니다.")); }
+    finally { setLoadingNewer(false); }
   }
 
   function updateDraft(next: ChatDraft) {
@@ -212,7 +251,7 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       const headers = sendingHeaders(id, submitted, body, currentRuns, { 'Content-Type': 'application/json', [REQUEST_TOKEN_HEADER]: token });
       await api<{ run: Run }>(pathFor(id, local => `/api/sessions/${encodeURIComponent(local)}/messages`), { method: 'POST', headers, body });
       finishComposerSend(id, submitted);
-      if (mounted.current && sessionRef.current === id) { followRef.current = true; setFollowing(true); }
+      if (mounted.current && sessionRef.current === id) { if (place) onLeavePlace?.(); followRef.current = true; setFollowing(true); }
       onSnapshotRefresh();
     } catch (error) { finishComposerSend(id, submitted, error instanceof Error ? error.message : t("요청을 보내지 못했습니다."), error); }
   }
@@ -286,15 +325,17 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
       <CompactionStatus job={compaction.job} error={compaction.error} followed={compaction.followed} busy={!!compaction.busy} lastRequestAt={current?.lastRequestAt}
         onCancel={() => { void compaction.cancel(); }} onOpen={id => onNavigate(scopedId(nodeOf(sessionId), id))} onDismiss={compaction.dismiss} />
       {contextBanner}
+      {placeGone && <p className="place-gone" role="status"><TriangleAlert size={13} aria-hidden="true" />{t("검색 결과가 오래되었습니다. 그 메시지를 이 대화에서 찾을 수 없어 최신 대화를 표시합니다.")}<button type="button" className="icon-button" aria-label={t("닫기")} onClick={() => setPlaceGone(false)}><X size={12} /></button></p>}
     </header>
-    <div className="chat-scroll" ref={scroller} onScroll={() => { const el = scroller.current; if (!el) return; const near = el.scrollHeight - el.scrollTop - el.clientHeight < 100; followRef.current = near; setFollowing(near); }}>
+    <div className="chat-scroll" ref={scroller} onScroll={() => { const el = scroller.current; if (!el || place) return; const near = el.scrollHeight - el.scrollTop - el.clientHeight < 100; followRef.current = near; setFollowing(near); }}>
       {detail && <PinnedPrompt key={sessionId} scroller={scroller} messages={detail.messages} previousUser={detail.previousUser} runMatches={runProjection.matches} />}
       {loading && !detail ? <div className="chat-loading"><LoaderCircle className="spin" size={22} /><span>{t("대화 기록을 불러오는 중")}</span></div> : <>
         {loadError && <div className="chat-load-error"><TriangleAlert size={18} /><p>{translateMessage(loadError)}</p><button className="secondary-button" onClick={() => setRetry(value => value + 1)}><RefreshCw size={13} />{t("다시 불러오기")}</button></div>}
         {detail?.hasMore && <button className="load-older" onClick={() => { void loadOlder(); }} disabled={loadingOlder}>{loadingOlder ? <LoaderCircle className="spin" size={13} /> : <ArrowUp size={13} />}{loadingOlder ? t("불러오는 중…") : t("이전 대화 불러오기")}</button>}
         {detail?.resetToLatest && <p className="muted" role="status">{t("대화가 갱신되어 최근 내용부터 표시합니다.")}{detail.hasMore && t(" 앞선 내용은 ‘이전 대화 불러오기’에서 확인할 수 있습니다.")}</p>}
         {detail && !detail.hasMore && detail.messages.length > 0 && <div className="conversation-start"><span>{t("세션 시작")}</span><time>{absoluteTime(detail.session.createdAt)}</time></div>}
-        {detail && <div className="chat-transcript"><ChatTranscript key={sessionId} messages={detail.messages} runMatches={runProjection.matches} provider={detail.session.provider} /></div>}
+        {detail && <div className="chat-transcript"><ChatTranscript key={sessionId} messages={detail.messages} runMatches={runProjection.matches} provider={detail.session.provider} foundId={place?.messageId} /></div>}
+        {detail?.nextAfter !== undefined && <button className="load-older" onClick={() => { void loadNewer(); }} disabled={loadingNewer}>{loadingNewer ? <LoaderCircle className="spin" size={13} /> : <ArrowDown size={13} />}{loadingNewer ? t("불러오는 중…") : t("이후 대화 불러오기")}</button>}
         {detail?.worktrees && <WorktreeCleanupNote items={detail.worktrees} />}
         {detail && detail.messages.length === 0 && !loadError && <div className="empty-chat"><MessageSquare size={27} /><h3>{t("대화가 시작될 자리")}</h3><p>{t("이 세션에 첫 요청을 보내거나")}<br />{t("에이전트의 활동을 기다리세요.")}</p></div>}
       </>}
@@ -302,7 +343,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
     <SecretComposerProvider key={sessionId} token={token} sessionId={sessionId} cwd={current?.cwd}><div className="composer-section">
       <SecretChips />
       {/* Floats just above the section, whatever it holds (task line, run controls, errors). */}
-      {!following && <button className="jump-latest" onClick={scrollToBottom}><ArrowDown size={13} />{t("최신 대화")}</button>}
+      {place ? <button className="jump-latest" title={t("검색한 메시지에 멈춰 있습니다. 새 대화는 최신으로 가면 보입니다.")} onClick={goToLatest}><ArrowDown size={13} />{t("최신으로")}</button>
+        : !following && <button className="jump-latest" onClick={goToLatest}><ArrowDown size={13} />{t("최신 대화")}</button>}
       {current?.resumable === false && current.parentId && <button className="parent-session-link" onClick={() => onNavigate(current.parentId!)}><GitBranch size={14} /><span>{t("부모 세션에서 이어가기")}</span><ArrowUp size={13} /></button>}
       <RestoredDraft state={composerState} sessionId={sessionId} />
       {sendError && <div className="inline-error" role="alert"><TriangleAlert size={15} /><span>{translateMessage(sendError)}</span><button aria-label={t("오류 메시지 닫기")} onClick={() => setSendError('')}><X size={13} /></button></div>}

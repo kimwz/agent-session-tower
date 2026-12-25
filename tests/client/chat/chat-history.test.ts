@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeLatestPage, prependOlderPage } from '../../../client/src/chat/chat-history.js';
+import { appendNewerPage, mergeLatestPage, pageAround, prependOlderPage } from '../../../client/src/chat/chat-history.js';
 import type { ChatMessage, Session, SessionDetail } from '../../../shared/types.js';
 
 const session: Session = {
@@ -138,4 +138,24 @@ test('the message before the loaded window is the one before its earliest page',
   assert.equal(refreshed.nextBefore, 30);
   const start = prependOlderPage(window, { session, messages: [message('m1')], hasMore: false }, 30)!;
   assert.equal(start.previousUser, undefined);
+});
+
+test('a conversation opened at a message holds what is around it and reads on in both directions', () => {
+  const place = { messageId: '99', timestamp: session.updatedAt, cursor: 1000 };
+  const opened = pageAround(place, page(50, 100), { ...page(100, 150), nextAfter: 1500 })!;
+  assert.deepEqual(opened.messages.map(message => message.id), page(50, 150).messages.map(message => message.id));
+  assert.deepEqual([opened.hasMore, opened.nextBefore, opened.nextAfter], [true, 50, 1500]);
+  const older = prependOlderPage(opened, page(0, 50), 50)!;
+  assert.equal(older.nextAfter, 1500);
+  const whole = appendNewerPage(older, page(150, 180), 1500)!;
+  assert.deepEqual(whole.messages.map(message => message.id), page(0, 180).messages.map(message => message.id));
+  assert.deepEqual([whole.hasMore, whole.nextAfter], [false, undefined]);
+  assert.equal(appendNewerPage(whole, page(150, 180), 1500), whole, 'a page that arrives after the window changed is left out');
+  assert.equal(appendNewerPage(null, page(150, 180), 1500), null);
+});
+
+test('a message that is not at its place any more is noticed, by its time too', () => {
+  const place = { messageId: '99', timestamp: session.updatedAt, cursor: 1000 };
+  assert.equal(pageAround({ ...place, messageId: '100' }, page(50, 100), page(100, 150)), undefined);
+  assert.equal(pageAround({ ...place, timestamp: '2026-01-01T00:00:00.000Z' }, page(50, 100), page(100, 150)), undefined);
 });

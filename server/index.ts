@@ -454,6 +454,7 @@ async function main() {
       runs: dismissedRuns.visible(managed), autoPrompts: runs.autoPromptList(), scanning: history.indexing || !runs.sessionsKnown(), hostname: hostname(), version: APP_VERSION,
       ...(runs.triggerOverview() ? { triggers: runs.triggerOverview() } : {}),
       ...(runs.supports('compaction') ? { compaction: true as const } : {}),
+      ...(runs.supports('sessionSearch') ? { sessionSearch: true as const } : {}),
       ...(runs.supports('secretSharing') ? { secretSharing: true as const } : {}),
       ...(runs.runnerVersion() ? { runnerVersion: runs.runnerVersion() } : {}),
       ...(componentVersions ? { componentVersions } : {}),
@@ -469,14 +470,14 @@ async function main() {
       updatedAt: new Date().toISOString(),
     };
   };
-  const detail = async (id: string, before?: number, limit?: number) => {
+  const detail = async (id: string, before?: number, limit?: number, after?: number) => {
     const session = runs.getSession(id);
     if (!session) return undefined;
-    const page = await history.read(runs.nativeSessionId(id), before, limit);
+    const page = await history.read(runs.nativeSessionId(id), before, limit, after);
     // What became of the worktrees it made, once its work was over; the worker records it. Why one was kept only holds while
     // the conversation stays closed (or its automated work finished).
     const over = worktreeCleanupVisible(session, id => runs.getSession(id), root => Boolean(applyClosed(root).closed));
-    const worktrees = before === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
+    const worktrees = before === undefined && after === undefined ? (await worktreeCleanupFor(stateDir, [session.id]).catch(() => [])).filter(item => over || item.state === 'removed') : [];
     return { ...(page || { messages: [], hasMore: false }), session: applyClosed(titles.apply(session)), ...(worktrees.length ? { worktrees } : {}) };
   };
   // A retried request returns the message it already queued; that message is judged once only.
@@ -516,7 +517,7 @@ async function main() {
   const publicListener = new PublicListener({ stateDir, backend: runs, reservedPorts: () => [port] });
   const backend: Backend = {
     storageStatus: () => runs.storageStatus(), storageRetry: () => runs.storageRetry(), storageRecovery: (action, input) => runs.storageRecovery(action, input),
-    snapshot, detail,
+    snapshot, detail, sessionSearch: input => runs.sessionSearch(input),
     retention: (action, value, extra) => runs.retention(action, value, extra),
     session: id => { const found = runs.getSession(id); return found && applyClosed(titles.apply(found)); },
     coordinators: () => runs.coordinators(),

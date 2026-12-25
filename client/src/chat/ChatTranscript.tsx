@@ -31,7 +31,8 @@ export function readableNotice(message: ChatMessage, provider?: Provider): ChatM
   return { ...message, role: 'system', toolName: TASK_NOTICE, text: notice.text, ...(notice.failed ? { isError: true } : {}) };
 }
 
-export const ChatTranscript = memo(function ChatTranscript({ messages, runMatches, provider }: { messages: readonly ChatMessage[]; runMatches?: ReadonlyMap<string, ChatRunMatch>; provider?: Provider }) {
+/** `foundId` is the message a search opened the conversation at. */
+export const ChatTranscript = memo(function ChatTranscript({ messages, runMatches, provider, foundId }: { messages: readonly ChatMessage[]; runMatches?: ReadonlyMap<string, ChatRunMatch>; provider?: Provider; foundId?: string }) {
   const entries = useMemo(() => groupConsecutiveTools(messages.map(message => readableNotice(message, provider))), [messages, provider]);
-  return <>{entries.map(entry => entry.kind === 'tools' ? <ToolMessageGroup key={`tools:${entry.id}`} group={entry} /> : <Message key={`message:${entry.message.id}`} message={entry.message} runMatch={runMatches?.get(entry.message.id)} />)}</>;
+  return <>{entries.map(entry => entry.kind === 'tools' ? <ToolMessageGroup key={`tools:${entry.id}`} group={entry} /> : <Message key={`message:${entry.message.id}`} message={entry.message} runMatch={runMatches?.get(entry.message.id)} found={entry.message.id === foundId} />)}</>;
 });

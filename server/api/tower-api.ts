@@ -9,7 +9,8 @@ import type { SlackWorkflow } from '../../shared/slack.js';
 import type { RunAdmission } from '../runs/manager.js';
 import { NOT_FOLLOWED, type PermissionService } from '../permissions/service.js';
 import { followedHostOrigin } from '../runs/origin.js';
-import type { SessionSearch, SessionSearchResult } from '../sessions/service.js';
+import { decodeCursor, encodeCursor, excerpt, ordered, searchConversations, type SearchConversation } from '../sessions/search.js';
+import { searchTerms } from '../../shared/session-search.js';
 import { readPrivateJson, writePrivateJson } from '../stores/private-json.js';
 import { readModelSettingsState, resolveModel, saveModelSettings } from '../models/settings.js';
 import { modelArgs } from '../../shared/models.js';
@@ -38,7 +39,7 @@ export interface TowerServices {
     all?(): Session[];
     /** A page of a conversation ending before the `before` byte cursor, or at its end. */
     read(id: string, limit: number, before?: number): Promise<Pick<SessionDetail, 'messages' | 'hasMore' | 'nextBefore'> | undefined>;
-    search?(id: string, query: SessionSearch): Promise<SessionSearchResult | undefined>;
+    search?: SearchConversation;
   };
   runs?: { list(): Run[] };
   projects?: () => Array<{ cwd: string; title: string; sessions: number; pinned: boolean }>;
@@ -434,47 +435,20 @@ export class TowerApi {
     }
   }
 
-  /**
-   * Searches conversations newest first until `limit` of them match or the read budget is spent; the cursor then
-   * continues after the last conversation read, or inside a long one where the budget ran out. Conversations whose
-   * activity lies wholly outside the period are skipped without being read.
-   */
+  /** The agents' search over the conversations of `list`, newest first (see sessions/search.ts). */
   private async search(list: Session[], value: Record<string, any>) {
     const search = this.services.sessions?.search;
     if (!search) throw failure('Session search is unavailable.', 'unavailable');
-    const terms = [...new Set(String(value.query).toLowerCase().split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
     const since = value.since ? boundary(value.since, false) : undefined;
     const until = value.until ? boundary(value.until, true) : undefined;
     if (since !== undefined && until !== undefined && since >= until) throw failure('Invalid request: since must be before until.', 'invalid');
-    const after = value.cursor === undefined ? undefined : decodeCursor(value.cursor);
-    const limit = value.limit ?? 10;
-    const only = value.sessionId ? fullId(list, value.sessionId) : undefined;
-    const eligible = list.filter(session => !session.isSubagent && !session.launchedByAgent && (!only || session.id === only)
-      && (!value.provider || session.provider === value.provider) && (!value.cwd || session.cwd === value.cwd)
-      && (since === undefined || !(Date.parse(session.updatedAt) < since)) && (until === undefined || !(Date.parse(session.createdAt) >= until)));
-    // A conversation the last page stopped inside is finished first, from where it stopped.
-    // It keeps the place the cursor gave it, whatever its activity since, so nothing is read twice or passed over.
-    const resumed = after?.offset !== undefined ? eligible.find(session => session.id === after.id) : undefined;
-    const candidates = [...(resumed ? [resumed] : []), ...ordered(eligible.filter(session => session !== resumed), after)];
-    const place = (session: Session) => session === resumed ? { updatedAt: after!.updatedAt, id: after!.id } : session;
-    const found: Array<ReturnType<typeof sessionSummary> & { matchCount: number; matches: unknown[] }> = [];
-    const deadline = Date.now() + SEARCH_MS;
-    let bytes = 0;
-    let read = 0;
-    for (const session of candidates) {
-      if (found.length >= limit || (read && (bytes >= SEARCH_BYTES || Date.now() >= deadline))) {
-        return { sessions: found, searched: read, nextCursor: encodeCursor(place(candidates[read - 1]!)) };
-      }
-      read++;
-      const result = await search(session.id, { terms, since, until, tools: value.tools === true, keep: 3, maxBytes: Math.max(1, SEARCH_BYTES - bytes), deadline,
-        ...(session === resumed ? { from: after!.offset, file: after!.file } : {}) }).catch(() => undefined);
-      if (!result) continue;
-      bytes += result.bytes;
-      if (result.count) found.push({ ...sessionSummary(session), matchCount: result.count,
-        matches: result.matches.reverse().map(({ message, cursor }) => ({ ...shownMessage(message, 0), text: excerpt(message.text, terms), cursor: String(cursor) })) });
-      if (result.next !== undefined) return { sessions: found, searched: read, nextCursor: encodeCursor(place(session), { offset: result.next, file: result.file }) };
-    }
-    return { sessions: found, searched: read };
+    const { found, searched, nextCursor } = await searchConversations(list, search, { query: String(value.query), since, until, tools: value.tools === true, limit: value.limit ?? 10,
+      ...(value.provider ? { provider: value.provider } : {}), ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.sessionId ? { sessionId: fullId(list, value.sessionId) } : {}),
+      ...(value.cursor === undefined ? {} : { cursor: value.cursor }) }, { ms: SEARCH_MS, bytes: SEARCH_BYTES });
+    const terms = searchTerms(String(value.query));
+    return { sessions: found.map(({ session, count, matches }) => ({ ...sessionSummary(session), matchCount: count,
+      matches: matches.map(({ message, cursor }) => ({ ...shownMessage(message, 0), text: excerpt(message.text, terms), cursor: String(cursor) })) })),
+      searched, ...(nextCursor ? { nextCursor } : {}) };
   }
 
   private get path() { return join(this.services.stateDir, 'tower-api-requests.json'); }
@@ -518,27 +492,6 @@ function fullId(sessions: Session[], id: string): string {
   return named.length === 1 ? named[0]!.id : id;
 }
 
-/** Most recently active first; ties in a stable order, so a cursor names one place in the list. */
-function ordered(sessions: Session[], after?: { updatedAt: string; id: string }) {
-  const sorted = [...sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
-  return after ? sorted.filter(session => session.updatedAt < after.updatedAt || (session.updatedAt === after.updatedAt && session.id < after.id)) : sorted;
-}
-/**
- * Where a page ended: after a conversation, or at `offset` inside one (`file` names which reading of its file) a search had not finished. A
- * conversation whose file was replaced since is read again from its start, and may then be read once more in its new place.
- */
-const encodeCursor = (session: { updatedAt: string; id: string }, inside?: { offset: number; file?: number }) =>
-  Buffer.from(JSON.stringify([session.updatedAt, session.id, ...(inside ? [inside.offset, inside.file ?? null] : [])])).toString('base64url');
-function decodeCursor(cursor: string): { updatedAt: string; id: string; offset?: number; file?: number } {
-  const index = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
-  try {
-    const [updatedAt, id, offset, file] = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown[];
-    if (typeof updatedAt === 'string' && typeof id === 'string' && (offset === undefined || (index(offset) && (file === undefined || file === null || index(file))))) {
-      return { updatedAt, id, ...(index(offset) ? { offset, ...(index(file) ? { file } : {}) } : {}) };
-    }
-  } catch { /* Reported below. */ }
-  throw failure('Invalid request: cursor: Pass nextCursor unchanged.', 'invalid');
-}
 /** A date alone is that whole day on this computer: `since` its start, `until` the start of the next day. */
 function boundary(value: string, end: boolean): number {
   const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -560,16 +513,6 @@ function sessionTaskFields(session: Session) {
 function shownMessage(message: ChatMessage, max: number) {
   return { role: message.role, text: message.text.length > max ? `${message.text.slice(0, max)}…` : message.text, timestamp: message.timestamp, ...(message.toolName ? { toolName: message.toolName } : {}) };
 }
-/** Around the first place a term appears, on one line. */
-function excerpt(text: string, terms: string[]): string {
-  const flat = text.replace(/\s+/g, ' ').trim();
-  const lower = flat.toLowerCase();
-  const at = Math.max(0, Math.min(...terms.map(term => lower.indexOf(term)).filter(index => index !== -1)));
-  const start = Math.max(0, at - 120);
-  const end = Math.min(flat.length, at + 280);
-  return `${start ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`;
-}
-
 /** Conversations as Tower's tools list them, most recently active first, a page at a time. */
 function sessionList(sessions: Session[], value: Record<string, any>) {
   const query = typeof value.query === 'string' ? value.query.trim().toLowerCase() : '';

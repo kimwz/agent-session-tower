@@ -33,7 +33,7 @@
   "client/src/workspace/WorkspacePage.tsx": 1,
   "client/src/workspace/terminal-session.ts": 11,
   "server/agent-guidance/install.ts": 2,
-  "server/api/tower-api.ts": 6,
+  "server/api/tower-api.ts": 4,
   "server/auth/store.ts": 5,
   "server/auto-prompt/manager.ts": 1,
   "server/auto-prompt/native.ts": 1,

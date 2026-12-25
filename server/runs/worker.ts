@@ -67,6 +67,8 @@ import { RemoteRequestLedger, type RemoteResult } from '../remote/request-ledger
 import { SkillService } from '../skills/service.js';
 import { SessionTasks } from '../sessions/tasks.js';
 import { SessionCompactions } from '../sessions/compaction/service.js';
+import { PageSearch } from '../sessions/page-search.js';
+import type { SearchConversation } from '../sessions/search.js';
 import { SecretService } from '../secrets/service.js';
 import { SecretRuntime, SECRET_TOOLS } from '../secrets/runtime.js';
 import { SecretUseReviewer } from '../secrets/reviewer.js';
@@ -99,7 +101,7 @@ import { permissionRetentionPending, RetentionObserver } from '../sessions/reten
 import { createNativeRetentionAdapter } from '../sessions/retention/provider.js';
 import { TemporaryCollector, inspectTemporaryProtection } from '../temporary/directories.js';
 
-const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
+const SNAPSHOT_FREE_OPERATIONS = new Set(['terminalInput', 'terminalResize', 'terminalCreate', 'terminalClose', 'attachment', 'sessionHistory', 'sessionSearch', 'publicVisit', 'publicAgentsOverview', 'publicAgentsConversation', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'skillsExport', 'skillsImportPlan', 'skillsBackup', 'triggersBackup', 'settingsBackup', 'secretCall', 'compactionGet']);
 
 export interface RunnerHostOptions {
   storage?: () => WorkerStorageStatus;
@@ -128,6 +130,8 @@ export interface RunnerHostOptions {
   sessionTasks?: SessionTasks;
   /** Compactions the owner asked for: a conversation summarized into a new session. */
   compactions?: SessionCompactions;
+  /** Searches what conversations say for the owner's page; the agents' own search is `api`'s. */
+  pageSearch?: PageSearch;
   api?: TowerApi;
   secrets?: SecretRuntime;
   terminals?: WorkspaceTerminals;
@@ -207,7 +211,7 @@ export interface WorkerManagedSection {
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /** Only these read state; every other request is refused while the worker hands off, never half-accepted. */
-const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'attachment', 'cancel', 'respondToApproval', 'terminalInput', 'terminalResize', 'terminalClose', 'compactionGet']);
+const STORAGE_READS = new Set(['snapshot', 'requestHandoff', 'sessionHistory', 'sessionSearch', 'attachment', 'cancel', 'respondToApproval', 'terminalInput', 'terminalResize', 'terminalClose', 'compactionGet']);
 const READS_DURING_HANDOFF = new Set(['snapshot', 'sessionHistory', 'attachment', 'slackOverview', 'slackWorkflow', 'skillsOverview', 'skillsDetail', 'skillsSummary', 'compactionGet']);
 
 /** Hosts an already-started engine, including one adopted during an in-place upgrade. */
@@ -238,7 +242,8 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     return { instance, process: self, revision: ++revision, runs: options.runs.list(), sessions,
       nativeIds: Object.fromEntries(sessions.map(session => [session.id, options.runs.nativeSessionId(session.id)])),
       settled: [...options.runs.settledRunIds()], autoPrompts: options.autoPrompts?.list() ?? [], version: APP_VERSION,
-      capabilities: RUNNER_CAPABILITIES.filter(capability => capability !== 'workerClosed' || !!options.closedSessions).filter(capability => capability !== 'retention' || !!options.retention),
+      capabilities: RUNNER_CAPABILITIES.filter(capability => capability !== 'workerClosed' || !!options.closedSessions).filter(capability => capability !== 'retention' || !!options.retention)
+        .filter(capability => capability !== 'sessionSearch' || !!options.pageSearch),
       ...(options.storage ? { storage: options.storage() } : {}),
       ...(options.closedSessions ? { closedIds: [...options.closedSessions.closedIds()] } : {}),
       ...(options.retention ? { archiveRequestedIds: options.retention.service.requestedIds() } : {}),
@@ -315,7 +320,7 @@ export async function startRunnerHost(options: RunnerHostOptions) {
     if (storage && !storage.admissionOpen && (!STORAGE_READS.has(method) && !typedRead || typedRead && !storage.sessionsAvailable && (args[0] as string).startsWith('sessions.'))) {
       throw new TowerError('unavailable', storage.reason, { disposition: 'not-admitted' });
     }
-    if (storage && !storage.sessionsAvailable && method === 'sessionHistory') throw new TowerError('unavailable', storage.reason);
+    if (storage && !storage.sessionsAvailable && (method === 'sessionHistory' || method === 'sessionSearch')) throw new TowerError('unavailable', storage.reason);
     if (options.closedSessions) {
       // The predecessor's web may have completed a legacy closure write during startup.
       closureReady ??= options.closedSessions.start().then(() => { changed(); }).catch(error => {
@@ -435,6 +440,9 @@ export async function startRunnerHost(options: RunnerHostOptions) {
       case 'cancel': return options.runs.cancel(args[0] as string);
       case 'respondToApproval': return options.runs.respondToApproval(args[0] as string, args[1] as string, args[2] as RunApprovalResponse);
       case 'sessionHistory': return sessionHistory(options.sessions, args);
+      case 'sessionSearch':
+        if (!options.pageSearch) break;
+        return options.pageSearch.run(args[0]);
       case 'compactionStart': case 'compactionGet': case 'compactionCancel': {
         const compactions = options.compactions;
         if (!compactions) break;
@@ -790,12 +798,13 @@ export async function startRunnerHost(options: RunnerHostOptions) {
 }
 
 /** Only the page fields leave the worker; the native file path stays private. */
-async function sessionHistory(sessions: SessionService, [nativeId, before, limit]: unknown[]): Promise<SessionHistoryPage | undefined> {
+async function sessionHistory(sessions: SessionService, [nativeId, before, limit, after]: unknown[]): Promise<SessionHistoryPage | undefined> {
   if (typeof nativeId !== 'string' || !nativeId || nativeId.length > 512) throw new TowerError('invalid', 'Invalid session history request.');
   const page = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const history = await sessions.detail(nativeId, page(before), page(limit));
+  const from = page(after);
+  const history = from === undefined ? await sessions.detail(nativeId, page(before), page(limit)) : await sessions.following(nativeId, from, page(limit));
   if (!history) return undefined;
-  return { messages: history.messages, hasMore: history.hasMore, ...(history.nextBefore !== undefined ? { nextBefore: history.nextBefore } : {}), ...(history.previousUser ? { previousUser: history.previousUser } : {}), ...(history.skipped !== undefined ? { skipped: history.skipped } : {}) };
+  return { messages: history.messages, hasMore: history.hasMore, ...(history.nextBefore !== undefined ? { nextBefore: history.nextBefore } : {}), ...(history.nextAfter !== undefined ? { nextAfter: history.nextAfter } : {}), ...(history.previousUser ? { previousUser: history.previousUser } : {}), ...(history.skipped !== undefined ? { skipped: history.skipped } : {}) };
 }
 
 /**
@@ -1560,6 +1569,8 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // Once more as the provider is about to start: a trigger set up remotely never works in a folder kept from sharing.
       return remoteLaunch.refused(run) ? REMOTE_FOLDER_REFUSED : undefined;
     }, run => remoteLaunch.prepareRun(run));
+    const searchConversation: SearchConversation = async (id, query) => runs.getSession(id) ? (await sessions.search(runs.nativeSessionId(id), query)) ?? { count: 0, matches: [], bytes: 0 } : undefined;
+    const pageSearch = new PageSearch({ sessions: () => visible.allSessions(), search: searchConversation });
     const api = new TowerApi({ stateDir, triggers, runs, github, permissions, followedHost: () => followedHost.reload(),
       remote: async paths => { await exclusions.reload(); await exclusions.prepare(paths, { fresh: true }); return { matcher: exclusions.matcher(), coordinators: coordinators() }; },
       projects: () => {
@@ -1574,7 +1585,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // Local lookups reach every conversation: past work the canvas no longer shows is often the context an agent needs.
       sessions: { list: () => visible.snapshot().sessions, all: () => visible.allSessions(),
         read: async (id, limit, before) => runs.getSession(id) ? (await sessions.detail(runs.nativeSessionId(id), before, limit)) ?? { messages: [], hasMore: false } : undefined,
-        search: async (id, query) => runs.getSession(id) ? (await sessions.search(runs.nativeSessionId(id), query)) ?? { count: 0, matches: [], bytes: 0 } : undefined },
+        search: searchConversation },
       autoPrompts: { submit: async (request, internal) => { await context.refresh(); return autoPrompts.submit(request, internal); }, get: id => autoPrompts.get(id) } });
     const observer = new RetentionObserver({ stateDir, storage: database, journalMembers: () => retentionStore.list().flatMap(entry=>entry.members || []), snapshot: () => sessions.completedRetentionRecords(),
       reconcile: native => runs.sessionList(native), runs: () => runs.list(), settled: () => runs.settledRunIds(),
@@ -1676,7 +1687,7 @@ export async function runRunnerWorker(stateDir: string, testing: Pick<RunnerHost
       // The gate also refuses while a permission commit kept on disk is unresolved. Writes lost since the start are the cleaner's own check.
       ready: async () => { if (paused) return false; await requireEffects(); return !paused; },
       onError: error => console.error(`Old storage receipts were not removed: ${error instanceof Error ? error.message : String(error)}`) });
-    const hostOptions: RunnerHostOptions = { ...testing, settingsBackup, stateDir, sessions, runs, closedSessions, retention, retentionUnavailable, autoPrompts, terminals, slack, github, triggers, publicAgents, skills, sessionTasks: tasks, compactions, api, secrets, capabilities, ledger, exclusions, managed, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
+    const hostOptions: RunnerHostOptions = { ...testing, settingsBackup, stateDir, sessions, runs, closedSessions, retention, retentionUnavailable, autoPrompts, terminals, slack, github, triggers, publicAgents, skills, sessionTasks: tasks, compactions, pageSearch, api, secrets, capabilities, ledger, exclusions, managed, releaseStateLock: release, handoffNonce, storage: () => storageStatus, retryStorage: () => retryNormal!(), storageRecovery, closeStorage, onCloseFailure: () => unavailable(), handoffCarry: () => secrets.handoff(), secretBlocks: () => secrets.blocks(), secretShares: () => secrets.shares(),
       onIdle: async () => { receiptCleanup.stop(); await retention?.service.quiesce(); await temporary.quiesce(); await Promise.all([runs.pauseAttachmentCleanup(), autoPrompts.pauseAttachmentCleanup()]); clearInterval(secretExpiry); secrets.close(); stopTelling(); await tools?.stop(); triggers.close(); await triggers.settle(); github.close(); slack.close(); publicAgents.close(); await publicAgents.flush(); skills.close(); await skills.flush(); await tasks.close(); await compactions.close(); worktrees.close(); await worktrees.flush(); reviewer.close(); await reviewer.flush(); await runner.flush(); clearInterval(expiryTimer); permissions.close(); await permissions.flush(); await sessions.quiesce().catch(() => {}); sessions.stop(); terminals.dispose(); await autoPrompts.close(); await runs.close(); },
       inFlight: () => secrets.inFlight() || restoringSkills || slack.hasInFlight() || triggers.inFlight() || github.inFlight() || publicAgents.inFlight() || skills.inFlight() || tasks.inFlight() || compactions.inFlight() || worktrees.inFlight() || reviewer.inFlight() || runner.inFlight() || runNotices.size > 0 || Boolean(tools?.busy()),
       // A forced update waits only for a compaction creating its session; one still reading or summarizing stops with the worker.
