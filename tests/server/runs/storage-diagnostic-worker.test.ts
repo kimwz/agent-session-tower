@@ -122,6 +122,7 @@ test('explicit same-worker retry rechecks a repaired private database path witho
   const worker = await launchDiagnostic(t, root, state, paths);
   const held = await waitForStorage(worker, false);
   assert.equal(held.snapshot?.storage?.code, 'storage-state-invalid');
+  assert.equal(held.snapshot?.restoring, true, 'its empty lists are not its real ones');
   assert.equal((await worker.call('create')).error?.disposition, 'not-admitted');
   // The retry answers once its attempt has finished.
   assert.equal(((await worker.call('storageRetry')).result as { admissionOpen: boolean }).admissionOpen, false, 'unrepaired non-file DB remains refused');
@@ -130,6 +131,7 @@ test('explicit same-worker retry rechecks a repaired private database path witho
   assert.equal((retried.result as { state: string }).state, 'ready', worker.diagnosis());
   const ready = await waitForStorage(worker, true, 'ready');
   assert.equal(ready.instance, held.instance);
+  assert.equal(ready.snapshot?.restoring, undefined);
   assert.deepEqual(ready.snapshot?.storage?.identity, held.snapshot?.storage?.identity);
   assert.equal((await lstat(database)).isFile(), true);
 });

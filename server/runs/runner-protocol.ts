@@ -22,6 +22,8 @@ export interface RunnerSnapshot {
   /** The worker's own process, so the web can prove later that it ended. Absent from workers that predate it. */
   process?: ProcessIdentity;
   storage?: WorkerStorageStatus;
+  /** Present while the worker has not restored its runs and Auto Prompt jobs: the lists here are not yet its real ones. */
+  restoring?: true;
   revision: number;
   runs: Run[];
   sessions: Session[];
