@@ -136,7 +136,7 @@ export function ChangesList({ changes, edits, opened, onToggle, detail }: { chan
       <p>{baseText(changes)}</p>
       <p>{t('폴더 전체의 변경이라, 같은 폴더에서 일한 다른 대화의 변경도 들어 있을 수 있습니다.')}{marked && ` ${t('‘이 대화’는 이 대화가 편집 도구로 고친 파일입니다.')}`}{edits?.cut && ` ${t('대화가 길어, 이 대화가 고친 파일은 최근 부분에서만 찾았습니다.')}`}</p>
       {Boolean(edits?.outside) && <p className="is-notice">{t('이 대화가 고친 파일 {0}개는 이 폴더 밖(예: 따로 만든 워크트리)에 있어 여기에 없습니다.', { 0: edits!.outside })}</p>}
-      {changes.uncounted && <p className="is-notice">{t('저장소가 커서 줄 수와 이름 변경은 계산하지 못했습니다.')}</p>}
+      {changes.uncounted && <p className="is-notice">{t('저장소가 커서 줄 수와 이름 변경은 계산하지 못했습니다. 내용이 그대로인 파일도 들어 있을 수 있습니다.')}</p>}
       {changes.cut && <p className="is-notice">{t('바뀐 파일이 많아 {0}개까지만 보여 줍니다.', { 0: changes.files.length })}</p>}
     </div>
     {changes.files.length ? <ul className="workspace-change-list">{changes.files.map(change => <ChangeRow key={change.path} change={change} edited={isMine(change)} open={opened.has(change.path)} onToggle={() => onToggle(change.path)}>{opened.has(change.path) && detail(change)}</ChangeRow>)}</ul>

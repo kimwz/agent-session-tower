@@ -46,6 +46,80 @@ test('a patch a command applied in a folder of its own is that folder’s edit',
   assert.deepEqual(script(`const folder = pick();\nawait tools.exec_command({cmd: ${JSON.stringify(command('src/a.ts'))}, workdir: folder});`), []);
 });
 
+test('a patch applied after a cd is an edit of that folder, and of no folder when it cannot be told which', () => {
+  const read = (payload: object) => parseMessages('codex', { type: 'response_item', timestamp: at, payload }, 0, at).flatMap(message => editedFiles(message, '/work/main')).map(file => `${file.cwd}: ${file.path}`);
+  const patch = '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-it\'s 1\n+2 && cd /elsewhere\n*** End Patch', here = `<<'EOF'\n${patch}\nEOF`;
+  const run = (cmd: string, args: object = {}) => read({ type: 'function_call', name: 'exec_command', call_id: 'c', arguments: JSON.stringify({ cmd, ...args }) });
+  const script = (source: string) => read({ type: 'custom_tool_call', name: 'exec', call_id: 'c', input: source });
+  const feature = ['/work/feature: src/a.ts'], main = ['/work/main: src/a.ts'];
+  for (const [command, files] of [
+    [`cd ../feature && apply_patch ${here}`, feature],
+    [`cd /work/feature && git status && apply_patch ${here}\ngit diff`, feature],
+    [`cd ../feature && cat a.ts && printf x > b && applypatch ${here}`, feature],
+    [`git -C ../feature status\napply_patch ${here}`, main],
+    [`cat <<'EOF' | apply_patch\n${patch}\nEOF`, main],
+    [`apply_patch ${here}\napply_patch ${here}`, [...main, ...main]],
+    // The shell decides at run time, or the last folder is not certain.
+    [`cd "$TREE" && apply_patch ${here}`, []],
+    [`cd feature && apply_patch ${here}`, []],
+    [`cd ../feature; apply_patch ${here}`, []],
+    [`cd ../feature || apply_patch ${here}`, []],
+    [`(cd ../feature && apply_patch ${here}\n)`, []],
+    [`if true; then apply_patch ${here}\nfi`, []],
+    [`apply_patch ${here}\ncd ../feature && apply_patch ${here}`, []],
+    [`cat > later.patch ${here}`, []],
+  ] as const) {
+    assert.deepEqual(run(command), files, command);
+    assert.deepEqual(script(`text(await tools.exec_command({cmd: ${JSON.stringify(command)}}))`), files, `in a script: ${command}`);
+  }
+  assert.deepEqual(run(`cd ../feature && apply_patch ${here}`, { workdir: '/other/main' }), ['/other/feature: src/a.ts']);
+  assert.deepEqual(run(`cd "$TREE" && apply_patch ${here.replace('src/a.ts', '/work/feature/a.ts')}`), ['/work/main: /work/feature/a.ts'], 'a whole path needs no folder');
+  assert.deepEqual(run(`cat > later.patch ${here.replace('src/a.ts', '/work/main/src/a.ts')}`), [], 'a patch that is only written down');
+  assert.deepEqual(read({ type: 'function_call', name: 'shell', call_id: 'c', arguments: JSON.stringify({ command: ['bash', '-lc', `cd ../feature && apply_patch ${here}`] }) }), feature);
+  // A command that is not written out in the call may start with a cd; a patch the script applies itself does not.
+  assert.deepEqual(script(`tools.exec_command({cmd: \`cd ../feature && apply_patch ${here}\`})`), []);
+  assert.deepEqual(script(`const patch = \`${patch}\`;\nawait tools.apply_patch(patch); await tools.exec_command({cmd: "cd ../feature && npm test"})`), main);
+  assert.deepEqual(script(`await eval(load("patch"))(\`${patch}\`)`), main);
+});
+
+test('a patch that Codex says it did not apply is not the conversation’s edit', async () => {
+  const patch = '*** Begin Patch\n*** Update File: a.ts\n@@\n-1\n+2\n*** End Patch', wall = 'Wall time 0.1 seconds\nOutput:\n';
+  const kept = async (call: object, output: unknown) => {
+    const type = (call as { type: string }).type === 'custom_tool_call' ? 'custom_tool_call_output' : 'function_call_output';
+    const messages = [{ call_id: 'c', ...call }, { type, call_id: 'c', output }].flatMap((payload, index) => parseMessages('codex', { type: 'response_item', timestamp: at, payload }, index, at));
+    return (await conversationEdits([session('main')], async id => ({ session: session(id), messages, hasMore: false }))).files.length === 1;
+  };
+  const parts = (...texts: string[]) => texts.map(text => ({ type: 'input_text', text }));
+  const script = { type: 'custom_tool_call', name: 'exec', input: `text(await tools.apply_patch(\`${patch}\`))` };
+  const tool = { type: 'custom_tool_call', name: 'apply_patch', input: patch };
+  const command = { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: `apply_patch <<'EOF'\n${patch}\nEOF` }) };
+  const mismatch = 'Failed to find expected lines in /work/a.ts:\n1', refused = `apply_patch verification failed: ${mismatch}`, applied = 'Success. Updated the following files:\nM a.ts\n';
+  for (const [call, output] of [
+    [script, parts(`Script failed\n${wall}`, `Script error:\n${refused}`)],
+    [script, parts(`Script completed\n${wall}`, `Error: ${refused}`)],
+    [script, parts(`Script failed\n${wall}`, 'Script error:\nTypeError: x is not a function')],
+    [script, parts(`Script completed\n${wall}`, JSON.stringify({ chunk_id: '1', exit_code: 1, output: `${mismatch}\n` }))],
+    [tool, refused], [tool, 'patch rejected by user'], [tool, 'aborted by user after 2.1s'],
+    [tool, JSON.stringify({ output: refused, metadata: { exit_code: 1, duration_seconds: 0 } })],
+    [tool, JSON.stringify({ output: 'cannot write', metadata: { exit_code: 1, duration_seconds: 0 } })],
+    [tool, `Exit code: 1\nWall time: 0 seconds\nOutput:\nInvalid patch hunk on line 2: 'x'`],
+    [command, `Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 1\nOriginal token count: 9\nOutput:\nno such command`],
+    [command, refused],
+  ] as const) assert.equal(await kept(call, output), false, JSON.stringify(output));
+  for (const [call, output] of [
+    [script, parts(`Script completed\n${wall}`, '{}')],
+    // What the script ran after its patch failed, not the patch.
+    [script, parts(`Script completed\n${wall}`, '{}', JSON.stringify({ chunk_id: '1', exit_code: 1, output: 'Process exited with code 1\nExit code: 1\naborted by user' }))],
+    [script, parts(`Script completed\n${wall}`, '{}', 'src/x.ts:3: // apply_patch verification failed')],
+    [script, parts(`Script running with cell ID 3\n${wall}`)],
+    [tool, applied], [tool, JSON.stringify({ output: applied, metadata: { exit_code: 0, duration_seconds: 0 } })],
+    [tool, `Exit code: 0\nWall time: 0 seconds\nOutput:\n${applied}`],
+    [command, `Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\n${applied}`],
+    [command, `Chunk ID: 1\nWall time: 9 seconds\nProcess exited with code 1\nOutput:\n${applied}\n1 test failed`],
+    [command, `Chunk ID: 1\nWall time: 10 seconds\nProcess running with session ID 4\nOutput:\n`],
+  ] as const) assert.equal(await kept(call, output), true, JSON.stringify(output));
+});
+
 test('an edit that failed is not the conversation’s, wherever its result was read', async () => {
   const result = (callId: string, isError?: boolean): ChatMessage => ({ id: `${callId}:result`, role: 'tool', toolName: 'result', text: '', timestamp: at, callId, ...(isError === undefined ? {} : { isError }) });
   const pages = [[edit('1', '/work/refused.ts', 'c1'), edit('2', '/work/kept.ts', 'c2')],

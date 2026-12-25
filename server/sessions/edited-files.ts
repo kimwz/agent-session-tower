@@ -1,6 +1,7 @@
+import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ChatMessage, Session, SessionDetail } from '../../shared/types.js';
-import { codexShellCalls } from '../worktrees/commands.js';
+import { codexShellCalls, commandFolders, type ShellCall } from '../worktrees/commands.js';
 
 /** A file an agent changed with an edit tool, as the tool named it: absolute, or relative to `cwd`, the folder it worked in. */
 export interface EditedFile { cwd: string; path: string }
@@ -16,26 +17,61 @@ const TIME_MS = 5000;
 const patched = (text: string): string[] => !text.includes('*** Begin Patch') ? []
   : [...text.matchAll(/\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)(?=\\r|\\n|[\r\n]|$)/g)].map(match => match[1]!.trim()).filter(Boolean);
 
+/** Relative paths are only known with the folder they are in; `cwd` is the conversation's. */
+const inFolder = (paths: string[], folder: string | undefined, cwd: string): EditedFile[] => paths.flatMap(path => folder || isAbsolute(path) ? [{ cwd: folder ?? cwd, path }] : []);
+
 /**
- * The files one Codex tool call patched. A patch is the tool's whole input, or is sent by a shell command, which can name
- * a folder of its own (`workdir`), itself or inside a script. Where that folder cannot be read (a long input is cut),
+ * The files a shell command patched, in the one folder it runs `apply_patch` in (`cd ../feature && apply_patch …`). A
+ * patch that it only writes down, or hands to something else, edited nothing.
+ */
+function shellEdits({ command, cwd: start }: ShellCall, cwd: string): EditedFile[] {
+  const paths = patched(command);
+  const folders = paths.length ? [...new Set(commandFolders(command, start, homedir(), ['apply_patch', 'applypatch']))] : [];
+  return folders.length ? inFolder(paths, folders.length === 1 ? folders[0] : undefined, cwd) : [];
+}
+/** How often `apply_patch` stands in a text as a shell runs it, not as a script calls it. */
+const shellPatches = (text: string) => [...text.replace(/\*\*\* Begin Patch.*?\*\*\* End Patch/gs, '').matchAll(/\bapply_?patch\s*<|[|&;]\s*apply_?patch\b(?!\s*\()|\bapply_?patch\s+[^\s(]/g)].length;
+
+/**
+ * The files one Codex tool call patched. A patch is the tool's whole input, or is sent by a shell command, which can run in
+ * a folder of its own (`workdir`, `cd`), itself or inside a script. Where that folder cannot be read (a long input is cut),
  * only the files named by their whole path are known.
  */
 function codexEdits(source: string, cwd: string): EditedFile[] {
   const files = patched(source);
   if (!files.length) return [];
-  const named = (paths: string[], folder: string | undefined) => paths.flatMap(path => folder || isAbsolute(path) ? [{ cwd: folder ?? cwd, path }] : []);
-  if (source.trimStart().startsWith('*** Begin Patch')) return named(files, cwd);
+  if (source.trimStart().startsWith('*** Begin Patch')) return inFolder(files, cwd, cwd);
   if (source.trimStart().startsWith('{')) {
     let input: Record<string, unknown>;
-    try { input = JSON.parse(source); } catch { return named(files, undefined); }
+    try { input = JSON.parse(source); } catch { return inFolder(files, undefined, cwd); }
     const calls = codexShellCalls({ type: 'function_call', arguments: { ...input, workdir: input.workdir ?? input.working_directory } }, cwd);
-    return calls.length ? calls.flatMap(call => named(patched(call.command), call.cwd)) : named(files, cwd);
+    return calls.length ? calls.flatMap(call => shellEdits(call, cwd)) : inFolder(files, cwd, cwd);
   }
-  const sent = codexShellCalls({ type: 'custom_tool_call', input: source }, cwd).flatMap(call => named(patched(call.command), call.cwd));
-  const known = new Set(sent.map(file => file.path)), rest = files.filter(path => !known.has(path));
-  // The script's own patches are applied in the conversation's folder; a command it writes otherwise may run elsewhere.
-  return [...sent, ...named(rest, source.includes('apply_patch(') || !source.includes('workdir') ? cwd : undefined)];
+  const calls = codexShellCalls({ type: 'custom_tool_call', input: source }, cwd);
+  const sent = new Set(calls.flatMap(call => patched(call.command)));
+  // The script's own patches are applied in the conversation's folder; a command that could not be read may run elsewhere.
+  const elsewhere = shellPatches(source) > calls.reduce((sum, call) => sum + shellPatches(call.command), 0) || (source.includes('workdir') && !source.includes('apply_patch('));
+  return [...calls.flatMap(call => shellEdits(call, cwd)), ...inFolder(files.filter(path => !sent.has(path)), elsewhere ? undefined : cwd, cwd)];
+}
+
+const said = (words: string) => new RegExp(String.raw`(?:^|"(?:text|output)":\s*")(?:\w*\s?[Ee]rror:\s*)*(?:${words})`, 'm');
+/** What Codex's `apply_patch` says of a patch it did not apply, or not wholly, and of one it did. */
+const REFUSED = said("apply_patch verification failed|patch rejected|Invalid patch|Failed to (?:find expected lines in |find context '|read file to update |delete file |write file )");
+const APPLIED = said('Success\\. Updated the following files');
+/** What Codex puts above the output of a script or command that failed, or says in place of it. */
+const FAILED = said('Script (?:failed|terminated)\\b|(?:Process exited with code|Exit code:) (?!0\\b)-?\\d|aborted by user|execution error|exec_command failed|command timed out');
+
+/**
+ * Whether Codex's answer to a call that patched files says that it failed: Codex keeps no flag for it. An answer in parts
+ * is their JSON here, so a new line in it can be written `\n`. A command that failed after its patch was applied edited
+ * the files; what other commands of a script printed says nothing about its patch.
+ */
+function codexFailed(answer: string): boolean {
+  const text = answer.replace(/\\+n/g, '\n').replace(/\\+"/g, '"');
+  if (REFUSED.test(text)) return true;
+  const output = text.search(/^Output:/m);
+  const above = output < 0 ? text.split('\n', 1)[0]! : text.slice(0, output);
+  return (FAILED.test(above) || /^\{"output":.*"metadata":\s*\{\s*"exit_code":\s*(?!0\b)-?\d/s.test(text)) && !APPLIED.test(text);
 }
 
 /** The files one tool call edited. A long input is cut in the middle of its JSON, so the name is looked for in the text. */
@@ -62,15 +98,18 @@ export async function conversationEdits(sessions: readonly Session[], read: (id:
   const found = new Map<string, EditedFile>();
   for (const session of sessions.slice(0, MOST_SESSIONS)) {
     let before: number | undefined;
-    // Read from the end, a call's result comes before the call. Codex's results do not say whether they failed.
-    const failed = new Set<string>();
+    // Read from the end, a call's result comes before the call; it is kept until then.
+    const results = new Map<string, ChatMessage>();
     do {
       if (budget.signal?.aborted || pages-- <= 0 || now() > deadline || found.size >= MOST_FILES) return { files: [...found.values()], cut: true };
       const page = await read(session.id, before, PAGE);
-      for (const message of page?.messages ?? []) if (message.isError && message.callId) failed.add(message.callId);
+      for (const message of page?.messages ?? []) if (message.callId && message.toolName === 'result') results.set(message.callId, message);
       for (const message of page?.messages ?? []) {
-        if (message.callId && failed.has(message.callId)) continue;
-        for (const file of editedFiles(message, session.cwd)) found.set(`${file.cwd}\0${file.path}`, file);
+        if (message.toolName === 'result') continue;
+        const files = editedFiles(message, session.cwd), result = message.callId ? results.get(message.callId) : undefined;
+        if (message.callId) results.delete(message.callId);
+        if (!files.length || (result && (result.isError ?? codexFailed(result.text)))) continue;
+        for (const file of files) found.set(`${file.cwd}\0${file.path}`, file);
       }
       before = page?.hasMore ? page.nextBefore : undefined;
     } while (before !== undefined);

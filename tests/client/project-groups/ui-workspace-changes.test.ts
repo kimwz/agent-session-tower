@@ -47,7 +47,7 @@ test('a folder with nothing to show, and an answer that was cut, say so plainly'
   assert.match(text(list({ base: { kind: 'empty' } })), /아직 커밋이 없는 저장소/);
   const cut = text(list({ files: [{ path: 'a', status: 'added' }], cut: true, uncounted: true }));
   assert.match(cut, /1개까지만 보여 줍니다/);
-  assert.match(cut, /계산하지 못했습니다/);
+  assert.match(cut, /계산하지 못했습니다\. 내용이 그대로인 파일도 들어 있을 수 있습니다/);
 });
 
 test('a file’s change shows its lines, or why there are none', () => {

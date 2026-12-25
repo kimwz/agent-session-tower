@@ -930,7 +930,7 @@ export const english: Record<string, string> = {
   '비교 기준이던 커밋이 더는 없습니다. 목록을 새로고침하세요.': 'The commit this was compared with is gone. Refresh the list.',
   '비교 기준 커밋이 올바르지 않습니다.': 'The base commit is not valid.',
   '이 대화가 고친 파일 {0}개는 이 폴더 밖(예: 따로 만든 워크트리)에 있어 여기에 없습니다.': 'Files this conversation changed outside this folder (in a separate worktree, for example), not listed here: {0}.',
-  '저장소가 커서 줄 수와 이름 변경은 계산하지 못했습니다.': 'The repository is large, so lines were not counted and renames not found.',
+  '저장소가 커서 줄 수와 이름 변경은 계산하지 못했습니다. 내용이 그대로인 파일도 들어 있을 수 있습니다.': 'The repository is large, so lines were not counted and renames not found. Files with the same content may be listed too.',
   '바뀐 파일이 많아 {0}개까지만 보여 줍니다.': 'Many files changed; only {0} are shown.',
   '바뀐 파일이 없습니다.': 'No files changed.',
   '변경 내용을 불러오는 중…': 'Loading changes…',
