@@ -128,7 +128,6 @@ export async function appPage() {
       const now = Date.now();
       const { asked, pass } = page.serve(t, request => answer(request) ?? usual(request));
       t.mock.timers.setTime(now);
-      t.after(() => page.render(null));
       await page.render(createElement(App)); await settle();
       const streams = () => Stream.all.filter(stream => stream.url.startsWith('/api/events'));
       let frame = 0;

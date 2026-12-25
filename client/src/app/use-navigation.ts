@@ -19,7 +19,7 @@ export type Navigation = ReturnType<typeof useNavigation>;
 
 /**
  * Where the owner is: the page, the conversation or monitor open on it, and what lies over it or beside it. The address
- * holds the page and the conversation. Going anywhere closes what was over the place left.
+ * holds the page and the conversation.
  */
 export function useNavigation(slack: SlackStatusSummary | null) {
   const [selectedId, setSelectedId] = useState<string | null>(readSelection);
@@ -142,8 +142,8 @@ export function useNavigation(slack: SlackStatusSummary | null) {
 
   return {
     page, shownPage, switchPage, choosePage, phone, focusId,
-    selectedId, activeChatId, selectedSlackId, triggerEventId, monitorOpen, panelOpen, selectSession, selectSlack, selectTriggerEvent, closePanel, chatPlace: chatPlace?.sessionId === activeChatId ? chatPlace : undefined, openAt, leavePlace,
-    sidebarIsDrawer, sidebarOpen, drawerOpen, listIsPage, openSidebar, closeDrawer, toggleSidebar, showHelp, setShowHelp,
+    activeChatId, selectedSlackId, triggerEventId, monitorOpen, panelOpen, selectSession, selectSlack, selectTriggerEvent, closePanel, chatPlace: chatPlace?.sessionId === activeChatId ? chatPlace : undefined, openAt, leavePlace,
+    sidebarOpen, drawerOpen, listIsPage, openSidebar, closeDrawer, toggleSidebar, showHelp, setShowHelp,
     todoDrawer, todoSidebarOpen, onTodoSidebarOpen, todoChatId, setTodoChatId, closeTodoChat, todoChatClose, issueChatId, setIssueChatId, issueChatClose,
   };
 }

@@ -41,7 +41,7 @@ export function useSessionList({ snapshot, view, hosts, hostsComplete }: TowerSn
   const chooseMachine = useCallback((value: string) => { setMachine(value); setProject('all'); }, []);
   const resetFilters = useCallback(() => { setQuery(''); setMachine('all'); setProvider('all'); setProject('all'); setStatus('all'); }, []);
   const showAllTime = useCallback(() => { resetFilters(); setPeriod('all'); }, [resetFilters]);
-  /** Lets go of everything that could hide a session just made. */
+  /** Lets go of every filter that could keep a session just made out of the list. */
   const showNewest = useCallback(() => { setShowClosed(false); resetFilters(); setPeriod('7'); }, [resetFilters]);
   const toggleClosed = () => { setShowClosed(value => !value); setListLimit(LIST_STEP); };
   const showMore = () => setListLimit(value => value + LIST_STEP);

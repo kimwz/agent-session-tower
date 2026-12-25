@@ -37,7 +37,7 @@ test('a session’s secrets are read once a minute, every ten seconds while the 
   assert.match(page.text(), /^KEY/, 'the chip of a secret used here needs no window');
   await pass(59_000); assert.equal(reads(asked), 1);
   await pass(1_000); assert.equal(reads(asked), 2);
-  await open(); assert.equal(reads(asked), 3);
+  await pass(30_000); await open(); assert.equal(reads(asked), 3, 'once, though it was due by the window’s own clock too');
   await pass(10_000); assert.equal(reads(asked), 4);
   await pass(10_000); assert.equal(reads(asked), 5);
   await close(); await page.settle(); assert.equal(reads(asked), 5, 'closing asks for nothing');
@@ -111,6 +111,20 @@ test('a look asked for during a change waits for its end', async t => {
   assert.equal(reads(asked), before + 1);
 });
 
+test('what a change answered ends it, whatever is looked at after it', async t => {
+  const created = later();
+  let answer: unknown = secrets();
+  const { asked } = page.serve(t, ({ method }) => method === 'POST' ? created.answer : answer);
+  await chat(); await page.settle();
+  await open(); await paste('FAKE_VALUE'); await submit();
+  answer = later().answer; await focus();
+  const before = reads(asked);
+  created.give(secrets(['PASTED'])); await page.settle();
+  assert.equal(reads(asked), before + 1, 'the look the focus asked for');
+  assert.match(page.text(), /이 세션에 연결했습니다/);
+  assert.equal(page.usable('button').some(item => item['aria-label'] === 'PASTED 이 세션에서 끊기'), true);
+});
+
 test('a refused change says why and leaves what was shown', async t => {
   const { asked, pass } = page.serve(t, ({ method }) => method === 'POST' ? refused('이 폴더에는 공유할 수 없습니다', 400) : secrets(['KEY']));
   await chat(); await page.settle();
@@ -135,6 +149,40 @@ test('a value pasted over a locked vault goes out after the unlock, and the list
   assert.deepEqual(changes(asked), [['unlock', { password: 'FAKE_PASSWORD' }], ['create', { name: 'SESSION_SECRET', kind: 'scalar', value: 'FAKE_VALUE', connect: 'session', temporary: true, sessionId: 'claude:one' }]]);
   assert.match(page.text(), /이 세션에 연결했습니다/);
   assert.match(page.text(), /PASTED/);
+});
+
+test('nothing is looked at while the vault is being unlocked, and the value goes out without waiting for the look after it', async t => {
+  const unlocked = later(); let answer: unknown = locked;
+  const { asked } = page.serve(t, ({ method, path }) => method === 'GET' ? answer : path.endsWith('create') ? secrets(['PASTED']) : unlocked.answer);
+  await chat(); await page.settle();
+  await open(); await paste('FAKE_VALUE');
+  await page.fire(page.find('input').find(item => item.type === 'password')!, 'onChange', { target: { value: 'FAKE_PASSWORD' } });
+  await submit();
+  const before = reads(asked);
+  answer = secrets(); await focus();
+  assert.equal(reads(asked), before);
+  assert.equal(page.find('input').some(item => item.type === 'password'), true, 'the form being sent is still there');
+  answer = later().answer;
+  unlocked.give({ ok: true }); await page.settle();
+  assert.deepEqual(changes(asked).map(([action]) => action), ['unlock', 'create']);
+  assert.match(page.text(), /이 세션에 연결했습니다/);
+});
+
+test('why a change failed is not said after the page signed in again', async t => {
+  const slow = later(); let answer: unknown = refused('이 폴더에는 공유할 수 없습니다', 400);
+  page.serve(t, ({ method }) => method === 'POST' ? answer : secrets(['KEY']));
+  await chat(); await page.settle();
+  await open(); await available();
+  await page.press('이 세션에서 끊기'); await page.settle();
+  assert.match(page.text(), /이 폴더에는 공유할 수 없습니다/);
+  await chat('claude:one', 'second'); await page.settle();
+  assert.match(page.text(), /최근 사용/);
+  assert.doesNotMatch(page.text(), /이 폴더에는 공유할 수 없습니다/);
+  answer = slow.answer;
+  await page.press('이 세션에서 끊기');
+  await chat('claude:one', 'third'); await page.settle();
+  slow.give(refused('이 폴더에는 공유할 수 없습니다', 400)); await page.settle();
+  assert.doesNotMatch(page.text(), /이 폴더에는 공유할 수 없습니다/);
 });
 
 test('the password the server still misses is asked for without a word of failure', async t => {

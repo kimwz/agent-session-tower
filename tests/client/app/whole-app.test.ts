@@ -172,7 +172,6 @@ test('on the todos Esc closes the help, then the master’s conversation over th
 
 test('the canvas’s keys: a new session, Auto Prompt, hidden folders and the search', async t => {
   const app = await page.open(t, { sessions: [session('one')], state: { groups: [{ cwd: '/work/app', title: '', pinned: false, hidden: true }] as unknown as ProjectGroup[] } });
-  const asleep = () => page.all('.auto-prompt-dialog')[0]?.props.open !== undefined;
   assert.match(text('main'), /폴더가 숨겨져 있습니다/);
   await app.key('A', { shiftKey: true });
   assert.match(text('main'), /Title one/);
@@ -182,8 +181,10 @@ test('the canvas’s keys: a new session, Auto Prompt, hidden folders and the se
   await app.key('N', { shiftKey: true }); assert.equal(page.all('.new-session-form').length, 1);
   await click('새 세션 창 닫기');
   page.element('main').focus();
+  assert.equal(page.all('.auto-prompt-dialog[open]').length, 0);
   await app.key('P', { shiftKey: true });
-  assert.equal(page.all('dialog[open]').length, 1); assert.equal(asleep(), false);
+  assert.deepEqual(page.all('dialog[open]').map(item => item.text), page.all('.auto-prompt-dialog[open]').map(item => item.text));
+  assert.equal(page.all('.auto-prompt-dialog[open]').length, 1);
 });
 
 // A phone shows one thing at a time.

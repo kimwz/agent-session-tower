@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ClipboardPaste, KeyRound, ListChecks, X } from 'lucide-react';
 import type { SecretSessionView } from '../../../shared/secrets';
@@ -20,9 +20,10 @@ function useSecretSession(token: string, sessionId: string, open: boolean) {
   // Named by the token too: nothing read or answered before another sign-in is shown after it.
   const key = token ? `secrets ${token} ${sessionId}` : undefined;
   const { value: view, error: unread, loading, renew, during } = useRead<SecretSessionView>(key, { read: signal => readSecretSession(sessionId, signal), every: last => pollDelay(last, open) });
-  const { busy, error, run, say } = useChange(open);
+  const { busy, error, run, say } = useChange(`${key} ${open}`);
   // Opening the window reads now, and so does the page regaining focus: also in a state that is otherwise not read again.
-  useEffect(() => {
+  // In the layout effect, so before the reading looks at its clock, which the open window sets shorter: it asks once.
+  useLayoutEffect(() => {
     const read = () => void renew();
     if (open) read();
     window.addEventListener('focus', read);
@@ -36,15 +37,19 @@ function useSecretSession(token: string, sessionId: string, open: boolean) {
     const done = await run(async () => {
       try {
         if (SESSION_ACTIONS.has(action)) await during(() => postSecret<SecretSessionView>(action, token, { ...body as Record<string, unknown>, ...secretSession(sessionId) }), next => next);
-        // Not waited for: what follows an unlock is sent at once, and answers with the view itself.
-        else await postSecret<unknown>(action, token, body).finally(() => void renew());
+        else {
+          // Nothing is read under it, which would take the password form away, but the look after it is not waited for:
+          // what follows an unlock is sent at once, and answers with the view itself.
+          const sent = postSecret<unknown>(action, token, body);
+          await Promise.race([sent, during(() => sent)]);
+        }
       } catch (failure) {
         const code = failureCode(failure);
         throw new Error(code && here.current === key && refused?.(code) ? '' : secretFailure(failure, t, action));
       }
     });
     return !!done && here.current === key;
-  }, [key, token, sessionId, run, during, renew, t]);
+  }, [key, token, sessionId, run, during, t]);
   const reload = useCallback(() => { say({}); void renew(); }, [say, renew]);
   return { view, error: error || (unread && !loading ? secretLoadFailure(unread, t) : ''), busy: !!busy, change, reload };
 }
