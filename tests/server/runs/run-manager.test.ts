@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { MASTER_FOLDER } from '../../../shared/master.js';
@@ -1513,6 +1513,42 @@ test('a session that disappears before the last look fails the run, removes the 
   assert.equal(written.length, 1, 'the config had been written before the last look');
   assert.deepEqual(f.spawned, []);
   await f.removed(written);
+});
+
+for (const kind of ['codex', 'bridge'] as const) {
+  test(`a session that disappears before a ${kind} turn's last look fails the run, closes the prepared adapter and starts nothing`, async t => {
+    const log: string[] = [];
+    const bridge: OpenCodexBridge = async () => { log.push('open'); return { done: Promise.resolve(), start: async () => { log.push('start'); }, cancel: async () => {}, close: () => { log.push('close'); } }; };
+    const f = await adapters(t, kind === 'codex' ? { stdio: stdioAdapter(log) } : { bridge, held: true });
+    let looks = 0;
+    // The pump's look passes; the one after the adapter was opened is the last that waits.
+    f.manager.setLaunchGate(() => undefined, async () => { if (++looks === 2) { assert.deepEqual(log, ['open']); f.sessions.delete(f.first); } });
+    const run = await f.manager.enqueue(f.first, 'Never sent', {}, { origin: { kind: 'owner' } });
+    const result = await finished(f.manager, run.id);
+    assert.deepEqual([result.status, result.error], ['error', 'Session no longer exists. Refresh and select another session.']);
+    assert.deepEqual(log, ['open', 'close']);
+  });
+}
+
+test('a private MCP config that cannot be removed does not hide why the turn did not start', async t => {
+  t.mock.method(console, 'error', () => {});
+  for (const [why, act] of [
+    ['The launch look failed.', () => { throw new Error('The launch look failed.'); }],
+    ['Session no longer exists. Refresh and select another session.', f => { f.sessions.delete(f.id); }],
+  ] as [string, (f: Awaited<ReturnType<typeof claudeWithPrivateConfig>>) => void][]) await t.test(why, async t => {
+    const f = await claudeWithPrivateConfig(t);
+    let looks = 0;
+    f.manager.setLaunchGate(() => undefined, (() => {
+      if (++looks !== 3) return Promise.resolve();
+      // Another folder stands in its place, which the removal refuses to touch.
+      const folder = dirname(f.writtenConfigs()[0]!); renameSync(folder, `${folder}-moved`); mkdirSync(folder, { mode: 0o700 });
+      act(f);
+      return Promise.resolve();
+    }) as (run: Run) => Promise<void>);
+    const run = await f.manager.enqueue(f.id, 'Use the tools');
+    assert.equal((await finished(f.manager, run.id)).error, why);
+    assert.equal((await f.configs()).length, 2, 'the removal failed');
+  });
 });
 
 test('a bridge whose start reports the end and then rejects ends once: the reported error stays and is not written again', async t => {

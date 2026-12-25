@@ -92,7 +92,11 @@ export class UpdateDrain {
     }
     // No turn holds a process kept for background work: at the deadline it stops like the turns, or the worker
     // could never hand over. The run it served keeps its outcome.
-    if (now >= drain.deadline) for (const [id, turn] of this.live.entries()) { const run = this.table.runs.get(id); if (run && FINISHED.has(run.status)) void turn.stop(); }
+    if (now >= drain.deadline) for (const [id, turn] of this.live.entries()) {
+      const run = this.table.runs.get(id);
+      // best-effort: a Codex turn refuses a stop nobody confirmed, but has reported its end by then.
+      if (run && FINISHED.has(run.status)) void turn.stop().catch(() => {});
+    }
   }
 
   /** Inserts the wrap-up request into a running turn. A request that surely did not reach it is removed and tried again. */

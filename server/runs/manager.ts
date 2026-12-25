@@ -83,7 +83,7 @@ export class RunManager extends EventEmitter {
   protected readonly outcomes: Outcomes;
   protected readonly notices: ToolNotices;
   protected readonly queue: Queue;
-  private readonly retention: RetentionGate;
+  protected readonly retention: RetentionGate;
   private readonly permissions: PermissionContinuations;
   private readonly limits: LimitContinuations;
   private readonly gate: LaunchGate;

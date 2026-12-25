@@ -8,6 +8,7 @@ import type { Outcomes } from '../../../server/runs/outcomes.js';
 import type { UpdateDrain } from '../../../server/runs/update-drain.js';
 import type { RunTable } from '../../../server/runs/run-table.js';
 import type { RunView } from '../../../server/runs/run-view.js';
+import type { RetentionGate } from '../../../server/runs/retention-gate.js';
 import type { AttachmentSweep } from '../../../server/stores/attachment-sweep.js';
 import type { StorageClient, StorageClientOptions } from '../../../server/storage/client.js';
 import { StorageCommandError } from '../../../server/storage/contract.js';
@@ -93,6 +94,7 @@ export class OpenRunManager extends ProductionRunManager {
   declare readonly notices: ToolNotices;
   declare readonly queue: Queue;
   declare readonly view: RunView;
+  declare readonly retention: RetentionGate;
   declare readonly attachmentSweep: AttachmentSweep;
 }
 

@@ -75,24 +75,27 @@ other.spawn(file); new Map();
 
 /**
  * What waits between the first of `looks` and `act` in the function that does both, or that nothing looked. An `await`
- * in a branch that leaves the function, or the loop's turn, waits for no start. The act itself may be awaited.
+ * in a branch that leaves the function, or the loop's turn, waits for no start, and one in a loop that then looks again
+ * is no wait after the look. The act itself may be awaited.
  */
 export function waitsBetween(path: string, text: string, looks: readonly string[], act: string): string[] {
   const found: string[] = [];
   const within = (scope: ts.Node, seen: (node: ts.Node) => void): void => { const visit = (node: ts.Node): void => { seen(node); if (!ts.isFunctionLike(node)) ts.forEachChild(node, visit); }; ts.forEachChild(scope, visit); };
-  const leaves = (node: ts.Node, scope: ts.Node): boolean => {
-    for (let at = node.parent; at !== scope; at = at.parent) {
+  const harmless = (node: ts.Node, scope: ts.Node): boolean => {
+    for (let at = node.parent, from = node; at !== scope; from = at, at = at.parent) {
+      if (ts.isWhileStatement(at) && from === at.statement && looksIn(at.expression)) return true;
       const last = ts.isBlock(at) && !ts.isFunctionLike(at.parent) ? at.statements.at(-1) : undefined;
       if (last && (ts.isReturnStatement(last) || ts.isThrowStatement(last) || ts.isContinueStatement(last))) return true;
     }
     return false;
   };
+  const looksIn = (condition: ts.Expression): boolean => { let found = false; const visit = (node: ts.Node): void => { found ||= looks.some(look => calls(node, look)); ts.forEachChild(node, visit); }; visit(condition); return found; };
   const check = (done: ts.CallExpression): void => {
     let scope: ts.Node = done; while (!ts.isFunctionLike(scope)) scope = scope.parent;
     let from = Infinity;
     within(scope, node => { if (looks.some(look => calls(node, look)) && node.end < done.getStart()) from = Math.min(from, node.getStart()); });
     if (from === Infinity) found.push(`no look before ${done.getText()}`);
-    within(scope, node => { if (ts.isAwaitExpression(node) && node.getStart() > from && node.end < done.getStart() && !leaves(node, scope)) found.push(node.getText()); });
+    within(scope, node => { if (ts.isAwaitExpression(node) && node.getStart() > from && node.end < done.getStart() && !harmless(node, scope)) found.push(node.getText()); });
   };
   const visit = (node: ts.Node): void => { if (calls(node, act)) check(node); ts.forEachChild(node, visit); };
   visit(parse(path, text));
@@ -105,8 +108,8 @@ test('nothing waits between the last look at a run and what relies on it', async
   assert.deepEqual(await between('queue.ts', ['occupies'], 'preparing.add'), []);
   // The turn is registered and started in the step that found that it may still start.
   for (const act of ['live.add', 'prepared.start']) assert.deepEqual(await between('queue.ts', ['writtenElsewhere', 'refused'], act), []);
-  // A request is registered in the step that found that it may still be admitted.
-  assert.deepEqual(await between('admission.ts', ['validate'], 'table.add'), []);
+  // A request is registered in the step that found its conversation not being moved, and that it may still be admitted.
+  for (const look of ['shut', 'validate']) assert.deepEqual(await between('admission.ts', [look], 'table.add'), []);
 });
 
 test('the check for waits finds them, but not in a branch that leaves', () => {
@@ -123,4 +126,12 @@ const other = async () => { live.add(run); };
 `;
   assert.deepEqual(waitsBetween('fixture.ts', text, ['refused'], 'live.add'), ['await tell(run)', 'await more()', 'no look before live.add(run)']);
   assert.deepEqual(waitsBetween('fixture.ts', text, ['refused'], 'prepared.start'), ['await tell(run)', 'await more()']);
+  const loops = `
+async function add() {
+  while (gate.shut(id)) await gate.enter(id);
+  while (await more()) await tell(run);
+  table.add(run);
+}
+`;
+  assert.deepEqual(waitsBetween('fixture.ts', loops, ['shut'], 'table.add'), ['await more()', 'await tell(run)']);
 });

@@ -33,8 +33,8 @@ export interface LiveTurn {
   readonly sessionId: string;
   /**
    * Whether the provider says itself that an insert arrived and that a stop took effect: both are then waited for, and a
-   * stop it does not confirm leaves the run as it is. Claude takes an insert at its next step, which can be minutes
-   * away, and Tower ends its process whatever it answers.
+   * stop it does not confirm in time ends the run with that error and rejects. Claude takes an insert at its next step,
+   * which can be minutes away, and Tower ends its process whatever it answers.
    */
   readonly confirms: boolean;
   /** Whether it takes an insert now. */

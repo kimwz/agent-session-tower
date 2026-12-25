@@ -84,11 +84,11 @@ export async function prepareClaudeTurn(host: TurnHost, run: Run, session: Sessi
   }
   const privateConfig = mcpServers && await privateMcpConfig(mcpServers, master);
   if (privateConfig) args.push('--mcp-config', privateConfig.path);
-  // Writing the file yielded; nothing may have stopped the run in the meantime. The manager looks once more after this.
+  // Writing the file yielded; nothing may have stopped the run in the meantime. The queue looks once more after this.
   if (privateConfig || run.permissionRequestIds?.length) {
     try { await host.prepareLaunch(run); } catch (error) { await privateConfig?.remove(); throw error; }
   }
-  return { kind: 'ready', ...claudeProcess(host, run, session, creating, { executable, args, env, input, privateConfig }), dispose: () => privateConfig?.remove().catch(error => console.error('Claude launch cleanup failed:', error)) };
+  return { kind: 'ready', ...claudeProcess(host, run, session, creating, { executable, args, env, input, privateConfig }), dispose: () => privateConfig?.remove() };
 }
 
 const userMessage = (session: Session, content: readonly Record<string, unknown>[], uuid?: string) =>
@@ -123,7 +123,6 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
   let finish!: () => void;
   const done = new Promise<void>(resolve => { finish = resolve; });
   let killTimer: ReturnType<typeof setTimeout> | undefined;
-  let configBound: Promise<void> = Promise.resolve();
   let identitySaved: Promise<void> = Promise.resolve();
   let state = startedTurn(run);
   let buffer = '';
@@ -360,8 +359,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
 
   const open = (): LiveTurn => {
     child = (host.options.spawnProcess ?? spawn)(executable, args, { cwd: session.cwd, env, detached: true, stdio: 'pipe', shell: false });
-    configBound = privateConfig && child.pid ? privateConfig.bindConsumer(child.pid) : Promise.resolve();
-    configBound.catch(error => console.error('Claude temporary consumer registration failed:', error));
+    if (child.pid) privateConfig?.bindConsumer(child.pid).catch(error => console.error('Claude temporary consumer registration failed:', error));
     run.status = 'running';
     run.startedAt = new Date().toISOString();
     run.output = '';
@@ -389,7 +387,7 @@ function claudeProcess(host: TurnHost, run: Run, session: Session, creating: boo
       claude.close();
       // A newly bound UUID must be durable before this turn reports success.
       await identitySaved;
-      try { await configBound; await privateConfig?.remove(); } catch (error) { console.error('Claude temporary config cleanup failed:', error); }
+      await privateConfig?.remove();
       const { phase, last, limitPassed } = state, error = turnError(state);
       over = true;
       clearTimeout(killTimer);

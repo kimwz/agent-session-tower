@@ -75,8 +75,6 @@ interface Submission {
   cwd: string;
   prompt: string;
   attachments: MessageAttachments;
-  /** The last wait before the request is looked at again. */
-  ready(): Promise<void>;
   /** Looks again at what only this kind of request needs, and records what else belongs with the run. */
   register(run: Run): void;
   /** Once the run is registered, before it is saved. */
@@ -122,7 +120,6 @@ export class Admission {
       }
       const uuid = randomUUID(), id = `${input.provider}:${input.provider === 'codex' ? 'monitor-' : ''}${uuid}`;
       const run = await this.admit({ sessionId: id, cwd, prompt: input.prompt, attachments: input,
-        ready: async () => { await internal.refresh?.(); },
         register: run => {
           Object.assign(run, { output: 'Queued — preparing to create this conversation.', ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(approvalsReviewer ? { codexApprovalsReviewer: approvalsReviewer } : {}) });
           // Provenance commits with the session identity, before any provider starts.
@@ -145,9 +142,7 @@ export class Admission {
     return this.keeping(request.attachmentIds, async () => {
       this.validateCorrelation(internal.autoPromptId);
       sessionId = this.view.monitorId(sessionId);
-      // Maintenance may start again while anything here yields.
-      const available = async () => { while (this.retention.shut(sessionId)) await this.retention.enter(sessionId); };
-      await available();
+      await this.retention.enter(sessionId);
       this.validate(prompt, Boolean(request.attachments?.length || request.attachmentIds?.length));
       const session = this.view.session(sessionId);
       assertResumable(session);
@@ -156,7 +151,7 @@ export class Admission {
       const model = requestedModel(request.model), effort = requestedEffort(request.effort, session.provider);
       await this.requireCli(session.provider, 'before sending instructions');
       let replaced: Run[] = [];
-      const run = await this.admit({ sessionId, cwd: session.cwd, prompt, attachments: request, ready: available,
+      const run = await this.admit({ sessionId, cwd: session.cwd, prompt, attachments: request,
         register: run => {
           assertResumable(this.view.session(sessionId));
           if (internal.heartbeat) {
@@ -194,7 +189,9 @@ export class Admission {
       ...(internal.autoPromptId ? { autoPromptId: internal.autoPromptId } : {}), ...(internal.request ? { request: internal.request } : {}) };
     try {
       if (internal.instructions) run.instructions = checkedInstructions(internal.instructions);
-      await request.ready();
+      await internal.refresh?.();
+      // The last wait: a move of the conversation can begin at any await, and what is found here holds until the run is added.
+      while (this.retention.shut(sessionId)) await this.retention.enter(sessionId);
       run.createdAt = new Date().toISOString();
       this.validate(run.prompt, attachments.length > 0);
       this.validateCorrelation(internal.autoPromptId);

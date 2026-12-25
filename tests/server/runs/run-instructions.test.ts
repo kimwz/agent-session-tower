@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -60,6 +60,16 @@ test('instructions reach the provider beside the request, and never leave the wo
   await f.settled(claude.run.id);
   assert.ok(!f.claude[0]!.includes('--append-system-prompt'), 'Claude keeps a conversation’s first system prompt, so instructions go in the message');
   await assert.rejects(f.manager.create({ provider: 'codex', cwd: f.directory, prompt: 'x' }, { instructions: { text: 'x'.repeat(48_001) } }), { kind: 'too-large' });
+});
+
+test('a request whose instructions are refused leaves none of its files', async t => {
+  const f = await fixture(t), attachments = [{ name: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('notes').toString('base64') }];
+  const files = async () => (await readdir(join(f.stateDir, 'attachments'), { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).length;
+  await f.manager.enqueue(f.native.id, 'x', { attachments }, { instructions: { text: 'Policy' } });
+  const kept = await files();
+  assert.ok(kept > 0);
+  await assert.rejects(f.manager.enqueue(f.native.id, 'x', { attachments }, { instructions: { text: 'x'.repeat(48_001) } }), { kind: 'too-large' });
+  assert.equal(await files(), kept);
 });
 
 test('a new conversation’s first turn gets its notes; a later turn does not', async t => {

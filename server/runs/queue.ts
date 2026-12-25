@@ -113,7 +113,7 @@ export class Queue {
     if (session.provider === 'codex' && !creating) {
       // The app holding the conversation open takes the turn, unless it cannot; the run occupies the queue until it is
       // submitted. The master talks through Tower's own Codex, never a desktop app with its own sign-in.
-      if (!view.master(session) && await this.begin(run, await prepareBridgeTurn(host, run, session))) return;
+      if (!view.master(session) && await this.begin(run, await prepareBridgeTurn(host, run, session), { inApp: true })) return;
       const held = view.session(session.id);
       if (held?.activeProcess) { this.parts.table.waits(run, live.waitReason(held)); return; }
     }
@@ -122,16 +122,17 @@ export class Queue {
 
   /**
    * The last look, the registration and the start, in one step: nothing can land between them. False when the provider
-   * cannot take the run at all. `writer`: the turn writes to the conversation itself, so nobody else may be.
+   * cannot take the run at all. `inApp`: the app that holds the conversation takes it; any other turn writes there itself,
+   * so nobody else may be writing.
    */
-  private async begin(run: Run, prepared: Prepared, writer?: { creating: boolean }): Promise<boolean> {
+  private async begin(run: Run, prepared: Prepared, { creating = false, inApp = false } = {}): Promise<boolean> {
     if (prepared.kind !== 'ready') return prepared.kind === 'refused';
     const { table, live, view, gate, drain } = this.parts;
     let turn: LiveTurn | undefined;
     try {
       const session = view.session(run.sessionId);
-      if (run.status === 'queued' && !table.stopping && !(writer && live.writtenElsewhere(session)) && !gate.refused(run)) {
-        if (writer) assertResumable(session, writer.creating);
+      if (run.status === 'queued' && !table.stopping && (inApp || !live.writtenElsewhere(session)) && !gate.refused(run)) {
+        assertResumable(session, creating);
         turn = prepared.open();
       }
     } catch (error) { await prepared.dispose(false); throw error; }
