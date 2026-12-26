@@ -886,6 +886,8 @@ export const english: Record<string, string> = {
   '파일 전체를 저장하지 못했습니다.': 'Could not write the complete file.',
   '올바르지 않은 폴더 요청 항목입니다.': 'Unexpected directory request fields.',
   '파일 다시 불러오기': 'Reload file',
+  '내려받기 (저장하지 않은 변경은 들어가지 않습니다)': 'Download (without the changes not saved yet)',
+  '그 컴퓨터의 Tower를 업데이트하면 파일을 내려받을 수 있습니다.': 'Update Tower on that computer to download its files.',
   '브라우저 코드 에디터 열기': 'Open browser code editor',
   '변경 내용': 'Changes',
   '변경 내용 보기': 'View changes',

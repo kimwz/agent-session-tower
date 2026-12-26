@@ -6,13 +6,12 @@ import { useRead } from '../common/use-read';
 import { localPart, nodeOf, workspacePath } from '../remote/scope';
 import { translate as t, translateMessage, useI18n } from '../i18n/i18n';
 import { diffLines, shownPath, type DiffLine } from './unified-diff';
+import { NO_ROUTE } from './workspace-document';
 
 /** Drawn at once; a phone takes long to lay out more. */
 const LINES_AT_ONCE = 1500;
 /** A longer line (minified code) is cut on the page. */
 const LINE_LENGTH = 2000;
-/** What an older Tower answers for a route it does not have (server/remote/router.ts). */
-const NO_ROUTE = '찾을 수 없습니다.';
 
 function statusLabel(change: Pick<WorkspaceChange, 'status'>): string {
   return { added: t('추가됨'), modified: t('수정됨'), deleted: t('삭제됨'), renamed: t('이름 바뀜'), untracked: t('새 파일') }[change.status];

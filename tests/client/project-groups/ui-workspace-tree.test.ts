@@ -40,3 +40,11 @@ test('collapsing a parent hides descendants without removing their expansion sta
 test('busy document operations disable both folder disclosure and file selection', () => {
   assert.equal((render(new Set(['src']), true).match(/disabled=""/g) || []).length, 4);
 });
+
+test('a folder an agent named in composed Hangul is the one macOS lists decomposed', () => {
+  const listed = '영상 결과'.normalize('NFD'), named = '영상 결과'.normalize('NFC');
+  assert.notEqual(listed, named);
+  const markup = renderToStaticMarkup(createElement(WorkspaceTreeEntries, { entries: [{ name: listed, path: listed, type: 'directory' }], expanded: new Set([named]), folder: named, disabled: false, onFolder() {}, onFile() {}, childrenFor: path => createElement('p', null, `inside ${path}`) }));
+  assert.match(markup, /aria-expanded="true" aria-current="true"/);
+  assert.match(markup, /<p>inside /);
+});

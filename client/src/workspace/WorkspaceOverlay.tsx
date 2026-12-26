@@ -7,10 +7,10 @@ import { lazyPart } from '../common/lazy-part';
 const WorkspacePage = lazyPart(() => import('./WorkspacePage').then(module => ({ default: module.WorkspacePage })));
 type Tool = 'editor' | 'terminal' | 'changes';
 /**
- * Opens a folder's workspace; `machine` names the joined computer a scoped folder belongs to, and `file`, a path
- * inside the folder, is opened in the editor.
+ * Opens a folder's workspace; `machine` names the joined computer a scoped folder belongs to, and `path`, a file or
+ * folder inside it (empty: the folder itself), is shown in the editor.
  */
-export const WorkspaceContext = createContext<((cwd: string, tool: Tool, machine?: string, file?: string) => void) | null>(null);
+export const WorkspaceContext = createContext<((cwd: string, tool: Tool, machine?: string, path?: string) => void) | null>(null);
 export const useOpenWorkspace = () => useContext(WorkspaceContext);
 const ConversationContext = createContext<((session: string) => () => void) | null>(null);
 /** Tells the workspace that this conversation is open next to it: "this chat" there is the one the owner sees now. */
@@ -20,7 +20,7 @@ export function useWorkspaceConversation(session: string): void {
 }
 
 export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) {
-  const [workspace, setWorkspace] = useState<{ cwd: string; tool: Tool; machine?: string; file?: string; request: number } | null>(null);
+  const [workspace, setWorkspace] = useState<{ cwd: string; tool: Tool; machine?: string; path?: string; request: number } | null>(null);
   // More than one can be open (the master's over an issue's); the latest is on top.
   const [conversations, setConversations] = useState<readonly string[]>([]);
   const showConversation = useCallback((session: string) => {
@@ -34,9 +34,9 @@ export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) 
   const guard = useRef<() => boolean>(() => true);
   const dragging = useRef<{ x: number; width: number } | null>(null);
   const registerGuard = useCallback((canLeave: () => boolean) => { guard.current = canLeave; }, []);
-  const open = useCallback((cwd: string, tool: Tool, machine?: string, file?: string) => {
+  const open = useCallback((cwd: string, tool: Tool, machine?: string, path?: string) => {
     if (workspace && cwd !== workspace.cwd && !guard.current()) return;
-    setWorkspace(previous => ({ cwd, tool, ...(machine ? { machine } : {}), ...(file ? { file } : {}), request: (previous?.request || 0) + 1 }));
+    setWorkspace(previous => ({ cwd, tool, ...(machine ? { machine } : {}), ...(path === undefined ? {} : { path }), request: (previous?.request || 0) + 1 }));
   }, [workspace]);
   const close = () => { if (guard.current()) { setWorkspace(null); guard.current = () => true; } };
   useLayoutEffect(() => {
@@ -70,6 +70,6 @@ export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) 
       onPointerMove={event => { if (dragging.current) changeWidth(dragging.current.width + dragging.current.x - event.clientX); }}
       onPointerUp={event => { dragging.current = null; if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onPointerCancel={() => { dragging.current = null; }} onLostPointerCapture={() => { dragging.current = null; }}
       onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); changeWidth(width + (event.key === 'ArrowLeft' ? 20 : -20)); } }} />}
-    <AreaBoundary area={t('작업 공간')} showing={`${workspace.cwd} ${workspace.request}`} onClose={close}><Suspense fallback={<div className="chat-loading">{t('브라우저 작업 공간')}<button onClick={close}>{t('닫기')}</button></div>}><WorkspacePage key={workspace.cwd} cwd={workspace.cwd} machine={workspace.machine} initialTool={workspace.tool} file={workspace.file} session={conversations.at(-1)} toolRequest={workspace.request} onClose={close} registerGuard={registerGuard} /></Suspense></AreaBoundary>
+    <AreaBoundary area={t('작업 공간')} showing={`${workspace.cwd} ${workspace.request}`} onClose={close}><Suspense fallback={<div className="chat-loading">{t('브라우저 작업 공간')}<button onClick={close}>{t('닫기')}</button></div>}><WorkspacePage key={workspace.cwd} cwd={workspace.cwd} machine={workspace.machine} initialTool={workspace.tool} path={workspace.path} session={conversations.at(-1)} toolRequest={workspace.request} onClose={close} registerGuard={registerGuard} /></Suspense></AreaBoundary>
   </aside>}</WorkspaceContext.Provider>;
 }

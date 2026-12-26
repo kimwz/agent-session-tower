@@ -6,7 +6,7 @@ import { Markdown } from '../../../client/src/chat/Markdown.js';
 import { WorkspaceFilesContext, type WorkspaceFiles } from '../../../client/src/chat/WorkspacePath.js';
 import { RemoteContent } from '../../../client/src/remote/remote-content.js';
 import { scopedId } from '../../../client/src/remote/scope.js';
-import { hrefPath, inlineCodePath, prosePaths, resolveWorkspaceFile, workspaceRoots } from '../../../client/src/workspace/workspace-paths.js';
+import { hrefPath, inlineCodePath, prosePaths, resolveWorkspacePath, workspaceRoots } from '../../../client/src/workspace/workspace-paths.js';
 
 const NODE = 'a'.repeat(32);
 const REMOTE_VIDEO = scopedId(NODE, '/Users/me/video');
@@ -18,18 +18,18 @@ test('only the listed folders of the conversation’s own computer are roots', (
 });
 
 test('a path resolves into the deepest listed folder, compared in NFC, and nowhere else', () => {
-  assert.deepEqual(resolveWorkspaceFile('/Users/me/Workspace/monitor/client/App.tsx', roots), { cwd: '/Users/me/Workspace/monitor', file: 'client/App.tsx' });
-  assert.deepEqual(resolveWorkspaceFile('/Users/me/Workspace/other/a.md', roots), { cwd: '/Users/me/Workspace', file: 'other/a.md' });
-  assert.deepEqual(resolveWorkspaceFile('/Users/me/video', roots), { cwd: '/Users/me/video' });
-  assert.equal(resolveWorkspaceFile('/Users/me/videos/a.md', roots), undefined);
-  assert.equal(resolveWorkspaceFile('/etc/hosts', roots), undefined);
+  assert.deepEqual(resolveWorkspacePath('/Users/me/Workspace/monitor/client/App.tsx', roots), { cwd: '/Users/me/Workspace/monitor', path: 'client/App.tsx' });
+  assert.deepEqual(resolveWorkspacePath('/Users/me/Workspace/other/a.md', roots), { cwd: '/Users/me/Workspace', path: 'other/a.md' });
+  assert.deepEqual(resolveWorkspacePath('/Users/me/video', roots), { cwd: '/Users/me/video', path: '' });
+  assert.equal(resolveWorkspacePath('/Users/me/videos/a.md', roots), undefined);
+  assert.equal(resolveWorkspacePath('/etc/hosts', roots), undefined);
   const decomposed = '/Users/me/영상'.normalize('NFD');
-  assert.deepEqual(resolveWorkspaceFile('/Users/me/영상/대본 초안.md', [decomposed]), { cwd: decomposed, file: '대본 초안.md' });
+  assert.deepEqual(resolveWorkspacePath('/Users/me/영상/대본 초안.md', [decomposed]), { cwd: decomposed, path: '대본 초안.md' });
   const linuxName = 'cafe\u0301.md';
-  assert.deepEqual(resolveWorkspaceFile(`/srv/영상/${linuxName}`, ['/srv/영상'.normalize('NFD')]), { cwd: '/srv/영상'.normalize('NFD'), file: linuxName });
-  assert.deepEqual(resolveWorkspaceFile('/srv/영상/a.md', ['/srv/영상'.normalize('NFD'), '/srv/영상']), { cwd: '/srv/영상', file: 'a.md' });
+  assert.deepEqual(resolveWorkspacePath(`/srv/영상/${linuxName}`, ['/srv/영상'.normalize('NFD')]), { cwd: '/srv/영상'.normalize('NFD'), path: linuxName });
+  assert.deepEqual(resolveWorkspacePath('/srv/영상/a.md', ['/srv/영상'.normalize('NFD'), '/srv/영상']), { cwd: '/srv/영상', path: 'a.md' });
   const remote = workspaceRoots(NODE, [REMOTE_VIDEO]);
-  assert.deepEqual(resolveWorkspaceFile('/Users/me/video/a.md', remote), { cwd: REMOTE_VIDEO, file: 'a.md' });
+  assert.deepEqual(resolveWorkspacePath('/Users/me/video/a.md', remote), { cwd: REMOTE_VIDEO, path: 'a.md' });
 });
 
 test('link targets name files only when they are not web addresses or Tower routes', () => {
@@ -73,7 +73,7 @@ test('prose paths end at punctuation and Korean particles and need a separator b
 });
 
 const opened: unknown[] = [];
-const files = (unavailable?: string): WorkspaceFiles => ({ resolve: path => resolveWorkspaceFile(path, roots), open: target => opened.push(target), ...(unavailable ? { unavailable } : {}) });
+const files = (unavailable?: string): WorkspaceFiles => ({ resolve: path => resolveWorkspacePath(path, roots), open: target => opened.push(target), ...(unavailable ? { unavailable } : {}) });
 const render = (text: string, value: WorkspaceFiles | null = files(), remote?: string) =>
   renderToStaticMarkup(createElement(RemoteContent.Provider, { value: remote }, createElement(WorkspaceFilesContext.Provider, { value }, createElement(Markdown, null, text))));
 
@@ -127,7 +127,7 @@ test('when the workspace cannot be used, paths say why instead of opening', () =
 });
 
 test('a joined computer’s conversation opens only that computer’s folders', () => {
-  const remote: WorkspaceFiles = { resolve: path => resolveWorkspaceFile(path, workspaceRoots(NODE, [REMOTE_VIDEO, '/Users/me/Workspace'])), open: () => {} };
+  const remote: WorkspaceFiles = { resolve: path => resolveWorkspacePath(path, workspaceRoots(NODE, [REMOTE_VIDEO, '/Users/me/Workspace'])), open: () => {} };
   const html = render('[a](/Users/me/video/a.md) [b](/Users/me/Workspace/b.md)', remote, 'Mac B');
   assert.match(html, /<button[^>]*>a<\/button>/);
   assert.match(html, /<span class="markdown-local-link" title="Tower가 아는 작업 폴더 밖의 경로라 열 수 없습니다: \/Users\/me\/Workspace\/b.md">b<\/span>/);

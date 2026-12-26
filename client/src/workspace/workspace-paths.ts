@@ -6,8 +6,8 @@ import { localPart, nodeOf } from '../remote/scope';
  * whether it may be read. Nothing here grants access: an unknown folder only means the path stays plain text.
  */
 
-/** A file inside a listed folder: `cwd` is the scoped folder key, `file` its relative path (absent: the folder itself). */
-export type WorkspaceFile = { cwd: string; file?: string };
+/** A file or folder inside a listed folder: `cwd` is the scoped folder key, `path` the way from it (empty: the folder itself). */
+export type WorkspaceTarget = { cwd: string; path: string };
 
 const LINE_SUFFIX = /:\d+(?::\d+)?$/;
 /** Top-level segments that are Tower's own addresses rather than files. */
@@ -84,10 +84,10 @@ export function workspaceRoots(node: string | undefined, folders: Iterable<strin
 
 /**
  * The folder and relative path for `path`, from the deepest listed folder holding it. Folder names are compared in
- * NFC, because a folder recorded by macOS may be decomposed while an agent writes composed Hangul; the file part is
+ * NFC, because a folder recorded by macOS may be decomposed while an agent writes composed Hangul; the rest is
  * sent as written, since on Linux the two forms are different files. A folder written exactly as listed wins a tie.
  */
-export function resolveWorkspaceFile(path: string, roots: readonly string[]): WorkspaceFile | undefined {
+export function resolveWorkspacePath(path: string, roots: readonly string[]): WorkspaceTarget | undefined {
   const segments = path.split('/').filter(Boolean);
   let best: { cwd: string; depth: number; exact: boolean } | undefined;
   for (const cwd of roots) {
@@ -96,7 +96,5 @@ export function resolveWorkspaceFile(path: string, roots: readonly string[]): Wo
     const exact = root.every((name, index) => name === segments[index]);
     if (!best || root.length > best.depth || (root.length === best.depth && exact && !best.exact)) best = { cwd, depth: root.length, exact };
   }
-  if (!best) return undefined;
-  const file = segments.slice(best.depth).join('/');
-  return file ? { cwd: best.cwd, file } : { cwd: best.cwd };
+  return best && { cwd: best.cwd, path: segments.slice(best.depth).join('/') };
 }

@@ -78,6 +78,27 @@ test('workspace media streams to a signed-in page with ranges, and never as a pa
   assert.equal(await empty.text(), '');
 
   assert.equal((await media('notes.txt')).status, 415);
+  // The same files, and any other, are also downloaded: whatever they are, they come as a file with their own name.
+  const download = (path: string, headers: Record<string, string> = {}, method = 'GET') =>
+    fetch(`${base}/api/workspace/download?${new URLSearchParams({ cwd, path })}`, { method, headers: { cookie, ...headers } });
+  const name = "보고서 (최종)'.html";
+  await writeFile(join(cwd, name), '<script>1</script>\0');
+  assert.equal((await download(name, { cookie: '' })).status, 401);
+  const saved = await download(name);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(saved.headers.get('content-disposition'), `attachment; filename="attachment"; filename*=UTF-8''${encodeURIComponent('보고서 ')}%28${encodeURIComponent('최종')}%29%27.html`);
+  assert.equal(saved.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(saved.headers.get('content-security-policy') ?? '', /^sandbox;/);
+  assert.equal(saved.headers.get('content-length'), '19');
+  assert.equal(await saved.text(), '<script>1</script>\0');
+  assert.match((await download('clip.mp4', {}, 'HEAD')).headers.get('content-disposition') ?? '', /^attachment;.*clip\.mp4$/);
+  const first = await download('clip.mp4', { Range: 'bytes=0-0' });
+  assert.equal(first.status, 206);
+  assert.equal(await first.text(), '0');
+  assert.equal(await (await download('empty.mp3', { Range: 'bytes=0-0' })).text(), '');
+  assert.equal((await download('missing.zip')).status, 404);
+  assert.equal((await download('../clip.mp4')).status, 400);
   assert.equal((await media('missing.mp4')).status, 404);
   assert.equal((await media('../clip.mp4')).status, 400);
 });

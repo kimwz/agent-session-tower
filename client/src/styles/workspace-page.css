@@ -17,10 +17,8 @@
 .workspace-folder-path { display:flex; align-items:center; gap:6px; padding:2px 6px; font-size:11px; }
 .workspace-folder-path span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .workspace-file-list { overflow:auto; flex:1; padding:4px; }
-.workspace-file-list>button { display:flex; width:100%; justify-content:flex-start; text-align:left; }
-.workspace-file-list>button>svg { flex-shrink:0; }
-.workspace-file-list>button>span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.workspace-file-list>p { padding:10px; color:#8199b5; font-size:12px; }
+/* As wide as its widest row, so the list scrolls sideways instead of cutting the names in deep folders. */
+.workspace-file-list>.workspace-tree-branch { width:max-content; min-width:100%; }
 .workspace-create { padding:8px; font-size:12px; }
 .workspace-create label { display:flex; flex-direction:column; gap:6px; }
 .workspace-create input { width:100%; background:#0d1724; color:#dce6f3; border:1px solid #49617d; border-radius:4px; padding:6px; }
@@ -32,6 +30,8 @@
 .workspace-editor { flex:1; min-height:0; overflow:hidden; }
 .workspace-editor-empty { display:flex; flex:1; padding:24px; flex-direction:column; align-items:center; justify-content:center; text-align:center; color:#829bb7; font-size:13px; }
 .workspace-editor-empty span { font-size:11px; }
+.workspace-editor-empty p { overflow-wrap:anywhere; }
+.workspace-page .workspace-download { margin-top:14px; padding:8px 14px; border-color:#49617d; color:#dce6f3; }
 .workspace-terminal-pane { height:42%; min-height:170px; border-top:1px solid #39516d; }
 .workspace-terminal-pane[hidden] { display:none; }
 .workspace-terminal { display:flex; flex-direction:column; height:100%; min-height:0; background:#0c1420; }
@@ -98,14 +98,16 @@
 }
 
 .workspace-tree-entries { list-style:none; margin:0; padding:0; }
-.workspace-tree-entries .workspace-tree-branch { padding-left:14px; border-left:1px solid #26384f; margin-left:11px; }
+.workspace-tree-entries .workspace-tree-branch { padding-left:2px; border-left:1px solid #26384f; margin-left:14px; }
 .workspace-tree-entries li>button { display:flex; width:100%; justify-content:flex-start; text-align:left; gap:5px; }
 .workspace-tree-entries li>button>svg, .workspace-tree-spacer { flex-shrink:0; }
-.workspace-tree-entries li>button>span:last-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* Scrolled to by its name, a row keeps its arrow and icon in view. */
+.workspace-tree-entries li>button>span:last-child { flex-shrink:0; scroll-margin-left:68px; white-space:nowrap; }
 .workspace-tree-spacer { width:12px; }
 .workspace-tree-chevron.expanded { transform:rotate(90deg); }
 .workspace-tree-status { display:flex; align-items:center; gap:5px; margin:0; padding:6px 9px; font-size:11px; color:#91a7bf; }
-.workspace-tree-error { display:flex; align-items:flex-start; gap:4px; padding:5px; color:#ffb8ad; font-size:11px; }
+/* Wraps instead of making the list as wide as its text. */
+.workspace-tree-error { display:flex; align-items:flex-start; gap:4px; width:0; min-width:max(100%,170px); padding:5px; color:#ffb8ad; font-size:11px; }
 .workspace-tree-error>span { flex:1; min-width:0; overflow-wrap:anywhere; }
 .workspace-tree-error>button { flex-shrink:0; }
 .workspace-folder-path button[aria-pressed="true"] { background:#263e59; color:#e5effc; }

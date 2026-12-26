@@ -1,10 +1,11 @@
+import { basename } from 'node:path/posix';
 import { pipeline } from 'node:stream/promises';
 import type { AttachmentStore } from '../stores/attachments.js';
 import { isImageAttachment } from '../../shared/attachments.js';
 import type { ServerResponse } from 'node:http';
 import { STATUS } from '../../shared/errors.js';
 import type { StreamSink } from '../streams/sink.js';
-import type { WorkspaceMediaFile } from '../workspace-files.js';
+import type { OpenedWorkspaceFile } from '../workspace-files.js';
 
 function sink(res: ServerResponse, head: (length?: number | string) => Record<string, string | number>): StreamSink {
   let opened = false;
@@ -43,6 +44,9 @@ export function untilClosed(res: ServerResponse): AbortSignal {
   return controller.signal;
 }
 
+/** Names a file in an answer, whatever characters its name has. */
+const named = (name: string) => `filename="attachment"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`;
+
 export async function sendStoredAttachment(res: ServerResponse, store: AttachmentStore, id: string, head: boolean,
   authorize: (sessionId: string) => Promise<void> = async () => {}): Promise<void> {
   const value = await store.openVerified(id);
@@ -52,7 +56,7 @@ export async function sendStoredAttachment(res: ServerResponse, store: Attachmen
     const { metadata } = value;
     const inline = isImageAttachment(metadata.mimeType);
     res.writeHead(200, { 'Content-Type': inline ? metadata.mimeType : 'application/octet-stream', 'Content-Length': metadata.size, 'Cache-Control': 'no-store',
-      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="attachment"; filename*=UTF-8''${encodeURIComponent(metadata.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; ${named(metadata.name)}`,
       'Content-Security-Policy': "sandbox; default-src 'none'; base-uri 'none'; frame-ancestors 'none'", 'X-Content-Type-Options': 'nosniff' });
     if (head) res.end();
     else await pipeline(value.file.createReadStream({ start: 0, autoClose: false }), res);
@@ -82,24 +86,26 @@ export function byteRange(header: string | string[] | undefined, size: number): 
 }
 
 /**
- * Sends an opened workspace media file, or the range of it a player asks for, and closes it. The headers keep any
- * file, whatever its bytes really are, from running as a page in Tower's origin.
+ * Sends an opened workspace file, or the range of it a player asks for, and closes it: media to be shown or played, any
+ * other file as a download. The headers keep any file, whatever its bytes really are, from running as a page in Tower's
+ * origin.
  */
-export async function sendWorkspaceMedia(res: ServerResponse, media: WorkspaceMediaFile, range: string | string[] | undefined, head: boolean): Promise<void> {
+export async function sendWorkspaceFile(res: ServerResponse, file: OpenedWorkspaceFile, range: string | string[] | undefined, head: boolean): Promise<void> {
   try {
     if (ended(res)) return;
-    const headers = { 'Content-Type': media.type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Disposition': 'inline',
+    const headers = { 'Content-Type': file.type ?? 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store',
+      'Content-Disposition': file.type ? 'inline' : `attachment; ${named(basename(file.path))}`,
       'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'; frame-ancestors 'none'" };
-    const wanted = byteRange(range, media.size);
+    const wanted = byteRange(range, file.size);
     if (wanted === null) {
-      res.writeHead(416, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Range': `bytes */${media.size}`, 'Cache-Control': 'no-store' });
+      res.writeHead(416, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Range': `bytes */${file.size}`, 'Cache-Control': 'no-store' });
       res.end(head ? undefined : JSON.stringify({ error: 'Requested range is outside the file.' }));
       return;
     }
-    const { start, end } = wanted ?? { start: 0, end: media.size - 1 };
+    const { start, end } = wanted ?? { start: 0, end: file.size - 1 };
     res.writeHead(wanted ? 206 : 200, { ...headers, 'Content-Length': end - start + 1,
-      ...(wanted ? { 'Content-Range': `bytes ${start}-${end}/${media.size}` } : {}) });
+      ...(wanted ? { 'Content-Range': `bytes ${start}-${end}/${file.size}` } : {}) });
     if (head || end < start) { res.end(); return; }
-    await pipeline(media.handle.createReadStream({ start, end, autoClose: false }), res);
-  } finally { await media.handle.close(); }
+    await pipeline(file.handle.createReadStream({ start, end, autoClose: false }), res);
+  } finally { await file.handle.close(); }
 }
