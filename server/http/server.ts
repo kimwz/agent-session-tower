@@ -36,7 +36,7 @@ import { scopeFromBody, scopeFromParams } from '../../shared/session-scope.js';
 import { sessionActivityAt } from '../../shared/session-activity.js';
 import { SnapshotStream, type FrameFormat } from './snapshot-stream.js';
 import { APP_VERSION, HEALTH_APPLICATION_ID, REQUEST_TOKEN_HEADER } from '../../shared/app-identity.js';
-import { assertWorkspace, listWorkspaceTree, readWorkspaceFile, saveWorkspaceFile, createWorkspaceDirectory, retentionWorkspacePath, openWorkspaceMedia, MAX_WORKSPACE_FILE_BYTES } from '../workspace-files.js';
+import { assertWorkspace, listWorkspaceTree, readWorkspaceFile, saveWorkspaceFile, createWorkspaceDirectory, retentionWorkspacePath, openWorkspaceFile, openWorkspaceMedia, MAX_WORKSPACE_FILE_BYTES } from '../workspace-files.js';
 import { editsInWorkspace, workspaceChanges, workspaceFileChange } from '../workspace-changes.js';
 import { conversationEdits, withSubagents } from '../sessions/edited-files.js';
 import { WorkspaceTerminals, type WorkspaceTerminalBackend } from '../workspace-terminals.js';
@@ -55,7 +55,7 @@ import type { BackupOverview, BackupPreview, RemoteBackup, RestoreReport } from 
 import { MAX_BACKUP_FILE_BYTES } from '../../shared/backup.js';
 import type { AutoPromptSuggestionRequest, AutoPromptSuggestionResponse, DecisionOverview } from '../../shared/decisions.js';
 import { TowerError, statusOf } from '../../shared/errors.js';
-import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from './sinks.js';
+import { sendStoredAttachment, sendWorkspaceFile, sseSink, untilClosed } from './sinks.js';
 import { REMOTE_MCP_KEY_HEADER, type RemoteMcpKeyView, type RemoteMcpOverview } from '../../shared/remote-mcp.js';
 import type { RemoteMcpKeys } from '../remote-mcp/keys.js';
 
@@ -796,11 +796,12 @@ export function createMonitorServer({ attachmentStores, attachmentUploads, port,
       if (req.method === 'GET' && path === '/api/workspace/file') {
         return json(res, 200, await readWorkspaceFile(url.searchParams.get('cwd'), url.searchParams.get('path'), backend.snapshot()));
       }
-      if ((req.method === 'GET' || req.method === 'HEAD') && path === '/api/workspace/media') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && (path === '/api/workspace/media' || path === '/api/workspace/download')) {
         // Tracked before the file opens, so a sign-out meanwhile ends this answer too.
         if (!identity.local) trackStream(sessionId, res, () => res.destroy());
-        const media = await openWorkspaceMedia(url.searchParams.get('cwd'), url.searchParams.get('path'), backend.snapshot());
-        return await sendWorkspaceMedia(res, media, req.headers.range, req.method === 'HEAD');
+        const open = path === '/api/workspace/media' ? openWorkspaceMedia : openWorkspaceFile;
+        const file = await open(url.searchParams.get('cwd'), url.searchParams.get('path'), backend.snapshot());
+        return await sendWorkspaceFile(res, file, req.headers.range, req.method === 'HEAD');
       }
       if (req.method === 'GET' && path === '/api/workspace/changes') {
         return json(res, 200, await workspaceChanges(url.searchParams.get('cwd'), backend.snapshot(), { signal: untilClosed(res) }));

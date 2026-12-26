@@ -341,6 +341,19 @@ test('a controller plays media in a shared folder by byte range, never from an e
   assert.equal((await fetch(`${f.base}${f.query('/api/workspace/media', { cwd: f.secret, path: 'private.mp3' })}`)).status, 404);
 });
 
+test('a controller downloads any file of a shared folder, never one of an excluded one', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.open, 'report.pdf'), '%PDF\0');
+  await writeFile(join(f.secret, 'private.pdf'), 'private');
+  const download = (cwd: string, path: string) => fetch(`${f.base}${f.query('/api/workspace/download', { cwd, path })}`);
+  const file = await download(f.open, 'report.pdf');
+  assert.equal(file.status, 200);
+  assert.match(file.headers.get('content-disposition') ?? '', /^attachment;.*report\.pdf$/);
+  assert.equal(await file.text(), '%PDF\0');
+  assert.equal((await download(f.open, 'secret/private.pdf')).status, 404);
+  assert.equal((await download(f.secret, 'private.pdf')).status, 404);
+});
+
 test('media being played stops when its folder stops being shared', async t => {
   const f = await fixture(t);
   await mkdir(join(f.open, 'clips'));

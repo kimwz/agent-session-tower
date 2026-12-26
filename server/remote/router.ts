@@ -14,7 +14,7 @@ import { publicSnapshot } from '../http/public-snapshot.js';
 import { SnapshotStream } from '../http/snapshot-stream.js';
 import { SseClient } from '../http/sse-client.js';
 import { normalizeSessionTitle } from '../../shared/session-title.js';
-import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile, wroteNothing, type WorkspaceMediaFile } from '../workspace-files.js';
+import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceFile, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile, wroteNothing, type OpenedWorkspaceFile } from '../workspace-files.js';
 import { editsInWorkspace, workspaceChanges, workspaceFileChange } from '../workspace-changes.js';
 import { conversationEdits, withSubagents } from '../sessions/edited-files.js';
 import type { WorkspaceTerminalBackend } from '../workspace-terminals.js';
@@ -29,7 +29,7 @@ import { ACTIONS, actionAt, readsOnly } from '../../shared/api/actions.js';
 import { HOST_TODO_HEADER, OWNER_PAGE_CHECKED, type RemoteAction, type RemoteChange } from '../../shared/link.js';
 import { TowerError } from '../../shared/errors.js';
 import { followedHostOrigin } from '../runs/origin.js';
-import { sendStoredAttachment, sendWorkspaceMedia, sseSink, untilClosed } from '../http/sinks.js';
+import { sendStoredAttachment, sendWorkspaceFile, sseSink, untilClosed } from '../http/sinks.js';
 
 type Request = IncomingMessage | Http2ServerRequest;
 // The HTTP/2 compatibility response offers the same calls as an HTTP/1 response.
@@ -373,19 +373,20 @@ export function createRemoteRouter({ attachmentStores, attachmentUploads, backen
         return { ...edits, paths };
       });
     }
-    if ((method === 'GET' || method === 'HEAD') && path === '/api/workspace/media') {
+    if ((method === 'GET' || method === 'HEAD') && (path === '/api/workspace/media' || path === '/api/workspace/download')) {
       // Held from the start, so a sharing-list change or disconnect while the file is checked or opened ends it too.
       const release = holdDownload(principal.controllerId, res);
-      let media: WorkspaceMediaFile | undefined;
+      const open = path === '/api/workspace/media' ? openWorkspaceMedia : openWorkspaceFile;
+      let file: OpenedWorkspaceFile | undefined;
       try {
         const cwd = await sharedPath(url.searchParams.get('cwd'), url.searchParams.get('path'));
-        media = await openWorkspaceMedia(cwd, url.searchParams.get('path'), backend.snapshot());
+        file = await open(cwd, url.searchParams.get('path'), backend.snapshot());
         await sharedPath(cwd, url.searchParams.get('path'));
-        const sending = media;
-        media = undefined;
-        return await sendWorkspaceMedia(res, sending, req.headers.range, method === 'HEAD');
+        const sending = file;
+        file = undefined;
+        return await sendWorkspaceFile(res, sending, req.headers.range, method === 'HEAD');
       } finally {
-        await media?.handle.close();
+        await file?.handle.close();
         release();
       }
     }

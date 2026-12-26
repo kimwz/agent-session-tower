@@ -49,10 +49,10 @@ export function proxyToNode(req: IncomingMessage, res: ServerResponse, session: 
     const headers: OutgoingHttpHeaders = { ':method': req.method ?? 'GET', ':path': path };
     for (const name of REQUEST_HEADERS) { const value = req.headers[name]; if (typeof value === 'string') headers[name] = value; }
     const route = path.split('?')[0];
-    // A workspace video or song is played, possibly for long, from any byte on: a file, not a page.
-    const media = (req.method === 'GET' || req.method === 'HEAD') && route === '/api/workspace/media';
-    const fileDownload = media || ((req.method === 'GET' || req.method === 'HEAD') && /^\/api\/attachments\/[^/]+$/.test(route));
     const bodyless = req.method === 'GET' || req.method === 'HEAD';
+    // A workspace video or song is played, possibly for long, from any byte on: a file, not a page.
+    const media = bodyless && route === '/api/workspace/media';
+    const wholeFile = media || (bodyless && (route === '/api/workspace/download' || /^\/api\/attachments\/[^/]+$/.test(route)));
     const lost = typeof req.headers['x-tower-request-id'] === 'string' ? LOST + ONCE : LOST;
     let stream: ClientHttp2Stream;
     try { stream = session.request(headers, { endStream: bodyless }); }
@@ -97,7 +97,7 @@ export function proxyToNode(req: IncomingMessage, res: ServerResponse, session: 
       // The other computer refusing this link must not read as this browser being signed out.
       if (status === 401 || status === 403) { stream.close(http2.constants.NGHTTP2_CANCEL); fail(res, 502, '그 컴퓨터가 이 요청을 거절했습니다.', NODE_REFUSED, 'not-admitted'); finish(); return; }
       if ((!ANSWER_TYPES.test(type) && !playable) || status < 200 || (status >= 300 && status < 400)) { stream.close(http2.constants.NGHTTP2_CANCEL); fail(res, 502, '그 컴퓨터의 응답을 읽을 수 없습니다.', NODE_ANSWER, 'uncertain'); finish(); return; }
-      if (!fileDownload && !/^text\/event-stream/i.test(type)) deadline = setTimeout(() => { stream.close(http2.constants.NGHTTP2_CANCEL); res.destroy(); finish(); }, ANSWER_MS);
+      if (!wholeFile && !/^text\/event-stream/i.test(type)) deadline = setTimeout(() => { stream.close(http2.constants.NGHTTP2_CANCEL); res.destroy(); finish(); }, ANSWER_MS);
       const out: Record<string, string | number> = { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
       const range = String(answer['content-range'] ?? '');
       if (/^bytes (?:\d+-\d+|\*)\/\d+$/.test(range)) out['Content-Range'] = range;
@@ -127,7 +127,7 @@ export function proxyToNode(req: IncomingMessage, res: ServerResponse, session: 
         touch();
         received += chunk.length;
         if (observed && received <= OBSERVED_BYTES) observed.push(chunk);
-        if (!fileDownload && received > MAX_ANSWER_BYTES) { stream.close(http2.constants.NGHTTP2_CANCEL); res.destroy(); finish(); return; }
+        if (!wholeFile && received > MAX_ANSWER_BYTES) { stream.close(http2.constants.NGHTTP2_CANCEL); res.destroy(); finish(); return; }
         if (!res.write(chunk)) { stream.pause(); res.once('drain', () => stream.resume()); }
       });
       stream.on('end', () => {

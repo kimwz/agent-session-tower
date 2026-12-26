@@ -69,19 +69,25 @@ test('a refusal from the other computer keeps its range header so a player knows
   assert.deepEqual(await refused.json(), { error: 'Requested range is outside the file.' });
 });
 
-test('joined media plays past the 64 MiB answer cap', async t => {
+test('a joined computer’s file plays or downloads past the 64 MiB answer cap, a download under its own name', async t => {
   const chunk = Buffer.alloc(64 * 1024, 7);
   const count = 1041; // 65 MiB and one chunk, generated and read without holding it whole.
-  const base = await link(t, (_headers, stream) => {
-    stream.respond({ ':status': 200, 'content-type': 'audio/mpeg', 'content-length': chunk.length * count });
+  const base = await link(t, (headers, stream) => {
+    const played = headers[':path']!.startsWith('/api/workspace/media?');
+    stream.respond({ ':status': 200, 'content-type': played ? 'audio/mpeg' : 'application/octet-stream', 'content-length': chunk.length * count,
+      'content-disposition': played ? 'inline' : `attachment; filename="attachment"; filename*=UTF-8''%EC%98%81%EC%83%81.zip` });
     void pipeline(Readable.from((async function* () { for (let i = 0; i < count; i++) yield chunk; })()), stream).catch(() => {});
   });
-  const played = await fetch(`${base}/api/workspace/media?cwd=%2Fw&path=long.mp3`);
-  assert.equal(played.status, 200);
-  let size = 0;
-  const reader = played.body!.getReader();
-  for (;;) { const next = await reader.read(); if (next.done) break; size += next.value.length; }
-  assert.equal(size, chunk.length * count);
+  for (const route of ['media', 'download']) {
+    const answer = await fetch(`${base}/api/workspace/${route}?cwd=%2Fw&path=long`);
+    assert.equal(answer.status, 200);
+    assert.equal(answer.headers.get('content-length'), String(chunk.length * count));
+    assert.equal(answer.headers.get('content-disposition'), route === 'media' ? 'inline' : `attachment; filename="attachment"; filename*=UTF-8''%EC%98%81%EC%83%81.zip`);
+    let size = 0;
+    const reader = answer.body!.getReader();
+    for (;;) { const next = await reader.read(); if (next.done) break; size += next.value.length; }
+    assert.equal(size, chunk.length * count, route);
+  }
 });
 
 test('the remote message proxy preserves only the authority-reducing corrective marker without local capability credentials', async t => {

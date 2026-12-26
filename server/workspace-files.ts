@@ -180,25 +180,31 @@ export async function readWorkspaceFile(cwd: unknown, path: unknown, snapshot: S
   finally { await handle?.close(); }
 }
 
-export interface WorkspaceMediaFile { path: string; type: string; size: number; handle: FileHandle }
+/** An opened file to send whole or in ranges. Without a `type` to show or play it as, it is sent as a download. */
+export interface OpenedWorkspaceFile { path: string; type?: string; size: number; handle: FileHandle }
 
-/** Opens an image, video or audio file for streaming; the caller closes `handle`. Media has no size limit. */
-export async function openWorkspaceMedia(cwd: unknown, path: unknown, snapshot: Snapshot): Promise<WorkspaceMediaFile> {
+/** Opens any file for streaming; the caller closes `handle`. There is no size limit. */
+export async function openWorkspaceFile(cwd: unknown, path: unknown, snapshot: Snapshot): Promise<OpenedWorkspaceFile> {
   let handle: FileHandle | undefined;
   try {
     const root = await assertWorkspace(cwd, snapshot);
     const local = subpath(path);
-    const media = workspaceMedia(local);
-    if (!media) throw failure('Only image, video and audio files can be played in the workspace.', 'unsupported');
     const target = await checkedPath(root, local);
     handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     await checkHandle(handle, root, local);
     const { size } = await handle.stat();
-    const opened = { path: local, type: media.type, size, handle };
+    const opened = { path: local, size, handle };
     handle = undefined;
     return opened;
   } catch (error) { return fsFailure(error); }
   finally { await handle?.close(); }
+}
+
+/** Opens an image, video or audio file to be shown or played. */
+export async function openWorkspaceMedia(cwd: unknown, path: unknown, snapshot: Snapshot): Promise<OpenedWorkspaceFile> {
+  const media = workspaceMedia(subpath(path));
+  if (!media) throw failure('Only image, video and audio files can be played in the workspace.', 'unsupported');
+  return { ...await openWorkspaceFile(cwd, path, snapshot), type: media.type };
 }
 
 async function serialized<T>(key: string, action: () => Promise<T>): Promise<T> {

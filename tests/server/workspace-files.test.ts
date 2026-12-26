@@ -4,7 +4,7 @@ import { chmod, mkdtemp, mkdir, open, readdir, readFile, rm, stat, symlink, writ
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Snapshot } from '../../shared/types.js';
-import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile } from '../../server/workspace-files.js';
+import { assertWorkspace, createWorkspaceDirectory, listWorkspaceTree, MAX_WORKSPACE_FILE_BYTES, openWorkspaceFile, openWorkspaceMedia, readWorkspaceFile, saveWorkspaceFile } from '../../server/workspace-files.js';
 import { statusOf } from '../../shared/errors.js';
 
 async function fixture(t: test.TestContext) {
@@ -176,6 +176,23 @@ test('a folder named as a file is refused as not a text file, and names with spa
   await writeFile(join(cwd, '영상 대본', '연출 대본.md'), '# 대본\n');
   await assert.rejects(readWorkspaceFile(cwd, '영상 대본', snapshot), { kind: 'invalid', message: 'Only regular text files can be opened.' });
   assert.equal((await readWorkspaceFile(cwd, '영상 대본/연출 대본.md', snapshot)).content, '# 대본\n');
+});
+
+test('any file opens to be sent as it is, within the same folder boundary, and a folder does not', async t => {
+  const { cwd, outside, snapshot } = await fixture(t);
+  const bytes = Buffer.alloc(MAX_WORKSPACE_FILE_BYTES + 1, 0);
+  await writeFile(join(cwd, '보고서.pdf'), bytes);
+  const file = await openWorkspaceFile(cwd, '보고서.pdf', snapshot);
+  try {
+    assert.deepEqual({ path: file.path, type: file.type, size: file.size }, { path: '보고서.pdf', type: undefined, size: bytes.length });
+    assert.ok((await file.handle.readFile()).equals(bytes));
+  } finally { await file.handle.close(); }
+  await mkdir(join(cwd, 'folder'));
+  await writeFile(join(outside, 'secret.zip'), 'outside');
+  await symlink(join(outside, 'secret.zip'), join(cwd, 'link.zip'));
+  for (const [root, path, kind] of [[cwd, 'folder', 'invalid'], [cwd, 'missing.zip', 'not-found'], [cwd, '../outside/secret.zip', 'invalid'], [cwd, 'link.zip', 'forbidden'], [outside, 'secret.zip', 'forbidden']]) {
+    await assert.rejects(openWorkspaceFile(root, path, snapshot), { kind }, path);
+  }
 });
 
 test('media files open for streaming at any size, within the same folder boundary as text', async t => {

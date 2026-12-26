@@ -4,7 +4,7 @@ import { Archive, ArchiveRestore, ArrowDown, ArrowUp, Check, ChevronDown, Copy, 
 import type { ChatMessage, ProviderHealth, Run, Session, SessionDetail } from '../../../shared/types';
 import { WorkspaceActions } from '../workspace/WorkspaceActions';
 import { useOpenWorkspace, useWorkspaceConversation } from '../workspace/WorkspaceOverlay';
-import { resolveWorkspaceFile, workspaceRoots } from '../workspace/workspace-paths';
+import { resolveWorkspacePath, workspaceRoots } from '../workspace/workspace-paths';
 import { WorkspaceFilesContext, type WorkspaceFiles } from './WorkspacePath';
 import { SessionTitleEditor } from '../sessions/SessionTitleEditor';
 import { SessionFamilyNav } from '../sessions/SessionFamilyNav';
@@ -199,8 +199,8 @@ export function ChatPanel({ sessionId, session, allSessions, workspaceFolders = 
   // The same conditions as the folder's own editor button.
   const filesUnavailable = !connected || !token ? t('Tower에 연결되면 열 수 있습니다.') : host && !host.workspace ? host.workspaceNote ?? t('이 컴퓨터의 작업 공간을 지금 열 수 없습니다.') : undefined;
   const files = useMemo<WorkspaceFiles | null>(() => openWorkspace ? {
-    resolve: path => resolveWorkspaceFile(path, roots),
-    open: target => openWorkspace(target.cwd, 'editor', host?.name, target.file),
+    resolve: path => resolveWorkspacePath(path, roots),
+    open: target => openWorkspace(target.cwd, 'editor', host?.name, target.path),
     ...(filesUnavailable ? { unavailable: filesUnavailable } : {}),
   } : null, [openWorkspace, roots, host?.name, filesUnavailable]);
   const currentRuns = useMemo(() => runs.filter(run => run.sessionId === sessionId), [runs, sessionId]);
