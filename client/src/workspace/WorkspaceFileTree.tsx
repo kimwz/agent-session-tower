@@ -64,8 +64,11 @@ function DirectoryListing({ cwd, path, refresh, ...selection }: DirectoryProps) 
   </div>;
 }
 
-/** The folders of the selected file are open; `reveal` also scrolls to what was asked for from elsewhere (a conversation). */
-export function WorkspaceFileTree({ cwd, refresh, reveal, onSelectFolder, ...selection }: Omit<TreeSelection, 'expanded' | 'onFolder' | 'target'> & { cwd: string; refresh: number; reveal?: Revealed; onSelectFolder: (path: string) => void }) {
+/**
+ * The folders of the selected file are open; `reveal` also scrolls to what was asked for from elsewhere (a conversation),
+ * once the tree is `shown`.
+ */
+export function WorkspaceFileTree({ cwd, refresh, reveal, shown, onSelectFolder, ...selection }: Omit<TreeSelection, 'expanded' | 'onFolder' | 'target'> & { cwd: string; refresh: number; reveal?: Revealed; shown: boolean; onSelectFolder: (path: string) => void }) {
   useI18n();
   const list = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -76,11 +79,13 @@ export function WorkspaceFileTree({ cwd, refresh, reveal, onSelectFolder, ...sel
     expand(reveal.folder ? [...parents(reveal.path), reveal.path] : parents(reveal.path));
     if (!reveal.path) list.current?.scrollTo(0, 0);
   }, [reveal]);
-  // Its row may be listed only later; once shown, the owner's own scrolling is left alone.
-  const target = useMemo(() => {
-    let shown = false;
-    return reveal && { path: reveal.path, show: (name: HTMLElement | null) => { if (name && !shown) { shown = true; name.scrollIntoView({ block: 'center', inline: 'nearest' }); } } };
-  }, [reveal]);
+  // Its row may be listed only later; once scrolled to, the owner's own scrolling is left alone.
+  const scrolled = useRef<Revealed>(undefined);
+  const target = useMemo(() => shown && reveal ? { path: reveal.path, show: (name: HTMLElement | null) => {
+    if (!name || scrolled.current === reveal) return;
+    scrolled.current = reveal;
+    name.scrollIntoView({ block: 'center', inline: 'nearest' });
+  } } : undefined, [reveal, shown]);
   const onFolder = (path: string) => {
     onSelectFolder(path);
     setExpanded(previous => { const next = new Set(previous); if (!next.delete(key(path))) next.add(key(path)); return next; });
