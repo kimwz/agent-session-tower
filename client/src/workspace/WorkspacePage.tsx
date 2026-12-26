@@ -60,6 +60,7 @@ export function WorkspacePage({ cwd, machine: machineName, initialTool, path: re
   const showFolder = (path: string) => { supersede(); setFolder(path); setCreation(null); setExplorerVisible(true); setReveal({ path, folder: true }); };
   /** `asked` from elsewhere (a conversation, the changes), the path is also shown in the explorer. */
   const openPath = async (path: string, { reload = false, asked = false } = {}) => {
+    if (savingRef.current) return;
     const revision = supersede();
     const placed = () => { setFolder(parentOf(path)); if (asked) setReveal({ path, folder: false }); closeMobileExplorer(); };
     if (!reload && path === documentRef.current?.path) { setCreation(null); placed(); return; }
@@ -74,7 +75,6 @@ export function WorkspacePage({ cwd, machine: machineName, initialTool, path: re
     } catch (error) { if (request.current === revision) setError(message(error), path); }
     finally { if (request.current === revision) setFileLoading(false); }
   };
-  useEffect(() => () => { ++request.current; }, []);
   const download = async (path: string) => {
     setDownloading(true); setError('');
     try { await downloadWorkspaceFile(cwd, path); }
@@ -82,16 +82,20 @@ export function WorkspacePage({ cwd, machine: machineName, initialTool, path: re
     finally { setDownloading(false); }
   };
   // A clean document is read again, so a file the agent has just changed shows its current content. A later request
-  // also lists the folders again, since the agent may have created the file after they were listed.
-  const requested = useRef(false);
+  // also lists the folders again, since the agent may have created the file after they were listed. One that comes while
+  // a file is saved or created waits for that to end.
+  const handled = useRef<{ request?: number }>(undefined);
   useEffect(() => {
-    const later = requested.current;
-    requested.current = true;
+    const later = handled.current !== undefined;
+    if (saving || (later && handled.current?.request === toolRequest)) return;
+    handled.current = { request: toolRequest };
     if (requestedPath === undefined) return;
     if (later) setRefresh(value => value + 1);
     if (requestedPath) void openPath(requestedPath, { reload: !unsaved(documentRef.current), asked: true });
     else showFolder('');
-  }, [toolRequest]);
+  }, [toolRequest, saving]);
+  // Closed, the page asks nothing about an answer still on its way.
+  useEffect(() => () => { ++request.current; handled.current = undefined; }, []);
   // Paths and bodies name the folder as its own computer knows it.
   const { node, id: folderPath } = splitScopedId(cwd);
   // A workspace page opened on its own asks this Tower for the computer's name.
@@ -121,7 +125,7 @@ export function WorkspacePage({ cwd, machine: machineName, initialTool, path: re
     const path = [folder, newName.trim()].filter(Boolean).join('/');
     try {
       if (creation === 'directory') await post('/api/workspace/directory', { cwd, path });
-      else { const result = await post('/api/workspace/file', { cwd, path, content: '', revision: null }) as { revision: string }; ++request.current; setDocument({ kind: 'text', path, content: '', saved: '', revision: result.revision }); closeMobileExplorer(); }
+      else { const result = await post('/api/workspace/file', { cwd, path, content: '', revision: null }) as { revision: string }; supersede(); setDocument({ kind: 'text', path, content: '', saved: '', revision: result.revision }); closeMobileExplorer(); }
       setCreation(null); setNewName(''); setRefresh(value => value + 1);
     } catch (error) { setError(message(error)); }
     finally { savingRef.current = false; setSaving(false); }
@@ -134,7 +138,7 @@ export function WorkspacePage({ cwd, machine: machineName, initialTool, path: re
       <div className="workspace-folder-path"><button disabled={saving || fileLoading} aria-pressed={!folder} aria-label={`${t('작업 폴더')}: ${folderPath}`} title={folderPath} onClick={() => { setFolder(''); setCreation(null); }}><Folder size={13} />/</button><span title={`${t('작업 폴더')}: ${folder || folderPath}`}>{t('작업 폴더')}: {folder ? `/${folder}` : '/'}</span></div>
       {creation && <form className="workspace-create" onSubmit={event => { event.preventDefault(); void create(); }}><label>{creation === 'file' ? t('새 파일 이름') : t('새 폴더 이름')}<input autoFocus value={newName} onChange={event => setNewName(event.target.value)} required disabled={saving} /></label><div><button type="submit" disabled={saving || !newName.trim()}>{t('만들기')}</button><button type="button" disabled={saving} onClick={() => setCreation(null)}>{t('취소')}</button></div></form>}
       <WorkspaceFileTree key={cwd} cwd={cwd} refresh={refresh} folder={folder} selectedFile={document?.path} reveal={reveal} shown={explorerShown} disabled={saving || fileLoading} onSelectFolder={path => { setFolder(path); setCreation(null); }} onFile={path => { void openPath(path); }} /></aside>
-      <section className={`workspace-content ${terminalVisible ? 'with-terminal' : ''}`}>{changesVisible && !terminalMaximized && <WorkspaceChanges cwd={cwd} session={session} request={toolRequest} onOpenFile={path => { setChangesVisible(false); void openPath(path, { reload: !unsaved(documentRef.current), asked: true }); }} />}<div className="workspace-document" hidden={terminalMaximized || changesVisible}><div className="workspace-document-toolbar"><span title={document?.path}>{document ? `${document.path}${dirty ? ' •' : ''}` : t('파일을 선택하세요')}</span>{document && <><button disabled={saving || fileLoading} aria-label={t("파일 다시 불러오기")} title={t("파일 다시 불러오기")} onClick={() => { void openPath(document.path, { reload: true }); }}><RefreshCw size={15} /></button><button disabled={saving || fileLoading || downloading} aria-label={t('“{0}” 내려받기', { 0: nameOf(document.path) })} title={dirty ? t('내려받기 (저장하지 않은 변경은 들어가지 않습니다)') : t('내려받기')} onClick={() => { void download(document.path); }}><Download size={15} /></button>{document.kind === 'text' && <button disabled={fileLoading || !dirty || saving || !token} onClick={() => { void save(); }}><Save size={15} />{saving ? t('저장 중…') : t('저장')}</button>}<button disabled={saving || fileLoading} aria-label={t('파일 닫기')} onClick={() => { if (canLeave()) { ++request.current; setDocument(null); } }}><X size={16} /></button></>}</div>{document ? <div className="workspace-editor-frame" inert={fileLoading || (saving && creation === 'file')} aria-busy={fileLoading || (saving && creation === 'file')}>{document.kind === 'media' ? <WorkspaceMedia key={`${document.path}:${editorVersion}`} cwd={cwd} path={document.path} media={document.media} version={editorVersion} onError={text => setError(text, document.path)} /> : document.kind === 'other' ? <div className="workspace-editor-empty"><File size={32} /><p>{nameOf(document.path)}</p><span>{translateMessage(document.reason)}</span><button className="workspace-download" disabled={saving || fileLoading || downloading} onClick={() => { void download(document.path); }}><Download size={15} />{t('내려받기')}</button></div> : <WorkspaceEditor key={`${document.path}:${editorVersion}`} path={document.path} content={document.content} onChange={content => setDocument(previous => previous?.kind === 'text' ? { ...previous, content } : previous)} onSave={() => { void save(); }} />}</div> : <div className="workspace-editor-empty"><File size={32} /><p>{t('왼쪽에서 파일을 선택하거나 새 파일을 만드세요.')}</p><span>{t('파일은 Tower 서버에 저장됩니다. 저장: Ctrl / ⌘ + S')}</span></div>}</div>
+      <section className={`workspace-content ${terminalVisible ? 'with-terminal' : ''}`}>{changesVisible && !terminalMaximized && <WorkspaceChanges cwd={cwd} session={session} request={toolRequest} onOpenFile={path => { setChangesVisible(false); void openPath(path, { reload: !unsaved(documentRef.current), asked: true }); }} />}<div className="workspace-document" hidden={terminalMaximized || changesVisible}><div className="workspace-document-toolbar"><span title={document?.path}>{document ? `${document.path}${dirty ? ' •' : ''}` : t('파일을 선택하세요')}</span>{document && <><button disabled={saving || fileLoading} aria-label={t("파일 다시 불러오기")} title={t("파일 다시 불러오기")} onClick={() => { void openPath(document.path, { reload: true }); }}><RefreshCw size={15} /></button><button disabled={saving || fileLoading || downloading} aria-label={t('“{0}” 내려받기', { 0: nameOf(document.path) })} title={dirty ? t('내려받기 (저장하지 않은 변경은 들어가지 않습니다)') : t('내려받기')} onClick={() => { void download(document.path); }}><Download size={15} /></button>{document.kind === 'text' && <button disabled={fileLoading || !dirty || saving || !token} onClick={() => { void save(); }}><Save size={15} />{saving ? t('저장 중…') : t('저장')}</button>}<button disabled={saving || fileLoading} aria-label={t('파일 닫기')} onClick={() => { if (canLeave()) { supersede(); setDocument(null); } }}><X size={16} /></button></>}</div>{document ? <div className="workspace-editor-frame" inert={fileLoading || (saving && creation === 'file')} aria-busy={fileLoading || (saving && creation === 'file')}>{document.kind === 'media' ? <WorkspaceMedia key={`${document.path}:${editorVersion}`} cwd={cwd} path={document.path} media={document.media} version={editorVersion} onError={text => setError(text, document.path)} /> : document.kind === 'other' ? <div className="workspace-editor-empty"><File size={32} /><p>{nameOf(document.path)}</p><span>{translateMessage(document.reason)}</span><button className="workspace-download" disabled={saving || fileLoading || downloading} onClick={() => { void download(document.path); }}><Download size={15} />{t('내려받기')}</button></div> : <WorkspaceEditor key={`${document.path}:${editorVersion}`} path={document.path} content={document.content} onChange={content => setDocument(previous => previous?.kind === 'text' ? { ...previous, content } : previous)} onSave={() => { void save(); }} />}</div> : <div className="workspace-editor-empty"><File size={32} /><p>{t('왼쪽에서 파일을 선택하거나 새 파일을 만드세요.')}</p><span>{t('파일은 Tower 서버에 저장됩니다. 저장: Ctrl / ⌘ + S')}</span></div>}</div>
       {terminalStarted && token && <div className="workspace-terminal-pane" hidden={!terminalVisible}><WorkspaceTerminal cwd={cwd} machine={machine} token={token} maximized={terminalMaximized} onToggleMaximized={() => setTerminalMaximized(value => !value)} /></div>}</section></div>
   </main>;
 }
